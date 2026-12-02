@@ -539,6 +539,15 @@ impl RepositoryStore {
         root
     }
 
+    /// Forget which repository each folder is in, so the next `root_for`
+    /// looks again: a `.git` came or went (`git init`, a clone, an
+    /// `rm -rf .git`) under a folder the app already asked about.
+    pub fn forget_roots(cx: &mut App) {
+        if cx.has_global::<RepositoryStore>() {
+            cx.global_mut::<RepositoryStore>().roots.clear();
+        }
+    }
+
     /// What a workspace's sidebar row shows of the repository `dir` is in,
     /// if its state has been read.
     pub fn summary(dir: &Path, cx: &mut App) -> Option<RepoSummary> {

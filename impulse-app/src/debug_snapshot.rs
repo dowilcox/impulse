@@ -1467,6 +1467,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
     let state = json!({
         "workspaces": workspaces,
         "trustEnabled": workbench.trust.is_enabled(),
+        "repository": workbench.git.active.as_ref().map(|r| r.read(cx).root.clone()),
         "tabs": tabs,
         "toasts": toasts,
         "sheets": sheets,

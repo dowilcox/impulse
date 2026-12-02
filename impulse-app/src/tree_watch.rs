@@ -3,7 +3,8 @@
 //! macOS, inotify on Linux, each folder on its own so a large repository
 //! doesn't take a watch per directory), and a folder whose entries change
 //! (an agent's new file, a checkout, a `rm` in the terminal) is listed
-//! again.
+//! again. A `.git` coming or going (`git init`, a clone, `rm -rf .git`)
+//! makes the app look for each folder's repository again.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -12,6 +13,7 @@ use std::time::Duration;
 use gpui_kit::{Context, Task, Window};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use crate::repository_state::RepositoryStore;
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 
@@ -27,6 +29,14 @@ pub(crate) fn paths_key<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> (u64, u
     paths.fold((0u64, 0usize), |(sum, count), path| {
         (sum.wrapping_add(hasher.hash_one(path)), count + 1)
     })
+}
+
+/// Whether a `.git` folder (or a worktree's `.git` file) came, went or
+/// was renamed among the changed paths.
+fn touches_git_dir(changed: &HashSet<PathBuf>) -> bool {
+    changed
+        .iter()
+        .any(|path| path.file_name().is_some_and(|name| name == ".git"))
 }
 
 pub(crate) struct TreeWatch {
@@ -103,6 +113,12 @@ impl Workbench {
             .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
             .collect();
         let mut any = false;
+        if touches_git_dir(changed) {
+            // `sync_git` (every render) holds the new repository, or lets
+            // go of the removed one.
+            RepositoryStore::forget_roots(cx);
+            any = true;
+        }
         for workspace in &mut self.workspaces {
             // A folder that's gone takes its listing with it.
             workspace.children.retain(|dir, _| dir.is_dir());
@@ -150,5 +166,25 @@ impl Workbench {
             }
         }
         watch.dirs = watching;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_git_folder_coming_or_going_is_noticed() {
+        let changed = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<HashSet<_>>();
+        assert!(touches_git_dir(&changed(&["/p/.git"])));
+        assert!(touches_git_dir(&changed(&[
+            "/p/src/main.rs",
+            "/p/sub/.git"
+        ])));
+        assert!(!touches_git_dir(&changed(&[
+            "/p/.gitignore",
+            "/p/.git/HEAD"
+        ])));
+        assert!(!touches_git_dir(&changed(&["/p/notes.git"])));
     }
 }
