@@ -112,6 +112,10 @@ pub struct Hook {
     pub background: Option<String>,
     /// A UserPromptSubmit: the subagents whose finishing it reports.
     pub notified: Option<String>,
+    /// A Stop: a Stop hook already made the agent carry on (Claude Code).
+    pub stop_hook_active: bool,
+    /// The inbox (`event` "inbox"): the message the extension delivered.
+    pub ack: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,13 +124,46 @@ pub enum Tasks {
     List,
     Show(String),
     Wait {
-        task: String,
+        task: Target,
         /// Seconds; `None` waits as long as it takes.
         timeout: Option<f64>,
     },
     New(NewTask),
     Finish(String),
     Archive(String),
+    /// A message for the agent in another workspace (`impulse tasks send`,
+    /// send_to_task).
+    Send(SendMessage),
+    /// The reply to the last message the caller sent a workspace (`impulse
+    /// tasks reply`, get_task_reply).
+    Reply {
+        task: Target,
+        /// Wait for it when it hasn't come yet: `Some(None)` as long as it
+        /// takes, `Some(Some(seconds))` at most that long.
+        wait: Option<Option<f64>>,
+    },
+}
+
+/// Which workspace a request is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A task's folder or branch, or the main checkout's listed name.
+    Named(String),
+    /// The main checkout (`--main`), whatever it's called.
+    MainCheckout,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendMessage {
+    pub task: Target,
+    pub message: String,
+    /// Steer: as soon as the agent's current tool calls finish, rather
+    /// than when it's done (`--now`).
+    pub now: bool,
+    /// Which agent, when the workspace has more than one (its terminal's id).
+    pub pane: Option<String>,
+    /// Wait for the reply, as `Reply`'s `wait`.
+    pub wait: Option<Option<f64>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -167,6 +204,22 @@ impl ControlRequest {
     /// An MCP tool call rather than a command typed in a shell.
     pub fn via_mcp(&self) -> bool {
         self.argument("via") == Some("mcp")
+    }
+
+    /// The workspace a `tasks` request names: `--main`, or `name`.
+    fn target(&self, name: String) -> Target {
+        if self.arguments.contains_key("main") {
+            Target::MainCheckout
+        } else {
+            Target::Named(name)
+        }
+    }
+
+    /// `--wait [--timeout <s>]` on a send or a reply.
+    fn reply_wait(&self) -> Option<Option<f64>> {
+        self.arguments
+            .contains_key("waitReply")
+            .then(|| self.argument("timeout").and_then(|t| t.parse().ok()))
     }
 
     /// What it asks for.
@@ -231,11 +284,26 @@ impl ControlRequest {
                 launched_async: has("launchedAsync"),
                 background: arg("background"),
                 notified: arg("notified"),
+                stop_hook_active: has("stopHookActive"),
+                ack: arg("ack"),
             })),
             "tasks" => Command::Tasks(if let Some(task) = arg("wait") {
                 Tasks::Wait {
-                    task,
+                    task: self.target(task),
                     timeout: self.argument("timeout").and_then(|t| t.parse().ok()),
+                }
+            } else if let Some(task) = arg("send") {
+                Tasks::Send(SendMessage {
+                    task: self.target(task),
+                    message: arg("message").unwrap_or_default(),
+                    now: has("now"),
+                    pane: arg("pane").filter(|p| !p.is_empty()),
+                    wait: self.reply_wait(),
+                })
+            } else if let Some(task) = arg("reply") {
+                Tasks::Reply {
+                    task: self.target(task),
+                    wait: self.reply_wait(),
                 }
             } else if let Some(task) = arg("show") {
                 Tasks::Show(task)

@@ -260,6 +260,19 @@ pub mod hook_reply {
         }))
     }
 
+    /// A Stop hook's answer that keeps the agent going with `reason` as
+    /// its next instructions (Claude Code, and Codex's hooks): a message
+    /// another agent sent it.
+    pub fn block(reason: &str) -> String {
+        encode(json!({"decision": "block", "reason": reason}))
+    }
+
+    /// For the extensions' inbox: one message, as a line of JSON (`mode`
+    /// is Pi's `deliverAs`: "followUp" or "steer").
+    pub fn inbox_message(id: &str, text: &str, mode: &str, sender: &str) -> String {
+        encode(json!({"id": id, "text": text, "mode": mode, "sender": sender}))
+    }
+
     /// For the opencode plugin and the Pi extension: text for the agent's
     /// context (a session's summary goes beside the agent's instructions, a
     /// note after the tool's output).

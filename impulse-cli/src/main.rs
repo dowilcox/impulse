@@ -118,29 +118,20 @@ fn main() {
         }
     }
 
-    // `impulse tasks new --brief-file notes.md`: the brief travels in the
-    // request (the app may not be able to read the file, and it shouldn't
-    // be read twice).
-    if let Some(path) = request.arguments.remove("briefFile") {
-        let unreadable = || -> ! { fail(&format!("impulse tasks new: couldn't read {path}"), 1) };
-        let file = File::open(&path).unwrap_or_else(|_| unreadable());
-        let mut data = Vec::new();
-        if file
-            .take(BRIEF_LIMIT as u64 + 1)
-            .read_to_end(&mut data)
-            .is_err()
-        {
-            unreadable();
+    // `impulse tasks new --brief-file notes.md` and `tasks send --file
+    // note.md`: the text travels in the request (the app may not be able to
+    // read the file, and it shouldn't be read twice).
+    for (key, into, verb) in [
+        ("briefFile", "brief", "tasks new"),
+        ("messageFile", "message", "tasks send"),
+    ] {
+        if let Some(path) = request.arguments.remove(key) {
+            let text = read_limited(&path, verb);
+            if into == "message" && text.trim().is_empty() {
+                fail(&format!("impulse {verb}: {path} is empty"), 1);
+            }
+            request.arguments.insert(into.into(), text);
         }
-        if data.len() > BRIEF_LIMIT {
-            fail(
-                &format!("impulse tasks new: {path} holds more than 16 KB"),
-                1,
-            );
-        }
-        request
-            .arguments
-            .insert("brief".into(), String::from_utf8_lossy(&data).into_owned());
     }
 
     // An `edit` (or a `tasks wait`) waits here until it completes.
@@ -254,4 +245,22 @@ fn temporary_copy(path: &str) -> PathBuf {
         no_file();
     }
     copy
+}
+
+/// A file of at most 16 KB, as text, or the command fails naming `verb`.
+fn read_limited(path: &str, verb: &str) -> String {
+    let unreadable = || -> ! { fail(&format!("impulse {verb}: couldn't read {path}"), 1) };
+    let file = File::open(path).unwrap_or_else(|_| unreadable());
+    let mut data = Vec::new();
+    if file
+        .take(BRIEF_LIMIT as u64 + 1)
+        .read_to_end(&mut data)
+        .is_err()
+    {
+        unreadable();
+    }
+    if data.len() > BRIEF_LIMIT {
+        fail(&format!("impulse {verb}: {path} holds more than 16 KB"), 1);
+    }
+    String::from_utf8_lossy(&data).into_owned()
 }

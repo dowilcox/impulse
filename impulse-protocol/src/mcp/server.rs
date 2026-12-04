@@ -333,7 +333,9 @@ impl Inner {
          (branches in their own folders, often with another agent working in them), the user's review comments, \
          the language servers' problems, the commands and output in the user's other terminals, files with \
          unsaved edits, and the project's scripts. Check list_tasks before merging a branch or making sweeping \
-         edits. create_task, finish_task and archive_task ask the user in Impulse before anything happens."
+         edits. send_to_task messages the agent in another task or the main checkout and get_task_reply reads \
+         its reply. create_task, finish_task, archive_task and send_to_task ask the user in Impulse before \
+         anything happens."
     }
 
     /// The tools to offer: none outside Impulse; otherwise all but the ones

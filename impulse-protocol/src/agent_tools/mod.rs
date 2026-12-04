@@ -11,6 +11,7 @@
 
 mod blocks;
 mod comments;
+mod messages;
 mod problems;
 mod project;
 mod task_detail;
@@ -21,6 +22,7 @@ use serde::Serialize;
 
 pub use blocks::{Block, BlockList, BlockOutput, Terminal};
 pub use comments::{code_fence, CommentEntry, CommentList, Resolution, ReviewComment, Side};
+pub use messages::{AgentPane, TaskMessage};
 pub use problems::{grouped, Counts, Problem, ProblemEntry, ProblemList, Severity};
 pub use project::{
     task_port, task_ports, Action, Detected, ProjectScripts, ProjectSummary, Rule, UnsavedFile,

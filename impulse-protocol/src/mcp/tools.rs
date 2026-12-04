@@ -108,8 +108,9 @@ fn tasks() -> Vec<McpTool> {
             "The repository's workspaces: its main checkout and every task (a branch in its own worktree folder) \
              Impulse made, with each one's branch, base, how far ahead and behind its base it is, its agent and \
              that agent's state (working, needs input, finished, idle), how many files are uncommitted, and the files it \
-             changes that your workspace changes too. Yours is marked isCaller. Check it before merging a branch \
-             or making sweeping edits: another agent may be working on the same files.",
+             changes that your workspace changes too. Yours is marked isCaller; the main checkout isMainCheckout, \
+             named after its folder. Check it before merging a branch or making sweeping edits: another agent may \
+             be working on the same files.",
         )
         .read_only()
         .build(|_, context| Ok(request("tasks", context, &[], false))),
@@ -118,9 +119,10 @@ fn tasks() -> Vec<McpTool> {
             "Look at a task",
             "One workspace in detail: what list_tasks says about it, plus the files it changes against its base, \
              its commits ahead of its base, whether it's merged into its base (squash merges included), its slot \
-             and port values, and the brief it was started with. Name it by its folder or branch, as list_tasks shows.",
+             and port values, the brief it was started with, and its agents with their terminals' ids. Name it by \
+             its folder or branch, as list_tasks shows (the main checkout by its listed name).",
         )
-        .property("task", string("The task's folder name or branch."))
+        .property("task", string(TASK))
         .required(&["task"])
         .read_only()
         .build(|arguments, context| {
@@ -130,34 +132,144 @@ fn tasks() -> Vec<McpTool> {
         Tool::new(
             "wait_for_task",
             "Wait for a task's agent",
-            "Wait until no agent is working (or waiting for input) in a task, so its branch has stopped moving \
-             before you merge it. Answers when that happens or when timeout_seconds pass, saying which; call it \
-             again to keep waiting.",
+            "Wait until no agent is working (or waiting for input) in a task or the main checkout, and every \
+             message sent to it is answered, so its branch has stopped moving before you merge it, or a reply to \
+             your send_to_task is in. Answers when that happens or when timeout_seconds pass, saying which; call \
+             it again to keep waiting. It doesn't wait on an agent that is itself waiting on you: then it answers \
+             at once and says so.",
         )
-        .property("task", string("The task's folder name or branch."))
-        .property(
-            "timeout_seconds",
-            json!({
-                "type": "integer", "minimum": 1, "maximum": MAX_WAIT,
-                "description": format!("How long to wait at most (default {DEFAULT_WAIT})."),
-            }),
-        )
-        .required(&["task"])
+        .property("task", string(TASK))
+        .property("main", main_property())
+        .property("timeout_seconds", timeout_property())
         .read_only()
         .waits()
         .build(|arguments, context| {
-            let task = required("task", arguments)?;
-            let timeout = json::int(arguments.get("timeout_seconds"))
-                .unwrap_or(DEFAULT_WAIT)
-                .clamp(1, MAX_WAIT);
-            Ok(request(
-                "tasks",
-                context,
-                &[("wait", task), ("timeout", timeout.to_string())],
-                true,
-            ))
+            let mut values = target(arguments, "wait")?;
+            values.push(("timeout", timeout(arguments).to_string()));
+            Ok(request("tasks", context, &values, true))
+        }),
+        Tool::new(
+            "send_to_task",
+            "Message another task's agent",
+            "Send a message to the agent running in a task, or in the main checkout, and optionally wait for its \
+             reply: follow-up work after reviewing a task, a question for the agent that coordinates from the main \
+             checkout. The agent gets it with a line saying it's from you, through Impulse. Impulse asks the user \
+             first unless they allowed it, and answers with the message's id and whether it was delivered, queued \
+             (and why) or declined. By default the message reaches a working agent once it has finished; `now` \
+             gives it to the agent as soon as its current tool calls finish (where the agent can take it that \
+             way). The reply is the agent's last message at the end of the turn that handles it: wait for it \
+             here, or later with get_task_reply. Name the task by its folder or branch, or the main checkout by \
+             its name in list_tasks or `main`. Only agents in your own repository, not your own terminal.",
+        )
+        .property("task", string(TASK))
+        .property("main", main_property())
+        .property(
+            "message",
+            string("What to tell the agent (at most 16 KB). Say what you need back: its reply comes to you."),
+        )
+        .property(
+            "now",
+            json!({"type": "boolean", "description": "Deliver it as soon as the agent's current tool calls finish, instead of when it's done."}),
+        )
+        .property(
+            "pane",
+            string("Which agent, when the workspace runs more than one: its terminal's id from get_task."),
+        )
+        .property(
+            "wait",
+            json!({"type": "boolean", "description": "Wait for the reply (up to timeout_seconds)."}),
+        )
+        .property("timeout_seconds", timeout_property())
+        .required(&["message"])
+        .waits()
+        .build(|arguments, context| {
+            let mut values = target(arguments, "send")?;
+            let message = json::string(arguments.get("message")).unwrap_or_default();
+            if message.trim().is_empty() {
+                return Err(McpToolError("message is required.".into()));
+            }
+            if message.len() > BRIEF_LIMIT {
+                return Err(McpToolError("The message holds more than 16 KB.".into()));
+            }
+            values.push(("message", message.to_string()));
+            if json::bool(arguments.get("now")) == Some(true) {
+                values.push(("now", "1".to_string()));
+            }
+            if let Some(pane) = json::string(arguments.get("pane")).filter(|p| !p.trim().is_empty()) {
+                values.push(("pane", pane.trim().to_string()));
+            }
+            if json::bool(arguments.get("wait")) == Some(true) {
+                values.push(("waitReply", "1".to_string()));
+                values.push(("timeout", timeout(arguments).to_string()));
+            }
+            Ok(request("tasks", context, &values, true))
+        }),
+        Tool::new(
+            "get_task_reply",
+            "Read a task agent's reply",
+            "The reply to the last message you sent a task's agent (or the main checkout's) with send_to_task: \
+             its last message at the end of the turn that handled yours. If it hasn't answered yet, it says so \
+             (and how far the message got) rather than giving older text; with `wait`, it waits for the reply up \
+             to timeout_seconds.",
+        )
+        .property("task", string(TASK))
+        .property("main", main_property())
+        .property(
+            "wait",
+            json!({"type": "boolean", "description": "Wait for the reply when it hasn't come yet."}),
+        )
+        .property("timeout_seconds", timeout_property())
+        .read_only()
+        .waits()
+        .build(|arguments, context| {
+            let mut values = target(arguments, "reply")?;
+            if json::bool(arguments.get("wait")) == Some(true) {
+                values.push(("waitReply", "1".to_string()));
+                values.push(("timeout", timeout(arguments).to_string()));
+            }
+            let wait = values.iter().any(|(key, _)| *key == "waitReply");
+            Ok(request("tasks", context, &values, wait))
         }),
     ]
+}
+
+/// How the task tools describe `task`.
+const TASK: &str = "The task's folder name or branch, as list_tasks shows it; the main checkout's name (or `main`) for the main checkout.";
+
+fn main_property() -> Value {
+    json!({"type": "boolean", "description": "The repository's main checkout, whatever it's called (instead of task)."})
+}
+
+fn timeout_property() -> Value {
+    json!({
+        "type": "integer", "minimum": 1, "maximum": MAX_WAIT,
+        "description": format!("How long to wait at most (default {DEFAULT_WAIT})."),
+    })
+}
+
+fn timeout(arguments: &Arguments) -> i64 {
+    json::int(arguments.get("timeout_seconds"))
+        .unwrap_or(DEFAULT_WAIT)
+        .clamp(1, MAX_WAIT)
+}
+
+/// The workspace a task tool names, under `key` (`wait`, `send`,
+/// `reply`): `main`, or `task`.
+fn target(
+    arguments: &Arguments,
+    key: &'static str,
+) -> Result<Vec<(&'static str, String)>, McpToolError> {
+    if json::bool(arguments.get("main")) == Some(true) {
+        if json::string(arguments.get("task")).is_some_and(|t| !t.trim().is_empty()) {
+            return Err(McpToolError("Give task or main, not both.".into()));
+        }
+        return Ok(vec![(key, String::new()), ("main", "1".to_string())]);
+    }
+    let task = json::string(arguments.get("task"))
+        .map(str::trim)
+        .filter(|task| !task.is_empty())
+        .ok_or_else(|| McpToolError("task is required (or main for the main checkout).".into()))?;
+    Ok(vec![(key, task.to_string())])
 }
 
 // MARK: Showing you things, status, checkpoints
