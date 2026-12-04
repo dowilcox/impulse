@@ -144,6 +144,58 @@ pub fn decide(setting: Setting, limit: usize, request: Request) -> Decision {
     }
 }
 
+/// What Impulse knows about an agent's message to another workspace's
+/// agent when deciding on it (`agent_task_messages`, which takes the same
+/// values as `agent_task_creation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageRequest {
+    /// The repository is a trusted folder.
+    pub repository_trusted: bool,
+    /// Every project settings file with commands is trusted (or there are
+    /// none).
+    pub project_trusted: bool,
+    /// The user allowed this pane's messages to this workspace until
+    /// Impulse quits.
+    pub allowed_until_quit: bool,
+    /// Messages this pane sent that workspace since its user last started
+    /// a turn.
+    pub sent_this_turn: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MessageDecision {
+    /// Ask the user, showing the message.
+    Ask,
+    /// Send it now.
+    Send,
+    Refuse(String),
+}
+
+/// What to do with an agent's message, given `agent_task_messages`. A
+/// message makes another agent act (and run commands), so it's asked about
+/// unless the user chose otherwise; past
+/// [`super::task_messages::MESSAGES_PER_TURN`] in one turn it's asked about
+/// whatever they chose, so two agents can't keep each other going alone.
+pub fn decide_message(setting: Setting, request: MessageRequest) -> MessageDecision {
+    if setting == Setting::Off {
+        return MessageDecision::Refuse(
+            "Sending messages to other agents is turned off in Impulse's settings (agent_task_messages)."
+                .into(),
+        );
+    }
+    if request.sent_this_turn >= super::task_messages::MESSAGES_PER_TURN {
+        return MessageDecision::Ask;
+    }
+    let trusted = setting == Setting::TrustedProjects
+        && request.repository_trusted
+        && request.project_trusted;
+    if trusted || request.allowed_until_quit {
+        MessageDecision::Send
+    } else {
+        MessageDecision::Ask
+    }
+}
+
 /// The shells Impulse types commands into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShellType {
@@ -321,6 +373,50 @@ mod tests {
             Setting::from_setting("trusted_projects"),
             Setting::TrustedProjects
         );
+    }
+
+    #[test]
+    fn when_an_agents_message_asks_first() {
+        let message = |trusted, project, allowed, sent| MessageRequest {
+            repository_trusted: trusted,
+            project_trusted: project,
+            allowed_until_quit: allowed,
+            sent_this_turn: sent,
+        };
+        assert_eq!(
+            decide_message(Setting::Ask, message(true, true, false, 0)),
+            MessageDecision::Ask
+        );
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, message(true, true, false, 0)),
+            MessageDecision::Send
+        );
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, message(false, true, false, 0)),
+            MessageDecision::Ask
+        );
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, message(true, false, false, 0)),
+            MessageDecision::Ask
+        );
+        // Allowed until Impulse quits, whatever the setting…
+        assert_eq!(
+            decide_message(Setting::Ask, message(false, false, true, 4)),
+            MessageDecision::Send
+        );
+        // …up to the cap per turn, which asks again.
+        assert_eq!(
+            decide_message(Setting::Ask, message(false, false, true, 5)),
+            MessageDecision::Ask
+        );
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, message(true, true, false, 5)),
+            MessageDecision::Ask
+        );
+        match decide_message(Setting::Off, message(true, true, true, 0)) {
+            MessageDecision::Refuse(why) => assert!(why.contains("agent_task_messages"), "{why}"),
+            other => panic!("off refuses: {other:?}"),
+        }
     }
 
     #[test]

@@ -171,6 +171,9 @@ settings! {
     agent_task_creation: String = "agent_task_creation" => "ask".into(),
     /// Open tasks agents asked for, per repository (0: no limit).
     agent_task_limit: i64 = "agent_task_limit" => DEFAULT_AGENT_TASK_LIMIT,
+    /// ask, trusted_projects or off: messages an agent sends another
+    /// workspace's agent (`impulse tasks send`, send_to_task).
+    agent_task_messages: String = "agent_task_messages" => "ask".into(),
     /// workspace, window or off.
     agent_tool_terminal_output: String = "agent_tool_terminal_output" => "workspace".into(),
     quick_terminal_enabled: bool = "quick_terminal_enabled" => false,
@@ -305,6 +308,9 @@ impl Settings {
         }
         if !["ask", "trusted_projects", "off"].contains(&self.agent_task_creation.as_str()) {
             self.agent_task_creation = "ask".into();
+        }
+        if !["ask", "trusted_projects", "off"].contains(&self.agent_task_messages.as_str()) {
+            self.agent_task_messages = "ask".into();
         }
         if !["workspace", "window", "off"].contains(&self.agent_tool_terminal_output.as_str()) {
             self.agent_tool_terminal_output = "workspace".into();
@@ -1034,6 +1040,9 @@ pub fn catalog() -> Vec<SettingItem> {
             Some("From impulse tasks new or the MCP server's create_task. Asking shows New Task filled in. Trusted projects: a trusted repository whose project settings you trusted, otherwise ask; moving your changes, and a task asked for from inside an agent's task, always ask.")),
         integer("agent_task_limit", "Open tasks agents may start", Terminal, "Agents", 0..=50, 1,
             Some("No limit"), Some("Per repository. Archive or finish one to make room.")),
+        choice("agent_task_messages", "When an agent sends another agent a message", Terminal, "Agents",
+            &[("ask", "Ask me"), ("trusted_projects", "Send it in trusted projects"), ("off", "Don't allow it")],
+            Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Past 5 messages in one of its turns, it always asks.")),
         choice("agent_tool_terminal_output", "Agents may read terminal output", Terminal, "Agents",
             &[("workspace", "In their own workspace"), ("window", "In the whole window"), ("off", "Never")],
             Some("The commands and output of other terminals, through the MCP server's list_command_blocks and get_block_output (and impulse blocks). Output can hold secrets.")),
@@ -1244,6 +1253,7 @@ mod tests {
             "font_size": 400, "terminal_scrollback": 5, "terminal_minimum_contrast": 50.0,
             "sidebar_width": 20, "terminal_cursor_shape": "Bar", "terminal_option_as_meta": "LEFT",
             "agent_task_creation": "sometimes", "agent_tool_terminal_output": "all",
+            "agent_task_messages": "always",
             "window_width": 100, "window_height": 99999,
         }));
         settings.validate();
@@ -1254,6 +1264,7 @@ mod tests {
         assert_eq!(settings.terminal_cursor_shape, "beam");
         assert_eq!(settings.terminal_option_as_meta, "left");
         assert_eq!(settings.agent_task_creation, "ask");
+        assert_eq!(settings.agent_task_messages, "ask");
         assert_eq!(settings.agent_tool_terminal_output, "workspace");
         assert_eq!(
             (settings.window_width, settings.window_height),
