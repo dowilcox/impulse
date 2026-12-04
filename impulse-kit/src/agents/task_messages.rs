@@ -141,6 +141,8 @@ pub struct Message {
     pub target: String,
     pub target_folder: String,
     pub target_name: String,
+    /// The receiving workspace is the repository's main checkout.
+    pub target_is_main: bool,
     /// The agent in the receiving pane, by its display name.
     pub agent: String,
     /// What the sender wrote, and what the agent gets (with the header).
@@ -161,6 +163,7 @@ pub struct NewMessage {
     pub target: String,
     pub target_folder: String,
     pub target_name: String,
+    pub target_is_main: bool,
     pub agent: String,
     pub body: String,
     pub mode: Mode,
@@ -207,6 +210,7 @@ impl Mailbox {
             target: new.target,
             target_folder: new.target_folder,
             target_name: new.target_name,
+            target_is_main: new.target_is_main,
             agent: new.agent,
             body: new.body,
             text,
@@ -603,6 +607,7 @@ mod tests {
             target: target.into(),
             target_folder: folder.into(),
             target_name: "fix".into(),
+            target_is_main: false,
             agent: "Pi".into(),
             body: "Also add a comment to README.md".into(),
             mode: Mode::FollowUp,

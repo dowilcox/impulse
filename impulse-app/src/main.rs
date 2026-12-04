@@ -11,6 +11,7 @@ mod agent_checkpoints;
 mod agent_composer;
 mod agent_hooks;
 mod agent_integration;
+mod agent_messages;
 mod agent_notify;
 mod agent_process;
 mod agent_send;

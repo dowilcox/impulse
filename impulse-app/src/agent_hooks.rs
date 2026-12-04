@@ -406,6 +406,9 @@ pub fn disabled_mcp_tools(settings: &impulse_kit::settings::Settings) -> Vec<&'s
     if settings.agent_tool_terminal_output == "off" {
         off.extend(["list_command_blocks", "get_block_output"]);
     }
+    if settings.agent_task_messages == "off" {
+        off.extend(["send_to_task", "get_task_reply"]);
+    }
     off
 }
 
@@ -474,7 +477,13 @@ impl Workbench {
                     answer(ControlResponse::ok());
                     return true;
                 };
-                let clash = apply_hook(request, terminal, cx);
+                let (clash, delivered) = apply_hook(request, terminal, cx);
+                // Impulse's Stop hook keeps the agent going with another
+                // agent's message.
+                if let Some(message) = delivered {
+                    answer(ControlResponse::ok_message(hook_reply::block(&message)));
+                    return true;
+                }
                 let agent = args.get("agent").map(String::as_str);
                 let event = args.get("event").map(String::as_str).unwrap_or("");
                 if agent == Some("claude") {
@@ -1017,11 +1026,13 @@ fn background_subagents(args: &BTreeMap<String, String>) -> Option<Vec<(String, 
 /// What a hook says about the agent's state and its subagents. Returns the
 /// note for an edit made at the same time as another agent's edit of the
 /// same file in the checkout, or, before such an edit, why it's stopped.
+/// Returns the note for a clashing edit, and the messages a Stop hook's
+/// answer delivers (`agent_messages::hook_event`).
 fn apply_hook(
     request: &ControlRequest,
     terminal: &Entity<TerminalView>,
     cx: &mut App,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     let args = &request.arguments;
     let agent = args.get("agent").cloned();
     let event = args.get("event").map(String::as_str).unwrap_or("");
@@ -1052,12 +1063,25 @@ fn apply_hook(
         // Subagents still running, or finished but not yet reported to the
         // agent, each bring it back for another turn.
         let now = std::time::Instant::now();
-        let hook = hook.map(|hook| match hook {
+        let mut hook = hook.map(|hook| match hook {
             AgentHook::Stopped if still_running || t.agent.subagents.awaiting_reports(now) > 0 => {
                 AgentHook::AwaitingSubagents
             }
             hook => hook,
         });
+        let pane = t.agent.id.clone();
+        crate::agent_messages::remember(&pane, &cx.entity());
+        let delivered = crate::agent_messages::hook_event(
+            &pane,
+            agent.as_deref(),
+            event,
+            hook.as_ref(),
+            args.get("message").map(String::as_str),
+        );
+        if delivered.is_some() {
+            // It carries on with the message.
+            hook = Some(AgentHook::PromptSubmitted);
+        }
         if let Some(hook) = hook {
             t.agent_hook(hook, agent.as_deref(), cx);
         }
@@ -1067,7 +1091,7 @@ fn apply_hook(
             t.agent.session = Some((agent, session));
         }
         cx.notify();
-        clash
+        (clash, delivered)
     })
 }
 

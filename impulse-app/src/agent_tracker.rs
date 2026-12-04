@@ -15,6 +15,7 @@ use gpui_kit::{Context, Task, Window};
 use impulse_kit::agents::known_agents::{self, AgentKind};
 use impulse_kit::agents::state_machine::{AgentEvent, AgentHook, AgentState, AgentStateMachine};
 use impulse_kit::agents::subagents::Subagents;
+use impulse_kit::agents::task_messages::DraftGuard;
 use impulse_terminal::osc_scanner::ProgressState;
 use impulse_terminal::TerminalEvent;
 
@@ -98,6 +99,9 @@ pub(crate) struct AgentTracker {
     command_started: Option<Instant>,
     /// Text waiting for the agent to finish its turn (`agent_send`).
     pub pending_text: Vec<String>,
+    /// Whether the user has typed into the agent's prompt without sending
+    /// it: another agent's message isn't typed over it (`agent_messages`).
+    pub draft: DraftGuard,
     /// The composer over the program (`agent_composer`), while it's open.
     pub composer: Option<gpui_kit::Entity<crate::agent_composer::AgentComposer>>,
     /// Give the composer the keyboard at the next frame.
@@ -131,6 +135,7 @@ impl Default for AgentTracker {
             progress_shown: false,
             command_started: None,
             pending_text: Vec::new(),
+            draft: DraftGuard::default(),
             composer: None,
             composer_focus_pending: false,
             toolbelt_tick: None,
@@ -303,8 +308,12 @@ impl TerminalView {
     pub(crate) fn agent_key(&mut self, submit: bool, cx: &mut Context<Self>) {
         if self.agent.agent.is_some() {
             let event = if submit {
+                self.agent.draft.submitted();
+                let pane = self.agent.id.clone();
+                cx.defer(move |cx| crate::agent_messages::draft_sent(&pane, cx));
                 AgentEvent::Submit
             } else {
+                self.agent.draft.keystroke();
                 AgentEvent::Keystroke
             };
             self.agent_event(event, cx);
@@ -517,6 +526,7 @@ impl TerminalView {
             return;
         }
         let before = self.agent.machine.state();
+        let before_agent = self.agent.agent.as_ref().map(|a| a.display_name.clone());
         self.agent
             .machine
             .handle(AgentEvent::Exited, Instant::now());
@@ -532,6 +542,13 @@ impl TerminalView {
         tracker.report_wait = None;
         // Text queued for this agent isn't for whatever runs next.
         tracker.pending_text.clear();
+        tracker.draft = DraftGuard::default();
+        if let Some(agent) = &before_agent {
+            crate::agent_messages::agent_gone(
+                &tracker.id,
+                &format!("{agent} quit before answering."),
+            );
+        }
         cx.emit(AgentSignal::Changed);
         cx.notify();
     }
@@ -672,8 +689,25 @@ impl TerminalView {
         let state = self.agent.machine.state();
         self.record_turn_boundary(before, state);
         // Only at a real turn end: a timeout's Idle may be mid-run.
-        if state == AgentState::Done || (state == AgentState::Idle && cause.is_some()) {
+        let turn_ended =
+            state == AgentState::Done || (state == AgentState::Idle && cause.is_some());
+        if turn_ended {
             self.flush_pending_agent_text();
+        }
+        // Other agents' messages: answered, and the next one let in.
+        {
+            let pane = self.agent.id.clone();
+            let reports_by_hook = self.agent.reports_by_hook;
+            cx.defer(move |cx| {
+                crate::agent_messages::state_changed(
+                    &pane,
+                    before,
+                    state,
+                    turn_ended,
+                    reports_by_hook,
+                    cx,
+                )
+            });
         }
         // Opt-in: the agent the user is looking at asks for input.
         if state == AgentState::NeedsInput
