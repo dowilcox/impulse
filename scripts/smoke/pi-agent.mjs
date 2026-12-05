@@ -18,6 +18,9 @@
 //   pi failed   a prompt whose run ends on the provider's error
 //   pi aborted  a prompt stopped with Esc
 //   pi nested   a Pi started by the pane's Pi: tools, and no reports
+//   pi inbox    waits at its prompt for other agents' messages: the first
+//               it can't take (as while compacting), so Impulse hands it
+//               out again; each it takes runs a turn that answers it
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -34,7 +37,21 @@ const extension = join(home, ".pi/agent/extensions/impulse.js");
 // Pi's ExtensionAPI, as much of it as the extension uses.
 const handlers = {};
 const tools = new Map();
+// Messages other agents sent, as the extension handed them to Pi, and
+// the notes it showed.
+const received = [];
+const notes = [];
+let refused = 0;
 const pi = {
+  // Pi's sendUserMessage: idle, it starts a turn at once.
+  sendUserMessage(text, options) {
+    if (mode === "inbox" && refused === 0) {
+      refused++;
+      throw new Error("Agent is compacting");
+    }
+    received.push({ text, deliverAs: options?.deliverAs ?? null });
+    void answer(text);
+  },
   on(event, handler) {
     (handlers[event] ??= []).push(handler);
     return () => {};
@@ -62,6 +79,7 @@ const ctx = {
     getSessionId: () => sessionId,
   },
   ui: {
+    notify: (message, type) => notes.push({ message, type: type ?? "info" }),
     confirm: async (title, message) => {
       asked.push({ title, message });
       await emit("ui_prompt_start", { reason: "ui_prompt", kind: "confirm", title });
@@ -120,7 +138,7 @@ await emit("session_start", { reason: "startup" });
 result.tools = [...tools.keys()];
 console.log(`Pi (stand-in): ${mode}`);
 
-if (mode !== "idle") {
+if (mode !== "idle" && mode !== "inbox") {
   const options = { sections: {}, selectedTools: [] };
   await emit("before_agent_start", {
     messageType: "user",
@@ -170,3 +188,23 @@ if (mode === "turn" || mode === "nested") {
 mkdirSync(join(home, "pi"), { recursive: true });
 writeFileSync(join(home, "pi", `${mode}.json`), JSON.stringify(result));
 setInterval(() => {}, 1000);
+
+// A turn for a message, ending on Pi's answer to it.
+async function answer(text) {
+  await emit("agent_start");
+  console.log(`Message: ${text.split("\n").find((line) => line.trim() && !line.startsWith("Message from")) ?? ""}`);
+  await pause(1);
+  await settle({
+    role: "assistant",
+    stopReason: "stop",
+    content: [
+      { type: "thinking", thinking: "A message from another agent." },
+      { type: "text", text: `Hello from Pi (message ${received.length}).` },
+    ],
+  });
+  console.log("Done.");
+  writeFileSync(
+    join(home, "pi", `${mode}-received.json`),
+    JSON.stringify({ received, notes, refused }),
+  );
+}
