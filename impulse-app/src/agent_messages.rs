@@ -365,7 +365,10 @@ fn answer_when_replied(
         return send(&reply, message_answer(&message, None, json));
     }
     let edge = match caller {
-        Some(caller) => match with(|s| s.graph.start(&caller, &[message.target.clone()])) {
+        Some(caller) => match with(|s| {
+            s.graph
+                .start(&caller, std::slice::from_ref(&message.target))
+        }) {
             Ok(edge) => Edge(Some(edge)),
             Err(_) => {
                 let note = circle_note(&message);
