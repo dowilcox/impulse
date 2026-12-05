@@ -484,11 +484,18 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             return;
         }
     }
-    if with(|s| {
+    if let Some(left) = with(|s| {
         s.inbox_seen
             .get(pane)
-            .is_some_and(|seen| seen.elapsed() < INBOX_GRACE)
+            .and_then(|seen| INBOX_GRACE.checked_sub(seen.elapsed()))
     }) {
+        // If the extension doesn't come back, the message goes another way.
+        let again = pane.to_string();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(left).await;
+            cx.update(|cx| pump(&again, cx));
+        })
+        .detach();
         return waiting(
             &message.id,
             format!("Impulse's extension in {agent}'s terminal takes it next."),
@@ -898,7 +905,8 @@ impl Workbench {
                     .agent
                     .as_ref()
                     .map(|a| a.display_name.clone())
-                    .unwrap_or_else(|| "An agent".into()),
+                    // A command run in a terminal without an agent.
+                    .unwrap_or_else(|| "the terminal".into()),
                 workspace: self
                     .workspaces
                     .iter()
@@ -1118,7 +1126,7 @@ impl Workbench {
             sender.agent, message.agent
         );
         let mut about = format!(
-            "From {}. {} reads it as a message from that agent, acts on it, and its reply goes back.",
+            "From {}. {} reads it as another agent's message, acts on it, and its reply goes back.",
             message.sender_label, message.agent
         );
         if at_cap {
