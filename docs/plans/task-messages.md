@@ -140,6 +140,17 @@ Build on `agent_send.rs`. `TerminalView::send_to_agent` already queues text whil
 13. **Smoke:** add a scenario to `scripts/smoke/scenarios.py` that drives the inbox with the stand-in Pi (`scripts/smoke/pi-agent.mjs`): send, ack, the reply, and a redelivery. Add unit tests for the policy (`task_requests::decide` with the new setting), message states and the half-typed guard.
 14. **Docs:** `impulse --help`, the MCP tool descriptions, Impulse's documentation for task coordination, `CHANGELOG.md`, and `AGENTS.md` (the architecture tree and Key patterns: the new tools, the inbox, the setting, the Stop reply).
 
+## As built: where it differs from this plan
+
+- **Codex has hooks.** Codex 0.145 reads `[[hooks.Stop]]` / `[[hooks.Stop.hooks]]` (`type = "command"`) from `config.toml` (checked with `codex doctor` on an isolated `CODEX_HOME`); the Stop hook's input carries `last_assistant_message` and `stop_hook_active`, and it continues a turn with `{"decision":"block","reason":…}`, as Claude Code's does. Codex runs a hook only after the user trusts it in `/hooks`. So Codex is delivered to like Claude Code: Agent Integration adds the Stop hook beside the `notify` program (alone where the user has their own `notify`), and a Codex with only an older Impulse's `notify` reads as out of date. Once a pane has sent a Codex `Stop`, its `notify` turn ends are ignored so a turn isn't answered twice. Without the hook, Codex falls back to typing, and its replies have no text unless `notify` gave it.
+- **Claude Code and Codex when idle type.** The `asyncRewake` spike was done from the hooks documentation only, not in a live session: a background hook whose exit 2 wakes even an idle Claude, with its stderr shown as a system reminder, and the hook's timeout (600 s by default) enforced. It would need a hook process kept running for the whole session, restarted at each timeout, and the message would reach Claude as a reminder rather than a prompt, which the hooks documentation says to use for facts rather than instructions. So it isn't used; an idle Claude Code gets the message typed. Channels stay a possible later route (they need `--channels` at launch).
+- **Stop blocks are capped at 6 in a row**, below Claude Code's own 8, and the count resets on PostToolUse or UserPromptSubmit; past the cap the messages wait for the next turn's end or for typing. A turn stopped with Esc while a message is delivered (a second UserPromptSubmit with no Stop between) answers it as interrupted.
+- **opencode** delivers with `session.prompt({sessionID, text, delivery: "steer" | "queue"})` from `tui.js` (the half that knows its pane), to the session the terminal shows, and reads the reply with the session's message list at `session.execution.succeeded`, which carries no text. These shapes come from reading opencode 2.2.5's code, not from a live run; the smoke scenario drives a stand-in.
+- **The draft guard's toolbelt item** is a "Message waiting · Insert" pill: Insert pastes the waiting messages after the user's draft without pressing Return, so the user sends them.
+- **Agents without hooks** answer at the end of the turn the state machine sees, with no text: the reply says the turn ended and the terminal shows what was said.
+- **`tasks show` / `get_task`** lists each agent's terminal id, for `--pane`.
+- **The inbox** waits 240 s per call. After an inbox call from a pane, typing into it waits 20 s for the next call, so a busy extension's messages aren't typed instead.
+
 ## When you're done, report
 
 - what you built;

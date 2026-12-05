@@ -340,24 +340,29 @@ impl Model {
                 }
             }
             _ => {
-                self.installed = hooks::codex_notify_installed(Some(&self.before));
-                self.outdated = false;
+                let status = hooks::codex_hook_status(Some(&self.before));
+                self.installed = status == Status::Installed;
+                self.outdated = status == Status::Outdated;
                 if self.installed {
-                    let removed = hooks::removing_codex_notify(&self.before);
+                    let removed = hooks::removing_codex_hooks(&self.before);
                     self.after = (removed != self.before).then_some(removed);
                     if self.after.is_none() {
                         self.error = Some(
-                            "Impulse's notify isn't on a line of its own; remove it from config.toml by hand."
+                            "Impulse's hooks aren't as it wrote them; remove them from config.toml by hand."
                                 .into(),
                         );
                     }
                 } else {
                     let existing = data.is_some().then_some(self.before.as_str());
-                    match hooks::installing_codex_notify(existing) {
+                    match hooks::installing_codex_hooks(existing) {
                         Ok(text) => self.after = Some(text),
                         Err(failure) => self.fail(failure),
                     }
                 }
+                self.notice = Some(
+                    "Codex runs a new hook only after you trust it: run /hooks in Codex once and trust Impulse's Stop hook. It lets other agents' messages reach Codex while it works and brings back its replies."
+                        .into(),
+                );
             }
         }
     }
@@ -1358,6 +1363,7 @@ mod tests {
         let text = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(text.contains("model = \"o3\""));
         assert!(hooks::codex_notify_installed(Some(&text)));
+        assert!(hooks::codex_stop_hook_installed(Some(&text)));
         let _ = std::fs::remove_dir_all(&home);
     }
 

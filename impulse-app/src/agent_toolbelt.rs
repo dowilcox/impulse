@@ -284,6 +284,42 @@ impl TerminalView {
                 menu
             });
         let subagents = self.subagents_menu(cx);
+        // Another agent's message, waiting for the user's draft.
+        let held = crate::agent_messages::held_for_draft(&id).map(|sender| {
+            div()
+                .id("toolbelt-message")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .h(px(22.))
+                .rounded(px(5.))
+                .bg(hsla(p.raised))
+                .cursor_pointer()
+                .hover(|d| d.bg(hsla(p.hover)))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(format!(
+                        "A message from {sender} waits until you send or clear what you've typed. Insert types it after your text; press Return to send both."
+                    ))
+                    .build(window, cx)
+                })
+                .child(icon("inbox", 11., p.text_secondary))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(hsla(p.text_secondary))
+                        .child("Message waiting · Insert"),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        cx.stop_propagation();
+                        let pane = view.agent.id.clone();
+                        crate::agent_messages::insert_held(&pane, view, cx);
+                    }),
+                )
+        });
         div()
             .id("agent-toolbelt")
             .flex()
@@ -323,6 +359,7 @@ impl TerminalView {
                     .child(message)
             }))
             .child(div().flex_1().min_w(px(8.)))
+            .children(held)
             .children(subagents)
             .child(compose)
             .child(review)

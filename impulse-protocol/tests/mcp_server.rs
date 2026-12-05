@@ -373,6 +373,48 @@ fn tool_arguments_map_to_the_commands_arguments() {
     assert_eq!(create.argument("brief"), Some("Do it"));
     assert_eq!(create.argument("move"), Some("1"));
     assert!(create.wait);
+    let send = request(
+        "send_to_task",
+        json!({"task": "fix", "message": "Also this", "now": true, "wait": true, "pane": " 1a2b "}),
+    )
+    .unwrap();
+    assert_eq!(send.command, "tasks");
+    assert_eq!(send.argument("send"), Some("fix"));
+    assert_eq!(send.argument("message"), Some("Also this"));
+    assert_eq!(send.argument("now"), Some("1"));
+    assert_eq!(send.argument("pane"), Some("1a2b"));
+    assert_eq!(send.argument("waitReply"), Some("1"));
+    assert_eq!(
+        send.argument("timeout"),
+        Some(tools::DEFAULT_WAIT.to_string().as_str())
+    );
+    assert!(send.wait);
+    let main = request("send_to_task", json!({"main": true, "message": "Done"})).unwrap();
+    assert_eq!(main.argument("main"), Some("1"));
+    assert_eq!(main.argument("waitReply"), None);
+    assert_eq!(request("send_to_task", json!({"task": "fix"})), None);
+    assert_eq!(request("send_to_task", json!({"message": "x"})), None);
+    assert_eq!(
+        request(
+            "send_to_task",
+            json!({"task": "a", "main": true, "message": "x"})
+        ),
+        None
+    );
+    let reply = request("get_task_reply", json!({"task": "fix"})).unwrap();
+    assert_eq!(reply.argument("reply"), Some("fix"));
+    assert!(!reply.wait);
+    assert!(
+        request("get_task_reply", json!({"main": true, "wait": true}))
+            .unwrap()
+            .wait
+    );
+    assert_eq!(
+        request("wait_for_task", json!({"main": true}))
+            .unwrap()
+            .argument("main"),
+        Some("1")
+    );
     assert_eq!(request("set_status", json!({"state": "busy"})), None);
     assert_eq!(
         request(

@@ -1,6 +1,6 @@
 //! Edits agent configuration so the agent tells Impulse what it's doing:
-//! Claude Code hooks in settings.json, Codex's `notify` program in
-//! config.toml, a plugin folder in opencode's plugins folder, and an
+//! Claude Code hooks in settings.json, Codex's `notify` program and its
+//! Stop hook in config.toml, a plugin folder in opencode's plugins folder, and an
 //! extension file in Pi's extensions folder. Every hook calls the bundled
 //! CLI through $IMPULSE_CLI, which only Impulse terminals set: anywhere
 //! else the hook is a no-op.
@@ -248,7 +248,113 @@ pub(crate) fn serialize(value: Value) -> Vec<u8> {
 // Codex (config.toml)
 
 pub fn codex_notify_installed(toml: Option<&str>) -> bool {
-    toml.is_some_and(|text| text.contains("hook codex"))
+    toml.is_some_and(|text| {
+        text.split('\n')
+            .any(|l| crate::git::trim_blanks(l).starts_with("notify") && l.contains("hook codex"))
+    })
+}
+
+/// Codex's Stop hook: at a turn's end it reports what Codex said (the
+/// reply to another agent's message) and answers with any message waiting,
+/// which keeps Codex going (`{"decision":"block","reason":…}`). Codex runs
+/// it through the user's shell once they've trusted it (/hooks).
+pub const CODEX_STOP_COMMAND: &str =
+    r#"[ -n "$IMPULSE_CLI" ] && "$IMPULSE_CLI" hook codex Stop || true"#;
+
+const CODEX_STOP_COMMENT: &str = "# Gives Codex other agents' messages when a turn ends, and tells Impulse what it said (no-op outside Impulse).";
+
+fn codex_stop_table() -> String {
+    format!(
+        "{CODEX_STOP_COMMENT}\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = '{CODEX_STOP_COMMAND}'\ntimeout = 30\n"
+    )
+}
+
+pub fn codex_stop_hook_installed(toml: Option<&str>) -> bool {
+    toml.is_some_and(|text| text.contains("hook codex Stop"))
+}
+
+/// Codex's hooks: the Stop hook installed (with Impulse's notify program,
+/// unless another holds the place), only the notify program an older
+/// Impulse added, or neither.
+pub fn codex_hook_status(toml: Option<&str>) -> Status {
+    if codex_stop_hook_installed(toml) {
+        Status::Installed
+    } else if codex_notify_installed(toml) {
+        Status::Outdated
+    } else {
+        Status::NotInstalled
+    }
+}
+
+/// config.toml with Impulse's notify program (when no other is set) and
+/// its Stop hook, a table at the end. Refuses when the hooks it has can't
+/// take another `[[hooks.Stop]]`.
+pub fn installing_codex_hooks(toml: Option<&str>) -> Result<String, InstallError> {
+    let mut text = toml.unwrap_or("").to_string();
+    if !codex_notify_installed(Some(&text)) {
+        match installing_codex_notify(Some(&text)) {
+            Ok(installed) => text = installed,
+            // Another notify program: the Stop hook reports turns alone.
+            Err(InstallError::InUse(_)) => {}
+            Err(failure) => return Err(failure),
+        }
+    }
+    if codex_stop_hook_installed(Some(&text)) {
+        return Ok(text);
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let added = if text.is_empty() {
+        codex_stop_table()
+    } else {
+        format!("{text}\n{}", codex_stop_table())
+    };
+    if added.parse::<toml::Table>().is_err() {
+        return Err(if text.parse::<toml::Table>().is_ok() {
+            InstallError::InUse(
+                "config.toml sets Codex's hooks in a way Impulse can't add to; add its Stop hook by hand".into(),
+            )
+        } else {
+            InstallError::Unreadable("config.toml isn't valid TOML".into())
+        });
+    }
+    Ok(added)
+}
+
+/// config.toml without Impulse's notify line and Stop hook (each with its
+/// comment and the blank line installing added). Anything else stays.
+pub fn removing_codex_hooks(toml: &str) -> String {
+    let text = removing_codex_notify(toml);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let Some(command) = lines.iter().position(|l| l.contains("hook codex Stop")) else {
+        return text;
+    };
+    let expected = [
+        "[[hooks.Stop]]",
+        "[[hooks.Stop.hooks]]",
+        "type = \"command\"",
+    ];
+    if command < 3 || (0..3).any(|i| crate::git::trim_blanks(lines[command - 3 + i]) != expected[i])
+    {
+        return text;
+    }
+    let mut start = command - 3;
+    if start > 0 && lines[start - 1] == CODEX_STOP_COMMENT {
+        start -= 1;
+    }
+    let mut end = command + 1;
+    if lines
+        .get(end)
+        .is_some_and(|l| crate::git::trim_blanks(l).starts_with("timeout"))
+    {
+        end += 1;
+    }
+    if start > 0 && lines[start - 1].is_empty() {
+        start -= 1;
+    }
+    lines.drain(start..end);
+    lines.join("\n")
 }
 
 const CODEX_COMMENT: &str = "# Tells Impulse when Codex finishes a turn (no-op outside Impulse).";
@@ -771,6 +877,57 @@ mod tests {
             Err(InstallError::InUse(
                 "config.toml already sets notify; add Impulse's command by hand".into()
             ))
+        );
+    }
+
+    #[test]
+    fn codex_gets_a_stop_hook_beside_its_notify_program() {
+        let config = "model = \"o3\"\n\n[profiles.fast]\nmodel = \"mini\"\n";
+        assert_eq!(codex_hook_status(Some(config)), Status::NotInstalled);
+        let installed = installing_codex_hooks(Some(config)).unwrap();
+        assert!(installed.starts_with("# Tells Impulse"));
+        assert!(installed.ends_with(
+            "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = '[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook codex Stop || true'\ntimeout = 30\n"
+        ));
+        assert_eq!(codex_hook_status(Some(&installed)), Status::Installed);
+        let parsed: toml::Table = installed.parse().unwrap();
+        assert_eq!(
+            parsed["hooks"]["Stop"][0]["hooks"][0]["type"].as_str(),
+            Some("command")
+        );
+        assert_eq!(installing_codex_hooks(Some(&installed)).unwrap(), installed);
+        assert_eq!(removing_codex_hooks(&installed), config);
+        // An older Impulse's notify alone is out of date, and gets the hook.
+        let old = installing_codex_notify(Some(config)).unwrap();
+        assert_eq!(codex_hook_status(Some(&old)), Status::Outdated);
+        assert!(codex_stop_hook_installed(Some(
+            &installing_codex_hooks(Some(&old)).unwrap()
+        )));
+        // Another notify program stays; the Stop hook goes in anyway.
+        let growl = "notify = [\"growl\"]\n";
+        let beside = installing_codex_hooks(Some(growl)).unwrap();
+        assert!(beside.starts_with(growl) && codex_stop_hook_installed(Some(&beside)));
+        assert!(!codex_notify_installed(Some(&beside)));
+        assert_eq!(removing_codex_hooks(&beside), growl);
+        // Only Impulse's: empty again.
+        assert_eq!(
+            removing_codex_hooks(&installing_codex_hooks(None).unwrap()),
+            ""
+        );
+        // Hooks written as an inline table can't take another.
+        assert!(matches!(
+            installing_codex_hooks(Some("hooks = { Stop = [] }\n")),
+            Err(InstallError::InUse(_))
+        ));
+        // The user's own Stop hooks are kept.
+        let own =
+            "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"say done\"\n";
+        let both = installing_codex_hooks(Some(own)).unwrap();
+        let parsed: toml::Table = both.parse().unwrap();
+        assert_eq!(parsed["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            removing_codex_hooks(&both).trim_start_matches(|c| c != '['),
+            own
         );
     }
 

@@ -9,7 +9,10 @@
 // task is still working on (Pi asks you, with Impulse's reason), and
 // whether to load the folder's own Pi extensions and settings, as Impulse
 // trusts the folder. Impulse's tools are Pi's own here, run through this
-// pane's `impulse mcp`. Pi runs in the pane, as the pane, so Impulse knows
+// pane's `impulse mcp`. Messages other agents send this one (`impulse tasks
+// send`) arrive through `impulse hook pi inbox` and go to Pi as follow-ups
+// (or steering, sent with --now); the last thing Pi says in the turn goes
+// back as the reply. Pi runs in the pane, as the pane, so Impulse knows
 // which terminal is asking. Anywhere else (no IMPULSE_CLI) it does nothing.
 //
 // A Pi started by this one (a subagent extension's, `pi -p` run by the
@@ -187,6 +190,68 @@ function editedFile(input, cwd) {
   return resolve(cwd, path.replace(/^@/, ""));
 }
 
+// Messages from other agents, as Impulse hands them out: one per call,
+// which waits a few minutes for one; the next call says the last one was
+// delivered (one never acknowledged goes back in Impulse's queue).
+// `deliver` returns whether Pi took it.
+function inbox(deliver) {
+  let stopped = false;
+  let child;
+  let ack;
+  const ask = () => {
+    if (stopped) return;
+    const args = ["hook", "pi", "inbox"];
+    if (ack) args.push("--ack", ack);
+    ack = undefined;
+    const started = Date.now();
+    let output = "";
+    child = spawn(cli, args, { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.on("error", () => {});
+    child.on("close", () => {
+      child = undefined;
+      if (stopped) return;
+      let message;
+      try {
+        message = JSON.parse(output);
+      } catch {}
+      if (typeof message?.id === "string" && typeof message.text === "string") {
+        if (deliver(message)) {
+          ack = message.id;
+          return ask();
+        }
+        // Pi couldn't take it now (compacting, say): Impulse hands it out
+        // again.
+        return setTimeout(ask, 2_000);
+      }
+      // Nothing came: ask again, slowly if Impulse answered at once (it's
+      // not listening, or refused).
+      setTimeout(ask, Date.now() - started < 5_000 ? 5_000 : 0);
+    });
+  };
+  ask();
+  return {
+    stop() {
+      stopped = true;
+      child?.kill();
+    },
+  };
+}
+
+// What the assistant said last in a run: the reply to a message another
+// agent sent.
+function lastText(messages) {
+  const last = [...(messages ?? [])]
+    .reverse()
+    .find((message) => message?.role === "assistant");
+  const content = last?.content;
+  if (typeof content === "string") return content;
+  return (Array.isArray(content) ? content : [])
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n");
+}
+
 // The error the last of a run's messages ended on, if it did.
 function failure(messages) {
   const last = [...(messages ?? [])]
@@ -214,10 +279,13 @@ export default function (pi) {
   // to use Impulse's tools, beside Pi's system prompt.
   let summary;
   let instructions;
-  // Whether a turn runs (agent_start until agent_settled), and the error
-  // the last run ended on.
+  // Whether a turn runs (agent_start until agent_settled), the error the
+  // last run ended on, and what it said last.
   let working = false;
   let failed;
+  let said;
+  // Other agents' messages, while a session runs.
+  let messages;
   // Impulse's MCP server and its tools, for this session.
   let mcp;
   let tools = [];
@@ -275,6 +343,20 @@ export default function (pi) {
     cwd = ctx.cwd ?? cwd;
     await startTools();
     if (nested) return;
+    messages?.stop();
+    messages = inbox((message) => {
+      try {
+        pi.sendUserMessage(message.text, {
+          deliverAs: message.mode === "steer" ? "steer" : "followUp",
+        });
+      } catch {
+        return false;
+      }
+      if (ctx.hasUI) {
+        ctx.ui.notify(`Message from ${message.sender ?? "another agent"}, through Impulse`, "info");
+      }
+      return true;
+    });
     session = ctx.sessionManager.getSessionFile()
       ? ctx.sessionManager.getSessionId()
       : undefined;
@@ -289,6 +371,8 @@ export default function (pi) {
   pi.on("session_shutdown", async () => {
     mcp?.stop();
     mcp = undefined;
+    messages?.stop();
+    messages = undefined;
   });
 
   // The folder's own extensions, settings and skills: loaded when Impulse
@@ -315,6 +399,7 @@ export default function (pi) {
   // A run starts; retries and queued messages start more before it settles.
   pi.on("agent_start", async () => {
     failed = undefined;
+    said = undefined;
     if (working) return;
     working = true;
     await send("UserPromptSubmit");
@@ -322,6 +407,7 @@ export default function (pi) {
 
   pi.on("agent_end", async (event) => {
     failed = failure(event.messages);
+    said = lastText(event.messages);
   });
 
   pi.on("agent_settled", async (event) => {
@@ -333,7 +419,7 @@ export default function (pi) {
     } else if (failed) {
       await send("StopFailure", { error: failed, last_assistant_message: failed });
     } else {
-      await send("Stop");
+      await send("Stop", { last_assistant_message: said ?? "" });
     }
   });
 

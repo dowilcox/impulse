@@ -1,0 +1,1482 @@
+//! Messages between agents in different workspaces (`impulse tasks send`
+//! and `tasks reply`, the MCP server's send_to_task and get_task_reply):
+//! finding the agent a message is for, asking the user
+//! (`agent_task_messages`), getting it to the agent, and reading its reply.
+//!
+//! Each agent gets a message the best way it has:
+//!
+//! - Pi and opencode through Impulse's own extension and plugin, which wait
+//!   for messages (`impulse hook <agent> inbox`, a long poll) and hand them
+//!   to the agent with its own API, busy or idle, and say so (`--ack`);
+//! - Claude Code, and Codex with Impulse's Stop hook, at the end of a turn,
+//!   by the Stop hook's answer that keeps the agent going;
+//! - any other agent, and Claude Code or Codex while idle, typed into its
+//!   prompt as a paste and Return, but only while it's idle and never over
+//!   a draft the user has typed (`DraftGuard`).
+//!
+//! The reply is the agent's last text in the first turn to end after the
+//! message reached it, from the Stop its hooks report (or, for an agent
+//! without hooks, just the fact that the turn ended). Everything lives in
+//! memory for the app's run; nothing survives a restart.
+//!
+//! The calls that wait on another agent (`send --wait`, `tasks wait`,
+//! `reply --wait`) are edges of one `WaitGraph`; a call that would close a
+//! circle answers at once instead of hanging both agents.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant, SystemTime};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{div, prelude::*, px, App, AsyncApp, Context, Entity, EntityId, WeakEntity, Window};
+use impulse_kit::agents::state_machine::{AgentHook, AgentState};
+use impulse_kit::agents::task_messages::{
+    self, typing, AgentActivity, Allowances, Mailbox, Message, Mode, NewMessage, Reply, State,
+    TurnEnd, Typing, WaitGraph,
+};
+use impulse_kit::agents::task_requests::{self, MessageDecision, MessageRequest, Setting};
+use impulse_kit::git::task_registry;
+use impulse_protocol::agent_tools::{hook_reply, AgentPane, TaskMessage};
+use impulse_protocol::command::{Command, Target, Tasks};
+use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
+
+use crate::settings_store::SettingsStore;
+use crate::terminal_view::TerminalView;
+use crate::workbench::Workbench;
+use crate::workspace::{Kind, Surface};
+
+type ReplyTo = async_channel::Sender<ControlResponse>;
+
+/// How long an extension's inbox call waits for a message before it
+/// answers with none (and the extension asks again).
+const INBOX_POLL: Duration = Duration::from_secs(240);
+/// An extension that asked within this long is between two inbox calls:
+/// its message waits for the next one rather than being typed in.
+const INBOX_GRACE: Duration = Duration::from_secs(20);
+/// Stop hooks in a row that may keep an agent going with messages (Claude
+/// Code stops honoring them after 8 without a tool call between).
+const STOP_BLOCKS: usize = 6;
+/// After typing a message, how long before another is typed into the same
+/// terminal (its Return lands, and the agent starts its turn).
+const TYPING_GAP: Duration = Duration::from_secs(2);
+/// How long a send waits for an extension to say it delivered what it was
+/// handed, before answering.
+const HANDOFF_WAIT: Duration = Duration::from_secs(2);
+
+/// One extension's inbox call, waiting for a message.
+struct Inbox {
+    serial: u64,
+    reply: ReplyTo,
+}
+
+#[derive(Default)]
+struct Store {
+    mailbox: Mailbox,
+    graph: WaitGraph,
+    allowances: Allowances,
+    /// Terminals by their agent tracker's id (the panes messages name).
+    terminals: HashMap<String, WeakEntity<TerminalView>>,
+    inbox: HashMap<String, Inbox>,
+    inbox_seen: HashMap<String, Instant>,
+    inbox_serial: u64,
+    /// Stop hooks in a row that delivered messages, per pane.
+    stop_blocks: HashMap<String, usize>,
+    /// Panes whose Codex reports turns by Impulse's Stop hook (not only by
+    /// its notify program).
+    stop_hooks: HashSet<String>,
+    /// Panes where a prompt carried a message in, and the turn hasn't
+    /// ended: another prompt there means that turn was stopped.
+    prompted: HashSet<String>,
+    /// Panes with a message waiting for the user's draft.
+    held: HashSet<String>,
+    /// When a message was last typed into each pane.
+    typed: HashMap<String, Instant>,
+    /// Windows with a message's question up.
+    asking: HashSet<EntityId>,
+}
+
+thread_local! {
+    static STORE: RefCell<Store> = RefCell::new(Store::default());
+}
+
+fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    STORE.with(|store| f(&mut store.borrow_mut()))
+}
+
+fn send(reply: &ReplyTo, response: ControlResponse) {
+    let _ = reply.try_send(response);
+}
+
+fn failure(reply: &ReplyTo, message: impl Into<String>) {
+    send(reply, ControlResponse::failure(message));
+}
+
+fn name_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn short(pane: &str) -> String {
+    pane.to_lowercase().chars().take(8).collect()
+}
+
+/// The text as the agent gets it: no control characters but tab and line
+/// ends, as a paste carries them.
+fn cleaned(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|c| matches!(c, '\t' | '\n') || !impulse_kit::shell::quoting::is_control(*c))
+        .collect()
+}
+
+fn describe_state(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Working => "working",
+        AgentState::NeedsInput => "needs input",
+        AgentState::Done => "finished",
+        _ => "idle",
+    }
+}
+
+// MARK: Agents and workspaces
+
+/// An agent's terminal in a workspace.
+#[derive(Clone)]
+pub(crate) struct AgentTerminal {
+    pub terminal: Entity<TerminalView>,
+    /// Its agent tracker's id.
+    pub pane: String,
+    pub agent: String,
+    pub agent_id: String,
+    pub state: AgentState,
+}
+
+/// The agents in folder workspaces at `folder`, in every window; `current`
+/// is a window being updated, which can't be read from the app.
+pub(crate) fn agents_at(
+    folder: &str,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> Vec<AgentTerminal> {
+    let folder = task_registry::canonical(folder);
+    let mut agents = Vec::new();
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = match current {
+            Some((id, current)) if id == workbench.entity_id() => current,
+            _ => workbench.read(cx),
+        };
+        for workspace in &workbench.workspaces {
+            if workspace.kind != Kind::Folder
+                || task_registry::canonical(&workspace.root.to_string_lossy()) != folder
+            {
+                continue;
+            }
+            for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
+                let tracker = &terminal.read(cx).agent;
+                if let (Some(agent), Some(state)) = (&tracker.agent, tracker.state()) {
+                    if state == AgentState::Exited {
+                        continue;
+                    }
+                    agents.push(AgentTerminal {
+                        terminal: terminal.clone(),
+                        pane: tracker.id.clone(),
+                        agent: agent.display_name.clone(),
+                        agent_id: agent.id.clone(),
+                        state,
+                    });
+                }
+            }
+        }
+    }
+    agents
+}
+
+/// The agents in a workspace as `tasks show` lists them.
+pub(crate) fn agent_panes(agents: &[AgentTerminal]) -> Vec<AgentPane> {
+    agents
+        .iter()
+        .map(|a| AgentPane {
+            pane: short(&a.pane),
+            agent: a.agent.clone(),
+            state: describe_state(a.state).to_string(),
+        })
+        .collect()
+}
+
+/// A workspace a request names, worked out off the main thread.
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
+    pub name: String,
+    /// Canonical.
+    pub folder: String,
+    pub is_main: bool,
+    pub main: String,
+    pub repository: String,
+    pub caller_root: String,
+    pub has_settings: bool,
+}
+
+/// The workspace `target` names, from the repository of `cwd`: a task by
+/// its folder or branch, the main checkout by its folder's name or
+/// `--main`. A name both could be is refused.
+pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
+    let caller_root = impulse_git::branches::repo_root(cwd)
+        .map(|r| r.trim_end_matches('/').to_string())
+        .ok_or("Not in a git repository.")?;
+    let main = crate::tasks::main_checkout_root(&caller_root);
+    let repository = name_of(&main);
+    let has_settings = crate::tasks::load_project_config(&main).is_some();
+    let resolved = |name: String, folder: &str, is_main: bool| Resolved {
+        name,
+        folder: task_registry::canonical(folder),
+        is_main,
+        main: main.clone(),
+        repository: repository.clone(),
+        caller_root: caller_root.clone(),
+        has_settings,
+    };
+    let name = match target {
+        Target::MainCheckout => return Ok(resolved(repository.clone(), &main, true)),
+        Target::Named(name) => name.trim().to_string(),
+    };
+    let tasks = crate::tasks::registry(&main)
+        .map(|r| r.tasks)
+        .unwrap_or_default();
+    let task = tasks
+        .iter()
+        .find(|t| name_of(&t.path) == name || t.branch == name);
+    match (task, name == repository) {
+        (Some(task), true) => Err(format!(
+            "{name} names both the main checkout and the task {} (branch {}). Use --main (send_to_task's main) for the main checkout, or the task's branch.",
+            name_of(&task.path),
+            task.branch
+        )),
+        (Some(task), false) => Ok(resolved(name_of(&task.path), &task.path, false)),
+        (None, true) => Ok(resolved(repository.clone(), &main, true)),
+        (None, false) => Err(format!(
+            "impulse tasks: no task named {name}. Run `impulse tasks` (list_tasks) for the names; --main is the main checkout."
+        )),
+    }
+}
+
+// MARK: Answers
+
+fn task_message(message: &Message, extra: Option<&str>) -> TaskMessage {
+    let mut note = match &message.state {
+        State::Failed(why) => Some(why.clone()),
+        State::Declined => Some("The user declined to send it.".into()),
+        state if state.is_pending() => message.waiting_for.clone(),
+        _ => None,
+    };
+    if let Some(extra) = extra {
+        note = Some(match note {
+            Some(note) => format!("{note}\n{extra}"),
+            None => extra.to_string(),
+        });
+    }
+    let (reply, turn_ended) = match &message.state {
+        State::Answered(reply) => (
+            Some(reply.describe(&message.agent)),
+            Some(
+                match reply.ended {
+                    TurnEnd::Finished => "finished",
+                    TurnEnd::Interrupted => "interrupted",
+                    TurnEnd::Failed(_) => "failed",
+                }
+                .to_string(),
+            ),
+        ),
+        _ => (None, None),
+    };
+    TaskMessage {
+        id: message.id.clone(),
+        task: message.target_name.clone(),
+        is_main_checkout: message.target_is_main,
+        agent: message.agent.clone(),
+        pane: short(&message.target),
+        state: message.state.name().to_string(),
+        note,
+        reply,
+        turn_ended,
+    }
+}
+
+fn message_answer(message: &Message, extra: Option<&str>, json: bool) -> ControlResponse {
+    let value = task_message(message, extra);
+    let mut response = ControlResponse::answer(&value, value.text(), json);
+    response.ok = !matches!(message.state, State::Declined | State::Failed(_));
+    response
+}
+
+/// How to read the reply later.
+fn later(message: &Message) -> String {
+    let target = if message.target_is_main {
+        "--main".to_string()
+    } else {
+        message.target_name.clone()
+    };
+    format!(
+        "Read {}'s reply with `impulse tasks reply {target}` (get_task_reply) once it has answered.",
+        message.agent
+    )
+}
+
+fn circle_note(message: &Message) -> String {
+    let target = if message.target_is_main {
+        "--main".to_string()
+    } else {
+        message.target_name.clone()
+    };
+    format!(
+        "{} in {} is waiting for your reply, so waiting for its answer would hang you both. The message is sent; finish your turn so your reply reaches it, then read the answer with `impulse tasks reply {target}` (get_task_reply).",
+        message.agent, message.target_name
+    )
+}
+
+/// Ends a wait-graph edge however its call ends.
+struct Edge(Option<u64>);
+
+impl Drop for Edge {
+    fn drop(&mut self) {
+        if let Some(edge) = self.0 {
+            with(|s| s.graph.end(edge));
+        }
+    }
+}
+
+/// Answer once message `id` is answered (or fails), after `timeout`
+/// seconds, or never when the caller hangs up. With `caller`, the wait is
+/// an edge of the wait graph; one that would close a circle answers at once.
+fn answer_when_replied(
+    id: String,
+    caller: Option<String>,
+    timeout: Option<f64>,
+    json: bool,
+    reply: ReplyTo,
+    cx: &mut App,
+) {
+    let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
+        return failure(&reply, "That message is gone.");
+    };
+    if !message.state.is_pending() {
+        return send(&reply, message_answer(&message, None, json));
+    }
+    let edge = match caller {
+        Some(caller) => match with(|s| {
+            s.graph
+                .start(&caller, std::slice::from_ref(&message.target))
+        }) {
+            Ok(edge) => Edge(Some(edge)),
+            Err(_) => {
+                let note = circle_note(&message);
+                return send(&reply, message_answer(&message, Some(&note), json));
+            }
+        },
+        None => Edge(None),
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let _edge = edge;
+        let started = Instant::now();
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            if reply.is_closed() {
+                return;
+            }
+            let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
+                return failure(&reply, "That message is gone.");
+            };
+            if !message.state.is_pending() {
+                return send(&reply, message_answer(&message, None, json));
+            }
+            if let Some(timeout) = timeout {
+                if started.elapsed().as_secs_f64() >= timeout {
+                    let note = format!(
+                        "No reply yet after {} seconds. {}",
+                        timeout as i64,
+                        later(&message)
+                    );
+                    return send(&reply, message_answer(&message, Some(&note), json));
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Answer a send that doesn't wait for the reply: once an extension has
+/// said it delivered what it was handed (or a moment passes).
+fn answer_sent(id: String, extra: Option<String>, json: bool, reply: ReplyTo, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let started = Instant::now();
+        loop {
+            let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
+                return failure(&reply, "That message is gone.");
+            };
+            if message.state != State::HandedOut || started.elapsed() >= HANDOFF_WAIT {
+                let mut notes: Vec<String> = extra.clone().into_iter().collect();
+                if message.state.is_pending() {
+                    notes.push(later(&message));
+                }
+                let note = (!notes.is_empty()).then(|| notes.join("\n"));
+                return send(&reply, message_answer(&message, note.as_deref(), json));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+    })
+    .detach();
+}
+
+// MARK: Delivery
+
+/// The pane's terminal, remembered for delivering to it later.
+pub(crate) fn remember(pane: &str, terminal: &Entity<TerminalView>) {
+    with(|s| s.terminals.insert(pane.to_string(), terminal.downgrade()));
+}
+
+/// Get `pane`'s next message to its agent, if it can take one now; else
+/// note what it waits for.
+pub(crate) fn pump(pane: &str, cx: &mut App) {
+    let Some(message) = with(|s| s.mailbox.next_for(pane).cloned()) else {
+        if with(|s| s.held.remove(pane)) {
+            notify_terminal(pane, cx);
+        }
+        return;
+    };
+    let Some(terminal) = with(|s| s.terminals.get(pane).and_then(|w| w.upgrade())) else {
+        agent_gone(pane, &format!("{}'s terminal closed.", message.agent));
+        return;
+    };
+    let (agent_id, state, reports_by_hook, draft) = {
+        let view = terminal.read(cx);
+        let tracker = &view.agent;
+        (
+            tracker.agent.as_ref().map(|a| a.id.clone()),
+            tracker.state(),
+            tracker.reports_by_hook,
+            tracker.draft,
+        )
+    };
+    let (Some(agent_id), Some(state)) = (agent_id, state) else {
+        agent_gone(pane, &format!("{} quit before taking it.", message.agent));
+        return;
+    };
+    if state == AgentState::Exited {
+        agent_gone(pane, &format!("{} quit before taking it.", message.agent));
+        return;
+    }
+    let agent = message.agent.clone();
+    // An extension waiting for messages.
+    if let Some(inbox) = with(|s| s.inbox.remove(pane)) {
+        if !inbox.reply.is_closed() {
+            if let Some(handed) = with(|s| s.mailbox.hand_out(pane)) {
+                let line = hook_reply::inbox_message(
+                    &handed.id,
+                    &handed.text,
+                    handed.mode.as_str(),
+                    &handed.sender_label,
+                );
+                send(&inbox.reply, ControlResponse::ok_message(line));
+            }
+            return;
+        }
+    }
+    if let Some(left) = with(|s| {
+        s.inbox_seen
+            .get(pane)
+            .and_then(|seen| INBOX_GRACE.checked_sub(seen.elapsed()))
+    }) {
+        // If the extension doesn't come back, the message goes another way.
+        let again = pane.to_string();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(left).await;
+            cx.update(|cx| pump(&again, cx));
+        })
+        .detach();
+        return waiting(
+            &message.id,
+            format!("Impulse's extension in {agent}'s terminal takes it next."),
+        );
+    }
+    let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
+    let by_stop_hook = match agent_id.as_str() {
+        "claude" => reports_by_hook,
+        "codex" => with(|s| s.stop_hooks.contains(pane)),
+        _ => false,
+    };
+    if busy && by_stop_hook {
+        return waiting(
+            &message.id,
+            format!("{agent} is working; it gets the message when its current turn ends."),
+        );
+    }
+    let activity = if busy {
+        if state == AgentState::Working {
+            AgentActivity::Working
+        } else {
+            AgentActivity::NeedsInput
+        }
+    } else {
+        AgentActivity::Idle
+    };
+    match typing(activity, &draft) {
+        Typing::Now => {
+            if let Some(typed) = with(|s| s.typed.get(pane).copied()) {
+                if typed.elapsed() < TYPING_GAP {
+                    let pane = pane.to_string();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        cx.background_executor().timer(TYPING_GAP).await;
+                        cx.update(|cx| pump(&pane, cx));
+                    })
+                    .detach();
+                    return;
+                }
+            }
+            // Everything waiting goes in as one prompt.
+            let queued: Vec<Message> =
+                with(|s| s.mailbox.queued_for(pane).into_iter().cloned().collect());
+            let text = queued
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n");
+            with(|s| {
+                for message in &queued {
+                    s.mailbox.delivered(&message.id);
+                }
+                s.typed.insert(pane.to_string(), Instant::now());
+                s.held.remove(pane);
+            });
+            terminal.update(cx, |view, cx| {
+                view.paste_into_program(&text, true, cx);
+                cx.notify();
+            });
+        }
+        Typing::AfterTurn => {
+            waiting(
+                &message.id,
+                if state == AgentState::NeedsInput {
+                    format!("{agent} is waiting for the user; the message is typed into its prompt once its turn ends.")
+                } else {
+                    format!("{agent} is working; the message is typed into its prompt when its turn ends.")
+                },
+            )
+        }
+        Typing::AfterDraft => {
+            waiting(
+                &message.id,
+                format!(
+                    "The user has typed into {agent}'s prompt without sending it, so the message waits until they send or clear it (or insert it from the agent's toolbelt)."
+                ),
+            );
+            if with(|s| s.held.insert(pane.to_string())) {
+                notify_terminal(pane, cx);
+            }
+        }
+        Typing::Never => agent_gone(pane, &format!("{agent} quit before taking it.")),
+    }
+}
+
+fn waiting(id: &str, why: String) {
+    with(|s| s.mailbox.waiting(id, why));
+}
+
+fn notify_terminal(pane: &str, cx: &mut App) {
+    if let Some(terminal) = with(|s| s.terminals.get(pane).and_then(|w| w.upgrade())) {
+        terminal.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// The agent in `pane` quit, or its terminal closed.
+pub(crate) fn agent_gone(pane: &str, why: &str) {
+    with(|s| {
+        s.mailbox.agent_gone(pane, why);
+        s.inbox.remove(pane);
+        s.inbox_seen.remove(pane);
+        s.stop_blocks.remove(pane);
+        s.stop_hooks.remove(pane);
+        s.prompted.remove(pane);
+        s.held.remove(pane);
+    });
+}
+
+/// The sender of the message held in `pane` for the user's draft, for the
+/// toolbelt.
+pub(crate) fn held_for_draft(pane: &str) -> Option<String> {
+    with(|s| {
+        if !s.held.contains(pane) {
+            return None;
+        }
+        s.mailbox.next_for(pane).map(|m| m.sender_label.clone())
+    })
+}
+
+/// The toolbelt's Insert: type the held messages into the prompt after the
+/// user's draft, without pressing Return; the user sends them.
+pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Context<TerminalView>) {
+    let queued: Vec<Message> = with(|s| s.mailbox.queued_for(pane).into_iter().cloned().collect());
+    if queued.is_empty() {
+        return;
+    }
+    let text = queued
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n");
+    with(|s| {
+        for message in &queued {
+            s.mailbox.delivered(&message.id);
+        }
+        s.held.remove(pane);
+    });
+    terminal.paste_into_program(&format!("\n\n{text}"), false, cx);
+    cx.notify();
+}
+
+/// A terminal's agent changed state: a turn a message didn't start resets
+/// what its own messages count, an agent without hooks answers at its
+/// turn's end, and whatever waits may go in now.
+pub(crate) fn state_changed(
+    pane: &str,
+    before: AgentState,
+    after: AgentState,
+    turn_ended: bool,
+    reports_by_hook: bool,
+    cx: &mut App,
+) {
+    with(|s| {
+        if after == AgentState::Working && before != AgentState::Working {
+            let answering = s.mailbox.answering(pane);
+            s.allowances.turn_started(pane, answering);
+        }
+        if turn_ended && !reports_by_hook && before == AgentState::Working {
+            s.mailbox.turn_ended(
+                pane,
+                &Reply {
+                    text: None,
+                    ended: TurnEnd::Finished,
+                },
+            );
+        }
+    });
+    let anything = with(|s| s.mailbox.next_for(pane).is_some());
+    if anything {
+        pump(pane, cx);
+    }
+}
+
+/// The user sent what they'd typed into the agent's prompt.
+pub(crate) fn draft_sent(pane: &str, cx: &mut App) {
+    if with(|s| s.held.contains(pane)) {
+        pump(pane, cx);
+    }
+}
+
+// MARK: Hooks
+
+/// What a hook says about the turn's end, as the reply to the messages
+/// delivered before it.
+fn turn_reply(hook: &AgentHook, event: &str, message: Option<&str>) -> Option<Reply> {
+    let text = message.filter(|m| !m.trim().is_empty()).map(String::from);
+    Some(match hook {
+        AgentHook::Stopped if matches!(event, "Interrupted" | "session.execution.interrupted") => {
+            Reply {
+                text: None,
+                ended: TurnEnd::Interrupted,
+            }
+        }
+        AgentHook::Stopped => Reply {
+            text,
+            ended: TurnEnd::Finished,
+        },
+        AgentHook::Interrupted => Reply {
+            text: None,
+            ended: TurnEnd::Interrupted,
+        },
+        AgentHook::Failed(error) => Reply {
+            text: None,
+            ended: TurnEnd::Failed(error.clone()),
+        },
+        _ => return None,
+    })
+}
+
+/// A hook event from `pane`'s agent, once it's known what it means
+/// (`hook`): a turn's end answers the messages delivered before it, and a
+/// Stop that Impulse's Stop hook can answer delivers what waits, keeping
+/// the agent going (`Some(reason)`, for `hook_reply::block`; the caller
+/// keeps the agent Working).
+pub(crate) fn hook_event(
+    pane: &str,
+    agent: Option<&str>,
+    event: &str,
+    hook: Option<&AgentHook>,
+    message: Option<&str>,
+) -> Option<String> {
+    with(|s| {
+        if agent == Some("codex") && event == "Stop" {
+            s.stop_hooks.insert(pane.to_string());
+        }
+        match event {
+            "PostToolUse" => {
+                s.stop_blocks.remove(pane);
+            }
+            "UserPromptSubmit" => {
+                s.stop_blocks.remove(pane);
+                // A second prompt while a message is still unanswered: the
+                // turn that had it was stopped (Claude Code reports no Stop
+                // when the user presses Esc).
+                if s.mailbox.answering(pane) && !s.prompted.insert(pane.to_string()) {
+                    s.mailbox.turn_ended(
+                        pane,
+                        &Reply {
+                            text: None,
+                            ended: TurnEnd::Interrupted,
+                        },
+                    );
+                    s.prompted.remove(pane);
+                }
+            }
+            _ => {}
+        }
+        // Codex's notify program reports the turn's end too; with its Stop
+        // hook installed, the hook (which comes first) speaks for it.
+        let from_notify =
+            agent == Some("codex") && event == "agent-turn-complete" && s.stop_hooks.contains(pane);
+        if let Some(reply) = hook.and_then(|hook| turn_reply(hook, event, message)) {
+            if !from_notify {
+                s.mailbox.turn_ended(pane, &reply);
+                s.prompted.remove(pane);
+            }
+        }
+        let stop_hook = matches!(agent, Some("claude" | "codex")) && event == "Stop";
+        if !stop_hook || hook != Some(&AgentHook::Stopped) {
+            return None;
+        }
+        let queued: Vec<Message> = s.mailbox.queued_for(pane).into_iter().cloned().collect();
+        let blocks = s.stop_blocks.get(pane).copied().unwrap_or(0);
+        if queued.is_empty() || blocks >= STOP_BLOCKS {
+            return None;
+        }
+        s.stop_blocks.insert(pane.to_string(), blocks + 1);
+        // As a prompt would: stopped with Esc, no Stop comes, and the
+        // next prompt says so.
+        s.prompted.insert(pane.to_string());
+        for message in &queued {
+            s.mailbox.delivered(&message.id);
+        }
+        Some(
+            queued
+                .iter()
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n"),
+        )
+    })
+}
+
+/// `impulse hook <agent> inbox [--ack <id>]`: the extension delivered
+/// `ack`; anything else it was handed and didn't acknowledge goes back in
+/// the queue; then it waits for the next message.
+pub(crate) fn inbox(
+    terminal: Option<&Entity<TerminalView>>,
+    from_shell: bool,
+    ack: Option<String>,
+    reply: ReplyTo,
+    cx: &mut App,
+) {
+    let Some(terminal) = terminal else {
+        return send(&reply, ControlResponse::ok());
+    };
+    if !from_shell {
+        return failure(
+            &reply,
+            "The inbox only answers the terminal's own processes.",
+        );
+    }
+    let pane = terminal.read(cx).agent.id.clone();
+    remember(&pane, terminal);
+    let serial = with(|s| {
+        if let Some(id) = &ack {
+            s.mailbox.acknowledge(&pane, id);
+        }
+        s.mailbox.take_back(&pane);
+        s.inbox_seen.insert(pane.clone(), Instant::now());
+        s.inbox_serial += 1;
+        let serial = s.inbox_serial;
+        if let Some(old) = s.inbox.insert(pane.clone(), Inbox { serial, reply }) {
+            send(&old.reply, ControlResponse::ok());
+        }
+        serial
+    });
+    pump(&pane, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(INBOX_POLL).await;
+        with(|s| {
+            if s.inbox.get(&pane).is_some_and(|i| i.serial == serial) {
+                if let Some(inbox) = s.inbox.remove(&pane) {
+                    send(&inbox.reply, ControlResponse::ok());
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+// MARK: Waiting on a workspace
+
+/// `tasks wait`'s check: whether `folder` has an agent at work, or a
+/// message on its way or unanswered.
+pub(crate) fn folder_busy(folder: &str, cx: &App) -> bool {
+    let folder = task_registry::canonical(folder);
+    with(|s| s.mailbox.pending_for_folder(&folder))
+        || agents_at(&folder, None, cx)
+            .iter()
+            .any(|a| matches!(a.state, AgentState::Working | AgentState::NeedsInput))
+}
+
+/// `tasks wait` from `caller` on the agents in `folder`: an edge of the
+/// wait graph while it waits, or the circle it would close.
+pub(crate) fn start_waiting(caller: &str, folder: &str, cx: &App) -> Result<Option<u64>, String> {
+    let targets: Vec<String> = agents_at(folder, None, cx)
+        .into_iter()
+        .map(|a| a.pane)
+        .filter(|p| p != caller)
+        .collect();
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    with(|s| s.graph.start(caller, &targets))
+        .map(Some)
+        .map_err(|_| {
+            "its agent is waiting for your reply, so waiting for it would hang you both. Finish your turn so your reply reaches it; wait again afterwards.".to_string()
+        })
+}
+
+pub(crate) fn stop_waiting(edge: Option<u64>) {
+    drop(Edge(edge));
+}
+
+// MARK: Sending
+
+/// What a message's sender is, as the request found it.
+struct Sender {
+    pane: String,
+    terminal: Entity<TerminalView>,
+    agent: String,
+    workspace: Option<String>,
+}
+
+impl Workbench {
+    /// `impulse tasks send` (send_to_task).
+    pub(crate) fn send_task_message(
+        &mut self,
+        request: &ControlRequest,
+        cwd: String,
+        terminal: Option<Entity<TerminalView>>,
+        reply: ReplyTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = terminal else {
+            return failure(&reply, "Run this inside an Impulse terminal.");
+        };
+        let Command::Tasks(Tasks::Send(send)) = request.parsed() else {
+            return failure(&reply, "usage: impulse tasks send <task>|--main <message>");
+        };
+        let json = request.wants_json();
+        let body = cleaned(&send.message);
+        if body.trim().is_empty() {
+            return failure(&reply, "The message is empty.");
+        }
+        if body.len() > BRIEF_LIMIT {
+            return failure(&reply, "The message holds more than 16 KB.");
+        }
+        let sender = {
+            let tracker = &terminal.read(cx).agent;
+            let id = terminal.entity_id();
+            Sender {
+                pane: tracker.id.clone(),
+                terminal: terminal.clone(),
+                agent: tracker
+                    .agent
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    // A command run in a terminal without an agent.
+                    .unwrap_or_else(|| "the terminal".into()),
+                workspace: self
+                    .workspaces
+                    .iter()
+                    .find(|w| {
+                        w.all_surfaces()
+                            .filter_map(Surface::terminal)
+                            .any(|t| t.entity_id() == id)
+                    })
+                    .map(|w| w.name()),
+            }
+        };
+        remember(&sender.pane, &terminal);
+        let target = send.task.clone();
+        let work = cx.background_spawn(async move { resolve(&cwd, &target) });
+        cx.spawn_in(window, async move |workbench, cx| {
+            let resolved = work.await;
+            let answered = workbench.update_in(cx, |workbench, window, cx| match resolved {
+                Ok(resolved) => workbench.send_resolved(
+                    sender,
+                    resolved,
+                    body,
+                    send.now,
+                    send.pane,
+                    send.wait,
+                    json,
+                    reply.clone(),
+                    window,
+                    cx,
+                ),
+                Err(message) => failure(&reply, message),
+            });
+            if answered.is_err() {
+                failure(&reply, "The window closed.");
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_resolved(
+        &mut self,
+        sender: Sender,
+        resolved: Resolved,
+        body: String,
+        now: bool,
+        pane: Option<String>,
+        wait: Option<Option<f64>>,
+        json: bool,
+        reply: ReplyTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agents = agents_at(&resolved.folder, Some((cx.entity_id(), self)), cx);
+        let name = resolved.name.clone();
+        let own = agents.iter().any(|a| a.pane == sender.pane);
+        let others: Vec<&AgentTerminal> = agents.iter().filter(|a| a.pane != sender.pane).collect();
+        let listed = || {
+            others
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{} in terminal {} ({})",
+                        a.agent,
+                        short(&a.pane),
+                        describe_state(a.state)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let chosen = match (pane.as_deref().map(str::to_lowercase), others.len()) {
+            (Some(pane), _) if sender.pane.to_lowercase().starts_with(&pane) && pane.len() >= 4 => {
+                Err("That's your own terminal: send to another agent.".to_string())
+            }
+            (Some(pane), _) => {
+                let found: Vec<&&AgentTerminal> = others
+                    .iter()
+                    .filter(|a| pane.len() >= 4 && a.pane.to_lowercase().starts_with(&pane))
+                    .collect();
+                match found.as_slice() {
+                    [one] => Ok((**one).clone()),
+                    _ if others.is_empty() => Err(format!("{name}: no agent is running.")),
+                    _ => Err(format!(
+                        "{name}: no agent in terminal {pane}. Its agents: {}.",
+                        listed()
+                    )),
+                }
+            }
+            (None, 0) if own => Err(format!(
+                "{name} is your own workspace, and no other agent runs there."
+            )),
+            (None, 0) => Err(format!("{name}: no agent is running.")),
+            (None, 1) => Ok(others[0].clone()),
+            (None, count) => Err(format!(
+                "{name} runs {count} agents: {}. Say which with --pane <id> (send_to_task's pane).",
+                listed()
+            )),
+        };
+        let target = match chosen {
+            Ok(target) => target,
+            Err(message) => return failure(&reply, message),
+        };
+        remember(&target.pane, &target.terminal);
+        // Only Pi and opencode take a message mid-turn.
+        let steers = matches!(target.agent_id.as_str(), "pi" | "opencode");
+        let extra = (now && !steers).then(|| {
+            format!(
+                "{} takes messages only once it has finished what it's doing, so --now (now) made no difference.",
+                target.agent
+            )
+        });
+        let mode = if now && steers {
+            Mode::Steer
+        } else {
+            Mode::FollowUp
+        };
+        let caller_is_main = task_registry::canonical(&resolved.caller_root)
+            == task_registry::canonical(&resolved.main);
+        let workspace = sender
+            .workspace
+            .clone()
+            .unwrap_or_else(|| name_of(&resolved.caller_root));
+        let new = NewMessage {
+            sender: sender.pane.clone(),
+            sender_label: task_messages::sender_label(
+                &sender.agent,
+                &workspace,
+                &resolved.repository,
+                caller_is_main,
+            ),
+            target: target.pane.clone(),
+            target_folder: resolved.folder.clone(),
+            target_name: name.clone(),
+            target_is_main: resolved.is_main,
+            agent: target.agent.clone(),
+            body,
+            mode,
+        };
+        let settings = SettingsStore::get(cx).clone();
+        let project_trusted = !resolved.has_settings
+            || crate::tasks::already_trusted_project_config(&resolved.main).is_some();
+        let (allowed, sent) = with(|s| {
+            (
+                s.allowances.is_allowed(&sender.pane, &resolved.folder),
+                s.allowances.sent(&sender.pane, &resolved.folder),
+            )
+        });
+        let decision = task_requests::decide_message(
+            Setting::from_setting(&settings.agent_task_messages),
+            MessageRequest {
+                repository_trusted: self.trust.is_trusted(&resolved.main),
+                project_trusted,
+                allowed_until_quit: allowed,
+                sent_this_turn: sent,
+            },
+        );
+        let sender_pane = sender.pane.clone();
+        let folder = resolved.folder.clone();
+        let reply_for_deliver = reply.clone();
+        let deliver = move |id: String, cx: &mut App| {
+            let reply = reply_for_deliver;
+            with(|s| s.allowances.count(&sender_pane, &folder));
+            pump(&target.pane, cx);
+            match wait {
+                Some(timeout) => {
+                    answer_when_replied(id, Some(sender_pane.clone()), timeout, json, reply, cx)
+                }
+                None => answer_sent(id, extra, json, reply, cx),
+            }
+        };
+        match decision {
+            MessageDecision::Refuse(why) => failure(&reply, why),
+            MessageDecision::Send => {
+                let id = with(|s| s.mailbox.add(new, true, SystemTime::now()));
+                deliver(id, cx);
+            }
+            MessageDecision::Ask => {
+                let me = cx.entity_id();
+                if !with(|s| s.asking.insert(me)) {
+                    return failure(
+                        &reply,
+                        "Another agent's message is waiting for the user's answer. Try again once they've answered it.",
+                    );
+                }
+                let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
+                let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
+                self.ask_about_message(id, sender, at_cap, deliver, reply, window, cx);
+            }
+        }
+    }
+
+    /// The question before a message goes: who sends it, to whom, the
+    /// message, and whether to allow that pane's further messages there
+    /// until Impulse quits.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_about_message(
+        &mut self,
+        id: String,
+        sender: Sender,
+        at_cap: bool,
+        deliver: impl FnOnce(String, &mut App) + 'static,
+        reply: ReplyTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
+            return;
+        };
+        let me = cx.entity_id();
+        let target = if message.target_is_main {
+            format!("{} (the main checkout)", message.target_name)
+        } else {
+            format!("the task {}", message.target_name)
+        };
+        let title = format!(
+            "Send {}'s message to {} in {target}?",
+            sender.agent, message.agent
+        );
+        let mut about = format!(
+            "From {}. {} reads it as another agent's message, acts on it, and its reply goes back.",
+            message.sender_label, message.agent
+        );
+        if at_cap {
+            about += &format!(
+                " It has sent {} messages there since its last turn you started.",
+                task_messages::MESSAGES_PER_TURN
+            );
+        }
+        let allow_label: gpui_kit::SharedString = format!(
+            "Allow further messages from {} in {} to {} until Impulse quits",
+            sender.agent,
+            sender.workspace.clone().unwrap_or_default(),
+            message.target_name
+        )
+        .into();
+        let allow = Rc::new(Cell::new(false));
+        let deliver = Rc::new(RefCell::new(Some(deliver)));
+        let reply_for_no = reply.clone();
+        let decided = Rc::new(Cell::new(false));
+        let send_it: crate::tasks::Run = {
+            let (id, allow, deliver, decided) =
+                (id.clone(), allow.clone(), deliver.clone(), decided.clone());
+            let (sender_pane, folder) = (message.sender.clone(), message.target_folder.clone());
+            Rc::new(move |window, cx| {
+                window.close_dialog(cx);
+                if decided.replace(true) {
+                    return;
+                }
+                with(|s| {
+                    s.asking.remove(&me);
+                    s.mailbox.decide(&id, true);
+                    if allow.get() {
+                        s.allowances.allow(&sender_pane, &folder);
+                    }
+                    if at_cap {
+                        s.allowances.reset(&sender_pane, &folder);
+                    }
+                });
+                if let Some(deliver) = deliver.borrow_mut().take() {
+                    deliver(id.clone(), cx);
+                }
+            })
+        };
+        let dont: crate::tasks::Run = {
+            let (id, decided) = (id.clone(), decided.clone());
+            Rc::new(move |window, cx| {
+                window.close_dialog(cx);
+                if decided.replace(true) {
+                    return;
+                }
+                with(|s| {
+                    s.asking.remove(&me);
+                    s.mailbox.decide(&id, false);
+                });
+                if let Some(message) = with(|s| s.mailbox.get(&id).cloned()) {
+                    send(&reply_for_no, message_answer(&message, None, false));
+                }
+            })
+        };
+        // The window may close with the question up.
+        {
+            let (id, decided) = (id.clone(), decided.clone());
+            let reply = reply.clone();
+            cx.on_release(move |_, _| {
+                if !decided.replace(true) {
+                    with(|s| {
+                        s.asking.remove(&me);
+                        s.mailbox.decide(&id, false);
+                    });
+                    failure(&reply, "The window closed.");
+                }
+            })
+            .detach();
+        }
+        sender.terminal.update(cx, |t, cx| t.request_attention(cx));
+        if !crate::agent_notify::app_in_front(cx) {
+            window.request_attention();
+        }
+        let body = message.body.clone();
+        #[cfg(debug_assertions)]
+        crate::debug_snapshot::note_sheet(
+            vec![title.clone(), about.clone(), body.clone()],
+            vec![("Send", send_it.clone()), ("Don't Send", dont.clone())],
+        );
+        let lines: usize = body
+            .lines()
+            .map(|l| l.chars().count().div_ceil(68).max(1))
+            .sum();
+        crate::alert::Alert::new(title)
+            .message(about)
+            .accessory(Some(440.), move |_, cx| {
+                let palette = crate::alert::palette(cx);
+                let checked = allow.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(crate::alert::command_list(body.clone(), lines, &palette))
+                    .child(crate::alert::checkbox(
+                        "allow-messages",
+                        allow_label.clone(),
+                        checked.get(),
+                        move |window, _| {
+                            checked.set(!checked.get());
+                            window.refresh();
+                        },
+                    ))
+                    .into_any_element()
+            })
+            .button("Send", move |window, cx| send_it(window, cx))
+            .button("Don't Send", move |window, cx| dont(window, cx))
+            .escape(1)
+            .show(window, cx);
+    }
+
+    /// `impulse tasks reply` (get_task_reply): the reply to the last message
+    /// the caller sent that workspace.
+    pub(crate) fn task_reply(
+        &mut self,
+        request: &ControlRequest,
+        cwd: String,
+        terminal: Option<Entity<TerminalView>>,
+        reply: ReplyTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = terminal else {
+            return failure(&reply, "Run this inside an Impulse terminal.");
+        };
+        let Command::Tasks(Tasks::Reply { task, wait }) = request.parsed() else {
+            return failure(&reply, "usage: impulse tasks reply <task>|--main");
+        };
+        let json = request.wants_json();
+        let caller = terminal.read(cx).agent.id.clone();
+        let work = cx.background_spawn(async move { resolve(&cwd, &task) });
+        cx.spawn_in(window, async move |_, cx| {
+            let resolved = match work.await {
+                Ok(resolved) => resolved,
+                Err(message) => return failure(&reply, message),
+            };
+            let Some(message) = with(|s| s.mailbox.last_sent(&caller, &resolved.folder).cloned())
+            else {
+                return failure(
+                    &reply,
+                    format!(
+                        "You haven't sent {} a message since Impulse started (replies aren't kept across restarts).",
+                        resolved.name
+                    ),
+                );
+            };
+            match wait {
+                Some(timeout) if message.state.is_pending() => {
+                    cx.update(|_, cx| {
+                        answer_when_replied(message.id, Some(caller), timeout, json, reply, cx)
+                    })
+                    .ok();
+                }
+                _ => {
+                    let note = message.state.is_pending().then(|| {
+                        format!("{} hasn't answered yet. {}", message.agent, later(&message))
+                    });
+                    send(&reply, message_answer(&message, note.as_deref(), json));
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_lose_control_characters_but_keep_their_lines() {
+        assert_eq!(cleaned("a\r\nb\tc\x1b[31m\x07"), "a\nb\tc[31m");
+    }
+
+    #[test]
+    fn turn_ends_become_replies() {
+        let stopped = turn_reply(&AgentHook::Stopped, "Stop", Some("Done."));
+        assert_eq!(
+            stopped,
+            Some(Reply {
+                text: Some("Done.".into()),
+                ended: TurnEnd::Finished
+            })
+        );
+        assert_eq!(
+            turn_reply(
+                &AgentHook::Stopped,
+                "session.execution.interrupted",
+                Some("x")
+            )
+            .map(|r| r.ended),
+            Some(TurnEnd::Interrupted)
+        );
+        assert_eq!(
+            turn_reply(&AgentHook::Failed("429".into()), "StopFailure", None).map(|r| r.ended),
+            Some(TurnEnd::Failed("429".into()))
+        );
+        assert_eq!(
+            turn_reply(&AgentHook::PromptSubmitted, "UserPromptSubmit", None),
+            None
+        );
+        assert_eq!(
+            turn_reply(&AgentHook::AwaitingSubagents, "Stop", None),
+            None
+        );
+    }
+
+    fn queue(pane: &str, sender: &str) -> String {
+        with(|s| {
+            s.mailbox.add(
+                NewMessage {
+                    sender: sender.into(),
+                    sender_label: "Pi in workspace a (a task of r)".into(),
+                    target: pane.into(),
+                    target_folder: format!("/r/{pane}"),
+                    target_name: pane.into(),
+                    target_is_main: false,
+                    agent: "Claude Code".into(),
+                    body: "Check this".into(),
+                    mode: Mode::FollowUp,
+                },
+                true,
+                SystemTime::now(),
+            )
+        })
+    }
+
+    #[test]
+    fn a_stop_hook_delivers_what_waits_and_the_next_stop_answers_it() {
+        let id = queue("stop-pane", "sender");
+        let reason = hook_event(
+            "stop-pane",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("earlier work"),
+        );
+        assert!(reason.unwrap().contains("Check this"));
+        // The text of the Stop that delivered it isn't its reply.
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Delivered
+        );
+        assert_eq!(
+            hook_event(
+                "stop-pane",
+                Some("claude"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                Some("Checked.")
+            ),
+            None
+        );
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Answered(Reply {
+                text: Some("Checked.".into()),
+                ended: TurnEnd::Finished
+            })
+        );
+    }
+
+    #[test]
+    fn stop_hooks_give_up_after_a_run_of_blocks() {
+        for _ in 0..STOP_BLOCKS {
+            queue("busy-pane", "sender");
+            assert!(hook_event(
+                "busy-pane",
+                Some("claude"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                None
+            )
+            .is_some());
+        }
+        queue("busy-pane", "sender");
+        assert_eq!(
+            hook_event(
+                "busy-pane",
+                Some("claude"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                None
+            ),
+            None,
+            "left for typing once the agent stops"
+        );
+        // A tool call starts the count over.
+        hook_event("busy-pane", Some("claude"), "PostToolUse", None, None);
+        assert!(hook_event(
+            "busy-pane",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            None
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn a_second_prompt_means_the_turn_was_stopped() {
+        let id = queue("esc-pane", "sender");
+        with(|s| s.mailbox.delivered(&id));
+        let prompt = Some(&AgentHook::PromptSubmitted);
+        hook_event("esc-pane", Some("claude"), "UserPromptSubmit", prompt, None);
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Delivered
+        );
+        hook_event("esc-pane", Some("claude"), "UserPromptSubmit", prompt, None);
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Answered(Reply {
+                text: None,
+                ended: TurnEnd::Interrupted
+            })
+        );
+    }
+
+    #[test]
+    fn codex_notify_doesnt_answer_once_its_stop_hook_does() {
+        let id = queue("codex-pane", "sender");
+        with(|s| s.mailbox.delivered(&id));
+        hook_event(
+            "codex-pane",
+            Some("codex"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("Yes."),
+        );
+        let second = queue("codex-pane", "sender");
+        with(|s| s.mailbox.delivered(&second));
+        hook_event(
+            "codex-pane",
+            Some("codex"),
+            "agent-turn-complete",
+            Some(&AgentHook::Stopped),
+            Some("Yes."),
+        );
+        assert_eq!(
+            with(|s| s.mailbox.get(&second).unwrap().state.clone()),
+            State::Delivered,
+            "the notify after the Stop isn't the next turn's end"
+        );
+    }
+}

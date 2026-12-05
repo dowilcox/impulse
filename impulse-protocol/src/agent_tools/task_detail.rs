@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::messages::AgentPane;
 use super::task_listing::{prefix, TaskListing, Workspace};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +33,10 @@ pub struct TaskDetail {
     /// What it was started with, when an agent's request made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
+    /// The agents running in it, with the terminal ids `impulse tasks send
+    /// --pane` takes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentPane>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +63,12 @@ impl TaskDetail {
         let mut lines: Vec<String> = listing.text().split('\n').map(String::from).collect();
         // Drop the listing's "repo: 1 workspace" header and blank line.
         lines.drain(..lines.len().min(2));
+        for agent in &self.agents {
+            lines.push(format!(
+                "  {} in terminal {} ({})",
+                agent.agent, agent.pane, agent.state
+            ));
+        }
         if let Some(merged) = self.merged {
             lines.push(
                 if merged {

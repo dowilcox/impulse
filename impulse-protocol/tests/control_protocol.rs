@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use impulse_protocol::args::{self, split_location, UsageError};
 use impulse_protocol::command::{
-    AgentStatus, Blocks, Command, Comments, NewTask, ReviewScope, Tasks,
+    AgentStatus, Blocks, Command, Comments, NewTask, ReviewScope, SendMessage, Target, Tasks,
 };
 use impulse_protocol::control::{self, BRIEF_LIMIT, TOKEN_KEY};
 use impulse_protocol::{ControlRequest, ControlResponse};
@@ -300,6 +300,134 @@ fn tasks_lists_and_waits() {
     assert!(wait.wait);
     assert_eq!(parse(&["tasks", "wait"]), None);
     assert_eq!(parse(&["tasks", "everything"]), None);
+}
+
+#[test]
+fn tasks_send_and_reply() {
+    let send = parse(&["tasks", "send", "fix-login", "Also", "add", "a", "test"]).unwrap();
+    assert_eq!(
+        send.arguments,
+        map(&[("send", "fix-login"), ("message", "Also add a test")])
+    );
+    assert!(send.wait, "until the user answers");
+    // Options anywhere before `--`; the main checkout by --main.
+    assert_eq!(
+        arguments(&[
+            "tasks",
+            "send",
+            "--main",
+            "--now",
+            "--pane",
+            "1a2b3c4d",
+            "--wait",
+            "--timeout",
+            "90",
+            "Done?",
+            "--",
+            "--really"
+        ]),
+        Some(map(&[
+            ("send", ""),
+            ("main", "1"),
+            ("now", "1"),
+            ("pane", "1a2b3c4d"),
+            ("waitReply", "1"),
+            ("timeout", "90"),
+            ("message", "Done? --really"),
+        ]))
+    );
+    assert_eq!(
+        parse_stdin(&["tasks", "send", "fix", "-"], "From\nstdin\n")
+            .unwrap()
+            .argument("message"),
+        Some("From\nstdin\n")
+    );
+    assert_eq!(
+        arguments(&["tasks", "send", "fix", "--file", "note.md"]),
+        Some(map(&[
+            ("send", "fix"),
+            ("messageFile", "/repo/sub/note.md")
+        ]))
+    );
+    // Mistakes.
+    assert_eq!(parse(&["tasks", "send", "fix"]), None, "no message");
+    assert_eq!(parse(&["tasks", "send"]), None);
+    assert_eq!(parse(&["tasks", "send", "fix", "--file", "a", "b"]), None);
+    assert_eq!(
+        parse(&["tasks", "send", "fix", "--timeout", "5", "x"]),
+        None
+    );
+    assert_eq!(
+        parse(&["tasks", "send", "fix", "--timeout", "-1", "--wait", "x"]),
+        None
+    );
+    assert_eq!(parse(&["tasks", "send", "fix", "--force", "x"]), None);
+    assert_eq!(parse(&["tasks", "send", "fix", "   "]), None);
+    let large = "x".repeat(BRIEF_LIMIT + 1);
+    assert_eq!(parse(&["tasks", "send", "fix", &large]), None);
+
+    let reply = parse(&["tasks", "reply", "fix", "--json"]).unwrap();
+    assert_eq!(reply.arguments, map(&[("reply", "fix"), ("json", "1")]));
+    assert!(!reply.wait);
+    let waiting = parse(&["tasks", "reply", "--main", "--wait"]).unwrap();
+    assert_eq!(
+        waiting.arguments,
+        map(&[("reply", ""), ("main", "1"), ("waitReply", "1")])
+    );
+    assert!(waiting.wait);
+    assert_eq!(parse(&["tasks", "reply"]), None);
+    assert_eq!(parse(&["tasks", "reply", "a", "b"]), None);
+    assert_eq!(
+        parse(&["tasks", "reply", "a", "--main"]),
+        None,
+        "one or the other"
+    );
+    assert_eq!(
+        arguments(&["tasks", "wait", "--main"]),
+        Some(map(&[("wait", ""), ("main", "1")]))
+    );
+    assert_eq!(parse(&["tasks", "wait", "a", "--timeout"]), None);
+}
+
+#[test]
+fn the_inbox_waits_and_acknowledges() {
+    let inbox = parse_stdin(&["hook", "pi", "inbox", "--ack", "m3"], "never read").unwrap();
+    assert_eq!(
+        inbox.arguments,
+        map(&[("agent", "pi"), ("event", "inbox"), ("ack", "m3")])
+    );
+    assert!(inbox.wait);
+    assert_eq!(
+        arguments(&["hook", "opencode", "inbox"]),
+        Some(map(&[("agent", "opencode"), ("event", "inbox")]))
+    );
+    assert_eq!(parse(&["hook", "pi", "inbox", "--ack"]), None);
+}
+
+#[test]
+fn stop_hooks_carry_the_last_message() {
+    let stop = parse_stdin(
+        &["hook", "claude"],
+        r#"{"hook_event_name":"Stop","last_assistant_message":"Added it.","stop_hook_active":true}"#,
+    )
+    .unwrap();
+    assert_eq!(stop.argument("message"), Some("Added it."));
+    assert_eq!(stop.argument("stopHookActive"), Some("1"));
+    // Codex's Stop hook names its event and writes its input to stdin.
+    let codex = parse_stdin(
+        &["hook", "codex", "Stop"],
+        r#"{"hook_event_name":"Stop","last_assistant_message":"Done.","stop_hook_active":false,"session_id":"t1"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        codex.arguments,
+        map(&[
+            ("agent", "codex"),
+            ("event", "Stop"),
+            ("message", "Done."),
+            ("session", "t1")
+        ])
+    );
 }
 
 #[test]
@@ -614,8 +742,39 @@ fn requests_read_as_commands() {
     assert_eq!(
         command(&["tasks", "wait", "x"]),
         Command::Tasks(Tasks::Wait {
-            task: "x".into(),
+            task: Target::Named("x".into()),
             timeout: None
+        })
+    );
+    assert_eq!(
+        command(&["tasks", "wait", "--main", "--timeout", "30"]),
+        Command::Tasks(Tasks::Wait {
+            task: Target::MainCheckout,
+            timeout: Some(30.0)
+        })
+    );
+    assert_eq!(
+        command(&["tasks", "send", "fix", "--now", "--wait", "Also", "this"]),
+        Command::Tasks(Tasks::Send(SendMessage {
+            task: Target::Named("fix".into()),
+            message: "Also this".into(),
+            now: true,
+            pane: None,
+            wait: Some(None),
+        }))
+    );
+    assert_eq!(
+        command(&["tasks", "reply", "--main", "--wait", "--timeout", "5"]),
+        Command::Tasks(Tasks::Reply {
+            task: Target::MainCheckout,
+            wait: Some(Some(5.0)),
+        })
+    );
+    assert_eq!(
+        command(&["tasks", "reply", "fix"]),
+        Command::Tasks(Tasks::Reply {
+            task: Target::Named("fix".into()),
+            wait: None,
         })
     );
     assert_eq!(

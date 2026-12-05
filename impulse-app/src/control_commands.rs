@@ -118,8 +118,9 @@ impl Workbench {
         let args = &request.arguments;
         // Starting, finishing or archiving a task starts processes and
         // runs git, as `split` does.
+        // So does sending another agent a message, which it acts on.
         let changes_tasks = request.command == "tasks"
-            && ["new", "finish", "archive"]
+            && ["new", "finish", "archive", "send"]
                 .iter()
                 .any(|k| args.contains_key(*k));
         let needs_shell =
@@ -132,6 +133,17 @@ impl Workbench {
                 "impulse {} only works from the terminal's own shell, not inside tmux or screen.",
                 request.command
             )));
+        }
+        // An extension waiting for another agent's message
+        // (`agent_messages`).
+        if request.command == "hook" && args.get("event").map(String::as_str) == Some("inbox") {
+            return crate::agent_messages::inbox(
+                terminal.as_ref(),
+                from_shell,
+                args.get("ack").cloned(),
+                reply,
+                cx,
+            );
         }
         // Hooks, statuses, notifications, turns, blocks and Review
         // (`agent_hooks`).

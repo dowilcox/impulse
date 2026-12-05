@@ -22,12 +22,21 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
   impulse checkpoint [message…]         snapshot the repository
   impulse tasks [--json]                this repository's workspaces: branches, agents,
                                         uncommitted files, files shared with yours
-  impulse tasks wait <task>             wait until that task's agent stops working
+  impulse tasks wait <task>|--main [--timeout <s>]
+                                        wait until that workspace's agent stops working
+                                        (and answers the messages sent to it)
   impulse tasks show <task> [--json]    one task: its files, commits, merged state, brief
   impulse tasks new <title…> [--from <base>] [--agent <id>] [--brief-file <path> | --brief -]
                     [--move-changes]    ask to start a task (Impulse shows New Task first)
   impulse tasks finish <task>           open Finish for a task (landing asks you)
   impulse tasks archive <task>          archive a task (asks you, with Undo)
+  impulse tasks send <task>|--main [--now] [--pane <id>] [--wait [--timeout <s>]]
+                    (<message…> | --file <path> | -)
+                                        send a message to the agent in a task, or with --main
+                                        (or its listed name) the main checkout's; Impulse asks
+                                        you first unless you allowed it
+  impulse tasks reply <task>|--main [--wait [--timeout <s>]] [--json]
+                                        that agent's reply to the last message you sent it
   impulse turns [--limit <n>] [--json]  this pane's latest agent turns (10) and their checkpoints
   impulse comments [<file>] [--json]    the repository's review comments
   impulse comments resolve <id> <note…> mark a comment addressed, for you to accept
@@ -39,8 +48,14 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
   impulse project [--json]              the trusted project settings: scripts, actions
   impulse hook <claude|codex|opencode|pi> [event]
                                         for agent hooks (reads hook input on stdin)
+  impulse hook <pi|opencode> inbox [--ack <id>]
+                                        for Impulse's extensions: wait for a message
+                                        for this pane's agent (one JSON line)
   impulse mcp                           an MCP server (stdio) for agents, with the
                                         same commands as tools
+
+Tasks are named by their folder or branch, as `impulse tasks` lists them;
+the main checkout by its listed name too, or --main.
 
 Outside an Impulse terminal, `impulse hook` does nothing and exits 0, and
 `impulse mcp` offers no tools.";
@@ -228,7 +243,24 @@ pub fn request(
             }
             match words.first().map(String::as_str) {
                 None => {}
-                Some(verb @ ("wait" | "show" | "finish" | "archive")) => {
+                Some("wait") => {
+                    let values = wait_for(&words[1..])?;
+                    arguments.extend(values);
+                    // Until it stops, or its timeout.
+                    request.wait = true;
+                }
+                Some("send") => {
+                    let values = send_message(&words[1..], cwd, stdin)?;
+                    arguments.extend(values);
+                    // Until you answer, or (--wait) the reply.
+                    request.wait = true;
+                }
+                Some("reply") => {
+                    let values = read_reply(&words[1..])?;
+                    request.wait = values.iter().any(|(key, _)| key == "waitReply");
+                    arguments.extend(values);
+                }
+                Some(verb @ ("show" | "finish" | "archive")) => {
                     let verb = verb.to_string();
                     if verb == "show" && words.last().map(String::as_str) == Some("--json") {
                         arguments.insert("json".into(), "1".into());
@@ -240,8 +272,7 @@ pub fn request(
                         )));
                     }
                     arguments.insert(verb.clone(), words[1].clone());
-                    // Waiting, or until you answer Finish's or Archive's
-                    // questions.
+                    // Until you answer Finish's or Archive's questions.
                     request.wait = verb != "show";
                 }
                 Some("new") => {
@@ -363,14 +394,35 @@ pub fn request(
             // to stdin.
             let mut event: Option<String> = None;
             let mut payload: Option<Vec<u8>> = None;
-            for word in &rest[1..] {
-                if word.starts_with('{') {
+            let mut words = rest[1..].iter();
+            while let Some(word) = words.next() {
+                if word == "--ack" {
+                    // The inbox: the message the extension just delivered.
+                    let Some(id) = words.next().filter(|id| !id.is_empty()) else {
+                        return Err(UsageError::new(
+                            "usage: impulse hook <pi|opencode> inbox [--ack <id>]",
+                        ));
+                    };
+                    arguments.insert("ack".into(), id.clone());
+                } else if word.starts_with('{') {
                     payload = Some(word.clone().into_bytes());
                 } else if event.is_none() {
                     event = Some(word.clone());
                 }
             }
-            if payload.is_none() && matches!(agent.as_str(), "claude" | "opencode" | "pi") {
+            if event.as_deref() == Some("inbox") {
+                // A long poll: answered when a message comes (or after a
+                // few minutes with nothing). It reads no input.
+                arguments.insert("event".into(), "inbox".into());
+                request.wait = true;
+                return Ok(request);
+            }
+            // Codex's hooks (as against its notify program, which passes
+            // its JSON as an argument) name their event and write their
+            // input to stdin.
+            let reads_stdin = matches!(agent.as_str(), "claude" | "opencode" | "pi")
+                || (agent == "codex" && event.is_some());
+            if payload.is_none() && reads_stdin {
                 payload = stdin();
             }
             let mut message: Option<String> = None;
@@ -391,6 +443,18 @@ pub fn request(
                     // Error: Rate limit reached"), or at least its kind
                     // ("rate_limit").
                     message = text("last_assistant_message").or_else(|| text("error"));
+                }
+                if event.as_deref() == Some("Stop") {
+                    // What the agent said last: the reply to a message
+                    // another agent sent it (Claude Code, Codex's hooks, and
+                    // Impulse's Pi extension).
+                    if let Some(last) = text("last_assistant_message") {
+                        message = Some(last);
+                    }
+                    // A Stop hook already made it carry on (Claude Code).
+                    if object.get("stop_hook_active").and_then(|v| v.as_bool()) == Some(true) {
+                        arguments.insert("stopHookActive".into(), "1".into());
+                    }
                 }
                 if matches!(event.as_deref(), Some("SubagentStop" | "subagent.stop")) {
                     // What the subagent reported (Claude Code's, or opencode's
@@ -551,6 +615,180 @@ fn task_notifications(prompt: &str) -> Vec<String> {
         })
         .filter(|id| !id.is_empty())
         .collect()
+}
+
+/// A task named by its folder or branch, or the main checkout (`--main`):
+/// `name` and `main` as the request carries them. `--main` with a name too
+/// is a mistake.
+fn target(
+    name: Option<&String>,
+    main: bool,
+    usage: &str,
+) -> Result<Vec<(String, String)>, UsageError> {
+    match (name, main) {
+        (Some(name), false) if !name.is_empty() => Ok(Vec::new()),
+        (None, true) => Ok(vec![("main".into(), "1".into())]),
+        _ => Err(UsageError::new(usage)),
+    }
+}
+
+/// A `--timeout <seconds>` value: a positive number.
+fn timeout_value(word: Option<&String>, usage: &str) -> Result<String, UsageError> {
+    word.and_then(|w| w.parse::<f64>().ok())
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t.to_string())
+        .ok_or_else(|| UsageError::new(usage))
+}
+
+/// `impulse tasks wait`'s words.
+fn wait_for(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
+    let usage = "usage: impulse tasks wait <task>|--main [--timeout <seconds>]";
+    let mut values = Vec::new();
+    let mut name: Option<&String> = None;
+    let mut main = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--main" => main = true,
+            "--timeout" => values.push(("timeout".into(), timeout_value(words.next(), usage)?)),
+            _ if word.starts_with('-') => return Err(UsageError::new(usage)),
+            _ if name.is_none() => name = Some(word),
+            _ => return Err(UsageError::new(usage)),
+        }
+    }
+    values.extend(target(name, main, usage)?);
+    values.push(("wait".into(), name.cloned().unwrap_or_default()));
+    Ok(values)
+}
+
+/// `impulse tasks send`'s words: the task (unless `--main`), the options
+/// anywhere before `--`, and the message: the rest of the words, `-` for
+/// standard input, or `--file` (read by the command-line tool,
+/// `messageFile`).
+fn send_message(
+    words: &[String],
+    cwd: &str,
+    stdin: &mut dyn FnMut() -> Option<Vec<u8>>,
+) -> Result<Vec<(String, String)>, UsageError> {
+    let usage = "usage: impulse tasks send <task>|--main [--now] [--pane <id>] [--wait [--timeout <seconds>]] (<message…> | --file <path> | -)";
+    let mut values: std::collections::BTreeMap<String, String> = Default::default();
+    let mut operands: Vec<&String> = Vec::new();
+    let mut main = false;
+    let mut options_ended = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if options_ended || !word.starts_with('-') || word == "-" {
+            operands.push(word);
+            continue;
+        }
+        match word.as_str() {
+            "--" => options_ended = true,
+            "--main" => main = true,
+            "--now" => {
+                values.insert("now".into(), "1".into());
+            }
+            "--wait" => {
+                values.insert("waitReply".into(), "1".into());
+            }
+            "--json" => {
+                values.insert("json".into(), "1".into());
+            }
+            "--timeout" => {
+                values.insert("timeout".into(), timeout_value(words.next(), usage)?);
+            }
+            "--pane" => {
+                let Some(pane) = words.next().filter(|p| !p.is_empty()) else {
+                    return Err(UsageError::new(usage));
+                };
+                values.insert("pane".into(), pane.clone());
+            }
+            "--file" => {
+                let Some(path) = words.next() else {
+                    return Err(UsageError::new(usage));
+                };
+                values.insert("messageFile".into(), absolute(path, cwd));
+            }
+            _ => {
+                return Err(option_error(Some(word), "tasks send")
+                    .unwrap_or_else(|| UsageError::new(usage)))
+            }
+        }
+    }
+    if values.contains_key("timeout") && !values.contains_key("waitReply") {
+        return Err(UsageError::new(
+            "impulse tasks send: --timeout goes with --wait",
+        ));
+    }
+    let name = if main {
+        None
+    } else {
+        operands.first().copied()
+    };
+    let message: Vec<&String> = operands.iter().skip(usize::from(!main)).copied().collect();
+    values.extend(target(name, main, usage)?);
+    values.insert("send".into(), name.cloned().unwrap_or_default());
+    let from_file = values.contains_key("messageFile");
+    let text = match message.as_slice() {
+        [] if from_file => return Ok(values.into_iter().collect()),
+        [] => return Err(UsageError::new(usage)),
+        _ if from_file => {
+            return Err(UsageError::new(
+                "impulse tasks send: give the message as words, --file or -, not more than one",
+            ))
+        }
+        [dash] if dash.as_str() == "-" => {
+            String::from_utf8_lossy(&stdin().unwrap_or_default()).into_owned()
+        }
+        words => words
+            .iter()
+            .map(|w| w.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    if text.len() > BRIEF_LIMIT {
+        return Err(UsageError::new(
+            "impulse tasks send: the message holds more than 16 KB",
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err(UsageError::new("impulse tasks send: the message is empty"));
+    }
+    values.insert("message".into(), text);
+    Ok(values.into_iter().collect())
+}
+
+/// `impulse tasks reply`'s words.
+fn read_reply(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
+    let usage = "usage: impulse tasks reply <task>|--main [--wait [--timeout <seconds>]] [--json]";
+    let mut values: std::collections::BTreeMap<String, String> = Default::default();
+    let mut name: Option<&String> = None;
+    let mut main = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--main" => main = true,
+            "--json" => {
+                values.insert("json".into(), "1".into());
+            }
+            "--wait" => {
+                values.insert("waitReply".into(), "1".into());
+            }
+            "--timeout" => {
+                values.insert("timeout".into(), timeout_value(words.next(), usage)?);
+            }
+            _ if word.starts_with('-') => return Err(UsageError::new(usage)),
+            _ if name.is_none() => name = Some(word),
+            _ => return Err(UsageError::new(usage)),
+        }
+    }
+    if values.contains_key("timeout") && !values.contains_key("waitReply") {
+        return Err(UsageError::new(
+            "impulse tasks reply: --timeout goes with --wait",
+        ));
+    }
+    values.extend(target(name, main, usage)?);
+    values.insert("reply".into(), name.cloned().unwrap_or_default());
+    Ok(values.into_iter().collect())
 }
 
 /// `impulse tasks new`'s words: the title, and its options anywhere among

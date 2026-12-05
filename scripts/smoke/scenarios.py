@@ -1126,6 +1126,115 @@ def check_pi(run) -> None:
     run.expect(found.get("resume") is None, "nor a session to resume", found.get("resume"))
 
 
+# ---------------------------------------------------------------------------
+# Messages between agents: a terminal in the main checkout sends the Pi in
+# another tab of it a message (`impulse tasks send --main --wait`), the
+# user allows it, Pi's extension takes it from the inbox (the first time
+# Pi can't, so it's handed out again), and Pi's answer comes back as the
+# reply, then again through `impulse tasks reply`.
+
+MESSAGES = HOME / "messages"
+
+
+def setup_messages() -> None:
+    setup_pi()
+    # This Impulse's extension and plugin, as Agent Integration installs
+    # them.
+    write(PI_EXTENSIONS / "impulse.js", PI_EXTENSION_SOURCE.read_text())
+    stand_in = HOME / "bin" / "opencode"
+    write(stand_in, (Path(__file__).parent / "opencode-agent.mjs").read_text())
+    stand_in.chmod(0o755)
+    for source in OPENCODE_PLUGIN_SOURCE.iterdir():
+        write(OPENCODE_CONFIG / "plugins" / "impulse" / source.name, source.read_bytes())
+    MESSAGES.mkdir(parents=True, exist_ok=True)
+
+
+MESSAGE_ACTIONS = [
+    "until=prompt", "run=pi inbox", f"until=40:file:{PI_OUT / 'inbox.json'}", "sleep=3",
+    "newtab", "until=prompt",
+    f"run=impulse tasks show trailhead > {MESSAGES / 'show.txt'} 2>&1",
+    f"run=impulse tasks send --main --pane nonsense Hi > {MESSAGES / 'wrong-pane.txt'} 2>&1",
+    f"run=impulse tasks reply --main > {MESSAGES / 'no-reply.txt'} 2>&1",
+    f"run=impulse tasks send --main --wait --timeout 60 'Say hello to the smoke test.' "
+    f"> {MESSAGES / 'sent.txt'} 2>&1; touch {MESSAGES / 'sent-done'}",
+    "until=20:sheet", "dump=messages-asked", "sheet-button=Send",
+    f"until=60:file:{MESSAGES / 'sent-done'}", "sleep=1",
+    f"run=impulse tasks reply --main --json > {MESSAGES / 'reply.json'} 2>&1; touch {MESSAGES / 'reply-done'}",
+    f"until=20:file:{MESSAGES / 'reply-done'}",
+    f"run=impulse tasks wait --main --timeout 10 > {MESSAGES / 'wait.txt'} 2>&1; touch {MESSAGES / 'wait-done'}",
+    f"until=30:file:{MESSAGES / 'wait-done'}", "sleep=1", "dump=messages-done",
+    # A second agent in the same checkout: opencode, then --pane.
+    "newtab", "until=prompt", "run=opencode inbox", f"until=40:file:{OPENCODE_OUT / 'inbox.json'}", "sleep=3",
+    "newtab", "until=prompt",
+    f"run=impulse tasks send --main Hi > {MESSAGES / 'two-agents.txt'} 2>&1",
+    f"run=impulse tasks send --main --wait --timeout 60 --pane "
+    f"$(impulse tasks show trailhead | awk '/opencode in terminal/ {{print $4}}') 'Say hello to opencode.' "
+    f"> {MESSAGES / 'sent-opencode.txt'} 2>&1; touch {MESSAGES / 'sent-opencode-done'}",
+    "until=20:sheet", "sheet-button=Send",
+    f"until=60:file:{MESSAGES / 'sent-opencode-done'}", "sleep=1", "dump=messages-opencode",
+]
+
+
+def check_messages(run) -> None:
+    def read(name: str) -> str:
+        file = MESSAGES / name
+        return file.read_text() if file.exists() else ""
+
+    show = read("show.txt")
+    run.expect("Pi in terminal " in show, "tasks show lists the agent's terminal for --pane", show)
+    run.expect("no agent in terminal nonsense" in read("wrong-pane.txt"),
+               "a --pane that names no agent is refused, listing the agents", read("wrong-pane.txt"))
+    run.expect("haven't sent trailhead a message" in read("no-reply.txt"),
+               "tasks reply before any message says so", read("no-reply.txt"))
+    asked = run.dump("messages-asked").get("sheets") or [{}]
+    texts = " ".join(asked[0].get("texts", []))
+    run.expect("Say hello to the smoke test." in texts and "Pi" in texts,
+               "the user is asked first, shown the message and who gets it", texts)
+    run.expect(asked[0].get("buttons") == ["Send", "Don't Send"], "with Send and Don't Send",
+               asked[0].get("buttons"))
+    sent = read("sent.txt")
+    run.expect("answered" in sent and "Hello from Pi (message 1)." in sent,
+               "send --wait answers with Pi's reply", sent)
+    file = PI_OUT / "inbox-received.json"
+    got = json.loads(file.read_text()) if file.exists() else {}
+    received = got.get("received", [])
+    run.expect(got.get("refused") == 1 and len(received) == 1,
+               "a message Pi couldn't take is handed out again, and delivered once", got)
+    if received:
+        text = received[0]["text"]
+        run.expect(text.startswith("Message from the terminal in workspace trailhead (the main checkout of "
+                                   "trailhead), sent through Impulse:")
+                   and "Say hello to the smoke test." in text,
+                   "the message reaches Pi with a header naming its sender", text)
+        run.expect(received[0]["deliverAs"] == "followUp", "as a follow-up by default", received[0])
+    run.expect(any("Message from" in n["message"] for n in got.get("notes", [])),
+               "Pi shows a note that a message came", got.get("notes"))
+    try:
+        reply = json.loads(read("reply.json"))
+    except json.JSONDecodeError:
+        reply = {}
+    run.expect(reply.get("state") == "answered" and reply.get("reply") == "Hello from Pi (message 1)."
+               and reply.get("isMainCheckout") is True,
+               "tasks reply --main reads the same reply", reply)
+    run.expect("no agent is working" in read("wait.txt") or "stopped working" in read("wait.txt"),
+               "tasks wait --main answers once Pi is done and the message answered", read("wait.txt"))
+    two = read("two-agents.txt")
+    run.expect("runs 2 agents" in two and "--pane" in two,
+               "with two agents in the checkout, a send without --pane names them", two)
+    sent = read("sent-opencode.txt")
+    run.expect("answered" in sent and "Hello from opencode (message 1)." in sent,
+               "--pane picks opencode, whose plugin delivers it and reports the reply", sent)
+    file = OPENCODE_OUT / "inbox-received.json"
+    got = json.loads(file.read_text()) if file.exists() else {}
+    prompted = got.get("prompted", [])
+    run.expect(len(prompted) == 1 and prompted[0].get("delivery") == "queue"
+               and prompted[0].get("sessionID") == "ses_smokeinbox"
+               and "Say hello to opencode." in prompted[0].get("text", ""),
+               "the plugin prompts the session the terminal shows, queued behind its work", prompted)
+    run.expect(any("Message from" in t.get("message", "") for t in got.get("toasts", [])),
+               "opencode shows a toast that a message came", got.get("toasts"))
+
+
 def mcp_call(id: int, method: str, params: dict | None = None) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}})
 
@@ -1334,6 +1443,11 @@ SCENARIOS = [
                             "nested Pis and resume",
      "session": ONE, "setup": setup_pi,
      "actions": PI_ACTIONS, "check": check_pi},
+    {"name": "messages", "about": "impulse tasks send to a stand-in Pi in the main checkout: asked first, "
+                                  "delivered through its extension's inbox (once again after Pi can't take it), "
+                                  "the reply, tasks reply and tasks wait --main; then a stand-in opencode beside "
+                                  "it, picked with --pane, through its plugin",
+     "session": ONE, "setup": setup_messages, "actions": MESSAGE_ACTIONS, "check": check_messages},
     {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the New Task sheet, "
                              "an agent finishing its own task",
      "session": folder_session(REPO_ROOT), "setup": setup_mcp, "actions": MCP_ACTIONS, "check": check_mcp,

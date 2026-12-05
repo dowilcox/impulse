@@ -1,7 +1,9 @@
 //! Agents and tasks over the control socket (the Swift `TaskAwareness`'
 //! `handleTasksCommand`, `AgentTaskRequests` and the project part of
 //! `AgentWorkspaceCommands`): `impulse tasks` lists the repository's
-//! workspaces, `show` one in detail and `wait` until its agent stops; `new`,
+//! workspaces, `show` one in detail and `wait` until its agent stops (and
+//! has answered the messages sent to it; `send` and `reply` are
+//! `agent_messages`'); `new`,
 //! `finish` and `archive` go through the same steps as the user's own New
 //! Task, Finish Task and Archive Task, and ask the user first
 //! (`agent_task_creation` says when New Task may skip the sheet). Each
@@ -23,10 +25,14 @@ use impulse_kit::git::task_registry::{self, TaskRecord};
 use impulse_protocol::agent_tools::{
     Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
 };
+use impulse_protocol::command::{Command, Target, Tasks};
 use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
 use serde::Serialize;
 
-use crate::agent_hooks::{agents_in_folder, build_listing, fill_agents};
+use crate::agent_hooks::{build_listing, fill_agents};
+use crate::agent_messages::{
+    agent_panes, agents_at, folder_busy, resolve, start_waiting, stop_waiting,
+};
 use crate::settings_store::SettingsStore;
 use crate::task_finish::{Status, TaskFinishView};
 use crate::task_sheet::{AgentRequest, Outcome, TaskSheet};
@@ -63,10 +69,6 @@ fn name_of(path: &str) -> String {
 
 fn repo_root(path: &str) -> Option<String> {
     impulse_git::branches::repo_root(path).map(|r| r.trim_end_matches('/').to_string())
-}
-
-fn busy(state: AgentState) -> bool {
-    matches!(state, AgentState::Working | AgentState::NeedsInput)
 }
 
 thread_local! {
@@ -321,9 +323,18 @@ impl Workbench {
             }
             return self.project_summary(cwd, args.contains_key("json"), reply, cx);
         }
-        if let Some(name) = args.get("wait").cloned() {
-            let timeout = args.get("timeout").and_then(|t| t.parse::<f64>().ok());
-            return self.wait_for_task(name, cwd, timeout, reply, cx);
+        if args.contains_key("wait") {
+            let Command::Tasks(Tasks::Wait { task, timeout }) = request.parsed() else {
+                return failure(&reply, "usage: impulse tasks wait <task>|--main");
+            };
+            let caller = terminal.as_ref().map(|t| t.read(cx).agent.id.clone());
+            return self.wait_for_task(task, caller, cwd, timeout, reply, cx);
+        }
+        if args.contains_key("send") {
+            return self.send_task_message(request, cwd, terminal, reply, window, cx);
+        }
+        if args.contains_key("reply") {
+            return self.task_reply(request, cwd, terminal, reply, window, cx);
         }
         if let Some(name) = args.get("show").cloned() {
             return self.show_task(name, cwd, args.contains_key("json"), reply, window, cx);
@@ -396,8 +407,14 @@ impl Workbench {
             };
             // Git reads in a folder that isn't trusted run no hooks or filters.
             let trusted = workbench.trust.is_trusted(&workspace.path);
+            let agents = agent_panes(&agents_at(
+                &workspace.path,
+                Some((cx.entity_id(), &*workbench)),
+                cx,
+            ));
             cx.background_spawn(async move {
-                let detail = task_detail(workspace, &caller, trusted);
+                let mut detail = task_detail(workspace, &caller, trusted);
+                detail.agents = agents;
                 send(
                     &reply,
                     ControlResponse::answer(&detail, detail.text(), json),
@@ -407,12 +424,14 @@ impl Workbench {
         });
     }
 
-    /// Answer once the task's agents stop working (checked every 2
-    /// seconds), or after `timeout` seconds (wait_for_task), or stop
-    /// checking when the caller gives up.
+    /// Answer once the workspace's agents stop working and every message
+    /// sent to it is answered (checked every 2 seconds), or after `timeout`
+    /// seconds (wait_for_task), or stop checking when the caller gives up.
+    /// It doesn't wait on an agent that's waiting on the caller.
     fn wait_for_task(
         &mut self,
-        name: String,
+        task: Target,
+        caller: Option<String>,
         cwd: String,
         timeout: Option<f64>,
         reply: Reply,
@@ -421,21 +440,18 @@ impl Workbench {
         #[derive(Serialize)]
         struct WaitAnswer {
             task: String,
-            /// False when it gave up waiting (its timeout).
+            /// False when it gave up waiting (its timeout), or wouldn't
+            /// wait.
             stopped: bool,
         }
-        let lookup = {
-            let name = name.clone();
-            cx.background_spawn(async move {
-                repo_root(&cwd)
-                    .and_then(|root| tasks::registry(&root))
-                    .and_then(|registry| registry.record_named(&name).cloned())
-            })
-        };
+        let lookup = cx.background_spawn(async move { resolve(&cwd, &task) });
         cx.spawn(async move |_, cx| {
-            let Some(task) = lookup.await else {
-                return failure(&reply, format!("impulse tasks: no task named {name}"));
+            let resolved = match lookup.await {
+                Ok(resolved) => resolved,
+                Err(message) => return failure(&reply, message),
             };
+            let name = resolved.name.clone();
+            let folder = resolved.folder.clone();
             let answer = |stopped: bool, text: String| {
                 let value = WaitAnswer {
                     task: name.clone(),
@@ -443,27 +459,34 @@ impl Workbench {
                 };
                 send(&reply, with_data(true, text, &value));
             };
-            let busy_now = |cx: &mut AsyncApp| {
-                cx.update(|cx| agents_in_folder(&task.path, cx).iter().any(|(_, s)| busy(*s)))
-            };
+            let busy_now = |cx: &mut AsyncApp| cx.update(|cx| folder_busy(&folder, cx));
             if !busy_now(cx) {
                 return answer(true, format!("{name}: no agent is working."));
             }
+            let edge = match &caller {
+                Some(caller) => match cx.update(|cx| start_waiting(caller, &folder, cx)) {
+                    Ok(edge) => edge,
+                    Err(why) => return answer(false, format!("{name}: {why}")),
+                },
+                None => None,
+            };
             let started = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if reply.is_closed() {
-                    return;
+                    return stop_waiting(edge);
                 }
                 if !busy_now(cx) {
+                    stop_waiting(edge);
                     return answer(true, format!("{name}: its agent stopped working."));
                 }
                 if let Some(timeout) = timeout {
                     if started.elapsed().as_secs_f64() >= timeout {
+                        stop_waiting(edge);
                         return answer(
                             false,
                             format!(
-                                "{name}: its agent is still working after {} seconds. Wait again, or check on it with get_task.",
+                                "{name}: its agent is still working (or has messages to answer) after {} seconds. Wait again, or check on it with get_task.",
                                 timeout as i64
                             ),
                         );

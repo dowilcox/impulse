@@ -21,6 +21,8 @@
 //                      stopped), a turn ended while they run, then, once
 //                      ~/opencode/subagents-go exists, both finishing and
 //                      their results bringing the session back for a turn
+//   opencode inbox     waits at its prompt for other agents' messages: each
+//                      prompt one brings runs a turn that answers it
 
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -139,6 +141,35 @@ const server = {
   },
 };
 
+// Other agents' messages, as the plugin prompted the session with them,
+// the toasts it showed, and the session's messages.
+const prompted = [];
+const toasts = [];
+const messages = [];
+const prompt = async (input) => {
+  prompted.push(input);
+  messages.push({ type: "user", content: [{ type: "text", text: input.text }] });
+  void (async () => {
+    tell("session.execution.started", { sessionID: input.sessionID });
+    console.log("Message received.");
+    await pause(1);
+    messages.push({
+      type: "assistant",
+      content: [
+        { type: "reasoning", text: "Another agent asks." },
+        { type: "text", text: `Hello from opencode (message ${prompted.length}).` },
+      ],
+    });
+    tell("session.execution.succeeded", { sessionID: input.sessionID });
+    console.log("Done.");
+    writeFileSync(
+      join(home, "opencode", `${mode}-received.json`),
+      JSON.stringify({ prompted, toasts }),
+    );
+  })();
+  return { id: `inb_${prompted.length}` };
+};
+
 // The terminal's half.
 const terminal = {
   location: { directory },
@@ -162,9 +193,14 @@ const terminal = {
       (listeners[type] ??= []).push(listener);
       return () => {};
     },
-    session: { root: (id) => parents.get(id) ?? id },
+    session: {
+      root: (id) => parents.get(id) ?? id,
+      prompt,
+      message: { list: () => messages },
+    },
   },
   ui: {
+    toast: { show: (toast) => toasts.push(toast) },
     router: { current: () => ({ type: "session", sessionID }) },
     tabs: { list: () => [] },
   },
@@ -181,7 +217,7 @@ const result = { tools: [...tools.keys()] };
 console.log(`opencode (stand-in): ${mode}`);
 
 const tool = { sessionID, agent: "build", messageID: "msg_1", id: "call_1" };
-if (mode !== "idle") {
+if (mode !== "idle" && mode !== "inbox") {
   tell("session.execution.started", { sessionID });
   const context = await run("session.context", {
     sessionID,

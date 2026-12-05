@@ -7,6 +7,10 @@
 // starts, notes after an edit or a shell command and whether an edit is
 // stopped, whether a merge needs asking about, the subagents its sessions
 // start and stop, and Impulse's tools, run through its own `impulse mcp`.
+// Messages other agents send this terminal's opencode (`impulse tasks
+// send`) arrive through `impulse hook opencode inbox` and go to the session
+// it shows as a prompt (queued behind its work, or steering it, sent with
+// --now); what the session says last in that turn goes back as the reply.
 // Everything runs here, in the pane, as the pane: Impulse knows which
 // terminal is asking. Anywhere else (no IMPULSE_CLI) it does nothing.
 //
@@ -65,6 +69,61 @@ function run(event, payload) {
     });
     child.stdin.end(JSON.stringify(payload));
   });
+}
+
+// Messages from other agents, as Impulse hands them out: one per call,
+// which waits a few minutes for one; the next call says the last one was
+// delivered (one never acknowledged goes back in Impulse's queue).
+// `deliver` resolves to whether opencode took it.
+function inbox(deliver) {
+  let stopped = false;
+  let child;
+  let ack;
+  const ask = () => {
+    if (stopped) return;
+    const args = ["hook", "opencode", "inbox"];
+    if (ack) args.push("--ack", ack);
+    ack = undefined;
+    const started = Date.now();
+    let output = "";
+    child = spawn(cli, args, { stdio: ["ignore", "pipe", "ignore"] });
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.on("error", () => {});
+    child.on("close", async () => {
+      child = undefined;
+      if (stopped) return;
+      let message;
+      try {
+        message = JSON.parse(output);
+      } catch {}
+      if (typeof message?.id === "string" && typeof message.text === "string") {
+        const taken = await Promise.resolve(deliver(message)).catch(() => false);
+        if (taken) {
+          ack = message.id;
+          return ask();
+        }
+        // No session to give it to yet: Impulse hands it out again.
+        return setTimeout(ask, 2_000);
+      }
+      // Nothing came: ask again, slowly if Impulse answered at once.
+      setTimeout(ask, Date.now() - started < 5_000 ? 5_000 : 0);
+    });
+  };
+  ask();
+  return () => {
+    stopped = true;
+    child?.kill();
+  };
+}
+
+// The text of a message's parts.
+function words(message) {
+  const content = message?.content ?? message?.parts;
+  if (typeof content === "string") return content;
+  return (Array.isArray(content) ? content : [])
+    .filter((part) => part?.type === "text" && typeof part.text === "string")
+    .map((part) => part.text)
+    .join("\n");
 }
 
 // Impulse's MCP server, started from this pane: its tools, and the calls
@@ -205,17 +264,44 @@ export default {
       "session.execution.succeeded",
       "session.execution.interrupted",
     ]);
+    // What the session said last: the reply to a message another agent
+    // sent it.
+    const lastWords = async (sessionID) => {
+      const isAssistant = (m) => (m?.type ?? m?.role) === "assistant";
+      try {
+        const cached = ctx.data.session.message?.list?.(sessionID);
+        const found = [...(Array.isArray(cached) ? cached : [])]
+          .reverse()
+          .find(isAssistant);
+        if (found) return words(found);
+      } catch {}
+      try {
+        const reply = await ctx.client.message.list({
+          sessionID,
+          limit: 1,
+          order: "desc",
+          type: "assistant",
+        });
+        const list = reply?.data ?? reply;
+        return words((Array.isArray(list) ? list : []).find(isAssistant));
+      } catch {
+        return undefined;
+      }
+    };
     const turn = (type) => (event) => {
       const sessionID = event.data?.sessionID;
       if (!sessionID || isSubagent(sessionID) || !mine(sessionID)) return;
       if (last.get(sessionID) === type) return;
-      const extra = {
-        message: event.data?.error?.message ?? event.data?.message,
-      };
+      const said =
+        type === "session.execution.succeeded"
+          ? lastWords(sessionID)
+          : Promise.resolve(undefined);
+      const extra = said.then((text) => ({
+        message: event.data?.error?.message ?? event.data?.message ?? text,
+      }));
       if (!ends.has(type)) return send(type, sessionID, extra);
-      const running = rpc
-        .subagents({ sessionID })
-        .then((reply) => ({
+      const running = Promise.all([extra, rpc.subagents({ sessionID })])
+        .then(([extra, reply]) => ({
           ...extra,
           background_tasks: (reply?.running ?? []).map((task) => ({
             type: "subagent",
@@ -323,6 +409,36 @@ export default {
       if (!owners.has(sessionID)) owners.set(sessionID, owner);
     }
     claim();
+
+    // Other agents' messages, to the session this terminal shows.
+    stops.push(
+      inbox(async (message) => {
+        const sessionID = claimed ?? onScreen();
+        if (!sessionID) return false;
+        const input = {
+          sessionID,
+          text: message.text,
+          delivery: message.mode === "steer" ? "steer" : "queue",
+        };
+        // The TUI's own store shows the prompt at once; the API's client
+        // is the same call without that.
+        const sessions =
+          typeof ctx.data.session?.prompt === "function"
+            ? ctx.data.session
+            : ctx.client.session;
+        if (typeof sessions?.prompt !== "function") return false;
+        await sessions.prompt(input);
+        try {
+          ctx.ui.toast.show({
+            title: "Impulse",
+            message: `Message from ${message.sender ?? "another agent"}`,
+            variant: "info",
+            sessionID,
+          });
+        } catch {}
+        return true;
+      }),
+    );
 
     return async () => {
       for (const stop of stops) stop();
