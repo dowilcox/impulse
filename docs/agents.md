@@ -288,14 +288,21 @@ In a repository with [tasks](tasks.md), Impulse's hooks for Claude Code, opencod
 
 Nothing is written into your repository or its instruction files (`CLAUDE.md`, `AGENTS.md`): it all goes through the hooks. opencode's plugin puts the summary beside opencode's own instructions (its system prompt) for the rest of the session (a subagent's note, in its own session's), and a note after the output of the edit, shell command or subagent call it's about, which the agent reads next. Codex only tells Impulse when a turn ends, so it gets none of this; it can still run `impulse tasks`.
 
-**Codex:** `~/.codex/config.toml`. Impulse adds Codex's `notify` program at the top of the file:
+**Codex:** `~/.codex/config.toml`. Impulse adds Codex's `notify` program at the top of the file, and a Stop hook at the end:
 
 ```toml
 # Tells Impulse when Codex finishes a turn (no-op outside Impulse).
 notify = ["sh", "-c", "[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook codex \"$1\" || true", "impulse-hook"]
+
+# Gives Codex other agents' messages when a turn ends, and tells Impulse what it said (no-op outside Impulse).
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = '[ -n "$IMPULSE_CLI" ] && "$IMPULSE_CLI" hook codex Stop || true'
+timeout = 30
 ```
 
-Codex allows only one `notify` program. If your `config.toml` already sets one, the sheet says "config.toml already sets notify; add Impulse's command by hand" and changes nothing.
+Codex allows only one `notify` program. If your `config.toml` already sets one, Impulse leaves it and adds only the Stop hook, which reports the end of each turn too. Codex (0.145 or newer) runs a hook only once you've trusted it: run `/hooks` in Codex and trust Impulse's. The Stop hook is how [messages from other agents](#messages-between-agents) reach a Codex that's working, and how its replies come back; with only the `notify` program from an older Impulse, the sheet says the hooks are out of date.
 
 **opencode:** a folder, `~/.config/opencode/plugins/impulse/` (under `$XDG_CONFIG_HOME/opencode` if you set `XDG_CONFIG_HOME`), with a plugin of Impulse's own for opencode 2. The preview shows its files. opencode runs one background service for all your terminals, started from whichever terminal ran `opencode` first, so the plugin has two halves:
 
@@ -323,7 +330,7 @@ Because the file is Impulse's, it's replaced as a whole when a newer Impulse cha
 Open the sheet again, choose the same agent (and, for Claude Code, the same scope), check the preview of the lines that will be removed, and click **Remove Hooks**. Impulse shows "Removed Impulse's Claude Code hooks." (or Codex, or opencode), and keeps the previous version as `<file>.impulse-backup`, as when installing.
 
 - **Claude Code:** Impulse removes only its own hook entries, and drops events (and the `hooks` object) that end up empty.
-- **Codex:** Impulse removes its `notify` line, the comment above it and the blank line it added after them. A `notify` program that isn't Impulse's is left alone. If Impulse's command was edited onto several lines, the sheet says to remove it from `config.toml` by hand.
+- **Codex:** Impulse removes its `notify` line and its Stop hook, the comment above each and the blank lines it added. A `notify` program or Stop hook that isn't Impulse's is left alone. If Impulse's lines were edited, the sheet says to remove them from `config.toml` by hand.
 - **opencode:** Impulse deletes its plugin's files, and the folder once it's empty.
 - **Pi:** Impulse deletes its extension file.
 
@@ -343,17 +350,18 @@ Press Return to resume, or clear it to start fresh. This only applies to Claude 
 
 The `impulse` command-line tool, available in every Impulse terminal, has commands for agents and for scripts that wrap them. See [Command-line tool](cli.md) for the full reference.
 
-| Command                                                        | Use                                                                                                                                                                                                    |
-| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `impulse hook <claude\|codex\|opencode> [event]`               | What the installed hooks run. Reads the hook's JSON from standard input (Claude Code, opencode's plugin) or its last argument (Codex).                                                                 |
-| `impulse status <working\|waiting\|done\|idle> [message…]`     | Report a state (and a message shown with it) from a program running in this pane: a wrapper around an agent without hooks, or your own long-running script.                                            |
-| `impulse notify <title> [message…]`                            | Flag this pane and send a desktop notification.                                                                                                                                                        |
-| `impulse checkpoint [message…]`                                | Snapshot the repository under `refs/impulse/checkpoints/manual/`.                                                                                                                                      |
-| `impulse tasks [--json]`                                       | List the repository's workspaces: what each task's agent is doing, uncommitted files, and the files they share with this one. `impulse tasks wait <task>` waits until that task's agent stops working. |
-| `impulse tasks new <title…>`                                   | Ask for a task, with an agent started on a brief. Impulse shows New Task first. See [Tasks agents start](tasks.md#tasks-agents-start).                                                                 |
-| `impulse comments`, `problems`, `blocks`, `unsaved`, `project` | What Impulse knows about the workspace: review comments, language-server problems, other terminals' commands, unsaved files, the trusted project scripts.                                              |
-| `impulse review last-turn`                                     | Open Review on the last agent turn.                                                                                                                                                                    |
-| `impulse mcp`                                                  | All of the above as tools, for agents that load MCP servers. See [Impulse's MCP server](#impulses-mcp-server).                                                                                         |
+| Command                                                              | Use                                                                                                                                                                                                    |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `impulse hook <claude\|codex\|opencode> [event]`                     | What the installed hooks run. Reads the hook's JSON from standard input (Claude Code, opencode's plugin) or its last argument (Codex).                                                                 |
+| `impulse status <working\|waiting\|done\|idle> [message…]`           | Report a state (and a message shown with it) from a program running in this pane: a wrapper around an agent without hooks, or your own long-running script.                                            |
+| `impulse notify <title> [message…]`                                  | Flag this pane and send a desktop notification.                                                                                                                                                        |
+| `impulse checkpoint [message…]`                                      | Snapshot the repository under `refs/impulse/checkpoints/manual/`.                                                                                                                                      |
+| `impulse tasks [--json]`                                             | List the repository's workspaces: what each task's agent is doing, uncommitted files, and the files they share with this one. `impulse tasks wait <task>` waits until that task's agent stops working. |
+| `impulse tasks new <title…>`                                         | Ask for a task, with an agent started on a brief. Impulse shows New Task first. See [Tasks agents start](tasks.md#tasks-agents-start).                                                                 |
+| `impulse tasks send <task> <message…>`, `impulse tasks reply <task>` | Send the agent in another task (or, with `--main`, the main checkout) a message, and read its reply. See [Messages between agents](#messages-between-agents).                                          |
+| `impulse comments`, `problems`, `blocks`, `unsaved`, `project`       | What Impulse knows about the workspace: review comments, language-server problems, other terminals' commands, unsaved files, the trusted project scripts.                                              |
+| `impulse review last-turn`                                           | Open Review on the last agent turn.                                                                                                                                                                    |
+| `impulse mcp`                                                        | All of the above as tools, for agents that load MCP servers. See [Impulse's MCP server](#impulses-mcp-server).                                                                                         |
 
 ## Impulse's MCP server
 
@@ -399,8 +407,9 @@ The path after `:-` is the `impulse` of the app that installed it (on Linux, the
 | Tool                              | What the agent gets                                                                                                                                                                                                                   | Same as                               |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
 | `list_tasks`                      | The repository's workspaces: branches, bases, agents and their state, how many files are uncommitted, files shared with the caller.                                                                                                   | `impulse tasks`                       |
-| `get_task`                        | One task: also its changed files, commits ahead of its base, whether it's merged, its ports and its brief.                                                                                                                            | `impulse tasks show`                  |
-| `wait_for_task`                   | Waits until a task's agent stops working, or until its timeout (50 seconds unless it asks for longer, at most 10 minutes), then says which.                                                                                           | `impulse tasks wait`                  |
+| `get_task`                        | One task: also its changed files, commits ahead of its base, whether it's merged, its ports, its brief, and its agents with their terminals' ids.                                                                                     | `impulse tasks show`                  |
+| `wait_for_task`                   | Waits until a task's (or the main checkout's) agent stops working and the messages sent to it are answered, or until its timeout (50 seconds unless it asks for longer, at most 10 minutes), then says which.                         | `impulse tasks wait`                  |
+| `send_to_task`, `get_task_reply`  | Sends the agent in a task or the main checkout a message, and reads its reply. See [Messages between agents](#messages-between-agents).                                                                                               | `impulse tasks send`, `reply`         |
 | `create_task`                     | Asks for a new task, with an agent started on a brief. See [Tasks agents start](tasks.md#tasks-agents-start).                                                                                                                         | `impulse tasks new`                   |
 | `finish_task`                     | Opens Finish for a task and runs it up to landing, which waits for you.                                                                                                                                                               | `impulse tasks finish`                |
 | `archive_task`                    | Archive Task…, with its questions and Undo.                                                                                                                                                                                           | `impulse tasks archive`               |
@@ -415,7 +424,7 @@ The path after `:-` is the `impulse` of the app that installed it (on Linux, the
 | `set_status`, `notify`            | For agents without Impulse's hooks: their state in the tab and agent list, and a notification. Where hooks report the agent's state, `set_status` changes nothing.                                                                    | `impulse status`, `impulse notify`    |
 | `create_checkpoint`, `list_turns` | A snapshot of the repository, and the agent's recorded turns with their checkpoint refs. Restoring stays in Impulse.                                                                                                                  | `impulse checkpoint`, `impulse turns` |
 
-The tools that start or change something (`create_task`, `finish_task`, `archive_task`, `resolve_review_comment`, `create_checkpoint`), and the two that read other terminals' output (`list_command_blocks`, `get_block_output`), only work when the server runs in the pane's own process tree, like `impulse split`; inside tmux the agent gets the rest. Tools that wait report progress every 15 seconds, and stop waiting when the agent cancels them.
+The tools that start or change something (`create_task`, `finish_task`, `archive_task`, `send_to_task`, `resolve_review_comment`, `create_checkpoint`), and the two that read other terminals' output (`list_command_blocks`, `get_block_output`), only work when the server runs in the pane's own process tree, like `impulse split`; inside tmux the agent gets the rest. Tools that wait report progress every 15 seconds, and stop waiting when the agent cancels them.
 
 Nothing an agent asks for gets past [workspace trust](getting-started.md) or the project file's trust, and Impulse still never calls a model: the server only answers the agent.
 
@@ -423,13 +432,14 @@ Nothing an agent asks for gets past [workspace trust](getting-started.md) or the
 
 In Settings ▸ Terminal ▸ Agents:
 
-| Setting                            | Key                          | Values                             | Default     |
-| ---------------------------------- | ---------------------------- | ---------------------------------- | ----------- |
-| When an agent asks to start a task | `agent_task_creation`        | `ask`, `trusted_projects`, `off`   | `ask`       |
-| Open tasks agents may start        | `agent_task_limit`           | 0 (no limit) to 50, per repository | 4           |
-| Agents may read terminal output    | `agent_tool_terminal_output` | `workspace`, `window`, `off`       | `workspace` |
+| Setting                                     | Key                          | Values                             | Default     |
+| ------------------------------------------- | ---------------------------- | ---------------------------------- | ----------- |
+| When an agent asks to start a task          | `agent_task_creation`        | `ask`, `trusted_projects`, `off`   | `ask`       |
+| Open tasks agents may start                 | `agent_task_limit`           | 0 (no limit) to 50, per repository | 4           |
+| Agents may read terminal output             | `agent_tool_terminal_output` | `workspace`, `window`, `off`       | `workspace` |
+| When an agent sends another agent a message | `agent_task_messages`        | `ask`, `trusted_projects`, `off`   | `ask`       |
 
-With `agent_task_creation` set to `off`, the server doesn't offer `create_task`; with `agent_tool_terminal_output` set to `off`, it doesn't offer the two block tools (and `impulse blocks` refuses too). Terminal output can hold secrets: `workspace` lets an agent read only the terminals of the workspace it runs in, and never the Quick Terminal.
+With `agent_task_creation` set to `off`, the server doesn't offer `create_task`; with `agent_task_messages` set to `off`, it doesn't offer `send_to_task` or `get_task_reply`; with `agent_tool_terminal_output` set to `off`, it doesn't offer the two block tools (and `impulse blocks` refuses too). Terminal output can hold secrets: `workspace` lets an agent read only the terminals of the workspace it runs in, and never the Quick Terminal.
 
 ## Run agents in parallel
 
@@ -469,6 +479,64 @@ Outside Impulse, give subagents that edit files their own worktree (`isolation: 
 "When you run in Impulse" keeps the instructions harmless in a repository others work in without Impulse, and the last line gives those agents something to do instead. Change `claude` to the agent you want the tasks to run (`codex`, `opencode`, …); you can still pick another on the New Task sheet.
 
 What happens next is up to your settings ([Settings](#settings) above): each request opens New Task for you to change or cancel unless `agent_task_creation` lets agents start tasks in trusted projects, and requests past `agent_task_limit` (4 open tasks per repository) are refused until you finish or archive one. A task started this way can't start further tasks without asking you, whatever the setting. Agents without [Impulse's MCP server](#impulses-mcp-server) use the `impulse tasks` commands instead, which work from any shell the agent runs in its terminal.
+
+## Messages between agents
+
+An agent can send a message to the agent in another task, or in the main checkout, and read its reply: follow-up work for a task's agent after reviewing its branch, a question for the agent coordinating from the main checkout, a "your API changed, here's what broke" from one task to another. From a shell it's `impulse tasks send`; with [Impulse's MCP server](#impulses-mcp-server) it's `send_to_task` and `get_task_reply`.
+
+```
+impulse tasks send fix-elevation "Also convert the trail lengths in src/lib/units.ts"
+impulse tasks send --main --wait "fix-elevation is ready for review. Anything else before I finish?"
+impulse tasks reply fix-elevation
+```
+
+### Who gets it
+
+- **A task** by its folder or branch, as `impulse tasks` lists them. **The main checkout** by its listed name (the repository folder's) or `--main` (send_to_task's `main`). A name that's both a task's and the main checkout's is refused: use `--main`, or the task's branch.
+- **The one agent running there.** With none, the message is refused ("no agent is running"): Impulse never types a message into a plain shell. With more than one, it's refused too, naming them and their terminals' ids; pick one with `--pane <id>` (send_to_task's `pane`). `impulse tasks show` (get_task) lists each agent's terminal id.
+- Only agents in the sender's own repository, and never the sender's own terminal.
+
+### Asking first
+
+A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
+
+| Value              | What happens                                                                                   |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `ask` (default)    | Impulse asks, unless you allowed that sender's messages to that workspace until Impulse quits. |
+| `trusted_projects` | Messages go without asking when the repository is trusted and so are its project settings.     |
+| `off`              | Agents can't send messages; the MCP server doesn't offer `send_to_task` or `get_task_reply`.   |
+
+Whatever the setting, after 5 messages from one terminal to one workspace since its user last started a turn, Impulse asks again: two agents can't keep each other going on their own. The message is at most 16 KB, without control characters.
+
+### How it arrives
+
+Every message starts with a line the receiving agent reads, so it isn't mistaken for you: "Message from Claude Code in workspace fix-login (a task of trailhead), sent through Impulse:", then the message, then a line saying its reply goes back to the sender.
+
+| Agent                         | Working                                                                                                                                      | Idle                               |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| Pi (with Impulse's extension) | Pi's own queue: after what it's doing, or with `--now` as soon as its current tool calls finish (steering). Pi shows a note that it came.    | Pi starts a turn with it.          |
+| opencode (with the plugin)    | Queued in the session the terminal shows, or steering it with `--now`. opencode shows a toast.                                               | The session starts a turn with it. |
+| Claude Code (with hooks)      | When its turn ends: Impulse's Stop hook hands it over and Claude Code carries on with it (shown as Stop hook feedback). `--now` is the same. | Typed into its prompt.             |
+| Codex (with the Stop hook)    | As Claude Code. Without the hook (install it from Agent Integration, then trust it in Codex's `/hooks`), typed in once the turn ends.        | Typed into its prompt.             |
+| Any other agent               | Typed in once the turn ends.                                                                                                                 | Typed into its prompt.             |
+
+Typing is a paste and Return, and only into an agent that's idle or finished: never while it's working or waiting for you (a permission question, which the Return would answer), and never over text you've typed into its prompt and not sent. Then the message waits, and the agent's toolbelt shows **Message waiting · Insert**: send or clear what you typed and it goes in, or click Insert to add it after your text, for you to send. Without hooks, Impulse tells a turn's end only as well as it can tell the agent's state.
+
+### The reply
+
+The reply is what the agent says last in the first turn that ends after the message reached it. `send --wait` (send_to_task's `wait`) waits for it; otherwise `impulse tasks reply <task>` (get_task_reply) gives the reply to the last message you sent that workspace, or says it hasn't come and how far the message got (waiting for you to allow it, queued and why, delivered), and with `--wait` waits for it. A turn stopped with Esc, or ended by an error, gives a reply saying so. An agent whose hooks don't report what it said (one without hooks, or Codex with only its notify program) gives no text: the reply says its turn ended, and its terminal shows what it said.
+
+While a message to a workspace waits for you, is queued, or is delivered but not answered, `impulse tasks wait` (wait_for_task) counts that workspace as busy.
+
+Messages and replies are kept in memory while Impulse runs: they don't survive quitting it, and only the last 500 finished messages are kept.
+
+### Agents waiting on each other
+
+A call that waits (`send --wait`, `tasks wait`, `reply --wait`) holds up its agent's turn, and a busy agent only gets a message when its turn ends. So if two agents each waited for the other, neither would ever answer. Impulse keeps track of who waits on whom, and a call that would close such a circle (directly, or through other agents) doesn't wait: `send --wait` still sends, and like `tasks wait` and `reply --wait` it answers at once that the other agent is waiting for your reply, so finish your turn and read its answer afterwards with `impulse tasks reply`.
+
+### Not used yet
+
+Claude Code's [channels](https://code.claude.com/docs/en/channels) would deliver to an idle Claude Code without typing, but they need Claude Code started with `--channels` (and aren't available everywhere), so Impulse types into an idle Claude Code instead. An `asyncRewake` hook can also wake an idle Claude Code, but it arrives as a reminder rather than a prompt, and Claude Code stops it at the hook's timeout, so Impulse doesn't use it.
 
 ## Troubleshooting
 

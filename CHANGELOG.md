@@ -4,6 +4,11 @@ All notable changes to Impulse are documented in this file.
 
 ## Unreleased
 
+### Improvements
+
+- Agents can send each other messages. An agent in one task, or in the main checkout, sends the agent in another task (or, with `--main`, the main checkout) a message with `impulse tasks send` or the MCP server's `send_to_task`, and reads its reply, the receiving agent's last words in the turn it answers in, with `impulse tasks reply` or `get_task_reply`, or waits for it with `--wait`. Impulse asks you first, naming both agents and showing the message, and you can allow one agent's messages to a workspace until you quit; Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`) can send them without asking in trusted projects, or turn them off. Pi (through Impulse's extension) and opencode (through its plugin) get a message in their own queue, after their current work or, with `--now`, steering it; Claude Code and Codex get it when their turn ends, through Impulse's Stop hook; an idle agent, or one without hooks, has it typed into its prompt, never over what you've typed there (its toolbelt offers **Insert** instead). Agents can't wait on each other in a circle: a wait that would close one answers at once instead. `impulse tasks wait` (`wait_for_task`) also waits for messages to be answered, and takes `--main`. `impulse tasks show` (`get_task`) lists each agent's terminal, for `--pane` where a workspace runs several.
+- Agent Integration ▸ Hooks ▸ Codex adds a Stop hook to `~/.codex/config.toml` beside the `notify` program, or alone where you have your own `notify`; trust it once with `/hooks` in Codex. A Codex with only the `notify` program from an earlier Impulse shows its hooks as out of date.
+
 ### Fixes
 
 - On Linux, **Copy on select** copies to the clipboard, as its setting says, so Ctrl+Shift+V and other apps paste what you selected: it only set the primary selection before. A selection is also always the primary selection, for the middle button, as in other Linux terminals. On both platforms, a selection dragged past the terminal's edge is copied when you let go there, instead of only when the mouse was back over the terminal.

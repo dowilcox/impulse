@@ -270,6 +270,10 @@ Settings ▸ Terminal ▸ Agents ▸ **When an agent asks to start a task** (`ag
 
 Whatever the setting, the sheet always comes up when the request takes the main checkout's uncommitted files (`--move-changes`), and when it comes from inside a task an agent started, so agents can't start chains of tasks without you. **Open tasks agents may start** (`agent_task_limit`, 4 per repository by default; 0 for no limit) refuses requests past the limit, until you finish or archive one.
 
+### Messages to a task's agent
+
+An agent can also send a task's agent a message, follow-up work after reviewing its branch say, and read its reply: `impulse tasks send <task>` and `impulse tasks reply <task>` (`send_to_task`, `get_task_reply`), or the main checkout's agent with `--main`. Impulse asks you first unless you allowed it. See [Messages between agents](agents.md#messages-between-agents).
+
 ### Finishing and archiving from an agent
 
 `impulse tasks finish <task>` (`finish_task`) opens the task's Finish tab and runs it: commit, sync and check, then it stops at **Land**, which says the agent asked and waits for you to click **Continue**. For a task that's already merged there's nothing to land, so it stops before updating the main checkout and archiving, until you click **Clean Up**. The agent hears each step's outcome, so a failing check comes back to it to fix. It can be the agent working in that task: Finish waits for any other agent working there, not for the one that asked. The first Finish in a repository asks how work lands there, so the agent's waits for you to choose.

@@ -596,6 +596,7 @@ All of these are in Settings ▸ Terminal, and in `settings.json` under the keys
 | Pi trusts the folders Impulse trusts                      | `agent_hook_project_trust`           | On                     |
 | When an agent asks to start a task                        | `agent_task_creation`                | Ask me                 |
 | Open tasks agents may start                               | `agent_task_limit`                   | 4                      |
+| When an agent sends another agent a message               | `agent_task_messages`                | Ask me                 |
 | Agents may read terminal output                           | `agent_tool_terminal_output`         | In their own workspace |
 | Copy on select                                            | `terminal_copy_on_select`            | On                     |
 | Scroll to bottom on output                                | `terminal_scroll_on_output`          | On                     |

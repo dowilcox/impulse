@@ -213,7 +213,7 @@ Manual checkpoints don't appear in an agent's **Turns** menu. Like agent checkpo
 
 ```
 impulse tasks [--json]
-impulse tasks wait <task>
+impulse tasks wait <task>|--main [--timeout <seconds>]
 ```
 
 Lists the workspaces of the repository the terminal is in: its main checkout and every [task](tasks.md) Impulse made, open or not. For each: its branch, the base it was made from and how far ahead of and behind it the branch is, its commit, its folder, the agent working there and its state, its uncommitted files, and the files it changes that your workspace changes too. Your own workspace is marked `← you`.
@@ -235,7 +235,7 @@ fix-elevation (task)
 
 It's meant for agents as much as for you: an agent only knows its own folder, and this shows it what the others are doing before it merges a branch or makes sweeping edits. `--json` prints the same as JSON, for scripts.
 
-`impulse tasks wait <task>` waits until no agent is working (or waiting for input) in that task, named by its folder or branch, then exits: a way to let a branch stop moving before merging it. Press ⌃C to stop waiting.
+`impulse tasks wait <task>` waits until no agent is working (or waiting for input) in that task, named by its folder or branch, and every [message](agents.md#messages-between-agents) sent to it is answered, then exits: a way to let a branch stop moving before merging it. `--main` waits on the main checkout, and `--timeout` gives up after that many seconds. Press ⌃C to stop waiting. It doesn't wait on an agent that's waiting on you: then it says so at once.
 
 ### `impulse tasks show`, `new`, `finish` and `archive`
 
@@ -253,6 +253,27 @@ impulse tasks archive <task>
 `finish` opens the task's Finish tab and runs it up to landing, which waits for you, then prints each step's outcome. `archive` runs Archive Task…, with its questions, and says whether the task was archived. Both wait for their answer; ⌃C stops waiting.
 
 `new`, `finish` and `archive` only work from the pane's own shell or a program it started, like `split`.
+
+### `impulse tasks send` and `reply`
+
+```
+impulse tasks send <task>|--main [--now] [--pane <id>] [--wait [--timeout <seconds>]] (<message…> | --file <path> | -)
+impulse tasks reply <task>|--main [--wait [--timeout <seconds>]] [--json]
+```
+
+`send` sends the agent running in a task, or with `--main` in the main checkout, a message: the words after the options, the file `--file` names, or standard input (`-`), at most 16 KB. Impulse asks you first unless you've allowed it. It prints the message's id and how far it got: delivered, queued (and why), or declined. `--now` gives it to an agent that can take it mid-turn (Pi, opencode) as soon as its current tool calls finish; `--pane` picks the agent when the workspace runs more than one, by the terminal id `impulse tasks show` lists; `--wait` waits for the reply and prints it. `send` only works from the pane's own shell or a program it started, like `split`.
+
+`reply` prints the reply to the last message you sent that workspace, or says it hasn't come yet; `--wait` waits for it. `--json` prints the message as JSON: its `id`, `task`, `agent`, `pane`, `state` (`awaiting approval`, `queued`, `handed out`, `delivered`, `answered`, `declined` or `failed`), `note`, `reply` and `turnEnded`.
+
+```
+$ impulse tasks send fix-elevation --wait "Also convert the trail lengths."
+Message m3 to fix-elevation (Claude Code): answered.
+
+Reply:
+Done: lengths go through toKilometers() too, with a test.
+```
+
+See [Messages between agents](agents.md#messages-between-agents) for how each agent gets a message, the reply, and agents waiting on each other.
 
 ### `impulse turns`
 
@@ -319,7 +340,8 @@ Impulse's [MCP server](agents.md#impulses-mcp-server): the agent starts it, and 
 ### `impulse hook`
 
 ```
-impulse hook <claude|codex|opencode> [event]
+impulse hook <claude|codex|opencode|pi> [event]
+impulse hook <pi|opencode> inbox [--ack <id>]
 ```
 
 What the hooks installed by **Install Agent Hooks…** run; you don't normally call it yourself. Claude Code, and Impulse's opencode plugin, pass their hook input as JSON on standard input; Codex passes its notification JSON as the last argument. Impulse reads the event name (from the argument, or from the JSON), the message and the session id from it:
@@ -330,7 +352,7 @@ What the hooks installed by **Install Agent Hooks…** run; you don't normally c
 | `UserPromptSubmit`                                  | **Working**                                                                                                   |
 | `PostToolUse`                                       | **Working**, when it's the tool a permission request was waiting on; else no change                           |
 | `Notification`                                      | **Needs your input** if the message asks for permission or input; else **Finished**, if the agent was working |
-| `Stop`, `agent-turn-complete`                       | **Finished**; with subagents still running in the background (Claude Code), **Working** until they're done   |
+| `Stop`, `agent-turn-complete`                       | **Finished**; with subagents still running in the background (Claude Code), **Working** until they're done    |
 | `StopFailure`                                       | **Finished**, with the API error in the notification                                                          |
 | Anything else (`PreToolUse`, subagents, compaction) | No change; subagents' events update the toolbelt's Subagents menu                                             |
 
@@ -349,6 +371,8 @@ Impulse's opencode plugin runs it from the terminal opencode is in, names openco
 | `tool.execute.after` (edits and shell commands)                                   | **Working**, when it's the tool a permission request was waiting on | Notes about shared files and changed dependencies, added after the tool's output |
 | `session.execution.succeeded`, `session.execution.interrupted` (not a subagent's) | **Finished**                                                        |                                                                                  |
 | `session.execution.failed` (not a subagent's)                                     | **Finished**, with the error in the notification                    |                                                                                  |
+
+`impulse hook <agent> inbox` is how Impulse's Pi extension and opencode plugin wait for [messages from other agents](agents.md#messages-between-agents): it waits up to four minutes and prints the next message for the pane's agent as one line of JSON (`id`, `text`, `mode`: `followUp` or `steer`, `sender`), or nothing. The next call's `--ack <id>` says it was delivered; a message handed out and never acknowledged is handed out again. Codex's and Claude Code's Stop hooks get waiting messages in their answer instead: `{"decision": "block", "reason": "<the message>"}`, which keeps the agent going.
 
 Outside an Impulse terminal, or when Impulse isn't running, `impulse hook` does nothing and exits with status 0, so the hooks never get in the agent's way. See [Agents](agents.md#agent-hooks).
 
