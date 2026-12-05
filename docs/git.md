@@ -25,7 +25,7 @@ Every window has one active repository at a time. It's what the Changes panel, t
 
 Impulse watches the repository and updates live as files change, as you or an agent run git in a terminal, and as refs move.
 
-If the active folder isn't inside a repository, the Changes panel says "Not a git repository" and git commands show "Not in a git repository."
+If the active folder isn't inside a repository, the Changes panel says "Not a git repository" and git commands show "Not in a git repository." Run `git init` in the folder, or clone into it, and it becomes the active repository right away, without reopening the folder.
 
 ## Where git shows up in the window
 
