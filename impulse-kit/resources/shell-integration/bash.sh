@@ -48,14 +48,32 @@ __impulse_report_names() {
         printf '\e]6973;Path=%s;Nonce=%s\a' "${PATH//[^[:graph:] ]/}" "$__impulse_nonce"
     fi
 }
+# Keep the end marker last, after anything added to PROMPT_COMMAND since.
+# From bash 5.1 PROMPT_COMMAND may be an array whose elements all run in
+# turn (systemd's profile.d script appends its own), so the marker is then
+# the array's last element: at the end of element 0 it would run before the
+# others, and the DEBUG trap would take them for the command typed.
+__impulse_order_prompt_command() {
+    if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
+        && (( ${#PROMPT_COMMAND[@]} > 1 )); then
+        [[ "${PROMPT_COMMAND[${#PROMPT_COMMAND[@]}-1]}" == __impulse_prompt_end ]] && return
+        local entries=() entry
+        for entry in "${PROMPT_COMMAND[@]}"; do
+            entry="${entry//;__impulse_prompt_end/}"
+            [[ "$entry" == __impulse_prompt_end ]] || entries+=("$entry")
+        done
+        PROMPT_COMMAND=("${entries[@]}" __impulse_prompt_end)
+    else
+        case "$PROMPT_COMMAND" in
+            *__impulse_prompt_end) ;;
+            *) PROMPT_COMMAND="${PROMPT_COMMAND//;__impulse_prompt_end/};__impulse_prompt_end" ;;
+        esac
+    fi
+}
 __impulse_prompt_command() {
     local exit_code=$?
     __impulse_in_prompt=1
-    # Keep the end marker last, after anything added to PROMPT_COMMAND since.
-    case "$PROMPT_COMMAND" in
-        *__impulse_prompt_end) ;;
-        *) PROMPT_COMMAND="${PROMPT_COMMAND//;__impulse_prompt_end/};__impulse_prompt_end" ;;
-    esac
+    __impulse_order_prompt_command
     if [ -n "$__impulse_command_started" ]; then
         printf '\e]133;D;%d;Nonce=%s\a' "$exit_code" "$__impulse_nonce"
         __impulse_command_started=""
@@ -106,7 +124,8 @@ __impulse_preexec() {
     printf '\e]133;C;Nonce=%s\a' "$__impulse_nonce"
 }
 if [[ ! "$PROMPT_COMMAND" == *"__impulse_prompt_command"* ]]; then
-    PROMPT_COMMAND="__impulse_prompt_command${PROMPT_COMMAND:+;$PROMPT_COMMAND};__impulse_prompt_end"
+    PROMPT_COMMAND="__impulse_prompt_command${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+    __impulse_order_prompt_command
 fi
 __impulse_orig_debug_trap=$(trap -p DEBUG | sed "s/trap -- '\\(.*\\)' DEBUG/\\1/")
 trap '__impulse_preexec "$BASH_COMMAND"; eval "$__impulse_orig_debug_trap"' DEBUG
