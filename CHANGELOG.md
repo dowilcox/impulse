@@ -2,6 +2,12 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.3.1
+
+### Fixes
+
+- The question before one agent's message goes to another fits inside its sheet: the message no longer ran off the sheet's left edge with its first words cut off, and the long **Allow further messages…** checkbox wraps under its box instead of running off both sides.
+
 ## 1.3.0
 
 ### Improvements
