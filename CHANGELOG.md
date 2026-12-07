@@ -2,7 +2,7 @@
 
 All notable changes to Impulse are documented in this file.
 
-## 1.2.1
+## 1.3.0
 
 ### Improvements
 
