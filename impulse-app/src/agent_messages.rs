@@ -1223,7 +1223,10 @@ impl Workbench {
             .accessory(Some(440.), move |_, cx| {
                 let palette = crate::alert::palette(cx);
                 let checked = allow.clone();
+                // As wide as the message: the checkbox's long title wraps
+                // in it instead of widening the column past the alert.
                 div()
+                    .w(px(440.))
                     .flex()
                     .flex_col()
                     .gap(px(10.))
