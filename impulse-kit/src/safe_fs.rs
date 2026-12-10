@@ -63,9 +63,11 @@ pub fn inside(root: &Path, relative: &Path) -> io::Result<PathBuf> {
 }
 
 /// Make the folders of `relative` under `root` that are missing, one at a
-/// time, refusing any that is (or turns into) a symlink.
+/// time, refusing any that is (or turns into) a symlink. `root` itself is
+/// the caller's, made if missing.
 pub fn create_dirs(root: &Path, relative: &Path) -> io::Result<()> {
     inside(root, &relative.join("x"))?;
+    fs::create_dir_all(root)?;
     let mut path = root.to_path_buf();
     for component in relative.components() {
         let Component::Normal(part) = component else {

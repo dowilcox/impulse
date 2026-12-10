@@ -19,6 +19,10 @@ use serde::{Deserialize, Serialize};
 
 use super::worktree_tasks;
 use crate::agents::foundation_json;
+use crate::safe_fs;
+
+/// The most of `tasks.json` that's read.
+const REGISTRY_LIMIT: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,33 +227,38 @@ impl TaskRegistry {
     /// The registry in `common_git_directory`; empty when there's none yet
     /// (or it doesn't parse).
     pub fn load(common_git_directory: &str) -> TaskRegistry {
-        fs::read(Self::file_path(common_git_directory))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+        safe_fs::read_limited(
+            Path::new(&Self::file_path(common_git_directory)),
+            REGISTRY_LIMIT,
+        )
+        .ok()
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
     }
 
     /// Read, change and write the registry under a lock, so two windows (or
     /// Impulse and Impulse Dev) don't lose each other's changes. A file that
     /// doesn't parse is kept beside it as `tasks.json.bad` before being
-    /// replaced. Written only when `body` changed it.
+    /// replaced. Written only when `body` changed it. Nothing in
+    /// `.git/impulse` is followed if it's a symlink (a repository folder
+    /// can arrive with its `.git`, links planted in it).
     pub fn update<T>(
         common_git_directory: &str,
         body: impl FnOnce(&mut TaskRegistry) -> T,
     ) -> io::Result<T> {
+        let common = Path::new(common_git_directory);
+        safe_fs::create_dirs(common, Path::new("impulse"))?;
         let folder = Self::directory(common_git_directory);
-        fs::create_dir_all(&folder)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(join(&folder, "tasks.lock"))?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        let lock = options.open(join(&folder, "tasks.lock"))?;
         lock.lock()?;
 
         let path = Self::file_path(common_git_directory);
         let mut registry = TaskRegistry::default();
-        if let Ok(data) = fs::read(&path) {
+        if let Ok(data) = safe_fs::read_limited(Path::new(&path), REGISTRY_LIMIT) {
             match serde_json::from_slice(&data) {
                 Ok(decoded) => registry = decoded,
                 Err(_) => {
@@ -262,9 +271,12 @@ impl TaskRegistry {
         let before = registry.clone();
         let result = body(&mut registry);
         if registry != before {
-            let temp = format!("{path}.tmp");
-            fs::write(&temp, registry.to_json()?)?;
-            fs::rename(&temp, &path)?;
+            safe_fs::write_inside(
+                common,
+                Path::new("impulse/tasks.json"),
+                registry.to_json()?.as_bytes(),
+                None,
+            )?;
         }
         let _ = lock.unlock();
         Ok(result)
@@ -572,6 +584,37 @@ mod tests {
             Utc::now(),
         );
         assert!(!changed_again);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_go_through_no_link_planted_in_the_git_folder() {
+        use std::os::unix::fs::symlink;
+        let s = temporary_git_directory();
+        let victim = Path::new(&s.git).join("../../victim");
+        fs::write(&victim, "keep").unwrap();
+        let add = |git: &str| {
+            TaskRegistry::update(git, |r| r.add(TaskRecord::new("/r.worktrees/a", "a")))
+        };
+        // The old fixed temporary name, and the file itself, as links.
+        fs::create_dir_all(Path::new(&s.git).join("impulse")).unwrap();
+        symlink(&victim, Path::new(&s.git).join("impulse/tasks.json.tmp")).unwrap();
+        symlink(&victim, Path::new(&s.git).join("impulse/tasks.json")).unwrap();
+        // The link doesn't parse as a registry: it's moved aside, not
+        // written through.
+        let _ = add(&s.git);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(!safe_fs::is_symlink(Path::new(&TaskRegistry::file_path(
+            &s.git
+        ))));
+        // `.git/impulse` itself as a link.
+        let other = temporary_git_directory();
+        let elsewhere = Path::new(&other.git).join("../../elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        symlink(&elsewhere, Path::new(&other.git).join("impulse")).unwrap();
+        assert!(add(&other.git).is_err());
+        assert!(crate::agents::task_requests::write_brief("x", "a", &other.git).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]

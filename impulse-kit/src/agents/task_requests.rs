@@ -5,12 +5,13 @@
 //! so the answer is "ask" unless the user chose otherwise, and some cases
 //! always ask whatever they chose.
 
-use std::fs;
 use std::io;
+use std::path::Path;
 
 use super::known_agents::AgentKind;
-use crate::git::task_registry::{join, parent, TaskRegistry};
+use crate::git::task_registry::{join, TaskRegistry};
 use crate::git::trim_blanks;
+use crate::safe_fs;
 
 /// `.git/impulse/tasks/<task>/brief.md`: beside the task's Compose
 /// override, outside its folder, so it's never committed by accident.
@@ -23,16 +24,26 @@ pub fn brief_path(task: &str, common_git_directory: &str) -> String {
 }
 
 pub fn read_brief(task: &str, common_git_directory: &str) -> Option<String> {
-    let data = fs::read(brief_path(task, common_git_directory)).ok()?;
+    let data = safe_fs::read_limited(
+        Path::new(&brief_path(task, common_git_directory)),
+        BRIEF_LIMIT,
+    )
+    .ok()?;
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
+/// The most of a brief that's read back.
+const BRIEF_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Write the brief through nothing planted in `.git/impulse`
+/// (`safe_fs::write_inside`).
 pub fn write_brief(brief: &str, task: &str, common_git_directory: &str) -> io::Result<()> {
-    let file = brief_path(task, common_git_directory);
-    fs::create_dir_all(parent(&file))?;
-    let temp = format!("{file}.tmp");
-    fs::write(&temp, brief)?;
-    fs::rename(&temp, &file)
+    safe_fs::write_inside(
+        Path::new(common_git_directory),
+        &Path::new("impulse/tasks").join(task).join("brief.md"),
+        brief.as_bytes(),
+        None,
+    )
 }
 
 /// The brief's first non-empty line, shortened to `limit` characters, for
