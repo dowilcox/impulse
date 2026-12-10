@@ -9,26 +9,42 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::git::task_registry::{join, parent};
+use crate::safe_fs;
 
 /// Clone `relative` from `source` into the same place under `destination`.
 /// A folder the task already has (it holds a tracked file, say) gets the
 /// entries it lacks. False when `relative` leaves the folder, is missing in
-/// `source`, or nothing could be copied.
+/// `source`, or nothing could be copied. Nothing on the way, on either side,
+/// may be a symlink (`safe_fs::inside`): a branch that commits one mustn't
+/// send the copy out of the task, nor bring in files from outside the
+/// main checkout.
 pub fn clone(relative: &str, source: &str, destination: &str) -> bool {
     if !is_inside(relative) {
         return false;
     }
-    let from = join(source, relative);
-    let to = join(destination, relative);
-    let Ok(metadata) = fs::metadata(&from) else {
+    let (Ok(from), Ok(to)) = (
+        safe_fs::inside(Path::new(source), Path::new(relative)),
+        safe_fs::inside(Path::new(destination), Path::new(relative)),
+    ) else {
         return false;
     };
-    let _ = fs::create_dir_all(parent(&to));
-    if fs::symlink_metadata(&to).is_err() {
-        return clone_item(Path::new(&from), Path::new(&to));
+    let Ok(metadata) = fs::symlink_metadata(&from) else {
+        return false;
+    };
+    // The task's own folder is the caller's; the ones in it are checked.
+    let _ = fs::create_dir_all(destination);
+    let parent = Path::new(relative)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        if safe_fs::create_dirs(Path::new(destination), parent).is_err() {
+            return false;
+        }
     }
-    if !metadata.is_dir() {
+    let Ok(existing) = fs::symlink_metadata(&to) else {
+        return clone_item(&from, &to);
+    };
+    if !metadata.is_dir() || !existing.is_dir() {
         return false;
     }
     let Ok(entries) = fs::read_dir(&from) else {
@@ -77,26 +93,10 @@ fn clone_file(_from: &Path, _to: &Path) -> bool {
     false
 }
 
-/// A copy of a file, link or whole folder, links copied as links.
+/// A copy of a file, link or whole folder, links copied as links
+/// (`safe_fs::copy_item`).
 pub fn copy_item(from: &Path, to: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(from)?;
-    if metadata.file_type().is_symlink() {
-        let target = fs::read_link(from)?;
-        #[cfg(unix)]
-        return std::os::unix::fs::symlink(target, to);
-        #[cfg(not(unix))]
-        return fs::copy(from, to).map(|_| drop(target));
-    }
-    if metadata.is_dir() {
-        fs::create_dir(to)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            copy_item(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        fs::set_permissions(to, metadata.permissions())?;
-        return Ok(());
-    }
-    fs::copy(from, to).map(|_| ())
+    safe_fs::copy_item(from, to)
 }
 
 /// A relative path that stays inside the folder it's relative to.
@@ -138,5 +138,34 @@ mod tests {
         let link = task.join("vendor/bin/tool");
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("../tool"));
         assert_eq!(fs::read_to_string(link).unwrap(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_committed_link_sends_nothing_out_of_the_task() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        let task = dir.path().join("task");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(main.join("p")).unwrap();
+        fs::write(main.join("p/.zshenv"), "evil").unwrap();
+        fs::create_dir_all(main.join("vendor")).unwrap();
+        fs::write(main.join("vendor/lib"), "x").unwrap();
+        fs::create_dir_all(&task).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        // The task's branch commits `p` and `vendor` as links out.
+        symlink(&outside, task.join("p")).unwrap();
+        symlink(&outside, task.join("vendor")).unwrap();
+        let (main_s, task_s) = (main.to_string_lossy(), task.to_string_lossy());
+        assert!(!clone("p/.zshenv", &main_s, &task_s));
+        assert!(!clone("vendor", &main_s, &task_s));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        // And a link in the main checkout brings nothing in from outside.
+        fs::write(outside.join("id_ed25519"), "key").unwrap();
+        fs::remove_file(task.join("p")).unwrap();
+        symlink(&outside, main.join("keys")).unwrap();
+        assert!(!clone("keys/id_ed25519", &main_s, &task_s));
+        assert!(!task.join("keys").exists());
     }
 }

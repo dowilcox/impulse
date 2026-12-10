@@ -24,7 +24,7 @@ use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::git::task_registry;
 use impulse_kit::git::worktree_tasks;
 use impulse_kit::project::config::ProjectConfig;
-use impulse_kit::project::{detector, folder_clone, task_environment};
+use impulse_kit::project::{detector, task_environment};
 
 use crate::settings_view::{choice_select, Choice, ChoiceSelect};
 use crate::tasks::{self, toast, ToastKind};
@@ -1191,9 +1191,6 @@ impl Workbench {
                 let mut files = copies.clone();
                 files.extend(tasks::env_file_copy(config.as_ref(), &root, &copies));
                 tasks::copy_files(&files, &root, &path);
-                for folder in config.as_ref().map(|c| c.worktree_clone.clone()).unwrap_or_default() {
-                    folder_clone::clone(&folder, &root, &path);
-                }
                 let record = tasks::record_created(
                     &path,
                     &branch,

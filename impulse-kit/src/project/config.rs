@@ -237,6 +237,16 @@ impl ProjectConfig {
             .collect()
     }
 
+    /// The main checkout's folders a new task gets cloned in (`[worktrees]
+    /// clone`, the database's data folder), for the trust prompt.
+    pub fn cloned_folders(&self) -> Vec<String> {
+        self.worktree_clone
+            .iter()
+            .chain(self.database_folder.iter())
+            .cloned()
+            .collect()
+    }
+
     /// The local file: settings for this machine only, in the repository's
     /// shared git folder (`.git/impulse/project.toml`).
     pub fn local_path(common_git_directory: &str) -> String {
@@ -329,6 +339,7 @@ impl ProjectConfig {
                         digest: digest(&data),
                         commands: alone.commands(),
                         values: alone.task_value_names(),
+                        folders: alone.cloned_folders(),
                     });
                 }
                 Err(LoadError::Invalid(message)) => {
@@ -343,6 +354,7 @@ impl ProjectConfig {
                         digest: digest(&data),
                         commands: Vec::new(),
                         values: Vec::new(),
+                        folders: Vec::new(),
                     });
                 }
             }
@@ -457,13 +469,14 @@ pub(crate) fn resolve(layers: &[Layer]) -> ProjectConfig {
 
 /// One settings file as read: where it is, the SHA-256 of its bytes (trust
 /// is for exactly this content), the commands it can run and the per-task
-/// values it sets.
+/// values it sets, and the folders it clones into new tasks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub path: String,
     pub digest: String,
     pub commands: Vec<String>,
     pub values: Vec<String>,
+    pub folders: Vec<String>,
 }
 
 /// The settings for a checkout, from both files.
@@ -478,12 +491,13 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// The files that need trusting: they run commands or set values.
+    /// The files that need trusting: they run commands, set values or
+    /// clone folders into new tasks.
     pub fn sources(&self) -> Vec<&Source> {
         [&self.committed, &self.local]
             .into_iter()
             .flatten()
-            .filter(|s| !s.commands.is_empty() || !s.values.is_empty())
+            .filter(|s| !s.commands.is_empty() || !s.values.is_empty() || !s.folders.is_empty())
             .collect()
     }
 }
@@ -738,6 +752,23 @@ command = "npm run lint"
             }
             Ok(_) => panic!("a broken local file fails the whole config"),
         }
+    }
+
+    #[test]
+    fn a_file_that_only_clones_folders_still_needs_trusting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = format!("{}/repo", dir.path().display());
+        fs::create_dir_all(format!("{root}/.impulse")).unwrap();
+        fs::write(
+            format!("{root}/{RELATIVE_PATH}"),
+            "[worktrees]\nclone = [\"vendor\"]\n[worktrees.database]\nclone = \"p\"\n",
+        )
+        .unwrap();
+        let loaded = ProjectConfig::load(&root, None).unwrap();
+        let sources = loaded.sources();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].folders, ["vendor", "p"]);
+        assert!(sources[0].commands.is_empty() && sources[0].values.is_empty());
     }
 
     #[test]

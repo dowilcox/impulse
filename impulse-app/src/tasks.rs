@@ -25,6 +25,7 @@ use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_kit::git::worktree_tasks;
 use impulse_kit::project::config::{Loaded, ProjectConfig, ProjectTrust};
 use impulse_kit::project::{compose_file, folder_clone, task_environment};
+use impulse_kit::safe_fs;
 use impulse_kit::trust::WorkspaceTrust;
 
 use crate::terminal_view::TerminalView;
@@ -949,6 +950,7 @@ struct Untrusted {
     digest: String,
     commands: Vec<String>,
     values: Vec<String>,
+    folders: Vec<String>,
     local: bool,
 }
 
@@ -993,6 +995,7 @@ impl Workbench {
                 digest: s.digest.clone(),
                 commands: s.commands.clone(),
                 values: s.values.clone(),
+                folders: s.folders.clone(),
                 local: loaded.local.as_ref().map(|l| &l.path) == Some(&s.path),
             })
             .collect();
@@ -1043,6 +1046,23 @@ impl Workbench {
                     "It also"
                 },
                 values.join(", ")
+            );
+        }
+        let folders: Vec<String> = untrusted
+            .iter()
+            .flat_map(|u| u.folders.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !folders.is_empty() {
+            message += &format!(
+                "{} copies {} from the main checkout into each new task. ",
+                if commands.is_empty() && values.is_empty() {
+                    what.as_str()
+                } else {
+                    "It also"
+                },
+                folders.join(", ")
             );
         }
         message += if untrusted.len() == 1 {
@@ -1160,25 +1180,20 @@ pub(crate) fn env_file_copy(
 
 /// Copy `files` into a new task. A link is copied as a link, as Swift's
 /// `FileManager.copyItem` does: followed, an untracked `.env` linking to a
-/// key elsewhere would become a real copy of the key inside the task.
+/// key elsewhere would become a real copy of the key inside the task. No
+/// folder on the way may be a link either (`safe_fs::copy_inside`): one the
+/// task's branch commits would send the copy out of the task. Nothing the
+/// task has already is replaced.
 pub(crate) fn copy_files(files: &[String], root: &str, destination: &str) {
     for relative in files {
-        let target = Path::new(destination).join(relative);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ =
-            impulse_kit::project::folder_clone::copy_item(&Path::new(root).join(relative), &target);
+        let _ = safe_fs::copy_inside(Path::new(root), Path::new(destination), Path::new(relative));
     }
 }
 
 /// What a new task needs from trusted settings before its first terminal
-/// opens: the database's data folder cloned (its service stopped in the
-/// main checkout meanwhile), then its own values written into its env
-/// file. Off the main thread.
+/// opens: `[worktrees] clone`'s folders and the database's data folder
+/// cloned (its service stopped in the main checkout meanwhile), then its
+/// own values written into its env file. Off the main thread.
 pub(crate) fn prepare_task(
     config: Option<&ProjectConfig>,
     root: &str,
@@ -1188,6 +1203,9 @@ pub(crate) fn prepare_task(
     let Some(config) = config else {
         return;
     };
+    for folder in &config.worktree_clone {
+        folder_clone::clone(folder, root, path);
+    }
     if let Some(folder) = &config.database_folder {
         clone_database(folder, config.database_service.as_deref(), root, path);
     }
@@ -1217,14 +1235,45 @@ pub(crate) fn write_task_values(config: &ProjectConfig, path: &str, slot: i64) -
     if values.is_empty() {
         return false;
     }
-    let file = Path::new(path).join(&config.env_file);
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // The env file (or a folder above it) may be a link the branch
+    // commits: never read or written through one.
+    let Ok(file) = safe_fs::inside(Path::new(path), Path::new(&config.env_file)) else {
+        return false;
+    };
+    if safe_fs::is_symlink(&file) {
+        return false;
     }
-    let text = task_environment::applying(&values, &current, &format!("Impulse task {task}"));
-    std::fs::write(&file, text).is_ok()
+    let current = match std::fs::symlink_metadata(&file) {
+        Ok(_) => match safe_fs::read_text_limited(&file, ENV_FILE_LIMIT) {
+            Ok(text) => Some(text),
+            // Not text Impulse can merge its values into: left alone.
+            Err(_) => return false,
+        },
+        Err(_) => None,
+    };
+    #[cfg(unix)]
+    let mode = std::fs::metadata(&file).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o7777
+    });
+    #[cfg(not(unix))]
+    let mode = None;
+    let text = task_environment::applying(
+        &values,
+        current.as_deref().unwrap_or_default(),
+        &format!("Impulse task {task}"),
+    );
+    safe_fs::write_inside(
+        Path::new(path),
+        Path::new(&config.env_file),
+        text.as_bytes(),
+        mode,
+    )
+    .is_ok()
 }
+
+/// The most of an env file Impulse reads to merge a task's values in.
+const ENV_FILE_LIMIT: u64 = 1024 * 1024;
 
 /// The task's Compose override, in `.git/impulse/tasks/<task>/` so the
 /// project's own files don't change; `COMPOSE_FILE` for it.
@@ -1238,10 +1287,17 @@ fn write_compose_override(
     let common = branches::common_git_directory(path)?;
     let text =
         compose_file::ComposeFile::parse(&text).task_override(task, slot, config.port_offset)?;
-    let folder = task_folder(task, &common);
-    let file = Path::new(&folder).join("compose.override.yml");
-    std::fs::create_dir_all(&folder).ok()?;
-    std::fs::write(&file, text).ok()?;
+    let file = Path::new(&task_folder(task, &common)).join("compose.override.yml");
+    // Inside the git folder, through no link planted there.
+    safe_fs::write_inside(
+        Path::new(&common),
+        &Path::new("impulse/tasks")
+            .join(task)
+            .join("compose.override.yml"),
+        text.as_bytes(),
+        None,
+    )
+    .ok()?;
     let own = [
         "compose.override.yaml",
         "compose.override.yml",
@@ -1488,13 +1544,6 @@ impl Workbench {
                 let mut files = copies.clone();
                 files.extend(env_file_copy(config.as_ref(), &root, &copies));
                 copy_files(&files, &root, &path);
-                for folder in config
-                    .as_ref()
-                    .map(|c| c.worktree_clone.clone())
-                    .unwrap_or_default()
-                {
-                    folder_clone::clone(&folder, &root, &path);
-                }
                 // The base it will be merged into: what New Task would start from.
                 let main = snapshot::snapshot(&root, false);
                 let base = main
@@ -1603,7 +1652,10 @@ impl Workbench {
         then: Then<()>,
     ) {
         let needed = config.as_ref().is_some_and(|c| {
-            c.database_folder.is_some() || c.has_task_values() || c.compose_override
+            !c.worktree_clone.is_empty()
+                || c.database_folder.is_some()
+                || c.has_task_values()
+                || c.compose_override
         });
         if !needed {
             return then(self, (), window, cx);

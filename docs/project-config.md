@@ -186,7 +186,7 @@ Impulse reads both, and `.git/impulse/project.toml` wins key by key:
 
 ## Trusting the project file
 
-A `project.toml` is part of the repository, so anyone who can commit to it can put commands in it. Impulse never runs those commands until you've trusted that exact file. The same goes for `.git/impulse/project.toml`, which is trusted on its own: when both files have commands you haven't trusted, one prompt lists both files' commands. A file that sets [values for each task](#ports-and-values-for-each-task) asks too, naming them ("It sets API_PORT, DATABASE_NAME in each new task's env file.").
+A `project.toml` is part of the repository, so anyone who can commit to it can put commands in it. Impulse never runs those commands until you've trusted that exact file. The same goes for `.git/impulse/project.toml`, which is trusted on its own: when both files have commands you haven't trusted, one prompt lists both files' commands. A file that sets [values for each task](#ports-and-values-for-each-task) asks too, naming them ("It sets API_PORT, DATABASE_NAME in each new task's env file."), and so does one that [clones folders into tasks](#cloning-folders-into-tasks) ("It copies vendor from the main checkout into each new task.").
 
 The first time something would run a command from the file (an action, a task's setup script or a task's archive script), Impulse asks:
 
@@ -284,7 +284,7 @@ A new task is a fresh checkout, so dependency folders and build output (`vendor`
 clone = ["vendor", "public/build"]
 ```
 
-On macOS, cloning uses APFS clones: a folder of any size comes over at once and takes no extra disk space until something in it changes, and changing it doesn't change the main checkout's. On Linux, and between volumes, the folder is copied instead, which takes longer for a large one. If the task already has the folder (it holds a tracked file, say), it gets the entries it lacks. A folder the main checkout doesn't have is skipped. The New Task sheet's **Clones** line lists them. Cloning needs no trust: it only copies your own files.
+On macOS, cloning uses APFS clones: a folder of any size comes over at once and takes no extra disk space until something in it changes, and changing it doesn't change the main checkout's. On Linux, and between volumes, the folder is copied instead, which takes longer for a large one. If the task already has the folder (it holds a tracked file, say), it gets the entries it lacks. A folder the main checkout doesn't have is skipped, and so is one reached through a symlink on either side, so a branch that commits one can't send the copy out of the task. The New Task sheet's **Clones** line lists them. Cloning needs the settings to be trusted, like scripts: the folders are cloned once you've trusted them, and a remote branch opened with **New Task from Branch…** gets them only from settings you trusted already.
 
 A clone is the main checkout's dependencies, which can differ from what the task's base needs, so keep a setup script to bring them in line; it only has to fix the difference. `npm ci` deletes `node_modules` before installing, so with `node_modules` cloned use `npm install` instead.
 
