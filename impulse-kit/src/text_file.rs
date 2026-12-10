@@ -233,9 +233,11 @@ pub fn write(text: &str, bom: bool, path: &Path) -> io::Result<()> {
 /// script, an app or installer), so a file the editor refuses is shown in
 /// the file manager rather than opened (the Swift `opensAsProgram`):
 /// runnable extensions, the executable bit, a `#!` line, or a Mach-O or
-/// ELF header.
+/// ELF header. A symlink is judged by what it points at as well as by its
+/// own name, since the system's opener follows it; one that points nowhere
+/// counts as runnable.
 pub fn opens_as_program(path: &Path) -> bool {
-    const RUNNABLE: [&str; 23] = [
+    const RUNNABLE: &[&str] = &[
         "app",
         "command",
         "tool",
@@ -245,26 +247,67 @@ pub fn opens_as_program(path: &Path) -> bool {
         "pkg",
         "mpkg",
         "jar",
+        "jnlp",
         "fileloc",
         "webloc",
         "inetloc",
+        "url",
         "scpt",
         "scptd",
         "applescript",
         "prefpane",
+        "mobileconfig",
+        "bundle",
+        "plugin",
+        "service",
+        "osax",
+        "kext",
         "desktop",
         "appimage",
         "deb",
         "rpm",
         "run",
         "sh",
+        "py",
+        "pyc",
+        "pyo",
+        "pyw",
+        "pyz",
+        "pyzw",
+        "rb",
+        "pl",
         "exe",
+        "msi",
+        "bat",
+        "cmd",
+        "com",
+        "scr",
+        "ps1",
+        "vbs",
     ];
-    let extension = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if RUNNABLE.contains(&extension.as_str()) || path.is_dir() {
+    let runnable_name = |path: &Path| {
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        RUNNABLE.contains(&extension.as_str())
+    };
+    if runnable_name(path) || path.is_dir() {
+        return true;
+    }
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let path = if is_link {
+        match fs::canonicalize(path) {
+            Ok(real) if !runnable_name(&real) => real,
+            _ => return true,
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let path = path.as_path();
+    // A FIFO or a device: nothing to hand the system, and opening one to
+    // read its first bytes could block.
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return true;
     }
     #[cfg(unix)]
@@ -421,5 +464,28 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\n").unwrap();
         assert!(opens_as_program(&script));
         assert!(opens_as_program(&dir.path().join("Setup.AppImage")));
+        for name in ["evil.pyc", "evil.py", "launch.jnlp", "x.PYW"] {
+            assert!(opens_as_program(&dir.path().join(name)), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_what_it_points_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let terminal = dir.path().join("setup.terminal");
+        std::fs::write(&terminal, b"bplist00\0").unwrap();
+        let link = dir.path().join("logo.dat");
+        std::os::unix::fs::symlink(&terminal, &link).unwrap();
+        assert!(opens_as_program(&link));
+        let dangling = dir.path().join("gone.dat");
+        std::os::unix::fs::symlink(dir.path().join("nothing"), &dangling).unwrap();
+        assert!(opens_as_program(&dangling));
+        // A link to a plain document is still a document.
+        let image = dir.path().join("photo.png");
+        std::fs::write(&image, [0x89, b'P', b'N', b'G', 0]).unwrap();
+        let to_image = dir.path().join("photo-link.png");
+        std::os::unix::fs::symlink(&image, &to_image).unwrap();
+        assert!(!opens_as_program(&to_image));
     }
 }

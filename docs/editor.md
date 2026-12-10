@@ -24,7 +24,7 @@ Every file opens in its own editor tab. A file that's already open in the window
 Some files don't open as text:
 
 - **Images** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.ico`, `.tiff`, `.tif`) open in an image tab. See [Image tabs](#image-tabs).
-- **Binary files** (anything with a NUL byte in its first 8 KB) don't open. A message offers **Open in Default App**, or **Reveal in Finder** (**Show in File Manager** on Linux) for a file that would run when opened (a program, a script, an app, a `.command` or an installer).
+- **Binary files** (anything with a NUL byte in its first 8 KB) don't open. A message offers **Open in Default App**, or **Reveal in Finder** (**Show in File Manager** on Linux) for a file that would run when opened (a program, a script such as a `.py` or `.command`, an app or an installer, or a symlink to one).
 - **Files that aren't UTF-8** don't open either, so a save can't overwrite them with the wrong encoding. The same **Open in Default App** button appears.
 - **Files over 10 MB** don't open: a message says the file is too large for the editor and offers **View in Terminal**, which pages through it with `less` in a new terminal tab.
 - **Files over 5 MB** open read-only, so the editor stays responsive. They aren't reloaded on every write either: when one changes on disk, "_file_ changed on disk." appears with a **Reload** button.
