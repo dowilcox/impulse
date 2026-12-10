@@ -33,10 +33,16 @@ pub fn line_blame(file_path: &str, line: u32) -> Option<BlameInfo> {
     let hunk = blame.get_line(line as usize)?;
 
     // libgit2 gives every hunk of a committed file its commit's signature.
-    let signature = hunk.final_signature();
-    let author = lossy(signature.name_bytes());
-    let when = signature.when();
-    let date = format_timestamp(when.seconds(), when.offset_minutes());
+    let (author, date) = match hunk.final_signature() {
+        Some(signature) => {
+            let when = signature.when();
+            (
+                lossy(signature.name_bytes()),
+                format_timestamp(when.seconds(), when.offset_minutes()),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
 
     let commit_id = hunk.final_commit_id();
     let commit_hash = commit_id.to_string()[..7].to_string();
