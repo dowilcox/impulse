@@ -141,6 +141,40 @@ pub struct RunCommand {
 /// Runs of spaces at least this long make a command not plain.
 pub const HIDING_SPACE_RUN: usize = 16;
 
+/// A character that shows as nothing or as blank space: a space of any
+/// kind, a format character (bidirectional overrides, zero-width ones), a
+/// Unicode line break, or another default-ignorable code point (variation
+/// selectors, the combining grapheme joiner, Hangul fillers, tags) or the
+/// blank Braille pattern.
+fn hides(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c.general_category(),
+            GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+                | GeneralCategory::SpaceSeparator
+        )
+        || matches!(
+            c,
+            '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 /// The command a Run button sent (`raw`), or `None` when there's nothing to
 /// run.
 pub fn run_command(raw: &str) -> Option<RunCommand> {
@@ -160,16 +194,15 @@ pub fn run_command(raw: &str) -> Option<RunCommand> {
     if text.is_empty() {
         return None;
     }
-    let invisible = text.chars().any(|c| {
-        matches!(
-            c.general_category(),
-            GeneralCategory::Format
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        )
+    let invisible = text.chars().any(|c| c != ' ' && hides(c));
+    // A long run of blanks of any kind (not just spaces) pushes the rest
+    // aside.
+    let mut run = 0;
+    let long_blank_run = text.chars().any(|c| {
+        run = if hides(c) { run + 1 } else { 0 };
+        run >= HIDING_SPACE_RUN
     });
-    let is_plain =
-        !text.contains('\n') && !invisible && !text.contains(&" ".repeat(HIDING_SPACE_RUN));
+    let is_plain = !text.contains('\n') && !invisible && !long_blank_run;
     Some(RunCommand {
         text: text.to_string(),
         is_plain,
@@ -524,6 +557,20 @@ mod tests {
         );
         assert!(!run_command("ls\u{2028}rm -rf x").unwrap().is_plain);
         assert!(run_command("ls -la    # aligned comment").unwrap().is_plain);
+        // Blanks that aren't ASCII spaces, and characters that show as
+        // nothing.
+        for hiding in [
+            '\u{00A0}', '\u{3000}', '\u{2800}', '\u{3164}', '\u{FE0F}', '\u{034F}',
+        ] {
+            assert!(
+                !run_command(&format!("ls{hiding}x")).unwrap().is_plain,
+                "{:04X}",
+                hiding as u32
+            );
+        }
+        let mixed = format!("ls{}; rm -rf x", " \u{2003}".repeat(HIDING_SPACE_RUN));
+        assert!(!run_command(&mixed).unwrap().is_plain);
+        assert!(run_command("echo café ✓").unwrap().is_plain);
     }
 
     #[test]
