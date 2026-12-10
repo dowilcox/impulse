@@ -222,15 +222,33 @@ pub fn guides(text: &str, pairs: &[Pair], tab_size: usize) -> Vec<Guide> {
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
     let line_of = |offset: usize| starts.partition_point(|&s| s <= offset) - 1;
+    let line_end = |line: usize| {
+        starts
+            .get(line + 1)
+            .map_or(text.len(), |next| next.saturating_sub(1))
+    };
     let tab = tab_size.max(1);
-    let visible = |from: usize, to: usize| {
-        text[from..to].chars().fold(0, |column, c| {
-            if c == '\t' {
-                column + tab - column % tab
-            } else {
-                column + 1
+    // Each line's visible column at each character, worked out once for
+    // the lines guides touch: many pairs on one line cost one walk of it.
+    let mut columns: std::collections::HashMap<usize, Vec<(usize, usize)>> = Default::default();
+    let mut visible = |line: usize, offset: usize| -> usize {
+        let at = columns.entry(line).or_insert_with(|| {
+            let start = starts[line];
+            let mut column = 0;
+            let mut at = Vec::new();
+            for (i, c) in text[start..line_end(line)].char_indices() {
+                at.push((start + i, column));
+                column = if c == '\t' {
+                    column + tab - column % tab
+                } else {
+                    column + 1
+                };
             }
-        })
+            at.push((line_end(line), column));
+            at
+        });
+        let i = at.partition_point(|&(byte, _)| byte < offset);
+        at.get(i).map_or(0, |&(_, column)| column)
     };
     pairs
         .iter()
@@ -241,11 +259,11 @@ pub fn guides(text: &str, pairs: &[Pair], tab_size: usize) -> Vec<Guide> {
             }
             let start = starts[open_line];
             let indent_end = start
-                + text[start..]
+                + text[start..line_end(open_line)]
                     .find(|c: char| c != ' ' && c != '\t')
                     .unwrap_or(0);
-            let indent = visible(start, indent_end.min(pair.open));
-            let close_column = visible(starts[close_line], pair.close);
+            let indent = visible(open_line, indent_end.min(pair.open));
+            let close_column = visible(close_line, pair.close);
             Some(Guide {
                 lines: open_line + 1..close_line,
                 column: indent.min(close_column),
@@ -298,6 +316,20 @@ mod tests {
         assert_eq!(matching(&found, 7).map(|p| (p.open, p.close)), Some((4, 6)));
         // Away from any bracket.
         assert_eq!(matching(&pairs("f(abc)", "rust"), 3), None);
+    }
+
+    #[test]
+    fn many_pairs_on_long_lines_cost_one_walk_of_each_line() {
+        let n = 40_000;
+        let text = format!("{}\nx\n{}", "(".repeat(n), ")".repeat(n));
+        let pairs = pairs(&text, "rust");
+        assert_eq!(pairs.len(), n);
+        let started = std::time::Instant::now();
+        let found = guides(&text, &pairs, 4);
+        assert_eq!(found.len(), n);
+        // The innermost pair closes first, at column 0, under its opener.
+        assert!(found.iter().all(|g| g.lines == (1..2)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
