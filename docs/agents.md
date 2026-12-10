@@ -494,11 +494,11 @@ impulse tasks reply fix-elevation
 
 - **A task** by its folder or branch, as `impulse tasks` lists them. **The main checkout** by its listed name (the repository folder's) or `--main` (send_to_task's `main`). A name that's both a task's and the main checkout's is refused: use `--main`, or the task's branch.
 - **The one agent running there.** With none, the message is refused ("no agent is running"): Impulse never types a message into a plain shell. With more than one, it's refused too, naming them and their terminals' ids; pick one with `--pane <id>` (send_to_task's `pane`). `impulse tasks show` (get_task) lists each agent's terminal id.
-- Only agents in the sender's own repository, and never the sender's own terminal.
+- Only agents in the repository of the sender's own workspace (wherever the sender `cd`s), and never the sender's own terminal.
 
 ### Asking first
 
-A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
+A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit, or until that agent quits or starts a new session (the next one in the terminal is asked about again). Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
 
 | Value              | What happens                                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------------------- |
@@ -506,7 +506,7 @@ A message makes another agent act, and run commands, so Impulse asks you first: 
 | `trusted_projects` | Messages go without asking when the repository is trusted and so are its project settings.     |
 | `off`              | Agents can't send messages; the MCP server doesn't offer `send_to_task` or `get_task_reply`.   |
 
-Whatever the setting, after 5 messages from one terminal to one workspace since its user last started a turn, Impulse asks again: two agents can't keep each other going on their own. The message is at most 16 KB, without control characters.
+Whatever the setting, after 5 messages from one terminal to one workspace since its user last pressed Return in it, Impulse asks again: two agents can't keep each other going on their own (a state an agent reports itself doesn't count). The message is at most 16 KB, without control characters, and so is the reply passed back. A message still waiting when you turn messages `off`, or, when it went without asking because the repository was trusted, when you restrict the repository, isn't delivered.
 
 ### How it arrives
 

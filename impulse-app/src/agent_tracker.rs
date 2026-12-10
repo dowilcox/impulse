@@ -705,14 +705,7 @@ impl TerminalView {
             let pane = self.agent.id.clone();
             let reports_by_hook = self.agent.reports_by_hook;
             cx.defer(move |cx| {
-                crate::agent_messages::state_changed(
-                    &pane,
-                    before,
-                    state,
-                    turn_ended,
-                    reports_by_hook,
-                    cx,
-                )
+                crate::agent_messages::state_changed(&pane, before, turn_ended, reports_by_hook, cx)
             });
         }
         // Opt-in: the agent the user is looking at asks for input.

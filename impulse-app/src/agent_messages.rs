@@ -94,6 +94,10 @@ struct Store {
     typed: HashMap<String, Instant>,
     /// Windows with a message's question up.
     asking: HashSet<EntityId>,
+    /// Messages let through only because their repository was trusted
+    /// (`agent_task_messages` set to trusted_projects), with that
+    /// repository's main checkout: checked again before they go.
+    by_trust: HashMap<String, String>,
 }
 
 thread_local! {
@@ -217,6 +221,24 @@ pub(crate) struct Resolved {
     pub repository: String,
     pub caller_root: String,
     pub has_settings: bool,
+}
+
+/// `resolve`, for a message: `cwd` must be in the repository of
+/// `sender_root`, the folder of the sender's own workspace. An agent
+/// reaches only its own repository's agents, wherever it `cd`s.
+fn resolve_for_sender(cwd: &str, target: &Target, sender_root: &str) -> Result<Resolved, String> {
+    let resolved = resolve(cwd, target)?;
+    let own = impulse_git::branches::repo_root(sender_root)
+        .map(|root| crate::tasks::main_checkout_root(root.trim_end_matches('/')));
+    if own.as_deref().map(task_registry::canonical)
+        != Some(task_registry::canonical(&resolved.main))
+    {
+        return Err(format!(
+            "Messages go only to agents in your own workspace's repository, and {} isn't it.",
+            resolved.repository
+        ));
+    }
+    Ok(resolved)
 }
 
 /// The workspace `target` names, from the repository of `cwd`: a task by
@@ -435,6 +457,47 @@ fn answer_sent(id: String, extra: Option<String>, json: bool, reply: ReplyTo, cx
 
 // MARK: Delivery
 
+/// Fail the messages waiting for `pane` that what let them through no
+/// longer allows: messages turned off (`agent_task_messages` = off) since
+/// they were sent, or, for those sent only because the repository was
+/// trusted, that trust or that setting taken back. Run before anything is
+/// delivered.
+pub(crate) fn drop_revoked(pane: &str, cx: &App) {
+    let setting = Setting::from_setting(&SettingsStore::get(cx).agent_task_messages);
+    with(|s| {
+        let waiting: Vec<String> = s
+            .mailbox
+            .queued_for(pane)
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        for id in waiting {
+            let why = if setting == Setting::Off {
+                Some(
+                    "Sending messages to other agents was turned off in Impulse's settings (agent_task_messages) before it was delivered.",
+                )
+            } else {
+                s.by_trust
+                    .get(&id)
+                    .filter(|main| {
+                        setting != Setting::TrustedProjects
+                            || !crate::workbench_trust::is_trusted(main)
+                    })
+                    .map(|_| {
+                        "The repository it went to stopped being trusted before it was delivered."
+                    })
+            };
+            if let Some(why) = why {
+                s.mailbox.fail(&id, why);
+            }
+        }
+        let Store {
+            by_trust, mailbox, ..
+        } = s;
+        by_trust.retain(|id, _| mailbox.get(id).is_some_and(|m| m.state.is_pending()));
+    });
+}
+
 /// The pane's terminal, remembered for delivering to it later.
 pub(crate) fn remember(pane: &str, terminal: &Entity<TerminalView>) {
     with(|s| s.terminals.insert(pane.to_string(), terminal.downgrade()));
@@ -443,6 +506,7 @@ pub(crate) fn remember(pane: &str, terminal: &Entity<TerminalView>) {
 /// Get `pane`'s next message to its agent, if it can take one now; else
 /// note what it waits for.
 pub(crate) fn pump(pane: &str, cx: &mut App) {
+    drop_revoked(pane, cx);
     let Some(message) = with(|s| s.mailbox.next_for(pane).cloned()) else {
         if with(|s| s.held.remove(pane)) {
             notify_terminal(pane, cx);
@@ -598,9 +662,17 @@ fn notify_terminal(pane: &str, cx: &mut App) {
     }
 }
 
-/// The agent in `pane` quit, or its terminal closed.
+/// The agent in `pane` is another one now (a new session): what the user
+/// allowed its messages doesn't carry over.
+pub(crate) fn sender_changed(pane: &str) {
+    with(|s| s.allowances.forget(pane));
+}
+
+/// The agent in `pane` quit, or its terminal closed. Nothing the user
+/// allowed its messages lasts: whatever runs there next asks again.
 pub(crate) fn agent_gone(pane: &str, why: &str) {
     with(|s| {
+        s.allowances.forget(pane);
         s.mailbox.agent_gone(pane, why);
         s.inbox.remove(pane);
         s.inbox_seen.remove(pane);
@@ -644,22 +716,16 @@ pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Cont
     cx.notify();
 }
 
-/// A terminal's agent changed state: a turn a message didn't start resets
-/// what its own messages count, an agent without hooks answers at its
+/// A terminal's agent changed state: an agent without hooks answers at its
 /// turn's end, and whatever waits may go in now.
 pub(crate) fn state_changed(
     pane: &str,
     before: AgentState,
-    after: AgentState,
     turn_ended: bool,
     reports_by_hook: bool,
     cx: &mut App,
 ) {
     with(|s| {
-        if after == AgentState::Working && before != AgentState::Working {
-            let answering = s.mailbox.answering(pane);
-            s.allowances.turn_started(pane, answering);
-        }
         if turn_ended && !reports_by_hook && before == AgentState::Working {
             s.mailbox.turn_ended(
                 pane,
@@ -676,8 +742,13 @@ pub(crate) fn state_changed(
     }
 }
 
-/// The user sent what they'd typed into the agent's prompt.
+/// The user sent what they'd typed into the agent's prompt (Return pressed
+/// in its terminal): a turn the user started, so what the agent's own
+/// messages count starts over. Only a keystroke does that: a state change
+/// the agent reports itself (`impulse status`, set_status) mustn't reset
+/// its own cap.
 pub(crate) fn draft_sent(pane: &str, cx: &mut App) {
+    with(|s| s.allowances.turn_started(pane, false));
     if with(|s| s.held.contains(pane)) {
         pump(pane, cx);
     }
@@ -688,7 +759,9 @@ pub(crate) fn draft_sent(pane: &str, cx: &mut App) {
 /// What a hook says about the turn's end, as the reply to the messages
 /// delivered before it.
 fn turn_reply(hook: &AgentHook, event: &str, message: Option<&str>) -> Option<Reply> {
-    let text = message.filter(|m| !m.trim().is_empty()).map(String::from);
+    // Cleaned as messages are: the reply is printed in the sender's
+    // terminal, where an escape sequence would act.
+    let text = message.map(cleaned).filter(|m| !m.trim().is_empty());
     Some(match hook {
         AgentHook::Stopped if matches!(event, "Interrupted" | "session.execution.interrupted") => {
             Reply {
@@ -876,6 +949,8 @@ struct Sender {
     terminal: Entity<TerminalView>,
     agent: String,
     workspace: Option<String>,
+    /// Its workspace's folder: its repository is the only one it reaches.
+    root: Option<String>,
 }
 
 impl Workbench {
@@ -906,6 +981,11 @@ impl Workbench {
         let sender = {
             let tracker = &terminal.read(cx).agent;
             let id = terminal.entity_id();
+            let workspace = self.workspaces.iter().find(|w| {
+                w.all_surfaces()
+                    .filter_map(Surface::terminal)
+                    .any(|t| t.entity_id() == id)
+            });
             Sender {
                 pane: tracker.id.clone(),
                 terminal: terminal.clone(),
@@ -915,20 +995,17 @@ impl Workbench {
                     .map(|a| a.display_name.clone())
                     // A command run in a terminal without an agent.
                     .unwrap_or_else(|| "the terminal".into()),
-                workspace: self
-                    .workspaces
-                    .iter()
-                    .find(|w| {
-                        w.all_surfaces()
-                            .filter_map(Surface::terminal)
-                            .any(|t| t.entity_id() == id)
-                    })
-                    .map(|w| w.name()),
+                workspace: workspace.map(|w| w.name()),
+                root: workspace.map(|w| w.root.to_string_lossy().into_owned()),
             }
+        };
+        let Some(sender_root) = sender.root.clone() else {
+            return failure(&reply, "Run this inside an Impulse terminal.");
         };
         remember(&sender.pane, &terminal);
         let target = send.task.clone();
-        let work = cx.background_spawn(async move { resolve(&cwd, &target) });
+        let work =
+            cx.background_spawn(async move { resolve_for_sender(&cwd, &target, &sender_root) });
         cx.spawn_in(window, async move |workbench, cx| {
             let resolved = work.await;
             let answered = workbench.update_in(cx, |workbench, window, cx| match resolved {
@@ -1062,15 +1139,21 @@ impl Workbench {
                 s.allowances.sent(&sender.pane, &resolved.folder),
             )
         });
+        let setting = Setting::from_setting(&settings.agent_task_messages);
+        let repository_trusted = self.trust.is_trusted(&resolved.main);
         let decision = task_requests::decide_message(
-            Setting::from_setting(&settings.agent_task_messages),
+            setting,
             MessageRequest {
-                repository_trusted: self.trust.is_trusted(&resolved.main),
+                repository_trusted,
                 project_trusted,
                 allowed_until_quit: allowed,
                 sent_this_turn: sent,
             },
         );
+        // Let through by trust alone, not by the user: checked again before
+        // it goes (`drop_revoked`).
+        let by_trust = !allowed && setting == Setting::TrustedProjects && repository_trusted;
+        let main = resolved.main.clone();
         let sender_pane = sender.pane.clone();
         let folder = resolved.folder.clone();
         let reply_for_deliver = reply.clone();
@@ -1088,7 +1171,13 @@ impl Workbench {
         match decision {
             MessageDecision::Refuse(why) => failure(&reply, why),
             MessageDecision::Send => {
-                let id = with(|s| s.mailbox.add(new, true, SystemTime::now()));
+                let id = with(|s| {
+                    let id = s.mailbox.add(new, true, SystemTime::now());
+                    if by_trust {
+                        s.by_trust.insert(id.clone(), main);
+                    }
+                    id
+                });
                 deliver(id, cx);
             }
             MessageDecision::Ask => {
@@ -1347,6 +1436,19 @@ mod tests {
             turn_reply(&AgentHook::AwaitingSubagents, "Stop", None),
             None
         );
+        // Printed in the sender's terminal: no escape sequence survives.
+        let reply = turn_reply(&AgentHook::Stopped, "Stop", Some("ok\x1b]52;c;eA==\x07"));
+        assert_eq!(reply.and_then(|r| r.text).as_deref(), Some("ok]52;c;eA=="));
+    }
+
+    #[test]
+    fn what_the_user_allowed_ends_with_the_agent() {
+        with(|s| s.allowances.allow("allowed-pane", "/r"));
+        sender_changed("allowed-pane");
+        assert!(!with(|s| s.allowances.is_allowed("allowed-pane", "/r")));
+        with(|s| s.allowances.allow("allowed-pane", "/r"));
+        agent_gone("allowed-pane", "quit");
+        assert!(!with(|s| s.allowances.is_allowed("allowed-pane", "/r")));
     }
 
     fn queue(pane: &str, sender: &str) -> String {
