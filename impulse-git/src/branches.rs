@@ -58,6 +58,41 @@ pub fn common_git_directory(path: &str) -> Option<String> {
     Some(trim_trailing_slash(&repo.commondir().to_string_lossy()))
 }
 
+/// Whether `revision` is the user's own work in the repository holding
+/// `path`: a commit one of its local branches reaches, or the upstream a
+/// local branch tracks (what a task starts from by default). A commit only
+/// another remote branch reaches is someone else's. False when it doesn't
+/// resolve.
+pub fn is_own_commit(path: &str, revision: &str) -> bool {
+    let Ok(repo) = open_repo(path) else {
+        return false;
+    };
+    let Ok(commit) = repo
+        .revparse_single(revision)
+        .and_then(|object| object.peel_to_commit())
+    else {
+        return false;
+    };
+    let commit = commit.id();
+    let reaches = |tip: Option<git2::Oid>| {
+        tip.is_some_and(|tip| {
+            tip == commit || repo.graph_descendant_of(tip, commit).unwrap_or(false)
+        })
+    };
+    let Ok(branches) = repo.branches(Some(BranchType::Local)) else {
+        return false;
+    };
+    for (branch, _) in branches.flatten() {
+        if reaches(branch.get().target()) {
+            return true;
+        }
+        if reaches(branch.upstream().ok().and_then(|u| u.get().target())) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The working directory root (no trailing slash) of the repository holding
 /// `path`.
 pub fn repo_root(path: &str) -> Option<String> {

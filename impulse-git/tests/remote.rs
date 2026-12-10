@@ -793,3 +793,30 @@ fn default_remote_follows_the_branch() {
         assert_eq!(all.get(name).cloned(), default_remote(Some(name)), "{name}");
     }
 }
+
+#[test]
+fn only_what_a_local_branch_or_its_upstream_reaches_is_ones_own() {
+    let (repo, _origin, seed) = clone_with_origin();
+    // Someone else pushes a branch, and main moves on the remote.
+    seed.git(&["checkout", "-q", "-b", "theirs"]).unwrap();
+    seed.commit(&[("b.txt", "theirs\n")], "theirs");
+    seed.git(&["push", "-q", "origin", "theirs"]).unwrap();
+    seed.git(&["checkout", "-q", "main"]).unwrap();
+    seed.commit(&[("a.txt", "2\n")], "second");
+    seed.git(&["push", "-q", "origin", "main"]).unwrap();
+    repo.git(&["fetch", "-q", "origin"]).unwrap();
+    let root = &repo.root;
+    // The oracle: git's own reachability.
+    let reachable = |commit: &str, from: &str| {
+        repo.git(&["merge-base", "--is-ancestor", commit, from])
+            .is_ok()
+    };
+    assert!(!reachable("origin/theirs", "main") && !reachable("origin/theirs", "origin/main"));
+    assert!(!impulse_git::branches::is_own_commit(root, "origin/theirs"));
+    // main's upstream, ahead of main: the default base.
+    assert!(!reachable("origin/main", "main"));
+    assert!(impulse_git::branches::is_own_commit(root, "origin/main"));
+    assert!(impulse_git::branches::is_own_commit(root, "main"));
+    assert!(impulse_git::branches::is_own_commit(root, "HEAD"));
+    assert!(!impulse_git::branches::is_own_commit(root, "no-such-ref"));
+}
