@@ -116,11 +116,14 @@ pub fn include_patterns(file: Option<&str>) -> Vec<String> {
 pub fn matching_files(patterns: &[String], root: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     // Only files inside the repository: a pattern from a cloned repo's
-    // project.toml mustn't copy `../../.ssh/id_ed25519` into a task.
+    // project.toml mustn't copy `../../.ssh/id_ed25519` into a task, nor
+    // reach it through a folder the repository commits as a link
+    // (`cfg -> ../../.ssh`).
     for pattern in patterns {
         if pattern.starts_with('/')
             || pattern.starts_with('~')
             || pattern.split('/').any(|p| p == "..")
+            || crate::safe_fs::inside(Path::new(root), Path::new(pattern)).is_err()
         {
             continue;
         }
@@ -167,6 +170,27 @@ mod tests {
 
     fn taken(names: &[&str]) -> HashSet<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patterns_follow_no_linked_folder_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("ssh");
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("config/app.json"), "{}").unwrap();
+        fs::write(outside.join("id_ed25519"), "key").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("cfg")).unwrap();
+        let patterns: Vec<String> = ["config/*.json", "cfg/id_ed25519", "cfg/*"]
+            .iter()
+            .map(|p| p.to_string())
+            .collect();
+        assert_eq!(
+            matching_files(&patterns, &root.to_string_lossy()),
+            ["config/app.json"]
+        );
     }
 
     #[test]

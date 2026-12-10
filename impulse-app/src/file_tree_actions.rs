@@ -259,7 +259,9 @@ impl Workbench {
                     return;
                 };
                 let path = dir.join(name);
-                if path.exists() {
+                // Not `exists()`: it follows a link, and a dangling one
+                // would be created through, out of the project.
+                if std::fs::symlink_metadata(&path).is_ok() {
                     return this.toast(
                         Toast::warning(format!("{name} already exists.")),
                         window,
@@ -269,7 +271,11 @@ impl Workbench {
                 let made = if folder {
                     std::fs::create_dir(&path)
                 } else {
-                    std::fs::write(&path, "")
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map(drop)
                 };
                 match made {
                     Ok(()) => {

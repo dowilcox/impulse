@@ -332,9 +332,16 @@ impl RepositoryState {
                         }
                     };
                     drop(lines);
-                    // Older than two weeks, or beyond the newest 200, go.
+                    // Older than two weeks, or beyond the newest 200, go
+                    // (a write the user asked for: their own hooks run).
                     if safety_snapshot.is_some() {
-                        safety::prune(&root, safety::OPLOG_PREFIX, 200, safety::DEFAULT_MAX_AGE);
+                        safety::prune(
+                            &root,
+                            safety::OPLOG_PREFIX,
+                            200,
+                            safety::DEFAULT_MAX_AGE,
+                            true,
+                        );
                     }
                     (result, safety_snapshot)
                 })

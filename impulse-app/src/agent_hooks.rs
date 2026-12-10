@@ -124,7 +124,8 @@ fn workspace_changes(main: &str) -> (Vec<TaskRecord>, Vec<Changes>) {
     let tasks = crate::tasks::registry(main)
         .map(|r| r.tasks)
         .unwrap_or_default();
-    let changes = crate::tasks::changes(main, &tasks);
+    let trusted = crate::workbench_trust::is_trusted(main);
+    let changes = crate::tasks::changes(main, &tasks, trusted);
     (tasks, changes)
 }
 
@@ -341,7 +342,9 @@ fn dependency_change(cwd: &str) -> Option<(String, Vec<String>)> {
     {
         return None;
     }
-    let changed = impulse_git::operations::changed_paths(&head_move.from, &head_move.to, &root);
+    let trusted = crate::workbench_trust::is_trusted(&root);
+    let changed =
+        impulse_git::operations::changed_paths(&head_move.from, &head_move.to, &root, trusted);
     Some((root, changed))
 }
 
@@ -1071,6 +1074,7 @@ fn apply_hook(
         });
         let pane = t.agent.id.clone();
         crate::agent_messages::remember(&pane, &cx.entity());
+        crate::agent_messages::drop_revoked(&pane, cx);
         let delivered = crate::agent_messages::hook_event(
             &pane,
             agent.as_deref(),
@@ -1088,6 +1092,15 @@ fn apply_hook(
         t.schedule_report_wait(cx);
         t.agent.reports_by_hook = true;
         if let (Some(agent), Some(session)) = (agent, session) {
+            // Another session in the same terminal: what the user allowed
+            // the last one's messages isn't for this one.
+            if t.agent
+                .session
+                .as_ref()
+                .is_some_and(|known| *known != (agent.clone(), session.clone()))
+            {
+                crate::agent_messages::sender_changed(&t.agent.id);
+            }
             t.agent.session = Some((agent, session));
         }
         cx.notify();

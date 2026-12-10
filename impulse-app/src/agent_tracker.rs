@@ -145,6 +145,12 @@ impl Default for AgentTracker {
 
 impl AgentTracker {
     /// The agent's state, while there's an agent.
+    /// At its prompt by its own report (`AgentStateMachine::ready_reported`):
+    /// text typed in may be sent with Return.
+    pub fn ready_reported(&self) -> bool {
+        self.agent.is_some() && self.machine.ready_reported()
+    }
+
     pub fn state(&self) -> Option<AgentState> {
         self.agent.as_ref().map(|_| self.machine.state())
     }
@@ -699,14 +705,7 @@ impl TerminalView {
             let pane = self.agent.id.clone();
             let reports_by_hook = self.agent.reports_by_hook;
             cx.defer(move |cx| {
-                crate::agent_messages::state_changed(
-                    &pane,
-                    before,
-                    state,
-                    turn_ended,
-                    reports_by_hook,
-                    cx,
-                )
+                crate::agent_messages::state_changed(&pane, before, turn_ended, reports_by_hook, cx)
             });
         }
         // Opt-in: the agent the user is looking at asks for input.

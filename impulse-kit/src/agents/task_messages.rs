@@ -345,6 +345,20 @@ impl Mailbox {
             .any(|m| m.target == pane && m.state == State::Delivered)
     }
 
+    /// Message `id` won't go after all (`why`), unless it's already gone
+    /// or answered.
+    pub fn fail(&mut self, id: &str, why: &str) {
+        if let Some(message) = self.get_mut(id).filter(|m| {
+            matches!(
+                m.state,
+                State::AwaitingApproval | State::Queued | State::HandedOut
+            )
+        }) {
+            message.state = State::Failed(why.to_string());
+            message.waiting_for = None;
+        }
+    }
+
     /// `pane`'s agent quit (or the terminal closed): what it hadn't
     /// answered never will be.
     pub fn agent_gone(&mut self, pane: &str, why: &str) -> Vec<String> {
@@ -619,6 +633,24 @@ mod tests {
             text: Some(text.into()),
             ended: TurnEnd::Finished,
         }
+    }
+
+    #[test]
+    fn a_failed_message_is_never_delivered() {
+        let mut mailbox = Mailbox::default();
+        let id = mailbox.add(new("a", "b", "/r/fix"), true, SystemTime::now());
+        assert!(mailbox.next_for("b").is_some());
+        mailbox.fail(&id, "turned off");
+        assert_eq!(mailbox.next_for("b"), None);
+        assert_eq!(
+            mailbox.get(&id).unwrap().state,
+            State::Failed("turned off".into())
+        );
+        // A delivered one stays what it was.
+        let id = mailbox.add(new("a", "b", "/r/fix"), true, SystemTime::now());
+        mailbox.delivered(&id);
+        mailbox.fail(&id, "late");
+        assert_eq!(mailbox.get(&id).unwrap().state, State::Delivered);
     }
 
     #[test]

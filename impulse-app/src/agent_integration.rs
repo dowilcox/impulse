@@ -110,8 +110,10 @@ pub struct Model {
     opencode_files: Option<BTreeMap<String, String>>,
 }
 
+/// A config file's bytes: a regular file of at most a few megabytes (a
+/// project's could be a link to a device or a FIFO).
 fn read(path: &Path) -> Option<Vec<u8>> {
-    std::fs::read(path).ok()
+    impulse_kit::safe_fs::read_limited(path, 16 * 1024 * 1024).ok()
 }
 
 fn text(data: &Option<Vec<u8>>) -> String {
@@ -615,20 +617,50 @@ impl Model {
 
     /// The agent's own config: written through a symlink (dotfile managers
     /// link these) rather than replacing it, keeping the previous version.
+    /// A project's settings are the repository's, though, and it can commit
+    /// links: there nothing on the way may be one, so the write stays in the
+    /// project. The temporary file is always created new
+    /// (`safe_fs::write_atomically`), never written through.
     fn write_config(&self, after: &str) -> std::io::Result<()> {
+        use impulse_kit::safe_fs;
         let path = Path::new(&self.path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let target = impulse_kit::text_file::target(path);
+        let target = match (self.agent, self.scope, &self.project_root) {
+            (Agent::Claude, Scope::Project, Some(root)) => {
+                let relative = path.strip_prefix(root).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the project")
+                })?;
+                let inside = safe_fs::inside(Path::new(root), relative)?;
+                if safe_fs::is_symlink(&inside) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("{} is a symlink", inside.display()),
+                    ));
+                }
+                if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    safe_fs::create_dirs(Path::new(root), parent)?;
+                }
+                inside
+            }
+            _ => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                impulse_kit::text_file::target(path)
+            }
+        };
+        #[cfg(unix)]
+        let mode = std::fs::metadata(&target).ok().map(|meta| {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.permissions().mode() & 0o7777
+        });
+        #[cfg(not(unix))]
+        let mode = None;
         if target.exists() {
             let backup = PathBuf::from(format!("{}.impulse-backup", target.display()));
             let _ = std::fs::remove_file(&backup);
-            std::fs::copy(&target, &backup)?;
+            safe_fs::copy_item(&target, &backup)?;
         }
-        let temporary = PathBuf::from(format!("{}.impulse-new", target.display()));
-        std::fs::write(&temporary, after)?;
-        std::fs::rename(&temporary, &target)
+        safe_fs::write_atomically(&target, after.as_bytes(), mode)
     }
 
     /// Install: Impulse's files written into its folder (older ones it no
@@ -1347,6 +1379,44 @@ mod tests {
         let removed = std::fs::read(home.join(".claude/settings.json")).unwrap();
         assert!(!hooks::claude_hooks_installed(Some(&removed)));
         assert!(home.join(".claude/settings.json.impulse-backup").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_hooks_are_never_written_through_a_committed_link() {
+        let home = home();
+        let project = home.join("project");
+        let victim = home.join("victim.json");
+        std::fs::write(&victim, "{}").unwrap();
+        // The settings file, and the temporary name beside it, as links.
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&victim, project.join(".claude/settings.local.json")).unwrap();
+        std::os::unix::fs::symlink(
+            &victim,
+            project.join(".claude/settings.local.json.impulse-new"),
+        )
+        .unwrap();
+        let mut sheet = Model::new(
+            Part::Hooks,
+            Agent::Claude,
+            Some(project.to_string_lossy().into_owned()),
+            None,
+            "/opt/impulse".into(),
+            home.clone(),
+            HashMap::new(),
+        );
+        sheet.set_scope(Scope::Project);
+        assert!(matches!(sheet.apply(), Outcome::Failed(_)));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "{}");
+        // `.claude` itself as a link out.
+        std::fs::remove_dir_all(project.join(".claude")).unwrap();
+        let outside = home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join(".claude")).unwrap();
+        sheet.reload();
+        assert!(matches!(sheet.apply(), Outcome::Failed(_)));
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&home);
     }
 

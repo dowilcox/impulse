@@ -129,8 +129,8 @@ pub fn task_detail(workspace: Workspace, cwd: &str, trusted: bool) -> TaskDetail
     let branch = format!("refs/heads/{}", record.branch);
     if let Some(base) = record.base_ref() {
         use impulse_git::operations;
-        if let Some(merge_base) = operations::merge_base(&base, &branch, &main) {
-            let mut changed = operations::changed_paths(&merge_base, &branch, &main);
+        if let Some(merge_base) = operations::merge_base(&base, &branch, &main, trusted) {
+            let mut changed = operations::changed_paths(&merge_base, &branch, &main, trusted);
             changed.sort();
             detail.changed_files = changed;
         }
@@ -253,9 +253,12 @@ fn finish_answer(
     )
 }
 
-/// For agents whose command takes no first prompt: type the brief in (and
-/// submit it) once the agent is up in `terminal`, after the setup script
-/// has run, giving up after ten minutes.
+/// For agents whose command takes no first prompt: type the brief in once
+/// the agent is up in `terminal`, after the setup script has run, giving
+/// up after ten minutes. It's submitted only when the agent reported its
+/// prompt ready (a hook): an agent merely found running may be showing a
+/// start-up question (trusting the folder) that a Return would answer, so
+/// then the user sends it.
 pub(crate) fn type_brief_when_agent_starts(
     brief: String,
     terminal: Entity<TerminalView>,
@@ -281,7 +284,8 @@ pub(crate) fn type_brief_when_agent_starts(
                 .await;
             let _ = terminal.update(cx, |t, cx| {
                 if t.agent.agent.is_some() {
-                    t.paste_into_program(&brief, true, cx);
+                    let submit = t.agent.ready_reported();
+                    t.paste_into_program(&brief, submit, cx);
                 }
             });
             return;

@@ -25,6 +25,7 @@ use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_kit::git::worktree_tasks;
 use impulse_kit::project::config::{Loaded, ProjectConfig, ProjectTrust};
 use impulse_kit::project::{compose_file, folder_clone, task_environment};
+use impulse_kit::safe_fs;
 use impulse_kit::trust::WorkspaceTrust;
 
 use crate::terminal_view::TerminalView;
@@ -432,7 +433,11 @@ fn repository_tasks(main: &str, common: &str) -> Vec<TaskRecord> {
 /// What each workspace of the repository changes: the main checkout's
 /// uncommitted files and commits not pushed, and each task's uncommitted
 /// files and commits since it left its base.
-pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Changes> {
+pub(crate) fn changes(
+    main: &str,
+    tasks: &[TaskRecord],
+    trusted: bool,
+) -> Vec<task_overlap::Changes> {
     if tasks.is_empty() {
         return Vec::new();
     }
@@ -453,7 +458,7 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
             snapshot.upstream.as_ref().and_then(|u| commits.get(u)),
             snapshot.head_oid.as_ref(),
         ) {
-            main_files.extend(committed_paths(upstream, head, main));
+            main_files.extend(committed_paths(upstream, head, main, trusted));
         }
     }
     list.push(task_overlap::Changes::new(
@@ -469,7 +474,7 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
             .and_then(|b| commits.get(&b).cloned());
         if let (Some(base), Some(tip)) = (base, commits.get(&format!("refs/heads/{}", task.branch)))
         {
-            files.extend(committed_paths(&base, tip, main));
+            files.extend(committed_paths(&base, tip, main, trusted));
         }
         list.push(task_overlap::Changes::new(
             task_registry::canonical(&task.path),
@@ -480,11 +485,12 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
     list
 }
 
-/// The files `tip` changed since it left `base` (commit ids).
-fn committed_paths(base: &str, tip: &str, root: &str) -> Vec<String> {
+/// The files `tip` changed since it left `base` (commit ids). Restricted
+/// unless `trusted`: the task monitor runs this on its own.
+fn committed_paths(base: &str, tip: &str, root: &str, trusted: bool) -> Vec<String> {
     cached(&COMMITTED_ANSWERS, base, tip, || {
-        operations::merge_base(base, tip, root)
-            .map(|start| operations::changed_paths(&start, tip, root))
+        operations::merge_base(base, tip, root, trusted)
+            .map(|start| operations::changed_paths(&start, tip, root, trusted))
             .unwrap_or_default()
     })
 }
@@ -533,12 +539,15 @@ pub(crate) fn conflicts(pair: &Pair) -> Option<Vec<String>> {
     let trusted = |path: &str| crate::workbench_trust::is_trusted(path);
     let a = impulse_git::safety::working_tree_commit(&pair.a.path, trusted(&pair.a.path))?;
     let b = impulse_git::safety::working_tree_commit(&pair.b.path, trusted(&pair.b.path))?;
-    operations::predict_conflicts(&a, &b, &pair.a.path)
+    // The merge reads both sides' work: only as trusted as the less trusted.
+    let both = trusted(&pair.a.path) && trusted(&pair.b.path);
+    operations::predict_conflicts(&a, &b, &pair.a.path, both)
 }
 
 fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> RepositoryTasks {
     let tasks = repository_tasks(main, common);
-    let changes = changes(main, &tasks);
+    let trusted = trust.is_trusted(main);
+    let changes = changes(main, &tasks, trusted);
     let mut pairs = Vec::new();
     if changes.len() >= 2 {
         // Each task's env file is its own by design: never an overlap.
@@ -547,7 +556,6 @@ fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> Repos
         ignoring.push(config.env_file.clone());
         pairs = task_overlap::pairs(&changes, &ignoring);
     }
-    let trusted = trust.is_trusted(main);
     let merged_records = merged_records(main, &tasks, trusted);
     let merged = merged_records
         .iter()
@@ -561,7 +569,7 @@ fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> Repos
     let upstream_gone = if tasks.is_empty() {
         HashSet::new()
     } else {
-        let gone: HashSet<String> = operations::branch_details(main, None)
+        let gone: HashSet<String> = operations::branch_details(main, None, trusted)
             .into_iter()
             .filter(|b| b.upstream_gone)
             .map(|b| b.name)
@@ -884,11 +892,18 @@ pub(crate) fn trust_key(source_path: &str, loaded: &Loaded, root: &str) -> Strin
 }
 
 /// The main repository a committed settings file at `root` is trusted
-/// under (Swift's `ProjectActions.trustKey(for:)`).
+/// under (Swift's `ProjectActions.trustKey(for:)`): the folder holding the
+/// repository's `.git`, which is where `load_project_config` reads it for
+/// the main checkout and every task. A git folder named otherwise (a bare
+/// repository's, a submodule's under `.git/modules`) shares its parent
+/// with other repositories, so there the key is the checkout whose file
+/// is read.
 pub(crate) fn repository_trust_key(root: &str) -> String {
-    branches::common_git_directory(root)
-        .map(|c| parent_of(&c))
-        .unwrap_or_else(|| root.to_string())
+    match branches::common_git_directory(root) {
+        Some(common) if last_component(&common) == ".git" => parent_of(&common),
+        Some(_) => main_checkout_root(root),
+        None => root.to_string(),
+    }
 }
 
 /// The project's settings when every file that needs trusting is trusted
@@ -909,13 +924,6 @@ pub(crate) fn already_trusted_project_config(root: &str) -> Option<ProjectConfig
 /// (control characters, direction overrides, zero-width ones) written out
 /// as `\u{202E}`.
 pub(crate) fn listed_command(command: &str) -> String {
-    let hidden = |c: char| {
-        c != '\t'
-            && (c.is_control()
-                || matches!(c as u32,
-                    0xAD | 0x61C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
-                    | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB))
-    };
     command
         .replace("\r\n", "\n")
         .split(['\n', '\r'])
@@ -923,11 +931,7 @@ pub(crate) fn listed_command(command: &str) -> String {
         .map(|(index, line)| {
             let mut shown = String::from(if index == 0 { "$ " } else { "  " });
             for c in line.chars() {
-                if hidden(c) {
-                    shown.push_str(&format!("\\u{{{:X}}}", c as u32));
-                } else {
-                    shown.push(c);
-                }
+                impulse_kit::hidden_text::push_revealed(&mut shown, c);
             }
             shown
         })
@@ -942,6 +946,7 @@ struct Untrusted {
     digest: String,
     commands: Vec<String>,
     values: Vec<String>,
+    folders: Vec<String>,
     local: bool,
 }
 
@@ -986,6 +991,7 @@ impl Workbench {
                 digest: s.digest.clone(),
                 commands: s.commands.clone(),
                 values: s.values.clone(),
+                folders: s.folders.clone(),
                 local: loaded.local.as_ref().map(|l| &l.path) == Some(&s.path),
             })
             .collect();
@@ -1036,6 +1042,23 @@ impl Workbench {
                     "It also"
                 },
                 values.join(", ")
+            );
+        }
+        let folders: Vec<String> = untrusted
+            .iter()
+            .flat_map(|u| u.folders.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !folders.is_empty() {
+            message += &format!(
+                "{} copies {} from the main checkout into each new task. ",
+                if commands.is_empty() && values.is_empty() {
+                    what.as_str()
+                } else {
+                    "It also"
+                },
+                folders.join(", ")
             );
         }
         message += if untrusted.len() == 1 {
@@ -1153,25 +1176,20 @@ pub(crate) fn env_file_copy(
 
 /// Copy `files` into a new task. A link is copied as a link, as Swift's
 /// `FileManager.copyItem` does: followed, an untracked `.env` linking to a
-/// key elsewhere would become a real copy of the key inside the task.
+/// key elsewhere would become a real copy of the key inside the task. No
+/// folder on the way may be a link either (`safe_fs::copy_inside`): one the
+/// task's branch commits would send the copy out of the task. Nothing the
+/// task has already is replaced.
 pub(crate) fn copy_files(files: &[String], root: &str, destination: &str) {
     for relative in files {
-        let target = Path::new(destination).join(relative);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ =
-            impulse_kit::project::folder_clone::copy_item(&Path::new(root).join(relative), &target);
+        let _ = safe_fs::copy_inside(Path::new(root), Path::new(destination), Path::new(relative));
     }
 }
 
 /// What a new task needs from trusted settings before its first terminal
-/// opens: the database's data folder cloned (its service stopped in the
-/// main checkout meanwhile), then its own values written into its env
-/// file. Off the main thread.
+/// opens: `[worktrees] clone`'s folders and the database's data folder
+/// cloned (its service stopped in the main checkout meanwhile), then its
+/// own values written into its env file. Off the main thread.
 pub(crate) fn prepare_task(
     config: Option<&ProjectConfig>,
     root: &str,
@@ -1181,6 +1199,9 @@ pub(crate) fn prepare_task(
     let Some(config) = config else {
         return;
     };
+    for folder in &config.worktree_clone {
+        folder_clone::clone(folder, root, path);
+    }
     if let Some(folder) = &config.database_folder {
         clone_database(folder, config.database_service.as_deref(), root, path);
     }
@@ -1210,14 +1231,45 @@ pub(crate) fn write_task_values(config: &ProjectConfig, path: &str, slot: i64) -
     if values.is_empty() {
         return false;
     }
-    let file = Path::new(path).join(&config.env_file);
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // The env file (or a folder above it) may be a link the branch
+    // commits: never read or written through one.
+    let Ok(file) = safe_fs::inside(Path::new(path), Path::new(&config.env_file)) else {
+        return false;
+    };
+    if safe_fs::is_symlink(&file) {
+        return false;
     }
-    let text = task_environment::applying(&values, &current, &format!("Impulse task {task}"));
-    std::fs::write(&file, text).is_ok()
+    let current = match std::fs::symlink_metadata(&file) {
+        Ok(_) => match safe_fs::read_text_limited(&file, ENV_FILE_LIMIT) {
+            Ok(text) => Some(text),
+            // Not text Impulse can merge its values into: left alone.
+            Err(_) => return false,
+        },
+        Err(_) => None,
+    };
+    #[cfg(unix)]
+    let mode = std::fs::metadata(&file).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o7777
+    });
+    #[cfg(not(unix))]
+    let mode = None;
+    let text = task_environment::applying(
+        &values,
+        current.as_deref().unwrap_or_default(),
+        &format!("Impulse task {task}"),
+    );
+    safe_fs::write_inside(
+        Path::new(path),
+        Path::new(&config.env_file),
+        text.as_bytes(),
+        mode,
+    )
+    .is_ok()
 }
+
+/// The most of an env file Impulse reads to merge a task's values in.
+const ENV_FILE_LIMIT: u64 = 1024 * 1024;
 
 /// The task's Compose override, in `.git/impulse/tasks/<task>/` so the
 /// project's own files don't change; `COMPOSE_FILE` for it.
@@ -1231,10 +1283,17 @@ fn write_compose_override(
     let common = branches::common_git_directory(path)?;
     let text =
         compose_file::ComposeFile::parse(&text).task_override(task, slot, config.port_offset)?;
-    let folder = task_folder(task, &common);
-    let file = Path::new(&folder).join("compose.override.yml");
-    std::fs::create_dir_all(&folder).ok()?;
-    std::fs::write(&file, text).ok()?;
+    let file = Path::new(&task_folder(task, &common)).join("compose.override.yml");
+    // Inside the git folder, through no link planted there.
+    safe_fs::write_inside(
+        Path::new(&common),
+        &Path::new("impulse/tasks")
+            .join(task)
+            .join("compose.override.yml"),
+        text.as_bytes(),
+        None,
+    )
+    .ok()?;
     let own = [
         "compose.override.yaml",
         "compose.override.yml",
@@ -1481,13 +1540,6 @@ impl Workbench {
                 let mut files = copies.clone();
                 files.extend(env_file_copy(config.as_ref(), &root, &copies));
                 copy_files(&files, &root, &path);
-                for folder in config
-                    .as_ref()
-                    .map(|c| c.worktree_clone.clone())
-                    .unwrap_or_default()
-                {
-                    folder_clone::clone(&folder, &root, &path);
-                }
                 // The base it will be merged into: what New Task would start from.
                 let main = snapshot::snapshot(&root, false);
                 let base = main
@@ -1596,7 +1648,10 @@ impl Workbench {
         then: Then<()>,
     ) {
         let needed = config.as_ref().is_some_and(|c| {
-            c.database_folder.is_some() || c.has_task_values() || c.compose_override
+            !c.worktree_clone.is_empty()
+                || c.database_folder.is_some()
+                || c.has_task_values()
+                || c.compose_override
         });
         if !needed {
             return then(self, (), window, cx);
@@ -1764,4 +1819,73 @@ pub(crate) fn confirm(
         alert
     }
     .show(window, cx);
+}
+
+#[cfg(test)]
+mod trust_key_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn repositories_side_by_side_are_trusted_apart() {
+        let base = std::env::temp_dir().join(format!("impulse-trust-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        // An ordinary repository and its task: one key, the repository.
+        let app = base.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(
+            &app,
+            &["worktree", "add", "-q", "-b", "fix", "../app.worktrees/fix"],
+        );
+        let app_key = repository_trust_key(&app.to_string_lossy());
+        assert_eq!(app_key, app.to_string_lossy());
+        assert_eq!(
+            repository_trust_key(&base.join("app.worktrees/fix").to_string_lossy()),
+            app_key
+        );
+        // Two bare repositories in one folder, each with a checkout: their
+        // git folders share a parent, their keys don't.
+        for name in ["one", "two"] {
+            git(&base, &["init", "-q", "--bare", &format!("{name}.git")]);
+            let bare = base.join(format!("{name}.git"));
+            git(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--orphan",
+                    "-b",
+                    "main",
+                    &format!("../{name}"),
+                ],
+            );
+        }
+        let one = repository_trust_key(&base.join("one").to_string_lossy());
+        let two = repository_trust_key(&base.join("two").to_string_lossy());
+        assert_ne!(one, two);
+        assert_ne!(one, base.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

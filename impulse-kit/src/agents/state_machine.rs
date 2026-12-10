@@ -128,6 +128,11 @@ pub struct AgentStateMachine {
     /// sits at its prompt (no spinner, maybe a reminder that it's waiting
     /// for input) while they work.
     awaiting_subagents: bool,
+    /// The state is what the agent itself reported (a hook, a status
+    /// report), not a guess from silence, a stopped spinner, a bell or the
+    /// starting default. An Idle or Done that's only guessed may be a
+    /// question no hook announced, which a Return would answer.
+    reported: bool,
 }
 
 fn seconds(value: f64) -> Duration {
@@ -165,11 +170,20 @@ impl AgentStateMachine {
             spinner_stopped: None,
             ended_by_spinner: false,
             awaiting_subagents: false,
+            reported: false,
         }
     }
 
     pub fn state(&self) -> AgentState {
         self.state
+    }
+
+    /// At its prompt (Idle or Done) by the agent's own report: only then is
+    /// it known that no question is open, so text typed in can be sent
+    /// with Return. One reached by a timeout, or never reported, may sit on
+    /// an approval prompt.
+    pub fn ready_reported(&self) -> bool {
+        self.reported && matches!(self.state, AgentState::Idle | AgentState::Done)
     }
 
     /// When `state` last changed.
@@ -190,6 +204,32 @@ impl AgentStateMachine {
 
     /// Apply an event. Returns true when `state` changed.
     pub fn handle(&mut self, event: AgentEvent, now: Instant) -> bool {
+        // What a hook says the agent is at, even when it's no change (the
+        // default Idle confirmed by SessionStart).
+        let says = matches!(
+            &event,
+            AgentEvent::Hook(
+                AgentHook::SessionStarted
+                    | AgentHook::Stopped
+                    | AgentHook::Failed(_)
+                    | AgentHook::Interrupted
+                    | AgentHook::Status(_)
+            )
+        );
+        let from_hook = matches!(event, AgentEvent::Hook(_));
+        let acknowledged = event == AgentEvent::Acknowledged;
+        let changed = self.apply(event, now);
+        if self.state != AgentState::Exited {
+            if says || (changed && from_hook) {
+                self.reported = true;
+            } else if changed && !acknowledged {
+                self.reported = false;
+            }
+        }
+        changed
+    }
+
+    fn apply(&mut self, event: AgentEvent, now: Instant) -> bool {
         if self.state == AgentState::Exited && event != AgentEvent::Exited {
             return false;
         }
@@ -373,6 +413,8 @@ impl AgentStateMachine {
         };
         let changed = self.transition(next, now);
         self.ended_by_spinner = self.hooks_active && self.spinner_stopped.is_some();
+        // A guess: the turn may have ended on a question no hook announced.
+        self.reported = false;
         changed
     }
 
@@ -511,6 +553,40 @@ mod tests {
 
     fn title(text: &str) -> AgentEvent {
         AgentEvent::Title(text.into())
+    }
+
+    #[test]
+    fn only_a_reported_prompt_counts_as_ready() {
+        let c = clock();
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        // The starting Idle is a default, not a report.
+        assert_eq!(machine.state(), AgentState::Idle);
+        assert!(!machine.ready_reported());
+        assert!(hook(&mut machine, AgentHook::PromptSubmitted, c.at(1.0)));
+        assert!(hook(&mut machine, AgentHook::Stopped, c.at(2.0)));
+        assert!(machine.ready_reported());
+        // Acknowledging keeps what was known.
+        assert!(machine.handle(AgentEvent::Acknowledged, c.at(3.0)));
+        assert!(machine.ready_reported());
+
+        // A turn ended by silence (a question no hook announced) is a guess.
+        assert!(hook(&mut machine, AgentHook::PromptSubmitted, c.at(4.0)));
+        assert!(machine.tick(c.at(4.0 + 400.0)));
+        assert_eq!(machine.state(), AgentState::Idle);
+        assert!(!machine.ready_reported());
+
+        // SessionStarted confirms the default Idle without changing it.
+        let mut fresh = AgentStateMachine::new(c.at(0.0));
+        assert!(!hook(&mut fresh, AgentHook::SessionStarted, c.at(1.0)));
+        assert!(fresh.ready_reported());
+
+        // Without hooks every Idle or Done is a guess.
+        let mut plain = AgentStateMachine::new(c.at(0.0));
+        stream(&mut plain, &c, 1.0, 3.0);
+        assert_eq!(plain.state(), AgentState::Working);
+        assert!(plain.handle(AgentEvent::Bell, c.at(3.5)));
+        assert_eq!(plain.state(), AgentState::Done);
+        assert!(!plain.ready_reported());
     }
 
     #[test]

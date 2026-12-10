@@ -855,11 +855,13 @@ impl Workbench {
                     // shown in the file manager instead, never a click away.
                     let file = path.to_path_buf();
                     let runs = impulse_kit::text_file::opens_as_program(&file);
+                    // What was judged: the file behind any link.
+                    let real = impulse_kit::text_file::target(&file);
                     let open: crate::tasks::Run = Rc::new(move |_, cx| {
                         if runs {
                             crate::file_tree_actions::reveal(&file, cx)
                         } else {
-                            cx.open_with_system(&file)
+                            cx.open_with_system(&real)
                         }
                     });
                     return crate::toasts::show(

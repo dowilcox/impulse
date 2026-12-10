@@ -193,6 +193,12 @@ because gpui-component builds that struct as a full literal.
   line's first non-blank character, then to column 0, on a wrapped line's
   later rows to the row's start first; `selected_ranges` reads every
   selection. GPUI Kit's `MoveHome` is unchanged.
+- **Links in a text view with no handler** (`text/text_view.rs`,
+  `set_default_link_click`): the app's own policy, a global, where a
+  `TextView` sets no `on_link_click` (the editor's hover, diagnostic and
+  completion popovers render a language server's Markdown that way); without
+  one, only `http` and `https` links open. They opened any scheme through
+  the OS (`file:` to an app, custom handlers). Not an option: a fix.
 
 ### gpui-component
 

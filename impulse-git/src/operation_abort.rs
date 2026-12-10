@@ -284,8 +284,15 @@ pub fn record_path(git_dir: &str) -> String {
         .into_owned()
 }
 
+/// The most an operation's record holds: a few refs and paths.
+const RECORD_LIMIT: u64 = 4 * 1024 * 1024;
+
 pub fn load_record(git_dir: &str) -> Option<StartRecord> {
-    serde_json::from_slice(&std::fs::read(record_path(git_dir)).ok()?).ok()
+    serde_json::from_slice(&crate::raw::read_git_file(
+        Path::new(&record_path(git_dir)),
+        RECORD_LIMIT,
+    )?)
+    .ok()
 }
 
 fn save_record(record: &StartRecord, git_dir: &str) {
@@ -293,11 +300,7 @@ fn save_record(record: &StartRecord, git_dir: &str) {
         return;
     };
     // Atomically: written beside it, then moved into place.
-    let path = record_path(git_dir);
-    let temp = format!("{path}.{}", crate::raw::unique_id());
-    if std::fs::write(&temp, data).is_ok() && std::fs::rename(&temp, &path).is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let _ = crate::raw::write_git_file(Path::new(&record_path(git_dir)), &data);
 }
 
 fn remove_record(git_dir: &str) {

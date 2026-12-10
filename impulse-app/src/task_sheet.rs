@@ -24,7 +24,7 @@ use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::git::task_registry;
 use impulse_kit::git::worktree_tasks;
 use impulse_kit::project::config::ProjectConfig;
-use impulse_kit::project::{detector, folder_clone, task_environment};
+use impulse_kit::project::{detector, task_environment};
 
 use crate::settings_view::{choice_select, Choice, ChoiceSelect};
 use crate::tasks::{self, toast, ToastKind};
@@ -1015,6 +1015,8 @@ impl Render for TaskSheet {
 
 /// What creating a task did, for the toasts.
 struct Created {
+    /// Started from a commit only someone else's branch reaches.
+    from_elsewhere: bool,
     slot: Option<i64>,
     moved: Option<Moved>,
     move_failure: Option<String>,
@@ -1186,20 +1188,22 @@ impl Workbench {
                 if let Some(failure) = failure {
                     return Err(failure);
                 }
+                // Started from someone else's work (a remote branch no
+                // local one or its upstream reaches): kept restricted, as
+                // New Task from Branch keeps such a branch.
+                let from_elsewhere =
+                    !base.is_empty() && !impulse_git::branches::is_own_commit(&root, &base);
                 // Read (not yet trusted) only to pick a slot whose ports are free.
                 let config = tasks::project_config(&path);
                 let mut files = copies.clone();
                 files.extend(tasks::env_file_copy(config.as_ref(), &root, &copies));
                 tasks::copy_files(&files, &root, &path);
-                for folder in config.as_ref().map(|c| c.worktree_clone.clone()).unwrap_or_default() {
-                    folder_clone::clone(&folder, &root, &path);
-                }
                 let record = tasks::record_created(
                     &path,
                     &branch,
                     &base,
                     &root,
-                    false,
+                    from_elsewhere,
                     match request {
                         Some(request) => tasks::Provenance {
                             created_by: "agent",
@@ -1229,6 +1233,7 @@ impl Workbench {
                     }
                 }
                 Ok(Created {
+                    from_elsewhere,
                     slot: record.as_ref().and_then(|r| r.slot),
                     moved,
                     move_failure,
@@ -1263,8 +1268,11 @@ impl Workbench {
                 if !without_asking {
                     window.close_dialog(cx);
                 }
-                // The same repository: a task folder is as trusted as it is.
-                if workbench.trust.is_trusted(&root) {
+                // The same repository: a task folder is as trusted as it is,
+                // unless it holds someone else's branch.
+                if created.from_elsewhere {
+                    workbench.trust.restrict(&path);
+                } else if workbench.trust.is_trusted(&root) {
                     workbench.trust.trust(&path);
                 }
                 let (root2, path2) = (root.clone(), path.clone());
@@ -1274,14 +1282,10 @@ impl Workbench {
                     cx,
                     Box::new(move |workbench, config, window, cx| {
                         let setup = config.as_ref().and_then(|c| c.setup_script.clone());
-                        workbench.after_preparing(
-                            config,
-                            root2,
-                            path2,
-                            created.slot,
-                            window,
-                            cx,
-                            Box::new(move |workbench, _, window, cx| {
+                        let (from_elsewhere, slot) = (created.from_elsewhere, created.slot);
+                        let (script_branch, script_path) = (branch.clone(), path.clone());
+                        let open: tasks::Then<Option<String>> =
+                            Box::new(move |workbench, setup, window, cx| {
                                 // The agent starts on its brief: as its
                                 // first prompt where its command takes one,
                                 // else typed in once it's up.
@@ -1349,6 +1353,29 @@ impl Workbench {
                                 } else {
                                     workbench
                                         .announce_task(&root, &path, &branch, created, window, cx);
+                                }
+                            });
+                        workbench.after_preparing(
+                            config,
+                            root2,
+                            path2,
+                            slot,
+                            window,
+                            cx,
+                            Box::new(move |workbench, _, window, cx| {
+                                // Someone else's work: its setup script is
+                                // asked about every time.
+                                if from_elsewhere {
+                                    workbench.confirm_branch_script(
+                                        &script_branch,
+                                        &script_path,
+                                        "setup",
+                                        window,
+                                        cx,
+                                        open,
+                                    )
+                                } else {
+                                    open(workbench, setup, window, cx)
                                 }
                             }),
                         );

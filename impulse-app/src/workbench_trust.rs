@@ -325,13 +325,13 @@ impl Workbench {
         };
         let name = folder_name(&folder);
         forget_project_trust(&folder);
-        if let Some(above) = self.trust.revoke(&folder) {
+        if let Some(above) = revoke_with_tasks(&self.trust, &folder) {
             let above_name = folder_name(&above);
             let workbench = cx.entity().downgrade();
             let restrict: crate::tasks::Run = Rc::new(move |_, cx| {
                 let above = above.clone();
                 let _ = workbench.update(cx, |w, cx| {
-                    w.trust.revoke(&above);
+                    revoke_with_tasks(&w.trust, &above);
                     forget_project_trust(&above);
                     w.trust_changed(cx);
                 });
@@ -397,6 +397,20 @@ impl Workbench {
                 self.disable_lsp(index, cx);
             }
         }
+        // Files of a restricted folder open in a workspace still trusted
+        // lose their servers too, and the servers working there stop.
+        let editors: Vec<Entity<EditorTab>> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces().filter_map(Surface::editor).cloned())
+            .collect();
+        for editor in editors {
+            let path = editor.read(cx).path.to_string_lossy().into_owned();
+            if !self.trust.is_trusted(&path) {
+                editor.update(cx, |editor, cx| editor.stop_lsp(cx));
+            }
+        }
+        LspHub::stop_untrusted(&self.trust);
         cx.notify();
     }
 
@@ -849,6 +863,44 @@ pub(crate) fn share_trust(trust: std::sync::Arc<impulse_kit::trust::WorkspaceTru
     let _ = SHARED_TRUST.set(trust);
 }
 
+/// Stop trusting `folder` and, when it's a repository's main checkout, the
+/// task folders beside it that were trusted along with it (its
+/// `.worktrees` folder and the tasks its registry lists): restricting a
+/// repository restricts its tasks. Returns what `WorkspaceTrust::revoke`
+/// does for `folder`.
+pub(crate) fn revoke_with_tasks(
+    trust: &impulse_kit::trust::WorkspaceTrust,
+    folder: &str,
+) -> Option<String> {
+    let above = trust.revoke(folder);
+    for task in task_folders(folder) {
+        trust.revoke(&task);
+    }
+    above
+}
+
+/// The task folders of the repository whose main checkout is `folder`
+/// (none when it isn't one).
+fn task_folders(folder: &str) -> Vec<String> {
+    use impulse_kit::git::{task_registry, worktree_tasks};
+    let Some(common) = impulse_git::branches::common_git_directory(folder) else {
+        return Vec::new();
+    };
+    let main = crate::tasks::main_checkout_root(folder);
+    if task_registry::canonical(&main) != task_registry::canonical(folder) {
+        return Vec::new();
+    }
+    let tasks_folder = worktree_tasks::worktree_path(&main, "");
+    let mut folders = vec![tasks_folder.trim_end_matches('/').to_string()];
+    folders.extend(
+        task_registry::TaskRegistry::load(&common)
+            .tasks
+            .into_iter()
+            .map(|t| t.path),
+    );
+    folders
+}
+
 /// The trust list every window shares.
 pub(crate) fn shared_trust() -> Option<std::sync::Arc<impulse_kit::trust::WorkspaceTrust>> {
     SHARED_TRUST.get().cloned()
@@ -859,4 +911,34 @@ pub(crate) fn is_trusted(path: &str) -> bool {
     SHARED_TRUST
         .get()
         .is_some_and(|trust| trust.is_trusted(path))
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    #[test]
+    fn restricting_a_repository_restricts_its_tasks() {
+        let base = std::env::temp_dir().join(format!("impulse-revoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let repo = impulse_kit::trust::normalize(&repo.to_string_lossy());
+        let task = format!("{}/app.worktrees/fix", base.to_string_lossy());
+        let trust = impulse_kit::trust::WorkspaceTrust::new(None);
+        trust.trust(&repo);
+        trust.trust(&task);
+        assert!(trust.is_trusted(&task));
+        assert_eq!(revoke_with_tasks(&trust, &repo), None);
+        assert!(!trust.is_trusted(&repo));
+        assert!(!trust.is_trusted(&task));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

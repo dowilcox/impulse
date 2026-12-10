@@ -92,22 +92,69 @@ pub fn shell_command(text: &str) -> String {
     }
 }
 
-/// `source` as blocks.
+/// How deep blocks (quotes in quotes, lists in lists) and inline styles
+/// nest before the rest is shown as plain text: each level is a call, and
+/// a crafted file could nest deep enough to overflow the stack.
+pub const MAX_DEPTH: usize = 64;
+
+/// `source` as blocks; a note instead past
+/// [`crate::markdown_preview::MAX_MARKDOWN_SIZE`].
 pub fn parse(source: &str) -> Vec<Block> {
+    if source.len() > crate::markdown_preview::MAX_MARKDOWN_SIZE {
+        return vec![Block::Paragraph(vec![Span {
+            text: "This file is too large to preview.".into(),
+            ..Span::default()
+        }])];
+    }
     let arena = comrak::Arena::new();
     let mut options = comrak::Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
     options.extension.tasklist = true;
     let root = comrak::parse_document(&arena, source, &options);
-    blocks(root)
+    blocks(root, 0)
 }
 
-fn blocks<'a>(parent: &'a AstNode<'a>) -> Vec<Block> {
-    parent.children().filter_map(block).collect()
+fn blocks<'a>(parent: &'a AstNode<'a>, depth: usize) -> Vec<Block> {
+    if depth >= MAX_DEPTH {
+        // Too deep: what's left, as one paragraph of plain text.
+        let text = flat_text(parent);
+        return if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![Block::Paragraph(vec![Span {
+                text,
+                ..Span::default()
+            }])]
+        };
+    }
+    parent
+        .children()
+        .filter_map(|node| block(node, depth + 1))
+        .collect()
 }
 
-fn block<'a>(node: &'a AstNode<'a>) -> Option<Block> {
+/// The text under `node`, without walking it by recursion.
+fn flat_text<'a>(node: &'a AstNode<'a>) -> String {
+    let mut text = String::new();
+    for descendant in node.descendants() {
+        match &descendant.data().value {
+            NodeValue::Text(t) => text.push_str(t),
+            NodeValue::Code(code) => text.push_str(&code.literal),
+            NodeValue::CodeBlock(code) => text.push_str(&code.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => text.push(' '),
+            NodeValue::Paragraph | NodeValue::Heading(_) | NodeValue::Item(_)
+                if !text.is_empty() && !text.ends_with(' ') =>
+            {
+                text.push(' ');
+            }
+            _ => {}
+        }
+    }
+    text
+}
+
+fn block<'a>(node: &'a AstNode<'a>, depth: usize) -> Option<Block> {
     let value = node.data().value.clone();
     Some(match value {
         NodeValue::Heading(heading) => Block::Heading {
@@ -137,7 +184,7 @@ fn block<'a>(node: &'a AstNode<'a>) -> Option<Block> {
             text: code.literal.trim_end_matches('\n').to_string(),
         },
         NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) | NodeValue::Alert(_) => {
-            Block::Quote(blocks(node))
+            Block::Quote(blocks(node, depth))
         }
         NodeValue::List(list) => Block::List {
             ordered: list.list_type == ListType::Ordered,
@@ -151,7 +198,7 @@ fn block<'a>(node: &'a AstNode<'a>) -> Option<Block> {
                     };
                     ListItem {
                         task,
-                        blocks: blocks(item),
+                        blocks: blocks(item, depth + 1),
                     }
                 })
                 .collect(),
@@ -191,7 +238,7 @@ fn block<'a>(node: &'a AstNode<'a>) -> Option<Block> {
 /// The text of `node`'s inline children as styled spans.
 fn inlines<'a>(node: &'a AstNode<'a>) -> Inlines {
     let mut spans = Vec::new();
-    collect(node, &Span::default(), &mut spans);
+    collect(node, &Span::default(), &mut spans, 0);
     // Neighbours that look the same join up.
     let mut merged: Inlines = Vec::new();
     for span in spans {
@@ -209,7 +256,14 @@ fn inlines<'a>(node: &'a AstNode<'a>) -> Inlines {
     merged
 }
 
-fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines) {
+fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines, depth: usize) {
+    if depth >= MAX_DEPTH {
+        out.push(Span {
+            text: flat_text(node),
+            ..style.clone()
+        });
+        return;
+    }
     for child in node.children() {
         let value = child.data().value.clone();
         let text = |text: &str| Span {
@@ -232,6 +286,7 @@ fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines) {
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
             NodeValue::Strong => collect(
                 child,
@@ -240,6 +295,7 @@ fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines) {
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
             NodeValue::Strikethrough => collect(
                 child,
@@ -248,6 +304,7 @@ fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines) {
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
             NodeValue::Link(link) => collect(
                 child,
@@ -256,18 +313,19 @@ fn collect<'a>(node: &'a AstNode<'a>, style: &Span, out: &mut Inlines) {
                     ..style.clone()
                 },
                 out,
+                depth + 1,
             ),
             // Inside text an image is its alt text.
-            NodeValue::Image(_) => collect(child, style, out),
+            NodeValue::Image(_) => collect(child, style, out, depth + 1),
             NodeValue::HtmlInline(_) | NodeValue::Raw(_) => {}
-            _ => collect(child, style, out),
+            _ => collect(child, style, out, depth + 1),
         }
     }
 }
 
 fn plain_text<'a>(node: &'a AstNode<'a>) -> String {
     let mut spans = Vec::new();
-    collect(node, &Span::default(), &mut spans);
+    collect(node, &Span::default(), &mut spans, 0);
     spans.into_iter().map(|s| s.text).collect()
 }
 
@@ -296,11 +354,17 @@ pub fn resolve_link(href: &str, folder: &std::path::Path) -> LinkTarget {
         return LinkTarget::Anchor(decoded.to_lowercase());
     }
     let lower = href.to_ascii_lowercase();
-    if ["http://", "https://", "mailto:"]
+    if ["http://", "https://"]
         .iter()
         .any(|scheme| lower.starts_with(scheme))
     {
         return LinkTarget::Web(href.to_string());
+    }
+    // The address alone: a query can attach a file (attach=) or fill in the
+    // message, which the file's author shouldn't choose.
+    if lower.starts_with("mailto:") {
+        let address = href.split(['?', '#']).next().unwrap_or(href);
+        return LinkTarget::Web(address.to_string());
     }
     let Ok(base) = url::Url::from_directory_path(folder) else {
         return LinkTarget::Other;
@@ -348,6 +412,41 @@ pub fn heading_slugs(blocks: &[Block]) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Quote(inner) => 1 + depth(inner),
+                Block::List { items, .. } => {
+                    1 + items.iter().map(|i| depth(&i.blocks)).max().unwrap_or(0)
+                }
+                _ => 1,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn deep_nesting_is_cut_short_not_followed() {
+        // Quotes in quotes, lists in lists, emphasis in emphasis: on a
+        // test thread's small stack.
+        let quotes = format!("{}deep", "> ".repeat(20_000));
+        let parsed = parse(&quotes);
+        assert!(depth(&parsed) <= MAX_DEPTH + 1);
+        assert!(format!("{parsed:?}").contains("deep"));
+        let lists: String = (0..5_000)
+            .map(|i| format!("{}- x\n", "  ".repeat(i)))
+            .collect();
+        assert!(depth(&parse(&lists)) <= 2 * MAX_DEPTH + 2);
+        let emphasis = format!("{}x{}", "*_".repeat(5_000), "_*".repeat(5_000));
+        let _ = parse(&emphasis);
+        let links = format!("{}x{}", "[".repeat(10_000), "](u)".repeat(10_000));
+        let _ = parse(&links);
+        // Past the size limit: a note.
+        let big = "x".repeat(crate::markdown_preview::MAX_MARKDOWN_SIZE + 1);
+        assert_eq!(parse(&big).len(), 1);
+    }
 
     fn span(text: &str) -> Span {
         Span {
@@ -459,6 +558,10 @@ mod tests {
         assert_eq!(
             resolve_link("javascript:alert(1)", folder),
             LinkTarget::Other
+        );
+        assert_eq!(
+            resolve_link("mailto:x@example.com?attach=/etc/passwd&body=hi", folder),
+            LinkTarget::Web("mailto:x@example.com".into())
         );
     }
 

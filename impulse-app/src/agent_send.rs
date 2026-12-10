@@ -378,6 +378,24 @@ fn operation_name(operation: Option<&impulse_git::RepoOperation>) -> Option<&'st
     }
 }
 
+/// The most of a conflicted file read for the prompt (which holds only
+/// its conflict blocks, cut to `conflict_prompt::DEFAULT_LIMIT`).
+const CONFLICTED_FILE_LIMIT: u64 = 1024 * 1024;
+
+/// A conflicted file's text, when it's a regular file in the repository of
+/// at most [`CONFLICTED_FILE_LIMIT`] reached through no link: a merge can
+/// leave anything at that path, and this is read as the menu opens. Never
+/// follows a link elsewhere (a network mount), never waits on a FIFO.
+fn conflicted_text(root: &str, path: &str) -> Option<String> {
+    let bytes = impulse_kit::safe_fs::read_inside(
+        std::path::Path::new(root),
+        std::path::Path::new(path),
+        CONFLICTED_FILE_LIMIT,
+    )
+    .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 /// The prompt asking an agent to resolve the conflict blocks in `paths`
 /// (every conflicted file when empty) of the repository at `root`; `None`
 /// when no conflict markers are left.
@@ -395,11 +413,7 @@ fn conflict_prompt(
     };
     let files: Vec<(String, String)> = paths
         .into_iter()
-        .filter_map(|path| {
-            let text =
-                std::fs::read_to_string(std::path::Path::new(&repository.root).join(&path)).ok()?;
-            Some((path, text))
-        })
+        .filter_map(|path| Some((path.clone(), conflicted_text(&repository.root, &path)?)))
         .collect();
     if !files
         .iter()
@@ -481,7 +495,13 @@ pub(crate) fn mark_reviewed(root: &str) {
         use impulse_git::safety;
         let trusted = crate::workbench_trust::is_trusted(&root);
         if safety::create_with("reviewed", &root, safety::REVIEW_PREFIX, trusted).is_ok() {
-            safety::prune(&root, safety::REVIEW_PREFIX, 20, safety::DEFAULT_MAX_AGE);
+            safety::prune(
+                &root,
+                safety::REVIEW_PREFIX,
+                20,
+                safety::DEFAULT_MAX_AGE,
+                trusted,
+            );
         }
     });
 }
@@ -489,6 +509,25 @@ pub(crate) fn mark_reviewed(root: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_conflicted_files_themselves_are_read() {
+        let root = std::env::temp_dir().join(format!("impulse-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let text = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
+        std::fs::write(root.join("a.txt"), text).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", root.join("link")).unwrap();
+        let big = std::fs::File::create(root.join("big.txt")).unwrap();
+        big.set_len(CONFLICTED_FILE_LIMIT + 1).unwrap();
+        let root_text = root.to_string_lossy();
+        assert_eq!(conflicted_text(&root_text, "a.txt").as_deref(), Some(text));
+        assert_eq!(conflicted_text(&root_text, "link"), None);
+        assert_eq!(conflicted_text(&root_text, "big.txt"), None);
+        assert_eq!(conflicted_text(&root_text, "../outside"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn pastes_keep_line_ends_only_when_bracketed() {

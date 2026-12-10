@@ -302,6 +302,7 @@ fn prune_now(root: &str) {
         safety::CHECKPOINT_PREFIX,
         200,
         safety::DEFAULT_MAX_AGE,
+        crate::workbench_trust::is_trusted(root),
     )
     .into_iter()
     .collect();

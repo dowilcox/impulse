@@ -69,26 +69,32 @@ fn sha_regex() -> &'static Regex {
 /// the sentence punctuation or unbalanced closing bracket after them (also
 /// the editor's underlined links).
 pub fn urls(line: &str) -> Vec<Range<usize>> {
+    const PAIRS: [(u8, u8); 3] = [(b'(', b')'), (b'[', b']'), (b'{', b'}')];
     url_regex()
         .find_iter(line)
         .map(|url| {
+            let bytes = &line.as_bytes()[url.start()..url.end()];
+            // Each bracket counted once, then kept up to date as the end
+            // comes in: a run of closing brackets costs one pass, not one
+            // per bracket.
+            let mut opening = [0usize; 3];
+            let mut closing = [0usize; 3];
+            for &b in bytes {
+                for (i, &(open, close)) in PAIRS.iter().enumerate() {
+                    opening[i] += usize::from(b == open);
+                    closing[i] += usize::from(b == close);
+                }
+            }
             let mut end = url.end();
             while end > url.start() {
                 let last = line.as_bytes()[end - 1];
                 if b".,;:!?'\"".contains(&last) {
                     end -= 1;
-                } else if let Some(open) = match last {
-                    b')' => Some(b'('),
-                    b']' => Some(b'['),
-                    b'}' => Some(b'{'),
-                    _ => None,
-                } {
-                    let text = &line.as_bytes()[url.start()..end];
-                    let closing = text.iter().filter(|&&b| b == last).count();
-                    let opening = text.iter().filter(|&&b| b == open).count();
-                    if closing <= opening {
+                } else if let Some(i) = PAIRS.iter().position(|&(_, close)| close == last) {
+                    if closing[i] <= opening[i] {
                         break;
                     }
+                    closing[i] -= 1;
                     end -= 1;
                 } else {
                     break;
@@ -215,6 +221,17 @@ pub fn labels_from(count: usize, alphabet: &[char]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_run_of_closing_brackets_is_trimmed_in_one_pass() {
+        let url = "https://example.com/a_(b)";
+        let line = format!("{url}{}", ")".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(urls(&line), vec![0..url.len()]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(urls("(see https://x.org/a_(b)).")[0], 5..24);
+        assert_eq!(urls("[https://x.org/]]")[0], 1..15);
+    }
 
     #[test]
     fn finds_each_kind_without_overlaps() {

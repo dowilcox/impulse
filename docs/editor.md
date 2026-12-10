@@ -24,7 +24,7 @@ Every file opens in its own editor tab. A file that's already open in the window
 Some files don't open as text:
 
 - **Images** (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.bmp`, `.ico`, `.tiff`, `.tif`) open in an image tab. See [Image tabs](#image-tabs).
-- **Binary files** (anything with a NUL byte in its first 8 KB) don't open. A message offers **Open in Default App**, or **Reveal in Finder** (**Show in File Manager** on Linux) for a file that would run when opened (a program, a script, an app, a `.command` or an installer).
+- **Binary files** (anything with a NUL byte in its first 8 KB) don't open. A message offers **Open in Default App**, or **Reveal in Finder** (**Show in File Manager** on Linux) for a file that would run when opened (a program, a script such as a `.py` or `.command`, an app or an installer, or a symlink to one).
 - **Files that aren't UTF-8** don't open either, so a save can't overwrite them with the wrong encoding. The same **Open in Default App** button appears.
 - **Files over 10 MB** don't open: a message says the file is too large for the editor and offers **View in Terminal**, which pages through it with `less` in a new terminal tab.
 - **Files over 5 MB** open read-only, so the editor stays responsive. They aren't reloaded on every write either: when one changes on disk, "_file_ changed on disk." appears with a **Reload** button.
@@ -232,6 +232,7 @@ Language servers can run a project's own code (TypeScript plugins, build scripts
 - Untitled files have no language server until you save them.
 - A request a server doesn't answer in time is given up on, and the server is told to stop working on it: after 5 seconds for completions, hover, signature help, go to definition, highlights, inlay hints and checking where a rename starts, 10 for formatting and code actions, and 15 for the rest (the editor stops waiting at the same time). A newer request of the same kind for the same file (completions as you type, say) replaces the one still waiting.
 - When you quit, every server is asked to shut down at once; any still running two seconds later is stopped.
+- Links in a server's hover, diagnostic, completion or signature documentation open the way terminal links do: `http` and `https` in your browser, `mailto` with just its address, a `file` link's file in the editor, and any other kind of link only after asking, showing the full target.
 
 ### Adding or replacing servers
 
@@ -256,7 +257,7 @@ For example, to use `gopls` for Go files:
 
 Language ids are the usual ones, as in VS Code (`go`, `ruby`, `java`, …), including `typescriptreact` and `javascriptreact` for `.tsx` and `.jsx`, `shellscript` for shell scripts, `fish` for fish scripts, and `jsonc`, `vue` and `svelte`. If the file has a mistake, Impulse ignores all of it.
 
-A project can have its own settings in `.impulse/lsp.json` (or `.impulse-lsp.json`) in its folder. They apply to files in that folder and below, within its repository; a folder deeper down with its own file uses that one instead. Because a project file comes with the code you open, it can only use `language_servers` to choose among servers that already exist (built in, or defined in your own `lsp.json`) and set `root_markers`; any `servers` in it are ignored. For example, to skip ESLint and Tailwind for TypeScript in one project:
+A project can have its own settings in `.impulse/lsp.json` (or `.impulse-lsp.json`) in its folder. They apply to files in that folder and below, within its repository and the trusted folder (a file above the folder you trusted is never read); a folder deeper down with its own file uses that one instead. Because a project file comes with the code you open, it can only use `language_servers` to choose among servers that already exist (built in, or defined in your own `lsp.json`) and set `root_markers`; any `servers` in it are ignored. For example, to skip ESLint and Tailwind for TypeScript in one project:
 
 ```json
 {
@@ -360,7 +361,7 @@ Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`) can be shown rend
 
 ![README.md in the editor with its rendered preview beside it, including a shell code block with a Run button](images/editor-markdown-preview.png)
 
-The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder. Clicking a web or `mailto:` link opens your browser; clicking a link to a local file opens it in an editor tab; `#anchor` links scroll the page.
+The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder, as long as they stay inside its repository (or its folder, outside one) and go through no symlink; absolute paths and remote images show their alt text. Clicking a web or `mailto:` link opens your browser (or mail app, with just the address); clicking a link to a local file opens it in an editor tab; `#anchor` links scroll the page.
 
 Raw HTML in the Markdown isn't rendered: it's left out of the preview, and unsafe link targets are removed. This is deliberate, so a repository's README can't run anything in Impulse. Files over 1 MB aren't previewed.
 
@@ -375,7 +376,7 @@ For example, a `trailhead` README block containing `$ npm install` and `$ npm ru
 
 ### SVG
 
-SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB aren't previewed.
+SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB, or declaring a size too large to draw (past about 32 million pixels on a Retina display), aren't previewed.
 
 ### Image tabs
 

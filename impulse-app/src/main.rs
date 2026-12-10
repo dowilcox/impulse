@@ -62,6 +62,7 @@ mod image_view;
 mod instance;
 mod keybindings_view;
 mod kit_theme;
+mod links;
 mod lsp_hub;
 mod markdown_view;
 mod menus;
@@ -362,6 +363,7 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        links::init(cx);
         base_rules::register();
         settings_store::SettingsStore::init(cx);
         display_options::init(cx);

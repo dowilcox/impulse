@@ -587,6 +587,11 @@ impl EditorTab {
         hooks: EditorHooks,
         cx: &mut Context<Self>,
     ) {
+        // Stopped, or its folder restricted, while it was starting.
+        if client.is_retired() || !crate::workbench_trust::is_trusted(&self.path.to_string_lossy())
+        {
+            return;
+        }
         let text = self.state.read(cx).text().clone();
         let Some(link) = DocumentLink::open(client, &self.path, &self.language, &text) else {
             return;
@@ -632,6 +637,17 @@ impl EditorTab {
             self.detach_server(id, cx);
         }
         !retired.is_empty()
+    }
+
+    /// Drop every server, and those still starting (its folder was
+    /// restricted).
+    pub(crate) fn stop_lsp(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.links.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.detach_server(&id, cx);
+        }
+        self._lsp_start.clear();
+        self.lsp_pending.clear();
     }
 
     /// Drop server `id` (it crashed), so `start_lsp` attaches it again.
@@ -1235,7 +1251,11 @@ impl EditorTab {
     /// The SVG drawn centered and scaled down to fit, without its scripts,
     /// `foreignObject` and event handlers (`svg_preview::sanitize_svg`).
     fn svg_preview(source: &str) -> gpui_kit::AnyElement {
-        let body = if source.len() > impulse_kit::svg_preview::MAX_SVG_SIZE {
+        // Drawn at its declared size (at a Retina display's scale) before
+        // it's scaled down: a file can declare any size.
+        let body = if source.len() > impulse_kit::svg_preview::MAX_SVG_SIZE
+            || !impulse_kit::svg_preview::fits_preview(source, 2.0)
+        {
             gpui_kit::div()
                 .child("This SVG is too large to preview.")
                 .into_any_element()

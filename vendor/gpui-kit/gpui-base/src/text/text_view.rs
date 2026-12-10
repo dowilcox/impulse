@@ -129,8 +129,39 @@ pub(crate) fn handle_link_click(
         ClickEvent::Keyboard(_) => true,
         ClickEvent::Touch(click) => !click.long_press,
     } {
-        cx.open_url(&url);
+        // Impulse: a view with no handler of its own (the editor's hover,
+        // diagnostic and completion popovers, showing a language server's
+        // Markdown) takes the app's link policy, `set_default_link_click`;
+        // without one only web links open, since `open_url` hands any other
+        // scheme (file:, custom ones) to the OS as written.
+        if let Some(default) = cx.try_global::<DefaultLinkClick>().map(|d| d.0.clone()) {
+            default(&url, &event, window, cx);
+        } else if is_web_link(&url) {
+            cx.open_url(&url);
+        }
     }
+}
+
+/// Impulse: what a link click does in a view that sets no `on_link_click`.
+#[derive(Clone)]
+struct DefaultLinkClick(Arc<LinkClickHandlerFn>);
+
+impl Global for DefaultLinkClick {}
+
+/// Impulse: the app's policy for links in views that set no `on_link_click`
+/// of their own.
+pub fn set_default_link_click(
+    cx: &mut App,
+    handler: impl Fn(&SharedString, &ClickEvent, &mut Window, &mut App) + Send + Sync + 'static,
+) {
+    cx.set_global(DefaultLinkClick(Arc::new(handler)));
+}
+
+/// Impulse: an `http:` or `https:` link.
+fn is_web_link(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
 }
 
 /// A text view that can render Markdown or HTML.
@@ -2870,6 +2901,20 @@ mod tests {
         cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
 
         assert_eq!(cx.opened_url(), Some("https://example.com".to_string()));
+    }
+
+    // Impulse: with no handler, only web links open by default.
+    #[gpui::test]
+    fn other_schemes_do_not_open_without_handler(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            TextViewTestRoot::new("[example](file:///Applications/Calculator.app)", cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+
+        cx.simulate_click(point(px(10.), px(10.)), Modifiers::default());
+
+        assert_eq!(cx.opened_url(), None);
     }
 
     #[gpui::test]

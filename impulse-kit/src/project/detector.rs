@@ -5,7 +5,6 @@
 //! cloned. Everything here is a suggestion for the user to accept or edit.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 
 use super::compose_file::{self, ComposeFile, Port, Service};
@@ -138,7 +137,7 @@ const DATABASE_NAME_KEYS: [&str; 5] = [
 pub fn suggest(root: &str, ignored: &[String]) -> ProjectSuggestions {
     let mut suggestions = ProjectSuggestions::default();
     let exists = |relative: &str| Path::new(&join(root, relative)).exists();
-    let read = |relative: &str| fs::read_to_string(join(root, relative)).ok();
+    let read = |relative: &str| super::read_text(root, relative);
 
     let compose = compose_file::find(root).map(|(name, text)| (name, ComposeFile::parse(&text)));
     suggestions.compose_file_name = compose.as_ref().map(|(name, _)| name.clone());
@@ -609,6 +608,7 @@ pub fn make_targets(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::process::{Command, Stdio};
 
     fn write(root: &Path, name: &str, text: &str) {

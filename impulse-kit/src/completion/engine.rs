@@ -321,14 +321,30 @@ fn values(
 pub mod sources {
     use super::*;
 
+    /// The most of a project file (package.json, a Makefile, a justfile)
+    /// read for completions: they come with the code, and are read again
+    /// for every menu.
+    pub const SOURCE_LIMIT: u64 = 4 * 1024 * 1024;
+
+    /// The most Makefile targets listed.
+    pub const MAX_MAKE_TARGETS: usize = 5_000;
+
+    /// `path`'s bytes when it's a regular file within [`SOURCE_LIMIT`].
+    fn read_source(path: &Path) -> Option<Vec<u8>> {
+        crate::safe_fs::read_limited(path, SOURCE_LIMIT).ok()
+    }
+
+    fn read_source_text(path: &Path) -> Option<String> {
+        read_source(path).and_then(|bytes| String::from_utf8(bytes).ok())
+    }
+
     /// package.json scripts (name, command), from the nearest package.json
     /// up from `cwd`, sorted by name.
     pub fn package_scripts(cwd: Option<&str>) -> Vec<(String, Option<String>)> {
         let Some(path) = nearest("package.json", cwd) else {
             return Vec::new();
         };
-        let Some(object) = std::fs::read(&path)
-            .ok()
+        let Some(object) = read_source(Path::new(&path))
             .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
         else {
             return Vec::new();
@@ -351,10 +367,16 @@ pub mod sources {
             return Vec::new();
         };
         for name in ["GNUmakefile", "makefile", "Makefile"] {
-            let Ok(text) = std::fs::read_to_string(Path::new(cwd).join(name)) else {
+            let path = Path::new(cwd).join(name);
+            if !path.exists() {
                 continue;
+            }
+            // The one make reads, too large or not a file: nothing.
+            let Some(text) = read_source_text(&path) else {
+                return Vec::new();
             };
             let mut targets: Vec<String> = Vec::new();
+            let mut seen: std::collections::HashSet<&str> = Default::default();
             for line in lines(&text) {
                 let Some(first) = line.chars().next() else {
                     continue;
@@ -371,10 +393,13 @@ pub mod sources {
                     continue;
                 }
                 for target in line[..colon].split(' ').filter(|t| !t.is_empty()) {
-                    if target.contains(['%', '$', '=']) || targets.iter().any(|t| t == target) {
+                    if target.contains(['%', '$', '=']) || !seen.insert(target) {
                         continue;
                     }
                     targets.push(target.to_string());
+                    if targets.len() >= MAX_MAKE_TARGETS {
+                        return targets;
+                    }
                 }
             }
             return targets;
@@ -390,7 +415,7 @@ pub mod sources {
         else {
             return Vec::new();
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = read_source_text(Path::new(&path)) else {
             return Vec::new();
         };
         let mut recipes = Vec::new();
@@ -487,6 +512,27 @@ pub mod sources {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn makefile_targets_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("impulse-make-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        // Many distinct targets: listed up to the cap, quickly.
+        let text: String = (0..60_000).map(|i| format!("t{i}:\n")).collect();
+        fs::write(dir.join("Makefile"), &text).unwrap();
+        let started = std::time::Instant::now();
+        let targets = sources::make_targets(Some(&cwd));
+        assert_eq!(targets.len(), sources::MAX_MAKE_TARGETS);
+        assert_eq!(targets[1], "t1");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // Past the size limit: none.
+        let file = fs::File::create(dir.join("Makefile")).unwrap();
+        file.set_len(sources::SOURCE_LIMIT + 1).unwrap();
+        assert!(sources::make_targets(Some(&cwd)).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn context(cwd: Option<&str>, home: &str) -> CompletionContext<'static> {
         CompletionContext::new(cwd)

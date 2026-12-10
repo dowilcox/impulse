@@ -124,9 +124,13 @@ pub(crate) fn remove_task(
         };
     }
     let record = tasks::remove_record(root, &main_root);
-    // Impulse's own files for it (a Compose override) go with the folder.
+    // Impulse's own files for it (a Compose override) go with the folder,
+    // through no link planted in `.git/impulse`.
     if let Some(common) = branches::common_git_directory(&main_root) {
-        let _ = std::fs::remove_dir_all(tasks::task_folder(&name_of(root), &common));
+        let _ = impulse_kit::safe_fs::remove_dir_all_inside(
+            Path::new(&common),
+            &Path::new("impulse/tasks").join(name_of(root)),
+        );
     }
     if was_trusted {
         trust.revoke(&folder);

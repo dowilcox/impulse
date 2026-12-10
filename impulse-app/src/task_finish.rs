@@ -1854,12 +1854,24 @@ fn save_landing(landing: Landing, root: &str, cx: &mut Context<Workbench>) {
                 },
                 None => true,
             };
-            let existing = std::fs::read_to_string(&path).unwrap_or_default();
-            if let Some(parent) = Path::new(&path).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // Never through a link planted in `.git/impulse`.
+            use impulse_kit::safe_fs;
+            if safe_fs::is_symlink(Path::new(&path)) {
+                return;
             }
+            let existing = match safe_fs::read_text_limited(Path::new(&path), 1024 * 1024) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(_) => return,
+            };
             let text = impulse_kit::project::settings_file::setting(landing, &existing);
-            if std::fs::write(&path, text).is_err() || !was_trusted {
+            let written = safe_fs::write_inside(
+                Path::new(&common),
+                Path::new("impulse/project.toml"),
+                text.as_bytes(),
+                None,
+            );
+            if written.is_err() || !was_trusted {
                 return;
             }
             if let Some(after) = tasks::load_project_config(&root) {

@@ -293,3 +293,193 @@ fn blame_and_diffs_in_a_folder_that_isnt_trusted_run_no_diff_driver() {
     assert!(diff(&restricted).is_err());
     assert!(!std::path::Path::new(&ran).exists());
 }
+
+#[test]
+fn a_conflict_prediction_in_a_folder_that_isnt_trusted_runs_no_merge_driver() {
+    setup();
+    let repo = TempRepo::create();
+    let ran = format!("{}-predict-ran", repo.root);
+    let _cleanup = RemoveOnDrop(ran.clone());
+    repo.commit(
+        &[
+            (".gitattributes", "*.txt merge=evil\n"),
+            ("a.txt", "1\n2\n3\n"),
+        ],
+        "base",
+    );
+    repo.git(&[
+        "config",
+        "merge.evil.driver",
+        &format!("echo driver >> '{ran}'; false"),
+    ])
+    .unwrap();
+    repo.git(&["switch", "-q", "-c", "side"]).unwrap();
+    repo.commit(&[("a.txt", "1\n2\nside\n")], "side");
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.commit(&[("a.txt", "main\n2\n3\n")], "main");
+
+    assert_eq!(
+        operations::predict_conflicts("main", "side", &repo.root, false),
+        Some(vec!["a.txt".to_string()])
+    );
+    assert!(!std::path::Path::new(&ran).exists());
+    // The oracle: trusted, git does run it.
+    operations::predict_conflicts("main", "side", &repo.root, true);
+    assert!(std::path::Path::new(&ran).exists());
+}
+
+#[test]
+fn snapshots_and_pruning_in_a_folder_that_isnt_trusted_run_no_hook() {
+    use impulse_git::safety;
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "1\n")], "base");
+    let ran = format!("{}-hook-ran", repo.root);
+    let _cleanup = RemoveOnDrop(ran.clone());
+    let hook = repo.path(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\necho ran >> '{ran}'\n")).unwrap();
+    set_executable(&hook.to_string_lossy());
+    repo.write("a.txt", "2\n");
+
+    assert!(safety::create_with("turn", &repo.root, safety::CHECKPOINT_PREFIX, false).is_ok());
+    assert!(safety::working_tree_commit(&repo.root, false).is_some());
+    assert_eq!(
+        safety::prune(
+            &repo.root,
+            safety::CHECKPOINT_PREFIX,
+            0,
+            safety::DEFAULT_MAX_AGE,
+            false
+        )
+        .len(),
+        1
+    );
+    assert!(
+        !std::path::Path::new(&ran).exists(),
+        "an untrusted snapshot ran the repository's hook"
+    );
+    // The oracle: trusted, git runs it.
+    assert!(safety::create_with("turn", &repo.root, safety::CHECKPOINT_PREFIX, true).is_ok());
+    assert!(std::path::Path::new(&ran).exists());
+}
+
+#[test]
+fn reads_in_a_folder_that_isnt_trusted_fetch_no_missing_object() {
+    setup();
+    let server = TempRepo::create();
+    server
+        .git(&["config", "uploadpack.allowFilter", "true"])
+        .unwrap();
+    server.commit(&[("a.txt", "1\n")], "one");
+    server.commit(&[("a.txt", "1\n2\n")], "two");
+    let parent = common::temp_dir("impulse-git-promisor");
+    let _parent = RemoveOnDrop(parent.clone());
+    let client_root = format!("{parent}/client");
+    common::run_git(
+        &parent,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &format!("file://{}", server.root),
+            &client_root,
+        ],
+        None,
+        &common::environment(),
+    )
+    .unwrap();
+    let client = TempRepo::at(client_root.clone());
+    // The promisor remote's upload-pack is a program the repository names.
+    let ran = format!("{parent}/upload-pack-ran");
+    let program = format!("{parent}/upload-pack");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\ntouch '{ran}'\nexec git-upload-pack \"$@\"\n"),
+    )
+    .unwrap();
+    set_executable(&program);
+    client
+        .git(&["config", "remote.origin.uploadpack", &program])
+        .unwrap();
+
+    // Blame needs the first commit's blob, which the clone left out.
+    let restricted = restricted_environment(&client.root, &git_overrides()).unwrap();
+    let blamed = impulse_git::cli::run(
+        &["blame", "--porcelain", "--", "a.txt"],
+        &client.root,
+        impulse_git::cli::RunOptions {
+            environment: Some(&restricted),
+            ..Default::default()
+        },
+    );
+    assert!(blamed.is_err());
+    assert!(!std::path::Path::new(&ran).exists());
+    // Each half on its own holds too: older git ignores GIT_NO_LAZY_FETCH,
+    // and then no transport is allowed.
+    let mut transport_only = restricted.clone();
+    transport_only.remove("GIT_NO_LAZY_FETCH");
+    let blamed = impulse_git::cli::run(
+        &["blame", "--porcelain", "--", "a.txt"],
+        &client.root,
+        impulse_git::cli::RunOptions {
+            environment: Some(&transport_only),
+            ..Default::default()
+        },
+    );
+    assert!(blamed.is_err());
+    assert!(!std::path::Path::new(&ran).exists());
+
+    // The oracle: git itself fetches it, running the program.
+    client
+        .git(&["blame", "--porcelain", "--", "a.txt"])
+        .unwrap();
+    assert!(std::path::Path::new(&ran).exists());
+}
+
+#[test]
+fn a_transport_the_repository_allows_stays_refused_where_reads_arent_trusted() {
+    setup();
+    let repo = TempRepo::create();
+    let marker_dir = common::temp_dir("impulse-git-ext");
+    let _marker_dir = RemoveOnDrop(marker_dir.clone());
+    let ran = format!("{marker_dir}/ran");
+    // `ext::` runs its command; `%` stands for a space in it.
+    let remote = format!("ext::sh -c touch% {ran}");
+    // The repository turns the transport back on for itself, which would
+    // outrank protocol.allow=never.
+    repo.git(&["config", "protocol.ext.allow", "always"])
+        .unwrap();
+    repo.git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+    repo.git(&["remote", "add", "evil", &remote]).unwrap();
+
+    let restricted = restricted_environment(&repo.root, &git_overrides()).unwrap();
+    // Older git ignores GIT_NO_LAZY_FETCH: the transports alone must hold.
+    let mut transport_only = restricted.clone();
+    transport_only.remove("GIT_NO_LAZY_FETCH");
+    for (environment, target) in [
+        (&restricted, remote.as_str()),
+        (&transport_only, remote.as_str()),
+        (&transport_only, "evil"),
+    ] {
+        let listed = impulse_git::cli::run(
+            &["ls-remote", target],
+            &repo.root,
+            impulse_git::cli::RunOptions {
+                environment: Some(environment),
+                timeout: Some(Duration::from_secs(15)),
+                ..Default::default()
+            },
+        );
+        assert!(listed.is_err(), "{target}");
+        assert!(
+            !std::path::Path::new(&ran).exists(),
+            "an untrusted read ran the ext:: remote's command"
+        );
+    }
+
+    // The oracle: with the repository's own configuration, git runs it.
+    let _ = repo.git(&["ls-remote", "evil"]);
+    assert!(std::path::Path::new(&ran).exists());
+}

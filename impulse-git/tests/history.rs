@@ -367,7 +367,7 @@ fn reports_merged_and_current_branches() {
     repo.commit(&[("b.txt", "work\n")], "topic work");
     repo.git(&["checkout", "-q", "main"]).unwrap();
 
-    let branches = operations::branch_details(&repo.root, Some("main"));
+    let branches = operations::branch_details(&repo.root, Some("main"), true);
     let by_name: HashMap<&str, &operations::BranchInfo> =
         branches.iter().map(|b| (b.name.as_str(), b)).collect();
     assert_eq!(
@@ -380,4 +380,38 @@ fn reports_merged_and_current_branches() {
     assert!(!by_name["open-topic"].is_merged);
     assert_eq!(by_name["open-topic"].subject, "topic work");
     assert_eq!(by_name["open-topic"].upstream, None);
+}
+
+#[test]
+fn a_commit_dated_past_what_a_clock_holds_reads_as_the_epoch() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "1\n")], "first");
+    let tree = repo.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
+    let parent = repo.git(&["rev-parse", "HEAD"]).unwrap();
+    let date = "99999999999999999999 +0000";
+    let object = format!(
+        "tree {}\nparent {}\nauthor A <a@example.com> {date}\ncommitter A <a@example.com> {date}\n\nfar\n",
+        tree.trim(),
+        parent.trim()
+    );
+    let sha = repo
+        .git_stdin(
+            &[
+                "hash-object",
+                "-w",
+                "-t",
+                "commit",
+                "--literally",
+                "--stdin",
+            ],
+            &object,
+        )
+        .unwrap();
+    let sha = sha.trim();
+    // What git itself prints for the date: the oracle that it's huge.
+    let printed = repo.git(&["show", "-s", "--format=%at", sha]).unwrap();
+    assert!(printed.trim().parse::<f64>().unwrap() > 1e15, "{printed}");
+    let details = impulse_git::log::details(&repo.root, sha).expect("read");
+    assert_eq!(details.date, std::time::UNIX_EPOCH);
 }
