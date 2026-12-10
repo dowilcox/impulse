@@ -256,7 +256,7 @@ For example, to use `gopls` for Go files:
 
 Language ids are the usual ones, as in VS Code (`go`, `ruby`, `java`, …), including `typescriptreact` and `javascriptreact` for `.tsx` and `.jsx`, `shellscript` for shell scripts, `fish` for fish scripts, and `jsonc`, `vue` and `svelte`. If the file has a mistake, Impulse ignores all of it.
 
-A project can have its own settings in `.impulse/lsp.json` (or `.impulse-lsp.json`) in its folder. They apply to files in that folder and below, within its repository; a folder deeper down with its own file uses that one instead. Because a project file comes with the code you open, it can only use `language_servers` to choose among servers that already exist (built in, or defined in your own `lsp.json`) and set `root_markers`; any `servers` in it are ignored. For example, to skip ESLint and Tailwind for TypeScript in one project:
+A project can have its own settings in `.impulse/lsp.json` (or `.impulse-lsp.json`) in its folder. They apply to files in that folder and below, within its repository and the trusted folder (a file above the folder you trusted is never read); a folder deeper down with its own file uses that one instead. Because a project file comes with the code you open, it can only use `language_servers` to choose among servers that already exist (built in, or defined in your own `lsp.json`) and set `root_markers`; any `servers` in it are ignored. For example, to skip ESLint and Tailwind for TypeScript in one project:
 
 ```json
 {

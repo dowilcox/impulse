@@ -343,10 +343,21 @@ pub fn project_config_paths(folder: &Path) -> [PathBuf; 2] {
 }
 
 /// The nearest folder at or above `directory` with a project `lsp.json`,
-/// not above the repository it's in.
-pub fn project_config_folder(directory: &Path) -> Option<PathBuf> {
+/// not above the repository it's in, nor, with a `ceiling` (the trusted
+/// folder, as `trust::normalize` spells it), outside that folder: a file
+/// above the trusted folder never picks the servers that run in it.
+pub fn project_config_folder(directory: &Path, ceiling: Option<&str>) -> Option<PathBuf> {
     let mut dir = Some(directory);
     while let Some(current) = dir {
+        if let Some(ceiling) = ceiling {
+            let resolved = impulse_kit::trust::normalize(&current.to_string_lossy());
+            let inside = ceiling == "/"
+                || resolved == ceiling
+                || resolved.starts_with(&format!("{ceiling}/"));
+            if !inside {
+                return None;
+            }
+        }
         if project_config_paths(current).iter().any(|p| p.exists()) {
             return Some(current.to_path_buf());
         }
@@ -566,24 +577,38 @@ mod tests {
         write(&root.join(".impulse/lsp.json"), "{}");
         std::fs::create_dir_all(root.join("repo/.git")).unwrap();
         std::fs::create_dir_all(root.join("repo/src/deep")).unwrap();
-        assert_eq!(project_config_folder(&root.join("repo/src/deep")), None);
+        assert_eq!(
+            project_config_folder(&root.join("repo/src/deep"), None),
+            None
+        );
 
         write(&root.join("repo/.impulse-lsp.json"), "{}");
         assert_eq!(
-            project_config_folder(&root.join("repo/src/deep")),
+            project_config_folder(&root.join("repo/src/deep"), None),
             Some(root.join("repo"))
         );
 
         write(&root.join("repo/src/.impulse/lsp.json"), "{}");
         assert_eq!(
-            project_config_folder(&root.join("repo/src/deep")),
+            project_config_folder(&root.join("repo/src/deep"), None),
             Some(root.join("repo/src"))
         );
         // Outside any repository, the walk goes up until it finds one.
         std::fs::create_dir_all(root.join("loose/a")).unwrap();
         assert_eq!(
-            project_config_folder(&root.join("loose/a")),
+            project_config_folder(&root.join("loose/a"), None),
             Some(root.to_path_buf())
+        );
+        // But never out of the trusted folder.
+        let trusted = impulse_kit::trust::normalize(&root.join("loose").to_string_lossy());
+        assert_eq!(
+            project_config_folder(&root.join("loose/a"), Some(&trusted)),
+            None
+        );
+        write(&root.join("loose/.impulse/lsp.json"), "{}");
+        assert_eq!(
+            project_config_folder(&root.join("loose/a"), Some(&trusted)),
+            Some(root.join("loose"))
         );
     }
 

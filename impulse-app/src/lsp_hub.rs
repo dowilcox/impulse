@@ -106,7 +106,7 @@ impl LspHub {
     /// Whether any installed server would serve `path` in `language` if its
     /// folder were trusted (starts nothing).
     pub fn has_servers(path: &Path, language: &str) -> bool {
-        config_in(path.parent().unwrap_or(path))
+        config_in(path.parent().unwrap_or(path), None)
             .servers_for(language)
             .into_iter()
             .any(|(_, server)| resolve_command(&server.command).is_some())
@@ -121,7 +121,7 @@ impl LspHub {
         let Some(ceiling) = self.trust.trusting_folder(&path.to_string_lossy()) else {
             return Vec::new();
         };
-        let config = config_in(path.parent().unwrap_or(path));
+        let config = config_in(path.parent().unwrap_or(path), Some(&ceiling));
         let root = detect_project_root(path, &config.root_markers, Some(&ceiling))
             .unwrap_or_else(|| self.root.clone());
         config
@@ -248,11 +248,16 @@ fn signature(server: &impulse_lsp::config::ServerConfig) -> String {
 }
 
 /// The config that applies in `folder` (its project's lsp.json, the global
-/// one, the defaults).
-fn config_in(folder: &Path) -> LspConfig {
+/// one, the defaults). A project's file counts only inside `ceiling`, the
+/// trusted folder; without one, inside the folder trusting `folder`.
+fn config_in(folder: &Path, ceiling: Option<&str>) -> LspConfig {
+    let ceiling = ceiling.map(str::to_string).or_else(|| {
+        crate::workbench_trust::shared_trust()
+            .and_then(|trust| trust.trusting_folder(&folder.to_string_lossy()))
+    });
     LspConfig::load(
         global_config_path().as_deref(),
-        project_config_folder(folder).as_deref(),
+        project_config_folder(folder, ceiling.as_deref()).as_deref(),
     )
 }
 
@@ -261,7 +266,9 @@ fn config_in(folder: &Path) -> LspConfig {
 pub fn config_stamp(folders: &[PathBuf]) -> String {
     let mut paths: Vec<PathBuf> = global_config_path().into_iter().collect();
     for folder in folders {
-        if let Some(project) = project_config_folder(folder) {
+        let ceiling = crate::workbench_trust::shared_trust()
+            .and_then(|trust| trust.trusting_folder(&folder.to_string_lossy()));
+        if let Some(project) = project_config_folder(folder, ceiling.as_deref()) {
             paths.extend(impulse_lsp::config::project_config_paths(&project));
         }
     }
@@ -286,7 +293,7 @@ impl LspHub {
     /// The server ids lsp.json names for `language` at `path`, whether or
     /// not they're installed or running.
     pub fn configured(path: &Path, language: &str) -> Vec<String> {
-        config_in(path.parent().unwrap_or(path))
+        config_in(path.parent().unwrap_or(path), None)
             .servers_for(language)
             .into_iter()
             .map(|(id, _)| id)
@@ -305,7 +312,11 @@ impl LspHub {
                 .clients
                 .iter()
                 .filter(|((id, root), running)| {
-                    config_in(root).servers.get(id).map(signature).as_ref()
+                    config_in(root, None)
+                        .servers
+                        .get(id)
+                        .map(signature)
+                        .as_ref()
                         != Some(&running.started_with)
                 })
                 .map(|(key, _)| key.clone())
