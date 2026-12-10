@@ -453,7 +453,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
         agent_gone(pane, &format!("{}'s terminal closed.", message.agent));
         return;
     };
-    let (agent_id, state, reports_by_hook, draft) = {
+    let (agent_id, state, reports_by_hook, draft, ready_reported) = {
         let view = terminal.read(cx);
         let tracker = &view.agent;
         (
@@ -461,6 +461,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             tracker.state(),
             tracker.reports_by_hook,
             tracker.draft,
+            tracker.ready_reported(),
         )
     };
     let (Some(agent_id), Some(state)) = (agent_id, state) else {
@@ -553,8 +554,12 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
                 s.typed.insert(pane.to_string(), Instant::now());
                 s.held.remove(pane);
             });
+            // Sent with Return only at a prompt the agent reported: at one
+            // that's only guessed (silence, a stopped spinner) an approval
+            // may be open, and the Return would answer it. Then it waits
+            // in the prompt for the user to send.
             terminal.update(cx, |view, cx| {
-                view.paste_into_program(&text, true, cx);
+                view.paste_into_program(&text, ready_reported, cx);
                 cx.notify();
             });
         }
