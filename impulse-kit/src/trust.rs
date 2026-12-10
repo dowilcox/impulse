@@ -192,12 +192,11 @@ impl WorkspaceTrust {
         self.save();
     }
 
+    /// Stop trusting every folder. Restrictions stay: a folder kept
+    /// restricted (someone else's branch) stays so until it's trusted
+    /// itself, not when a folder above it is trusted again.
     pub fn revoke_all(&self) {
-        {
-            let mut state = self.state.lock().unwrap();
-            state.folders.clear();
-            state.restricted.clear();
-        }
+        self.state.lock().unwrap().folders.clear();
         self.save();
     }
 
@@ -446,9 +445,14 @@ mod tests {
         assert!(second.is_trusted(&format!("{code}/app")));
         assert!(!second.is_trusted(&format!("{code}/other")));
         second.revoke_all();
-        assert!(WorkspaceTrust::new(Some(file))
-            .restricted_folders()
-            .is_empty());
+        let third = WorkspaceTrust::new(Some(file));
+        assert!(!third.is_trusted(&format!("{code}/app")));
+        // Forgetting what's trusted doesn't forget what's kept restricted:
+        // trusting the folder above again leaves it restricted.
+        assert_eq!(third.restricted_folders().len(), 1);
+        third.trust(&code);
+        assert!(third.is_trusted(&format!("{code}/app")));
+        assert!(!third.is_trusted(&format!("{code}/other")));
     }
 
     #[test]
