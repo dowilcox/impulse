@@ -189,13 +189,16 @@ pub(crate) fn unique_id() -> String {
     )
 }
 
-/// A unix time, as git prints it, as a `SystemTime`.
+/// A unix time, as git prints it, as a `SystemTime`; the epoch when it
+/// isn't one a `SystemTime` can hold (a commit can claim any date).
 pub(crate) fn unix_time(seconds: f64) -> SystemTime {
-    if seconds.is_finite() && seconds > 0.0 {
-        UNIX_EPOCH + Duration::from_secs_f64(seconds)
-    } else {
-        UNIX_EPOCH
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return UNIX_EPOCH;
     }
+    Duration::try_from_secs_f64(seconds)
+        .ok()
+        .and_then(|duration| UNIX_EPOCH.checked_add(duration))
+        .unwrap_or(UNIX_EPOCH)
 }
 
 // MARK: Path helpers (component-wise, with Rust `Path` semantics)
