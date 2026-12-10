@@ -229,16 +229,43 @@ impl Drop for LspHub {
                 .map(|running| running.task)
                 .collect()
         });
-        if unused.is_empty() {
-            return;
-        }
-        std::thread::spawn(move || {
-            for task in unused {
-                if let Some(Ok(client)) = task.now_or_never() {
-                    futures::executor::block_on(client.shutdown());
-                }
+        shut_down(unused);
+    }
+}
+
+/// Stop servers no one tracks any more, once each has started if it's
+/// still starting: one left starting would run on, unseen.
+fn shut_down(tasks: Vec<ClientTask>) {
+    if tasks.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for task in tasks {
+            if let Ok(client) = futures::executor::block_on(task) {
+                futures::executor::block_on(client.shutdown());
             }
+        }
+    });
+}
+
+impl LspHub {
+    /// Trust was taken away: stop every server working in a folder that
+    /// isn't trusted now, whichever workspace started it (one may serve
+    /// files of a folder restricted inside a workspace still trusted).
+    pub fn stop_untrusted(trust: &WorkspaceTrust) {
+        let stopped: Vec<ClientTask> = REGISTRY.with_borrow_mut(|registry| {
+            let keys: Vec<Key> = registry
+                .clients
+                .keys()
+                .filter(|(_, root)| !trust.is_trusted(&root.to_string_lossy()))
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|key| registry.clients.remove(key))
+                .map(|running| running.task)
+                .collect()
         });
+        shut_down(stopped);
     }
 }
 

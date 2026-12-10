@@ -397,6 +397,20 @@ impl Workbench {
                 self.disable_lsp(index, cx);
             }
         }
+        // Files of a restricted folder open in a workspace still trusted
+        // lose their servers too, and the servers working there stop.
+        let editors: Vec<Entity<EditorTab>> = self
+            .workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces().filter_map(Surface::editor).cloned())
+            .collect();
+        for editor in editors {
+            let path = editor.read(cx).path.to_string_lossy().into_owned();
+            if !self.trust.is_trusted(&path) {
+                editor.update(cx, |editor, cx| editor.stop_lsp(cx));
+            }
+        }
+        LspHub::stop_untrusted(&self.trust);
         cx.notify();
     }
 

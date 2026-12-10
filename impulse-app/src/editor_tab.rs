@@ -587,6 +587,11 @@ impl EditorTab {
         hooks: EditorHooks,
         cx: &mut Context<Self>,
     ) {
+        // Stopped, or its folder restricted, while it was starting.
+        if client.is_retired() || !crate::workbench_trust::is_trusted(&self.path.to_string_lossy())
+        {
+            return;
+        }
         let text = self.state.read(cx).text().clone();
         let Some(link) = DocumentLink::open(client, &self.path, &self.language, &text) else {
             return;
@@ -632,6 +637,17 @@ impl EditorTab {
             self.detach_server(id, cx);
         }
         !retired.is_empty()
+    }
+
+    /// Drop every server, and those still starting (its folder was
+    /// restricted).
+    pub(crate) fn stop_lsp(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.links.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.detach_server(&id, cx);
+        }
+        self._lsp_start.clear();
+        self.lsp_pending.clear();
     }
 
     /// Drop server `id` (it crashed), so `start_lsp` attaches it again.
