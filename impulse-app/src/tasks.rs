@@ -924,13 +924,6 @@ pub(crate) fn already_trusted_project_config(root: &str) -> Option<ProjectConfig
 /// (control characters, direction overrides, zero-width ones) written out
 /// as `\u{202E}`.
 pub(crate) fn listed_command(command: &str) -> String {
-    let hidden = |c: char| {
-        c != '\t'
-            && (c.is_control()
-                || matches!(c as u32,
-                    0xAD | 0x61C | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
-                    | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB))
-    };
     command
         .replace("\r\n", "\n")
         .split(['\n', '\r'])
@@ -938,11 +931,7 @@ pub(crate) fn listed_command(command: &str) -> String {
         .map(|(index, line)| {
             let mut shown = String::from(if index == 0 { "$ " } else { "  " });
             for c in line.chars() {
-                if hidden(c) {
-                    shown.push_str(&format!("\\u{{{:X}}}", c as u32));
-                } else {
-                    shown.push(c);
-                }
+                impulse_kit::hidden_text::push_revealed(&mut shown, c);
             }
             shown
         })

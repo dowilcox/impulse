@@ -129,6 +129,7 @@ Long lines wrap rather than scroll sideways. Code uses the editor's font family 
 
 - Code is colored with your theme's syntax colors. The old and new sides are colored separately, so a string or comment opened on one side doesn't spill into the other.
 - Within a changed line, the words that actually changed get a stronger background. When most of a line changed, the word highlights are left out because they'd box every token.
+- Characters that would hide or reorder what a line or file name says (direction overrides and isolates, zero-width and other invisible characters, control characters) are written out as `\u{202E}`, so the change reads as what it is.
 
 ## Staging, unstaging and reverting
 

@@ -107,7 +107,7 @@ impl ReviewView {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_start()
-                            .child(dir.clone()),
+                            .child(impulse_kit::hidden_text::revealed(&dir)),
                     );
                     child += 1;
                 }
@@ -115,7 +115,7 @@ impl ReviewView {
             }
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| impulse_kit::hidden_text::revealed(&n.to_string_lossy()))
                 .unwrap_or_default();
             let selected = current == Some(index);
             if selected && self.nav_top != current {

@@ -24,6 +24,7 @@ pub mod fuzzy;
 pub mod git;
 pub mod glob;
 pub mod grouped_order;
+pub mod hidden_text;
 pub mod history;
 pub mod key_encoder;
 pub mod keybindings;

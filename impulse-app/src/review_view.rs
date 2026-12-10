@@ -1693,7 +1693,8 @@ impl ReviewView {
     fn file_header(&self, f: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let file = &self.files[f];
-        let path = &file.change.path;
+        // Written out where a name hides or reorders characters.
+        let path = &impulse_kit::hidden_text::revealed(&file.change.path);
         let (dir, name) = match path.rfind('/') {
             Some(i) => (format!("{}/", &path[..i]), path[i + 1..].to_string()),
             None => (String::new(), path.clone()),
@@ -2182,7 +2183,9 @@ fn code_text(
         if ch == '\t' {
             shown.push_str("    ");
         } else {
-            shown.push(ch);
+            // Bidirectional overrides and invisible characters written out:
+            // drawn as they are, they'd show code other than what it is.
+            impulse_kit::hidden_text::push_revealed(&mut shown, ch);
         }
         let len = shown.len() - before;
         match runs.last_mut() {
