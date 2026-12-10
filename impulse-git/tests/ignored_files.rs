@@ -436,3 +436,50 @@ fn reads_in_a_folder_that_isnt_trusted_fetch_no_missing_object() {
         .unwrap();
     assert!(std::path::Path::new(&ran).exists());
 }
+
+#[test]
+fn a_transport_the_repository_allows_stays_refused_where_reads_arent_trusted() {
+    setup();
+    let repo = TempRepo::create();
+    let marker_dir = common::temp_dir("impulse-git-ext");
+    let _marker_dir = RemoveOnDrop(marker_dir.clone());
+    let ran = format!("{marker_dir}/ran");
+    // `ext::` runs its command; `%` stands for a space in it.
+    let remote = format!("ext::sh -c touch% {ran}");
+    // The repository turns the transport back on for itself, which would
+    // outrank protocol.allow=never.
+    repo.git(&["config", "protocol.ext.allow", "always"])
+        .unwrap();
+    repo.git(&["config", "protocol.file.allow", "always"])
+        .unwrap();
+    repo.git(&["remote", "add", "evil", &remote]).unwrap();
+
+    let restricted = restricted_environment(&repo.root, &git_overrides()).unwrap();
+    // Older git ignores GIT_NO_LAZY_FETCH: the transports alone must hold.
+    let mut transport_only = restricted.clone();
+    transport_only.remove("GIT_NO_LAZY_FETCH");
+    for (environment, target) in [
+        (&restricted, remote.as_str()),
+        (&transport_only, remote.as_str()),
+        (&transport_only, "evil"),
+    ] {
+        let listed = impulse_git::cli::run(
+            &["ls-remote", target],
+            &repo.root,
+            impulse_git::cli::RunOptions {
+                environment: Some(environment),
+                timeout: Some(Duration::from_secs(15)),
+                ..Default::default()
+            },
+        );
+        assert!(listed.is_err(), "{target}");
+        assert!(
+            !std::path::Path::new(&ran).exists(),
+            "an untrusted read ran the ext:: remote's command"
+        );
+    }
+
+    // The oracle: with the repository's own configuration, git runs it.
+    let _ = repo.git(&["ls-remote", "evil"]);
+    assert!(std::path::Path::new(&ran).exists());
+}

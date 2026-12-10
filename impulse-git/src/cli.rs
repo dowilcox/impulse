@@ -290,8 +290,10 @@ pub fn merged_environment(extra: Option<&HashMap<String, String>>) -> HashMap<St
 /// anything), or a transport (a partial clone fetches a missing object from
 /// its promisor remote on demand, through the remote's upload-pack, ssh
 /// command or credential helper: `GIT_NO_LAZY_FETCH` stops that on git
-/// 2.44 and later, and `protocol.allow=never` refuses every transport on
-/// older ones). Set through `GIT_CONFIG_KEY_<n>` rather than `-c`, which a
+/// 2.44 and later, and on older ones every transport is refused:
+/// `protocol.allow=never`, and since a `protocol.<name>.allow` outranks it,
+/// each one the repository sets is overridden with `never`, as are `ext`
+/// (which runs any command) and `file`, whatever is set). Set through `GIT_CONFIG_KEY_<n>` rather than `-c`, which a
 /// driver name containing "=" would get past. `None` when the configuration
 /// can't be read, so the drivers aren't known: the read mustn't run then.
 pub fn restricted_environment(
@@ -302,6 +304,8 @@ pub fn restricted_environment(
         "core.fsmonitor".into(),
         "core.hooksPath".into(),
         "protocol.allow".into(),
+        "protocol.ext.allow".into(),
+        "protocol.file.allow".into(),
         "core.sshCommand".into(),
         "credential.helper".into(),
     ];
@@ -309,10 +313,12 @@ pub fn restricted_environment(
         "false".into(),
         "/dev/null".into(),
         "never".into(),
+        "never".into(),
+        "never".into(),
         "false".into(),
         String::new(),
     ];
-    let pattern = r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|diff\..*\.(textconv|command)|diff\.external)$";
+    let pattern = r"^(filter\..*\.(clean|smudge|process)|merge\..*\.driver|diff\..*\.(textconv|command)|diff\.external|protocol\..*\.allow)$";
     let listed = run(
         &["config", "-z", "--name-only", "--get-regexp", pattern],
         root,
@@ -336,6 +342,13 @@ pub fn restricted_environment(
     };
     let mut drivers = HashSet::new();
     for name in names.into_iter().filter(|n| !n.is_empty()) {
+        if name.starts_with("protocol.") {
+            // A transport the repository allows outright, which would win
+            // over protocol.allow.
+            keys.push(name);
+            values.push("never".into());
+            continue;
+        }
         if name.starts_with("merge.") {
             // A merge driver that always reports a conflict.
             keys.push(name);
