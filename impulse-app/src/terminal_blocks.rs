@@ -178,11 +178,6 @@ impl FileChecks {
     }
 }
 
-/// A `mailto:` link without its query or fragment.
-pub(crate) fn mail_address_only(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or(url).to_string()
-}
-
 /// Which block command (`perform_block_command`) an id names.
 pub const BLOCK_COMMANDS: &[&str] = &[
     "select_blocks",
@@ -904,19 +899,12 @@ impl TerminalView {
             }
             LinkTarget::Url(url) => url,
         };
-        let scheme = url
-            .split_once(':')
-            .map(|(scheme, _)| scheme.to_ascii_lowercase())
-            .unwrap_or_default();
-        match scheme.as_str() {
-            "http" | "https" => cx.open_url(&url),
-            // The address alone: a query can attach a file (attach=) or
-            // fill in the message, which a program shouldn't choose.
-            "mailto" => cx.open_url(&mail_address_only(&url)),
-            "file" => {
+        match crate::links::action(&url) {
+            crate::links::LinkAction::Open(url) => cx.open_url(&url),
+            crate::links::LinkAction::Ignore => {}
+            crate::links::LinkAction::Local(path) => {
                 // Looked up off the main thread: a path on a mount that
                 // stopped answering would freeze the window.
-                let path = PathBuf::from(impulse_kit::uri::uri_to_file_path(&url));
                 let lookup = {
                     let path = path.clone();
                     cx.background_spawn(async move { (path.is_file(), path.exists()) })
@@ -937,7 +925,7 @@ impl TerminalView {
                 })
                 .detach();
             }
-            _ => {
+            crate::links::LinkAction::Ask => {
                 let open = url.clone();
                 crate::alert::Alert::new("Open this link?")
                     .message(format!("A program in this terminal linked to:\n\n{url}"))
@@ -1161,18 +1149,6 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mail_links_open_with_their_address_alone() {
-        assert_eq!(
-            mail_address_only("mailto:x@example.com?attach=~/.ssh/id_rsa&body=hi"),
-            "mailto:x@example.com"
-        );
-        assert_eq!(
-            mail_address_only("mailto:x@example.com"),
-            "mailto:x@example.com"
-        );
-    }
 
     #[test]
     fn file_checks_are_queued_and_never_reach_an_automounter() {

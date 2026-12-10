@@ -1,0 +1,142 @@
+//! What a click on a link from text Impulse didn't write does: a program's
+//! output in the terminal, or a language server's Markdown in the editor's
+//! hover, diagnostic and completion popovers and its signature help (GPUI
+//! Kit's text views take it as their default,
+//! `gpui_kit::base::text::set_default_link_click`). Web links open in the
+//! browser, a `mailto:` link with its address alone, a `file:` link's file
+//! in the editor (a folder revealed), and any other scheme only once asked,
+//! since the OS hands it to whatever app claims it.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{App, Window};
+
+/// What a link does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LinkAction {
+    /// Opened by the system as it is now.
+    Open(String),
+    /// A local file or folder: looked up off the main thread, then the file
+    /// opened in the editor or the folder revealed.
+    Local(PathBuf),
+    /// Asked about first.
+    Ask,
+    /// Nothing: a path under an automounter's folder, which looking up
+    /// would make contact the host it names.
+    Ignore,
+}
+
+/// What a click on `url` does.
+pub(crate) fn action(url: &str) -> LinkAction {
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "http" | "https" => LinkAction::Open(url.to_string()),
+        // The address alone: a query can attach a file (attach=) or fill in
+        // the message, which whoever wrote the link shouldn't choose.
+        "mailto" => LinkAction::Open(mail_address_only(url)),
+        "file" => {
+            let path = PathBuf::from(impulse_kit::uri::uri_to_file_path(url));
+            if crate::terminal_blocks::is_automounted(&path) {
+                LinkAction::Ignore
+            } else {
+                LinkAction::Local(path)
+            }
+        }
+        _ => LinkAction::Ask,
+    }
+}
+
+/// A `mailto:` link without its query or fragment.
+pub(crate) fn mail_address_only(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).to_string()
+}
+
+/// Make the policy GPUI Kit's text views follow when they set no link
+/// handler of their own.
+pub(crate) fn init(cx: &mut App) {
+    gpui_kit::base::text::set_default_link_click(cx, |url, _, window, cx| {
+        open_from_language_server(url, window, cx)
+    });
+}
+
+/// Open `url`, from a language server's text in `window`.
+fn open_from_language_server(url: &str, window: &mut Window, cx: &mut App) {
+    match action(url) {
+        LinkAction::Open(url) => cx.open_url(&url),
+        LinkAction::Local(path) => {
+            let handle = window.window_handle();
+            let lookup = {
+                let path = path.clone();
+                cx.background_executor()
+                    .spawn(async move { (path.is_file(), path.exists()) })
+            };
+            cx.spawn(async move |cx| {
+                let (is_file, exists) = lookup.await;
+                if is_file {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        let workbench = crate::session::workbenches(cx)
+                            .into_iter()
+                            .find(|(_, h)| *h == handle)
+                            .map(|(w, _)| w);
+                        if let Some(workbench) = workbench {
+                            workbench.update(cx, |w, cx| w.open_file(&path, window, cx));
+                        }
+                    });
+                } else if exists {
+                    cx.update(|cx| crate::file_tree_actions::reveal(&path, cx));
+                }
+            })
+            .detach();
+        }
+        LinkAction::Ask => {
+            let open = url.to_string();
+            crate::alert::Alert::new("Open this link?")
+                .message(format!("A language server's text linked to:\n\n{url}"))
+                .button("Open", move |window, cx| {
+                    window.close_dialog(cx);
+                    cx.open_url(&open);
+                })
+                .button("Cancel", |window, cx| window.close_dialog(cx))
+                .show(window, cx);
+        }
+        LinkAction::Ignore => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_web_and_mail_links_open_unasked() {
+        assert_eq!(
+            action("https://docs.rs/x"),
+            LinkAction::Open("https://docs.rs/x".into())
+        );
+        assert_eq!(
+            action("mailto:x@example.com?attach=~/.ssh/id_rsa&body=hi"),
+            LinkAction::Open("mailto:x@example.com".into())
+        );
+        assert_eq!(
+            action("file:///Users/me/project/src/lib.rs"),
+            LinkAction::Local("/Users/me/project/src/lib.rs".into())
+        );
+        assert_eq!(
+            action("file:///net/attacker.example/share/x"),
+            LinkAction::Ignore
+        );
+        for other in [
+            "smb://host/share",
+            "vscode://open?x",
+            "x-apple.systempreferences:",
+            "javascript:alert(1)",
+            "no-scheme",
+        ] {
+            assert_eq!(action(other), LinkAction::Ask, "{other}");
+        }
+    }
+}

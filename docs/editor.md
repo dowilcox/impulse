@@ -232,6 +232,7 @@ Language servers can run a project's own code (TypeScript plugins, build scripts
 - Untitled files have no language server until you save them.
 - A request a server doesn't answer in time is given up on, and the server is told to stop working on it: after 5 seconds for completions, hover, signature help, go to definition, highlights, inlay hints and checking where a rename starts, 10 for formatting and code actions, and 15 for the rest (the editor stops waiting at the same time). A newer request of the same kind for the same file (completions as you type, say) replaces the one still waiting.
 - When you quit, every server is asked to shut down at once; any still running two seconds later is stopped.
+- Links in a server's hover, diagnostic, completion or signature documentation open the way terminal links do: `http` and `https` in your browser, `mailto` with just its address, a `file` link's file in the editor, and any other kind of link only after asking, showing the full target.
 
 ### Adding or replacing servers
 
