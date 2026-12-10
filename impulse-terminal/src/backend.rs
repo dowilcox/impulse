@@ -1128,6 +1128,9 @@ fn stop_child(pid: u32, _master_fd: i32) {
 /// Messages sent from the main thread to the PTY read thread.
 enum BackendMsg {
     Input(Vec<u8>),
+    /// The terminal's answer to a program's query (device attributes,
+    /// colors, sizes): dropped once [`MAX_PENDING_REPLIES`] of input waits.
+    Reply(Vec<u8>),
     Resize {
         cols: u16,
         rows: u16,
@@ -1135,6 +1138,20 @@ enum BackendMsg {
         cell_height: u16,
     },
     Shutdown,
+}
+
+/// Input waiting for the program past which the terminal's own answers to
+/// its queries are dropped: a program that floods queries without reading
+/// its input would otherwise grow the queue without end.
+const MAX_PENDING_REPLIES: usize = 64 * 1024;
+
+/// Queue `data` for the program: what the user typed always, an answer
+/// to a query only while little waits.
+fn queue_input(pending: &mut VecDeque<u8>, data: Vec<u8>, reply: bool) {
+    if reply && pending.len() + data.len() > MAX_PENDING_REPLIES {
+        return;
+    }
+    pending.extend(data);
 }
 
 fn flush_pending_input<W: Write>(writer: &mut W, pending: &mut VecDeque<u8>) -> io::Result<()> {
@@ -1589,7 +1606,11 @@ impl TerminalBackend {
             |msg: BackendMsg, pty: &mut tty::Pty, pending_input: &mut VecDeque<u8>| -> bool {
                 match msg {
                     BackendMsg::Input(data) => {
-                        pending_input.extend(data);
+                        queue_input(pending_input, data, false);
+                        true
+                    }
+                    BackendMsg::Reply(data) => {
+                        queue_input(pending_input, data, true);
                         true
                     }
                     BackendMsg::Resize {
@@ -1836,7 +1857,7 @@ impl TerminalBackend {
                     // PtyWrite responses need to go back to the PTY.
                     let _ = self
                         .cmd_tx
-                        .send(BackendMsg::Input(text.as_bytes().to_vec()));
+                        .send(BackendMsg::Reply(text.as_bytes().to_vec()));
                     let _ = self.poller.notify();
                 }
                 TerminalEvent::Wakeup => {
@@ -2870,7 +2891,8 @@ fn convert_flags(flags: AlacFlags) -> CellFlags {
 mod tests {
     use super::{
         apply_minimum_contrast, collect_term_damage, contrast_ratio, flush_pending_input,
-        send_wakeup, ConfiguredColors, EventProxy, EventSink, TermSize, WakeNotifier,
+        queue_input, send_wakeup, ConfiguredColors, EventProxy, EventSink, TermSize, WakeNotifier,
+        MAX_PENDING_REPLIES,
     };
     use crate::config::{TerminalColors, TerminalConfig};
     use crate::event::TerminalEvent;
@@ -2930,6 +2952,19 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn answers_to_queries_stop_queueing_while_the_program_reads_nothing() {
+        let mut pending = VecDeque::new();
+        for _ in 0..100_000 {
+            queue_input(&mut pending, b"\x1b[?62;22c".to_vec(), true);
+        }
+        assert!(pending.len() <= MAX_PENDING_REPLIES);
+        // What the user types still goes in.
+        let before = pending.len();
+        queue_input(&mut pending, vec![b'x'; 100_000], false);
+        assert_eq!(pending.len(), before + 100_000);
     }
 
     #[test]
