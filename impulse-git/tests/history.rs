@@ -367,7 +367,7 @@ fn reports_merged_and_current_branches() {
     repo.commit(&[("b.txt", "work\n")], "topic work");
     repo.git(&["checkout", "-q", "main"]).unwrap();
 
-    let branches = operations::branch_details(&repo.root, Some("main"));
+    let branches = operations::branch_details(&repo.root, Some("main"), true);
     let by_name: HashMap<&str, &operations::BranchInfo> =
         branches.iter().map(|b| (b.name.as_str(), b)).collect();
     assert_eq!(

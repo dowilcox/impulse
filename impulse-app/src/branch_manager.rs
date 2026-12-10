@@ -75,10 +75,11 @@ impl BranchManager {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         let root = self.repo.read(cx).root.clone();
+        let trusted = crate::workbench_trust::is_trusted(&root);
         let task = cx.background_spawn(async move {
             let base = impulse_git::scoped_diff::default_base_branch(&root)
                 .map(|b| b.strip_prefix("origin/").map(str::to_string).unwrap_or(b));
-            let list = operations::branch_details(&root, base.as_deref());
+            let list = operations::branch_details(&root, base.as_deref(), trusted);
             let unpublished: Vec<&str> = list
                 .iter()
                 .filter(|b| b.upstream.is_none())

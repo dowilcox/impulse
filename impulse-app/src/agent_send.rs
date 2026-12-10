@@ -481,7 +481,13 @@ pub(crate) fn mark_reviewed(root: &str) {
         use impulse_git::safety;
         let trusted = crate::workbench_trust::is_trusted(&root);
         if safety::create_with("reviewed", &root, safety::REVIEW_PREFIX, trusted).is_ok() {
-            safety::prune(&root, safety::REVIEW_PREFIX, 20, safety::DEFAULT_MAX_AGE);
+            safety::prune(
+                &root,
+                safety::REVIEW_PREFIX,
+                20,
+                safety::DEFAULT_MAX_AGE,
+                trusted,
+            );
         }
     });
 }

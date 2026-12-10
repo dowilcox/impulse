@@ -124,7 +124,8 @@ fn workspace_changes(main: &str) -> (Vec<TaskRecord>, Vec<Changes>) {
     let tasks = crate::tasks::registry(main)
         .map(|r| r.tasks)
         .unwrap_or_default();
-    let changes = crate::tasks::changes(main, &tasks);
+    let trusted = crate::workbench_trust::is_trusted(main);
+    let changes = crate::tasks::changes(main, &tasks, trusted);
     (tasks, changes)
 }
 
@@ -341,7 +342,9 @@ fn dependency_change(cwd: &str) -> Option<(String, Vec<String>)> {
     {
         return None;
     }
-    let changed = impulse_git::operations::changed_paths(&head_move.from, &head_move.to, &root);
+    let trusted = crate::workbench_trust::is_trusted(&root);
+    let changed =
+        impulse_git::operations::changed_paths(&head_move.from, &head_move.to, &root, trusted);
     Some((root, changed))
 }
 

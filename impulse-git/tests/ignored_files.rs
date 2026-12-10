@@ -295,6 +295,76 @@ fn blame_and_diffs_in_a_folder_that_isnt_trusted_run_no_diff_driver() {
 }
 
 #[test]
+fn a_conflict_prediction_in_a_folder_that_isnt_trusted_runs_no_merge_driver() {
+    setup();
+    let repo = TempRepo::create();
+    let ran = format!("{}-predict-ran", repo.root);
+    let _cleanup = RemoveOnDrop(ran.clone());
+    repo.commit(
+        &[
+            (".gitattributes", "*.txt merge=evil\n"),
+            ("a.txt", "1\n2\n3\n"),
+        ],
+        "base",
+    );
+    repo.git(&[
+        "config",
+        "merge.evil.driver",
+        &format!("echo driver >> '{ran}'; false"),
+    ])
+    .unwrap();
+    repo.git(&["switch", "-q", "-c", "side"]).unwrap();
+    repo.commit(&[("a.txt", "1\n2\nside\n")], "side");
+    repo.git(&["switch", "-q", "main"]).unwrap();
+    repo.commit(&[("a.txt", "main\n2\n3\n")], "main");
+
+    assert_eq!(
+        operations::predict_conflicts("main", "side", &repo.root, false),
+        Some(vec!["a.txt".to_string()])
+    );
+    assert!(!std::path::Path::new(&ran).exists());
+    // The oracle: trusted, git does run it.
+    operations::predict_conflicts("main", "side", &repo.root, true);
+    assert!(std::path::Path::new(&ran).exists());
+}
+
+#[test]
+fn snapshots_and_pruning_in_a_folder_that_isnt_trusted_run_no_hook() {
+    use impulse_git::safety;
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "1\n")], "base");
+    let ran = format!("{}-hook-ran", repo.root);
+    let _cleanup = RemoveOnDrop(ran.clone());
+    let hook = repo.path(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\necho ran >> '{ran}'\n")).unwrap();
+    set_executable(&hook.to_string_lossy());
+    repo.write("a.txt", "2\n");
+
+    assert!(safety::create_with("turn", &repo.root, safety::CHECKPOINT_PREFIX, false).is_ok());
+    assert!(safety::working_tree_commit(&repo.root, false).is_some());
+    assert_eq!(
+        safety::prune(
+            &repo.root,
+            safety::CHECKPOINT_PREFIX,
+            0,
+            safety::DEFAULT_MAX_AGE,
+            false
+        )
+        .len(),
+        1
+    );
+    assert!(
+        !std::path::Path::new(&ran).exists(),
+        "an untrusted snapshot ran the repository's hook"
+    );
+    // The oracle: trusted, git runs it.
+    assert!(safety::create_with("turn", &repo.root, safety::CHECKPOINT_PREFIX, true).is_ok());
+    assert!(std::path::Path::new(&ran).exists());
+}
+
+#[test]
 fn reads_in_a_folder_that_isnt_trusted_fetch_no_missing_object() {
     setup();
     let server = TempRepo::create();

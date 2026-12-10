@@ -15,9 +15,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{CliError, CliOutput};
-use crate::operations::{
-    environment, git, git_in, git_with, literal, Call, GitResult, OperationError,
-};
+use crate::operations::{git, git_in, git_with, literal, Call, GitResult, OperationError};
 use crate::raw::unique_id;
 
 pub const OPLOG_PREFIX: &str = "refs/impulse/oplog/";
@@ -68,10 +66,7 @@ fn with_index(base: &HashMap<String, String>, index: &str) -> HashMap<String, St
 /// or filters (`restricted_environment`), as for every other read Impulse
 /// makes there on its own.
 fn recording_environment(root: &str, trusted: bool) -> GitResult<HashMap<String, String>> {
-    if trusted {
-        return Ok(environment());
-    }
-    crate::cli::restricted_environment(root, &environment())
+    crate::operations::reading_environment(root, trusted)
         .ok_or_else(|| OperationError::Invalid("Couldn't read the repository's settings.".into()))
 }
 
@@ -101,8 +96,8 @@ fn absolute_git_dir(root: &str) -> Option<String> {
         .map(|r| r.stdout.trim().to_string())
 }
 
-fn head_commit(root: &str) -> Option<String> {
-    let result = git(&["rev-parse", "--verify", "-q", "HEAD"], root).ok()?;
+fn head_commit(root: &str, env: &HashMap<String, String>) -> Option<String> {
+    let result = git_in(&["rev-parse", "--verify", "-q", "HEAD"], root, env, 60).ok()?;
     Some(result.stdout.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -117,7 +112,8 @@ pub fn create(reason: &str, root: &str, prefix: &str) -> GitResult<SafetySnapsho
 }
 
 /// `create`, for a snapshot Impulse takes on its own (an agent's turn, a
-/// checkpoint an agent asked for): restricted when `root` isn't trusted.
+/// checkpoint an agent asked for): restricted when `root` isn't trusted,
+/// every step of it (the ref update runs no reference-transaction hook).
 pub fn create_with(
     reason: &str,
     root: &str,
@@ -163,7 +159,7 @@ pub fn create_with(
         "-F".into(),
         "-".into(),
     ];
-    if let Some(head) = head_commit(root) {
+    if let Some(head) = head_commit(root, &base) {
         args.extend(["-p".into(), head]);
     }
     let created = crate::cli::run(
@@ -171,7 +167,7 @@ pub fn create_with(
         root,
         crate::cli::RunOptions {
             stdin: Some(message.as_bytes()),
-            environment: Some(&identity(environment())),
+            environment: Some(&identity(base.clone())),
             timeout: Some(Duration::from_secs(60)),
             on_output_line: None,
         },
@@ -184,7 +180,7 @@ pub fn create_with(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let ref_name = format!("{prefix}{millis}-{}", slug(reason));
-    git(&["update-ref", &ref_name, &commit], root)?;
+    git_in(&["update-ref", &ref_name, &commit], root, &base, 60)?;
     Ok(SafetySnapshot {
         ref_name,
         commit,
@@ -200,13 +196,14 @@ pub fn create_with(
 /// HEAD itself when nothing is uncommitted; `None` when it can't be made.
 pub fn working_tree_commit(root: &str, trusted: bool) -> Option<String> {
     let git_dir = absolute_git_dir(root)?;
-    let head = head_commit(root)?;
     let base = recording_environment(root, trusted).ok()?;
+    let head = head_commit(root, &base)?;
     let temp_index = TempIndex::copy(&git_dir, &format!("impulse-compare-{}.index", unique_id()));
     let env = with_index(&base, &temp_index.0);
     git_in(&["add", "--all", "--", "."], root, &env, 120).ok()?;
     let tree = trimmed(git_in(&["write-tree"], root, &env, 60))?;
-    if git(&["rev-parse", "HEAD^{tree}"], root).is_ok_and(|r| r.stdout.trim() == tree) {
+    if git_in(&["rev-parse", "HEAD^{tree}"], root, &base, 60).is_ok_and(|r| r.stdout.trim() == tree)
+    {
         return Some(head);
     }
     trimmed(git_in(
@@ -220,7 +217,7 @@ pub fn working_tree_commit(root: &str, trusted: bool) -> Option<String> {
             "impulse: working tree",
         ],
         root,
-        &identity(environment()),
+        &identity(base),
         60,
     ))
 }
@@ -322,8 +319,15 @@ fn index_has(path: &str, tree: &str, root: &str) -> bool {
 
 /// Delete snapshots beyond the newest `keep` or older than `max_age`, in one
 /// ref transaction (thousands of old refs take one git process, not one
-/// each). Returns the refs deleted.
-pub fn prune(root: &str, prefix: &str, keep: usize, max_age: Duration) -> Vec<String> {
+/// each). Returns the refs deleted. Unless `trusted`, the transaction runs
+/// none of the repository's hooks.
+pub fn prune(
+    root: &str,
+    prefix: &str,
+    keep: usize,
+    max_age: Duration,
+    trusted: bool,
+) -> Vec<String> {
     let Ok(result) = git_with(
         &["for-each-ref", "--format=%(refname)", prefix],
         root,
@@ -351,14 +355,18 @@ pub fn prune(root: &str, prefix: &str, keep: usize, max_age: Duration) -> Vec<St
     if doomed.is_empty() {
         return Vec::new();
     }
+    let Ok(env) = recording_environment(root, trusted) else {
+        return Vec::new();
+    };
     let commands: String = doomed.iter().map(|r| format!("delete {r}\n")).collect();
-    let deleted = git_with(
+    let deleted = crate::cli::run(
         &["update-ref", "--stdin"],
         root,
-        Call {
+        crate::cli::RunOptions {
             stdin: Some(commands.as_bytes()),
-            timeout: Duration::from_secs(60),
-            ..Default::default()
+            environment: Some(&env),
+            timeout: Some(Duration::from_secs(60)),
+            on_output_line: None,
         },
     );
     if deleted.is_err() {

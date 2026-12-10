@@ -554,9 +554,13 @@ pub struct BranchInfo {
 }
 
 /// Local branches with their tracking state, most recently committed first.
-/// `base` decides "merged" (the default branch).
-pub fn branch_details(root: &str, base: Option<&str>) -> Vec<BranchInfo> {
-    let Ok(result) = git(
+/// `base` decides "merged" (the default branch). Restricted unless
+/// `trusted` (`reading_environment`).
+pub fn branch_details(root: &str, base: Option<&str>, trusted: bool) -> Vec<BranchInfo> {
+    let Some(env) = reading_environment(root, trusted) else {
+        return Vec::new();
+    };
+    let Ok(result) = git_in(
         &[
             "for-each-ref",
             "--sort=-committerdate",
@@ -564,14 +568,18 @@ pub fn branch_details(root: &str, base: Option<&str>) -> Vec<BranchInfo> {
             "refs/heads",
         ],
         root,
+        &env,
+        1800,
     ) else {
         return Vec::new();
     };
     let mut merged = HashSet::new();
     if let Some(base) = base {
-        if let Ok(list) = git(
+        if let Ok(list) = git_in(
             &["branch", "--merged", base, "--format=%(refname:short)"],
             root,
+            &env,
+            1800,
         ) {
             merged = split_lines(&list.stdout).into_iter().collect();
         }
@@ -950,17 +958,35 @@ pub fn push(options: &PushOptions, root: &str, on_progress: Progress) -> GitResu
     ))
 }
 
+/// The environment for a git command Impulse runs on its own in `root`:
+/// `environment()` when `trusted`, otherwise `cli::restricted_environment`
+/// (no hooks, drivers, filters or lazy fetches the repository's
+/// configuration names). `None` when that can't be built: the command
+/// mustn't run then.
+pub(crate) fn reading_environment(root: &str, trusted: bool) -> Option<HashMap<String, String>> {
+    if trusted {
+        Some(environment())
+    } else {
+        cli::restricted_environment(root, &environment())
+    }
+}
+
 /// The best common ancestor of two commits; `None` when they share none.
-pub fn merge_base(a: &str, b: &str, root: &str) -> Option<String> {
-    let result = git(&["merge-base", a, b], root).ok()?;
+/// Restricted unless `trusted` (`reading_environment`).
+pub fn merge_base(a: &str, b: &str, root: &str, trusted: bool) -> Option<String> {
+    let env = reading_environment(root, trusted)?;
+    let result = git_in(&["merge-base", a, b], root, &env, 1800).ok()?;
     split_lines(&result.stdout).into_iter().next()
 }
 
 /// The files that would conflict if `a` and `b` were merged, worked out in
 /// memory (`git merge-tree`, git 2.38+) without touching any folder. Empty
-/// when they merge cleanly; `None` when git can't tell.
-pub fn predict_conflicts(a: &str, b: &str, root: &str) -> Option<Vec<String>> {
-    match git(
+/// when they merge cleanly; `None` when git can't tell. Unless `trusted`,
+/// the merge runs no driver the repository's configuration names (one
+/// that's needed reports a conflict).
+pub fn predict_conflicts(a: &str, b: &str, root: &str, trusted: bool) -> Option<Vec<String>> {
+    let env = reading_environment(root, trusted)?;
+    match git_in(
         &[
             "merge-tree",
             "--write-tree",
@@ -970,7 +996,11 @@ pub fn predict_conflicts(a: &str, b: &str, root: &str) -> Option<Vec<String>> {
             b,
         ],
         root,
-    ) {
+        &env,
+        1800,
+    )
+    .map_err(OperationError::from)
+    {
         Ok(_) => Some(Vec::new()),
         // Exit 1: conflicts. The first line is the tree, then the files.
         Err(OperationError::Cli(failure)) if failure.status == 1 => {
@@ -987,17 +1017,19 @@ pub fn predict_conflicts(a: &str, b: &str, root: &str) -> Option<Vec<String>> {
 /// the repository's configuration names (one that's needed counts as a
 /// conflict, so the branch isn't merged).
 pub fn is_merged(branch: &str, base: &str, root: &str, trusted: bool) -> bool {
-    if git(&["merge-base", "--is-ancestor", branch, base], root).is_ok() {
-        return true;
-    }
-    let env = if trusted {
-        Some(environment())
-    } else {
-        cli::restricted_environment(root, &environment())
-    };
-    let Some(env) = env else {
+    let Some(env) = reading_environment(root, trusted) else {
         return false;
     };
+    if git_in(
+        &["merge-base", "--is-ancestor", branch, base],
+        root,
+        &env,
+        1800,
+    )
+    .is_ok()
+    {
+        return true;
+    }
     let Ok(merged) = git_in(
         &["merge-tree", "--write-tree", "--no-messages", base, branch],
         root,
@@ -1006,7 +1038,7 @@ pub fn is_merged(branch: &str, base: &str, root: &str, trusted: bool) -> bool {
     ) else {
         return false;
     };
-    let Ok(base_tree) = git(&["rev-parse", &format!("{base}^{{tree}}")], root) else {
+    let Ok(base_tree) = git_in(&["rev-parse", &format!("{base}^{{tree}}")], root, &env, 60) else {
         return false;
     };
     merged
@@ -1114,11 +1146,16 @@ pub fn head_reflog_subject(root: &str) -> Option<String> {
 }
 
 /// The paths that differ between two commits (renames as a deletion and an
-/// addition).
-pub fn changed_paths(from: &str, to: &str, root: &str) -> Vec<String> {
-    git(
+/// addition). Restricted unless `trusted` (`reading_environment`).
+pub fn changed_paths(from: &str, to: &str, root: &str, trusted: bool) -> Vec<String> {
+    let Some(env) = reading_environment(root, trusted) else {
+        return Vec::new();
+    };
+    git_in(
         &["diff", "--name-only", "-z", "--no-renames", from, to, "--"],
         root,
+        &env,
+        1800,
     )
     .map(|r| split_nul(&r.stdout))
     .unwrap_or_default()

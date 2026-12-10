@@ -129,8 +129,8 @@ pub fn task_detail(workspace: Workspace, cwd: &str, trusted: bool) -> TaskDetail
     let branch = format!("refs/heads/{}", record.branch);
     if let Some(base) = record.base_ref() {
         use impulse_git::operations;
-        if let Some(merge_base) = operations::merge_base(&base, &branch, &main) {
-            let mut changed = operations::changed_paths(&merge_base, &branch, &main);
+        if let Some(merge_base) = operations::merge_base(&base, &branch, &main, trusted) {
+            let mut changed = operations::changed_paths(&merge_base, &branch, &main, trusted);
             changed.sort();
             detail.changed_files = changed;
         }

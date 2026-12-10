@@ -195,11 +195,11 @@ fn conflicts_are_predicted_without_touching_a_folder() {
     repo.commit(&[("page.tsx", "upgrade\n")], "upgrade");
     repo.git(&["switch", "-q", "main"]).unwrap();
     assert_eq!(
-        operations::merge_base("main", "upgrade", &repo.root),
+        operations::merge_base("main", "upgrade", &repo.root, true),
         Some(base.clone())
     );
     assert_eq!(
-        operations::predict_conflicts("main", "upgrade", &repo.root),
+        operations::predict_conflicts("main", "upgrade", &repo.root, true),
         Some(vec![]),
         "nothing on main yet"
     );
@@ -214,7 +214,7 @@ fn conflicts_are_predicted_without_touching_a_folder() {
         "the index and files are untouched"
     );
     assert_eq!(
-        operations::predict_conflicts(&working, "upgrade", &repo.root),
+        operations::predict_conflicts(&working, "upgrade", &repo.root, true),
         Some(vec!["page.tsx".into()])
     );
     repo.git(&["checkout", "--", "page.tsx"]).unwrap();
@@ -244,7 +244,7 @@ fn head_moves_are_told_apart_by_their_reflog() {
     );
     let after = repo.head();
     assert_eq!(
-        operations::changed_paths(&before, &after, &repo.root),
+        operations::changed_paths(&before, &after, &repo.root, true),
         ["composer.lock"]
     );
 

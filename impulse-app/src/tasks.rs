@@ -432,7 +432,11 @@ fn repository_tasks(main: &str, common: &str) -> Vec<TaskRecord> {
 /// What each workspace of the repository changes: the main checkout's
 /// uncommitted files and commits not pushed, and each task's uncommitted
 /// files and commits since it left its base.
-pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Changes> {
+pub(crate) fn changes(
+    main: &str,
+    tasks: &[TaskRecord],
+    trusted: bool,
+) -> Vec<task_overlap::Changes> {
     if tasks.is_empty() {
         return Vec::new();
     }
@@ -453,7 +457,7 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
             snapshot.upstream.as_ref().and_then(|u| commits.get(u)),
             snapshot.head_oid.as_ref(),
         ) {
-            main_files.extend(committed_paths(upstream, head, main));
+            main_files.extend(committed_paths(upstream, head, main, trusted));
         }
     }
     list.push(task_overlap::Changes::new(
@@ -469,7 +473,7 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
             .and_then(|b| commits.get(&b).cloned());
         if let (Some(base), Some(tip)) = (base, commits.get(&format!("refs/heads/{}", task.branch)))
         {
-            files.extend(committed_paths(&base, tip, main));
+            files.extend(committed_paths(&base, tip, main, trusted));
         }
         list.push(task_overlap::Changes::new(
             task_registry::canonical(&task.path),
@@ -480,11 +484,12 @@ pub(crate) fn changes(main: &str, tasks: &[TaskRecord]) -> Vec<task_overlap::Cha
     list
 }
 
-/// The files `tip` changed since it left `base` (commit ids).
-fn committed_paths(base: &str, tip: &str, root: &str) -> Vec<String> {
+/// The files `tip` changed since it left `base` (commit ids). Restricted
+/// unless `trusted`: the task monitor runs this on its own.
+fn committed_paths(base: &str, tip: &str, root: &str, trusted: bool) -> Vec<String> {
     cached(&COMMITTED_ANSWERS, base, tip, || {
-        operations::merge_base(base, tip, root)
-            .map(|start| operations::changed_paths(&start, tip, root))
+        operations::merge_base(base, tip, root, trusted)
+            .map(|start| operations::changed_paths(&start, tip, root, trusted))
             .unwrap_or_default()
     })
 }
@@ -533,12 +538,15 @@ pub(crate) fn conflicts(pair: &Pair) -> Option<Vec<String>> {
     let trusted = |path: &str| crate::workbench_trust::is_trusted(path);
     let a = impulse_git::safety::working_tree_commit(&pair.a.path, trusted(&pair.a.path))?;
     let b = impulse_git::safety::working_tree_commit(&pair.b.path, trusted(&pair.b.path))?;
-    operations::predict_conflicts(&a, &b, &pair.a.path)
+    // The merge reads both sides' work: only as trusted as the less trusted.
+    let both = trusted(&pair.a.path) && trusted(&pair.b.path);
+    operations::predict_conflicts(&a, &b, &pair.a.path, both)
 }
 
 fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> RepositoryTasks {
     let tasks = repository_tasks(main, common);
-    let changes = changes(main, &tasks);
+    let trusted = trust.is_trusted(main);
+    let changes = changes(main, &tasks, trusted);
     let mut pairs = Vec::new();
     if changes.len() >= 2 {
         // Each task's env file is its own by design: never an overlap.
@@ -547,7 +555,6 @@ fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> Repos
         ignoring.push(config.env_file.clone());
         pairs = task_overlap::pairs(&changes, &ignoring);
     }
-    let trusted = trust.is_trusted(main);
     let merged_records = merged_records(main, &tasks, trusted);
     let merged = merged_records
         .iter()
@@ -561,7 +568,7 @@ fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> Repos
     let upstream_gone = if tasks.is_empty() {
         HashSet::new()
     } else {
-        let gone: HashSet<String> = operations::branch_details(main, None)
+        let gone: HashSet<String> = operations::branch_details(main, None, trusted)
             .into_iter()
             .filter(|b| b.upstream_gone)
             .map(|b| b.name)

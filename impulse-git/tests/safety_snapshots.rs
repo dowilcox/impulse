@@ -68,7 +68,7 @@ fn nested_checkpoints_list_and_survive_pruning() {
     assert_eq!(refs, [end.ref_name.as_str(), start.ref_name.as_str()]);
     assert!(seconds_apart(listed[1].date, start.date) < 1.0);
     // Fresh checkpoints aren't mistaken for ancient ones.
-    assert!(safety::prune(&repo.root, CHECKPOINT_PREFIX, 200, DEFAULT_MAX_AGE).is_empty());
+    assert!(safety::prune(&repo.root, CHECKPOINT_PREFIX, 200, DEFAULT_MAX_AGE, true).is_empty());
     assert_eq!(safety::list(&repo.root, CHECKPOINT_PREFIX).len(), 2);
 }
 
@@ -101,9 +101,10 @@ fn pruning_deletes_old_and_excess_snapshots_in_one_batch() {
         .unwrap();
     repo.git(&["pack-refs", "--all"]).unwrap();
 
-    let deleted: HashSet<String> = safety::prune(&repo.root, OPLOG_PREFIX, 10, DEFAULT_MAX_AGE)
-        .into_iter()
-        .collect();
+    let deleted: HashSet<String> =
+        safety::prune(&repo.root, OPLOG_PREFIX, 10, DEFAULT_MAX_AGE, true)
+            .into_iter()
+            .collect();
     let expected: HashSet<String> = old.iter().chain(&recent[10..]).cloned().collect();
     assert_eq!(
         deleted, expected,
@@ -121,7 +122,7 @@ fn pruning_deletes_old_and_excess_snapshots_in_one_batch() {
         .cloned()
         .collect();
     assert_eq!(left, kept);
-    assert!(safety::prune(&repo.root, OPLOG_PREFIX, 10, DEFAULT_MAX_AGE).is_empty());
+    assert!(safety::prune(&repo.root, OPLOG_PREFIX, 10, DEFAULT_MAX_AGE, true).is_empty());
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn snapshot_restores_discarded_and_untracked_work() {
     // Snapshot refs aren't branches.
     assert_eq!(operations::branches(&repo.root).0, ["main"]);
 
-    safety::prune(&repo.root, OPLOG_PREFIX, 0, DEFAULT_MAX_AGE);
+    safety::prune(&repo.root, OPLOG_PREFIX, 0, DEFAULT_MAX_AGE, true);
     assert!(safety::list(&repo.root, OPLOG_PREFIX).is_empty());
 }
 

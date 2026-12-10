@@ -196,7 +196,7 @@ fn changed_paths_keep_non_ascii_names() {
     let before = repo.head();
     repo.commit(&[("café.txt", "c\n")], "second");
     assert_eq!(
-        operations::changed_paths(&before, "HEAD", &repo.root),
+        operations::changed_paths(&before, "HEAD", &repo.root, true),
         ["café.txt"]
     );
 }
