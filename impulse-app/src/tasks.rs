@@ -892,11 +892,18 @@ pub(crate) fn trust_key(source_path: &str, loaded: &Loaded, root: &str) -> Strin
 }
 
 /// The main repository a committed settings file at `root` is trusted
-/// under (Swift's `ProjectActions.trustKey(for:)`).
+/// under (Swift's `ProjectActions.trustKey(for:)`): the folder holding the
+/// repository's `.git`, which is where `load_project_config` reads it for
+/// the main checkout and every task. A git folder named otherwise (a bare
+/// repository's, a submodule's under `.git/modules`) shares its parent
+/// with other repositories, so there the key is the checkout whose file
+/// is read.
 pub(crate) fn repository_trust_key(root: &str) -> String {
-    branches::common_git_directory(root)
-        .map(|c| parent_of(&c))
-        .unwrap_or_else(|| root.to_string())
+    match branches::common_git_directory(root) {
+        Some(common) if last_component(&common) == ".git" => parent_of(&common),
+        Some(_) => main_checkout_root(root),
+        None => root.to_string(),
+    }
 }
 
 /// The project's settings when every file that needs trusting is trusted
@@ -1823,4 +1830,73 @@ pub(crate) fn confirm(
         alert
     }
     .show(window, cx);
+}
+
+#[cfg(test)]
+mod trust_key_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn repositories_side_by_side_are_trusted_apart() {
+        let base = std::env::temp_dir().join(format!("impulse-trust-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        // An ordinary repository and its task: one key, the repository.
+        let app = base.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(
+            &app,
+            &["worktree", "add", "-q", "-b", "fix", "../app.worktrees/fix"],
+        );
+        let app_key = repository_trust_key(&app.to_string_lossy());
+        assert_eq!(app_key, app.to_string_lossy());
+        assert_eq!(
+            repository_trust_key(&base.join("app.worktrees/fix").to_string_lossy()),
+            app_key
+        );
+        // Two bare repositories in one folder, each with a checkout: their
+        // git folders share a parent, their keys don't.
+        for name in ["one", "two"] {
+            git(&base, &["init", "-q", "--bare", &format!("{name}.git")]);
+            let bare = base.join(format!("{name}.git"));
+            git(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "--orphan",
+                    "-b",
+                    "main",
+                    &format!("../{name}"),
+                ],
+            );
+        }
+        let one = repository_trust_key(&base.join("one").to_string_lossy());
+        let two = repository_trust_key(&base.join("two").to_string_lossy());
+        assert_ne!(one, two);
+        assert_ne!(one, base.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

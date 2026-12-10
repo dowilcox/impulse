@@ -1805,13 +1805,7 @@ fn write_project_settings(
 /// What the committed settings file of the repository at `root` is
 /// trusted under: the main repository (as `tasks::trust_key` has it).
 fn trust_key(root: &str) -> String {
-    branches::common_git_directory(root)
-        .and_then(|c| {
-            Path::new(&c)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| root.to_string())
+    crate::tasks::repository_trust_key(root)
 }
 
 impl Workbench {
