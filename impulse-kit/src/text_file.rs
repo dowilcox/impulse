@@ -10,7 +10,7 @@
 //!   link, and keep the file's permissions.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -208,29 +208,25 @@ pub fn open(path: &Path) -> Result<Opened, OpenRefusal> {
 }
 
 /// Write `text` (with the BOM if it had one) atomically to the real file
-/// behind `path`, keeping its permissions.
+/// behind `path`, keeping its permissions. The temporary file is created
+/// new under a name of its own (`safe_fs::write_atomically`), private until
+/// it has the original's mode, so nothing planted at its name is written
+/// through and no one else reads a private file's text while it's saved.
 pub fn write(text: &str, bom: bool, path: &Path) -> io::Result<()> {
     let target = target(path);
-    let dir = target.parent().unwrap_or(Path::new("."));
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = dir.join(format!(".{name}.impulse-{}", std::process::id()));
-    {
-        let mut file = fs::File::create(&temp)?;
-        if bom {
-            file.write_all(&UTF8_BOM)?;
-        }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
+    #[cfg(unix)]
+    let mode = fs::metadata(&target).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o7777
+    });
+    #[cfg(not(unix))]
+    let mode = None;
+    let mut data = Vec::with_capacity(text.len() + UTF8_BOM.len());
+    if bom {
+        data.extend_from_slice(&UTF8_BOM);
     }
-    if let Ok(meta) = fs::metadata(&target) {
-        fs::set_permissions(&temp, meta.permissions())?;
-    }
-    fs::rename(&temp, &target).inspect_err(|_| {
-        let _ = fs::remove_file(&temp);
-    })
+    data.extend_from_slice(text.as_bytes());
+    crate::safe_fs::write_atomically(&target, &data, mode)
 }
 
 /// Whether opening `path` with the system would run it (a program, a
@@ -362,6 +358,35 @@ mod tests {
         let mode = fs::metadata(&target_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         assert_eq!(stamp(&link), stamp(&target_file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_nothing_planted_and_keeps_private_files_private() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.env");
+        let victim = dir.path().join("victim");
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&victim, "keep\n").unwrap();
+        // What the old fixed temporary name was: no longer written through.
+        symlink(
+            &victim,
+            dir.path()
+                .join(format!(".secrets.env.impulse-{}", std::process::id())),
+        )
+        .unwrap();
+        write("new\n", false, &file).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A dangling link isn't followed out to create its target.
+        let dangling = dir.path().join("notes.md");
+        symlink(dir.path().join("elsewhere.md"), &dangling).unwrap();
+        assert!(write("x", false, &dangling).is_err());
+        assert!(!dir.path().join("elsewhere.md").exists());
     }
 
     #[test]

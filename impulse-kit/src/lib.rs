@@ -45,6 +45,7 @@ pub mod project;
 pub mod project_replace;
 pub mod recent_workspaces;
 pub mod review_comments;
+pub mod safe_fs;
 pub mod save_command;
 pub mod search_result;
 pub mod session;
