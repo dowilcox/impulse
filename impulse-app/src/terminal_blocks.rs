@@ -104,19 +104,41 @@ pub(crate) struct RowText {
 }
 
 /// Recent answers to "is this an existing file?", so hovering doesn't look
-/// the same path up on every move. Looked up off the main thread: a path on
-/// a network mount that stopped answering would freeze the window.
+/// the same path up on every move. Looked up off the main thread, by one
+/// thread per terminal with a short queue: a path on a network mount that
+/// stopped answering would freeze the window, and one thread per path
+/// would pile up behind it.
 #[derive(Default)]
-pub(crate) struct FileChecks(std::sync::Arc<std::sync::Mutex<Checked>>);
+pub(crate) struct FileChecks {
+    checked: std::sync::Arc<std::sync::Mutex<Checked>>,
+    /// The lookup thread's queue, once it's started.
+    queue: std::sync::OnceLock<std::sync::mpsc::SyncSender<PathBuf>>,
+}
 
 /// Each path's answer (`None` while it's being looked up) and when.
 type Checked = HashMap<PathBuf, (Option<bool>, Instant)>;
 
+/// Paths waiting for the lookup thread, at most.
+const FILE_CHECK_QUEUE: usize = 32;
+
+/// A path under an automounter's folder: looking it up mounts a share from
+/// the host it names (macOS's `/net` and `/Network`), so printed text
+/// would choose a host to contact. Hovering never looks one up.
+pub(crate) fn is_automounted(path: &std::path::Path) -> bool {
+    ["/net", "/Network"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
 impl FileChecks {
     /// The answer when it's known; `None` while it's being looked up
-    /// (started here when it isn't).
+    /// (started here when it isn't). A path under an automounter's folder
+    /// is never a file here.
     pub fn is_file(&self, path: &PathBuf) -> Option<bool> {
-        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if is_automounted(path) {
+            return Some(false);
+        }
+        let mut known = self.checked.lock().unwrap_or_else(|e| e.into_inner());
         match known.get(path) {
             Some((Some(is_file), at)) if at.elapsed() < Duration::from_secs(5) => {
                 return Some(*is_file)
@@ -128,17 +150,31 @@ impl FileChecks {
         if known.len() > 512 {
             known.retain(|_, (answer, _)| answer.is_none());
         }
-        known.insert(path.clone(), (None, Instant::now()));
-        drop(known);
-        let (checks, path) = (self.0.clone(), path.clone());
-        std::thread::spawn(move || {
-            let is_file = path.is_file();
-            checks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(path, (Some(is_file), Instant::now()));
-        });
+        // The queue is full (a lookup is stuck): asked again on a later move.
+        if self.queue().try_send(path.clone()).is_ok() {
+            known.insert(path.clone(), (None, Instant::now()));
+        }
         None
+    }
+
+    fn queue(&self) -> &std::sync::mpsc::SyncSender<PathBuf> {
+        self.queue.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<PathBuf>(FILE_CHECK_QUEUE);
+            let checks = self.checked.clone();
+            // Ends when the terminal (and so the sender) goes.
+            let _ = std::thread::Builder::new()
+                .name("impulse-file-checks".into())
+                .spawn(move || {
+                    while let Ok(path) = receiver.recv() {
+                        let is_file = path.is_file();
+                        checks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(path, (Some(is_file), Instant::now()));
+                    }
+                });
+            sender
+        })
     }
 }
 
@@ -870,16 +906,28 @@ impl TerminalView {
         match scheme.as_str() {
             "http" | "https" | "mailto" => cx.open_url(&url),
             "file" => {
+                // Looked up off the main thread: a path on a mount that
+                // stopped answering would freeze the window.
                 let path = PathBuf::from(impulse_kit::uri::uri_to_file_path(&url));
-                if path.is_file() {
-                    cx.emit(TerminalViewEvent::OpenFile {
-                        path,
-                        line: None,
-                        column: None,
-                    })
-                } else if path.exists() {
-                    crate::file_tree_actions::reveal(&path, cx)
-                }
+                let lookup = {
+                    let path = path.clone();
+                    cx.background_spawn(async move { (path.is_file(), path.exists()) })
+                };
+                cx.spawn(async move |this, cx| {
+                    let (is_file, exists) = lookup.await;
+                    let _ = this.update(cx, |_, cx| {
+                        if is_file {
+                            cx.emit(TerminalViewEvent::OpenFile {
+                                path,
+                                line: None,
+                                column: None,
+                            })
+                        } else if exists {
+                            crate::file_tree_actions::reveal(&path, cx)
+                        }
+                    });
+                })
+                .detach();
             }
             _ => {
                 let open = url.clone();
@@ -1098,6 +1146,40 @@ impl TerminalView {
                 sha: target.text,
                 cwd: self.cwd.clone(),
             }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_checks_are_queued_and_never_reach_an_automounter() {
+        let checks = FileChecks::default();
+        assert_eq!(
+            checks.is_file(&PathBuf::from("/net/example.com/share/f")),
+            Some(false)
+        );
+        // Many distinct paths at once: some queued, the rest asked again
+        // later, and nothing past the queue waiting.
+        for i in 0..1_000 {
+            let _ = checks.is_file(&PathBuf::from(format!("/nonexistent/impulse/{i}")));
+        }
+        let pending = checks
+            .checked
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(answer, _)| answer.is_none())
+            .count();
+        assert!(pending <= FILE_CHECK_QUEUE + 1, "{pending} pending");
+        // A real file gets its answer.
+        let file = std::env::current_exe().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while checks.is_file(&file) != Some(true) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
