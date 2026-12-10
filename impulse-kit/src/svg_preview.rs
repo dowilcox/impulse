@@ -14,6 +14,84 @@ use crate::css_color::sanitize_css_color;
 /// Maximum SVG source size (in bytes) before preview is refused.
 pub const MAX_SVG_SIZE: usize = 1024 * 1024;
 
+/// The most pixels an SVG is drawn at for the preview (its declared size
+/// times the display's scale, squared): the image is rasterized at that
+/// size before it's scaled down to fit, and a file can declare any size.
+pub const MAX_SVG_PIXELS: f64 = 32.0 * 1024.0 * 1024.0;
+
+/// The size the root `<svg>` element declares, in CSS pixels, as an SVG
+/// renderer takes it: its `width` and `height`, else its `viewBox`'s,
+/// else 100 × 100. `None` when it has no root element.
+pub fn declared_size(source: &str) -> Option<(f64, f64)> {
+    static ROOT: OnceLock<Regex> = OnceLock::new();
+    static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
+    let root = ROOT.get_or_init(|| Regex::new(r"(?is)<svg\b([^>]*)>").unwrap());
+    let attribute = ATTRIBUTE.get_or_init(|| {
+        Regex::new(r#"(?is)\b(width|height|viewBox)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
+    });
+    let attributes = root.captures(source)?.get(1)?.as_str();
+    let (mut width, mut height, mut view_box) = (None, None, None);
+    for found in attribute.captures_iter(attributes) {
+        let value = found.get(2).or(found.get(3)).map_or("", |m| m.as_str());
+        match found[1].to_ascii_lowercase().as_str() {
+            "width" => width = length(value),
+            "height" => height = length(value),
+            _ => {
+                let numbers: Vec<f64> = value
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if let [_, _, w, h] = numbers[..] {
+                    view_box = Some((w, h));
+                }
+            }
+        }
+    }
+    let (box_width, box_height) = view_box.unwrap_or((100.0, 100.0));
+    Some(match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        // One side given: the other kept in the viewBox's proportion.
+        (Some(w), None) if box_width > 0.0 => (w, w * box_height / box_width),
+        (None, Some(h)) if box_height > 0.0 => (h * box_width / box_height, h),
+        _ => (box_width, box_height),
+    })
+}
+
+/// A length in CSS pixels; `None` for a percentage or nonsense (the
+/// viewBox decides then).
+fn length(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let split = value
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let number: f64 = number.parse().ok()?;
+    let factor = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        // Relative to a font size: a generous one.
+        "em" | "ex" | "rem" => 64.0,
+        _ => return None,
+    };
+    Some(number * factor)
+}
+
+/// Whether the SVG can be drawn for the preview at `scale` (the display's
+/// pixels per point) within [`MAX_SVG_PIXELS`].
+pub fn fits_preview(source: &str, scale: f64) -> bool {
+    let Some((width, height)) = declared_size(source) else {
+        return true;
+    };
+    let pixels = width.abs() * scale * height.abs() * scale;
+    pixels.is_finite() && pixels <= MAX_SVG_PIXELS
+}
+
 /// Whether a path names an SVG file, by its extension (case-insensitive).
 pub fn is_svg_file(path: &str) -> bool {
     path.rsplit('.')
@@ -89,6 +167,39 @@ body {{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declared_size_too_large_to_draw_is_refused() {
+        assert_eq!(
+            declared_size(r#"<svg width="24" height="16">"#),
+            Some((24.0, 16.0))
+        );
+        assert_eq!(
+            declared_size(r#"<svg viewBox="0 0 300 200">"#),
+            Some((300.0, 200.0))
+        );
+        assert_eq!(
+            declared_size(r#"<svg width="1in" viewBox="0 0 2 1">"#),
+            Some((96.0, 48.0))
+        );
+        assert_eq!(declared_size("<svg>"), Some((100.0, 100.0)));
+        assert!(fits_preview(r#"<svg width="3000" height="2000">"#, 2.0));
+        assert!(!fits_preview(
+            r#"<svg width="100000" height="100000">"#,
+            1.0
+        ));
+        assert!(!fits_preview(r#"<svg viewBox="0 0 1e9 1e9">"#, 1.0));
+        assert!(!fits_preview(
+            r#"<svg width="5000mm" height='5000mm'>"#,
+            1.0
+        ));
+        assert!(!fits_preview(r#"<svg width="1e400" height="1">"#, 1.0));
+        // A percentage leaves it to the viewBox.
+        assert!(!fits_preview(
+            r#"<svg width="100%" height="100%" viewBox="0 0 90000 90000">"#,
+            1.0
+        ));
+    }
 
     #[test]
     fn is_svg_file_basic() {

@@ -1251,7 +1251,11 @@ impl EditorTab {
     /// The SVG drawn centered and scaled down to fit, without its scripts,
     /// `foreignObject` and event handlers (`svg_preview::sanitize_svg`).
     fn svg_preview(source: &str) -> gpui_kit::AnyElement {
-        let body = if source.len() > impulse_kit::svg_preview::MAX_SVG_SIZE {
+        // Drawn at its declared size (at a Retina display's scale) before
+        // it's scaled down: a file can declare any size.
+        let body = if source.len() > impulse_kit::svg_preview::MAX_SVG_SIZE
+            || !impulse_kit::svg_preview::fits_preview(source, 2.0)
+        {
             gpui_kit::div()
                 .child("This SVG is too large to preview.")
                 .into_any_element()

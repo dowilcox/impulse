@@ -375,7 +375,7 @@ For example, a `trailhead` README block containing `$ npm install` and `$ npm ru
 
 ### SVG
 
-SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB aren't previewed.
+SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB, or declaring a size too large to draw (past about 32 million pixels on a Retina display), aren't previewed.
 
 ### Image tabs
 
