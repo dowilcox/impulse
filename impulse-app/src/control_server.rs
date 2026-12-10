@@ -298,7 +298,7 @@ fn hung_up(stream: &UnixStream, wait: Duration) -> bool {
 }
 
 /// The peer's user id and process id.
-fn peer(stream: &UnixStream) -> Option<(u32, Option<i32>)> {
+pub(crate) fn peer(stream: &UnixStream) -> Option<(u32, Option<i32>)> {
     use std::os::fd::AsRawFd;
     let fd = stream.as_raw_fd();
     #[cfg(target_os = "linux")]
