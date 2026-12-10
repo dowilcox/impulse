@@ -192,12 +192,11 @@ pub fn current_operation(repo_path: &str) -> Option<RepoOperation> {
 }
 
 fn read_operation(repo: &Repository, git_dir: &str) -> Option<RepoOperation> {
+    // A number in a small file of git's own: never through a link, and
+    // never more than a few bytes of whatever else is put there.
     let read_number = |relative: &str| -> Option<usize> {
-        std::fs::read_to_string(Path::new(git_dir).join(relative))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        let bytes = crate::raw::read_git_file(&Path::new(git_dir).join(relative), 64)?;
+        std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
     };
     match repo.state() {
         RepositoryState::Merge => Some(RepoOperation::Merge),

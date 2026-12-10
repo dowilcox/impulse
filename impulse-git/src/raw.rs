@@ -4,7 +4,7 @@
 //! original Rust had them.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -187,6 +187,52 @@ pub(crate) fn unique_id() -> String {
         nanos,
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// A small file in the git folder (git's operation state, Impulse's own
+/// records): its bytes when it's a regular file, not a link, of at most
+/// `limit` bytes. Anything else put there (a link to a device or a FIFO, a
+/// huge file) reads as nothing, without blocking.
+pub(crate) fn read_git_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Write `data` to `path` in the git folder through a temporary file
+/// created new beside it (never through a link planted there), then moved
+/// into place.
+pub(crate) fn write_git_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = PathBuf::from(format!("{}.{}", path.display(), unique_id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let result = options
+        .open(&temp)
+        .and_then(|mut file| file.write_all(data))
+        .and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// A unix time, as git prints it, as a `SystemTime`; the epoch when it

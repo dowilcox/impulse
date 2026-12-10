@@ -820,3 +820,43 @@ fn only_what_a_local_branch_or_its_upstream_reaches_is_ones_own() {
     assert!(impulse_git::branches::is_own_commit(root, "HEAD"));
     assert!(!impulse_git::branches::is_own_commit(root, "no-such-ref"));
 }
+
+#[test]
+fn a_rebase_step_is_read_through_no_link() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "1\n")], "first");
+    repo.commit(&[("a.txt", "2\n")], "second");
+    // A rebase stopped by a failing exec: git's own state files.
+    assert!(repo
+        .git(&["rebase", "-q", "-x", "false", "HEAD~1"])
+        .is_err());
+    let state = std::path::Path::new(&repo.root).join(".git/rebase-merge");
+    let read = |name: &str| -> usize {
+        std::fs::read_to_string(state.join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let (step, total) = (read("msgnum"), read("end"));
+    assert_eq!(
+        current_operation(&repo.root),
+        Some(RepoOperation::Rebase {
+            step: Some(step),
+            total: Some(total),
+        })
+    );
+    // A link planted in its place (to a device that never ends) isn't
+    // followed: the step is unknown, and the read returns.
+    std::fs::remove_file(state.join("msgnum")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", state.join("msgnum")).unwrap();
+    assert_eq!(
+        current_operation(&repo.root),
+        Some(RepoOperation::Rebase {
+            step: None,
+            total: Some(total),
+        })
+    );
+    let _ = repo.git(&["rebase", "--abort"]);
+}
