@@ -7,10 +7,7 @@
 //! the containers and moves the fixed ports by its slot, so the project's
 //! own file never has to change.
 
-use std::fs;
-
 use super::task_environment::{self, PORT_RANGE};
-use crate::git::task_registry::join;
 use crate::git::trim_blanks;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,7 +61,7 @@ pub const FILE_NAMES: [&str; 4] = [
 /// The Compose file in `folder`, if any: its name and contents.
 pub fn find(folder: &str) -> Option<(String, String)> {
     FILE_NAMES.iter().find_map(|name| {
-        let text = fs::read_to_string(join(folder, name)).ok()?;
+        let text = super::read_text(folder, name)?;
         Some((name.to_string(), text))
     })
 }

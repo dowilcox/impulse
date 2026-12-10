@@ -12,3 +12,24 @@ pub mod detector;
 pub mod folder_clone;
 pub mod settings_file;
 pub mod task_environment;
+
+/// The most of a repository's file read for its settings or suggestions
+/// (project.toml, a Compose file, package.json and the like).
+pub const FILE_LIMIT: u64 = 1024 * 1024;
+
+/// The bytes of `relative` in `folder`, when it's a regular file of at most
+/// [`FILE_LIMIT`] reached through no link: these files come with the
+/// repository, which can make them anything.
+pub fn read_file(folder: &str, relative: &str) -> Option<Vec<u8>> {
+    crate::safe_fs::read_inside(
+        std::path::Path::new(folder),
+        std::path::Path::new(relative),
+        FILE_LIMIT,
+    )
+    .ok()
+}
+
+/// [`read_file`] as UTF-8 text.
+pub fn read_text(folder: &str, relative: &str) -> Option<String> {
+    String::from_utf8(read_file(folder, relative)?).ok()
+}

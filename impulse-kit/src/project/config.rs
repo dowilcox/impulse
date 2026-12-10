@@ -9,7 +9,6 @@
 //! key, the local one wins.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
@@ -322,14 +321,19 @@ impl ProjectConfig {
     /// `.impulse/project.toml` and, given the repository's shared git
     /// folder, the local file. `None` when neither exists.
     pub fn load(root: &str, common_git_directory: Option<&str>) -> Option<Loaded> {
-        let committed_path = join(root, RELATIVE_PATH);
-        let local_path = common_git_directory.map(Self::local_path);
+        let committed = (root, RELATIVE_PATH);
+        let local = common_git_directory.map(|common| (common, "impulse/project.toml"));
         let mut layers = Vec::new();
         let mut sources: [Option<Source>; 2] = [None, None];
         let mut failure: Option<LoadError> = None;
-        for (index, path) in [Some(committed_path), local_path].into_iter().enumerate() {
-            let Some(path) = path else { continue };
-            let Ok(data) = fs::read(&path) else { continue };
+        for (index, file) in [Some(committed), local].into_iter().enumerate() {
+            let Some((folder, relative)) = file else {
+                continue;
+            };
+            let path = join(folder, relative);
+            let Some(data) = super::read_file(folder, relative) else {
+                continue;
+            };
             match parse_layer(&String::from_utf8_lossy(&data)) {
                 Ok(layer) => {
                     let alone = resolve(std::slice::from_ref(&layer));
@@ -552,6 +556,31 @@ fn contains(folder: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_read_through_no_link_and_within_a_limit() {
+        let dir = std::env::temp_dir().join(format!("impulse-config-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("repo");
+        fs::create_dir_all(root.join(".impulse")).unwrap();
+        let elsewhere = dir.join("elsewhere.toml");
+        fs::write(&elsewhere, "[scripts]\nsetup = \"x\"\n").unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+        // A committed link to a file elsewhere: not read.
+        std::os::unix::fs::symlink(&elsewhere, root.join(RELATIVE_PATH)).unwrap();
+        assert!(ProjectConfig::load(&root_text, None).is_none());
+        // A file past the limit: not read either.
+        fs::remove_file(root.join(RELATIVE_PATH)).unwrap();
+        let big = fs::File::create(root.join(RELATIVE_PATH)).unwrap();
+        big.set_len(crate::project::FILE_LIMIT + 1).unwrap();
+        assert!(ProjectConfig::load(&root_text, None).is_none());
+        // The file itself, in its place: read.
+        fs::write(root.join(RELATIVE_PATH), "[scripts]\nsetup = \"x\"\n").unwrap();
+        assert!(ProjectConfig::load(&root_text, None).is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_actions_scripts_and_copy_list() {
