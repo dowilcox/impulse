@@ -115,6 +115,9 @@ struct Image {
     height: u32,
     pixels: Pixels,
     bytes: usize,
+    /// Sent as a file's path (`t=f`): nothing about it is ever answered,
+    /// so placing it can't tell whether the file was there or its size.
+    named: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -266,7 +269,11 @@ impl ImageStore {
                         ..Default::default()
                     };
                 };
-                self.place(&cmd, id, at)
+                let mut placed = self.place(&cmd, id, at);
+                if self.images.get(&id).is_some_and(|image| image.named) {
+                    placed.reply = None;
+                }
+                placed
             }
             b'd' => self.delete(&cmd, at),
             b'f' | b'a' | b'c' => Outcome {
@@ -298,13 +305,19 @@ impl ImageStore {
 
     /// Transmit (and with `a=T` place, with `a=q` only check) an image.
     fn transmit(&mut self, cmd: Command, data: Vec<u8>, at: &Cursor) -> Outcome {
+        let named = cmd.medium == b'f';
         let checked = match self.check(&cmd, data) {
             Ok(checked) => checked,
             Err(error) => {
+                // A file that couldn't be read still takes its id, as one
+                // that could: placing it later answers nothing either way.
+                if named && cmd.action != b'q' && (cmd.id != 0 || cmd.number != 0) {
+                    self.remember_unread(&cmd);
+                }
                 return Outcome {
                     reply: reply(&cmd, cmd.id, Err(error)),
                     ..Default::default()
-                }
+                };
             }
         };
         if cmd.action == b'q' {
@@ -336,6 +349,7 @@ impl ImageStore {
                 height,
                 pixels: slot,
                 bytes,
+                named,
             },
         );
         self.bytes += bytes;
@@ -406,6 +420,30 @@ impl ImageStore {
             return Err("EINVAL:image too large");
         }
         Ok((data, compressed, width, height))
+    }
+
+    /// A named file that couldn't be read: an image with no pixels under
+    /// the id or number it was sent with.
+    fn remember_unread(&mut self, cmd: &Command) {
+        let id = if cmd.id != 0 { cmd.id } else { self.free_id() };
+        self.remove_image(id, false);
+        let pixels = Pixels::default();
+        let _ = pixels.set(None);
+        let serial = self.next_serial();
+        self.images.insert(
+            id,
+            Image {
+                number: cmd.number,
+                serial,
+                width: 1,
+                height: 1,
+                pixels,
+                bytes: IMAGE_OVERHEAD_BYTES,
+                named: true,
+            },
+        );
+        self.bytes += IMAGE_OVERHEAD_BYTES;
+        self.evict(id);
     }
 
     /// An id no image has.
@@ -1320,6 +1358,17 @@ mod tests {
             BASE64.encode(text_path.to_str().unwrap())
         );
         assert_eq!(run(&mut store, &raw, &at(0, 0)), Outcome::default());
+        // Placing them later tells nothing either: not whether the file was
+        // read, nor its size (a placement past its width).
+        for id in [1, 2, 4] {
+            for apc in [format!("Ga=p,U=1,i={id}"), format!("Ga=p,i={id},x=100000")] {
+                assert_eq!(run(&mut store, &apc, &at(0, 0)).reply, None, "{apc}");
+            }
+        }
+        // An image sent in the sequence itself still answers.
+        let direct = format!("Ga=t,f=100,i=9;{}", png_base64(3, 2));
+        run(&mut store, &direct, &at(0, 0));
+        assert!(run(&mut store, "Ga=p,U=1,i=9", &at(0, 0)).reply.is_some());
         let _ = std::fs::remove_file(&png_path);
         let _ = std::fs::remove_file(&text_path);
     }
