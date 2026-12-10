@@ -201,6 +201,45 @@ fn preview_state(
     })
 }
 
+/// The file an image's `url` names, when it's a regular file in the
+/// Markdown file's repository (or its folder, outside one), reached through
+/// no link. Anything else isn't looked at: an absolute path or a link out
+/// would let a file make Impulse read anywhere, and under an automounter's
+/// folder (`/net/<host>/…`) merely looking contacts that host.
+fn local_image(folder: &Path, url: &str) -> Option<PathBuf> {
+    if url.contains("://") || url.starts_with("data:") {
+        return None;
+    }
+    let relative = Path::new(url);
+    if relative.has_root() {
+        return None;
+    }
+    let root = folder
+        .ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .unwrap_or(folder);
+    // `..` and `.` worked out by name; one that climbs out of the root is
+    // refused.
+    let mut within = PathBuf::new();
+    for part in folder.strip_prefix(root).ok()?.join(relative).components() {
+        match part {
+            std::path::Component::Normal(name) => within.push(name),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !within.pop() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let path = impulse_kit::safe_fs::inside(root, &within).ok()?;
+    std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())?;
+    Some(path)
+}
+
 /// The preview of `blocks`, for the editor tab of a file in `folder`.
 pub(crate) fn preview(
     blocks: &[Block],
@@ -479,9 +518,7 @@ fn render_block(block: &Block, page: &mut Page, cx: &mut Context<EditorTab>) -> 
             table.into_any_element()
         }
         Block::Image { url, alt } => {
-            let local = !url.contains("://") && !url.starts_with("data:");
-            let path = page.folder.join(url);
-            if local && path.is_file() {
+            if let Some(path) = local_image(&page.folder, url) {
                 div()
                     .child(
                         gpui_kit::img(path)
@@ -1023,6 +1060,31 @@ impl crate::workbench::Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn images_load_only_from_the_files_own_repository() {
+        let base = std::env::temp_dir().join(format!("impulse-md-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("assets")).unwrap();
+        std::fs::write(repo.join("assets/a.png"), "png").unwrap();
+        std::fs::write(base.join("outside.png"), "png").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.png"), repo.join("docs/link.png")).unwrap();
+        let docs = repo.join("docs");
+        assert_eq!(
+            local_image(&docs, "../assets/a.png"),
+            Some(repo.join("assets/a.png"))
+        );
+        assert_eq!(local_image(&docs, "../../outside.png"), None);
+        assert_eq!(local_image(&docs, "/net/example.com/x.png"), None);
+        assert_eq!(local_image(&docs, "link.png"), None);
+        assert_eq!(local_image(&docs, "https://example.com/x.png"), None);
+        assert_eq!(local_image(&docs, "missing.png"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn hard_breaks_copy_as_spaces_and_code_keeps_its_text() {
