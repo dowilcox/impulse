@@ -26,6 +26,7 @@ use impulse_git::{branches, ignored};
 use impulse_kit::chrome::ChromePalette;
 use impulse_kit::project::config::{self, Landing, LoadError, ProjectConfig, RELATIVE_PATH};
 use impulse_kit::project::{compose_file, detector, settings_file, task_environment};
+use impulse_kit::safe_fs;
 
 use crate::project_setup_model::{
     byte_count, folder_size, list, saved_settings, Database, Field, LocalFile, Pair, SetupModel,
@@ -1701,10 +1702,16 @@ struct Found {
 
 fn look_through(root: &str, trusted: bool) -> Found {
     let common = branches::common_git_directory(root);
-    let local = common
-        .as_deref()
-        .and_then(|c| std::fs::read_to_string(ProjectConfig::local_path(c)).ok());
-    let committed = std::fs::read_to_string(Path::new(root).join(RELATIVE_PATH)).ok();
+    let local = common.as_deref().and_then(|c| {
+        safe_fs::read_inside(
+            Path::new(c),
+            Path::new("impulse/project.toml"),
+            SETTINGS_LIMIT,
+        )
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    });
+    let committed = committed_settings(root).ok().flatten();
     let unreadable = committed
         .as_deref()
         .and_then(|text| match ProjectConfig::parse(text) {
@@ -1761,20 +1768,24 @@ fn write_project_settings(
     removing_local: Option<&str>,
     unless_changed_from: Option<Option<String>>,
 ) -> SaveOutcome {
-    let path = Path::new(root).join(RELATIVE_PATH);
-    let existing = std::fs::read_to_string(&path).ok();
+    // The repository can commit `.impulse` or the file as a link: never
+    // read or written through one.
+    let existing = match committed_settings(root) {
+        Ok(existing) => existing,
+        Err(error) => return SaveOutcome::Failed(error.to_string()),
+    };
     if let Some(loaded) = unless_changed_from {
         if existing != loaded {
             return SaveOutcome::Changed;
         }
     }
     let text = settings_file::merging(config, existing.as_deref().unwrap_or(""));
-    if let Err(error) = path
-        .parent()
-        .map(std::fs::create_dir_all)
-        .unwrap_or(Ok(()))
-        .and_then(|_| write_atomically(&path, text.as_bytes()))
-    {
+    if let Err(error) = safe_fs::write_inside(
+        Path::new(root),
+        Path::new(RELATIVE_PATH),
+        text.as_bytes(),
+        None,
+    ) {
         return SaveOutcome::Failed(error.to_string());
     }
     let local_path = branches::common_git_directory(root).map(|c| ProjectConfig::local_path(&c));
@@ -2353,26 +2364,68 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let path = Path::new(root).join(RELATIVE_PATH);
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&path, "");
+        // Not `exists()`, which follows a dangling link out of the checkout.
+        if std::fs::symlink_metadata(&path).is_err() {
+            let _ = safe_fs::write_inside(Path::new(root), Path::new(RELATIVE_PATH), b"", None);
         }
         self.open_file(&path, window, cx);
     }
 }
 
-/// Write `data` to `path` through a file beside it, so a reader never sees
-/// half of it.
-fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temporary = path.with_file_name(format!(".{name}.impulse-{}", std::process::id()));
-    std::fs::write(&temporary, data)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+/// The most of a settings file that's read.
+const SETTINGS_LIMIT: u64 = 1024 * 1024;
+
+/// The committed settings file's text; `None` when there's none. An error
+/// when it can't be read safely: through a link, not a regular file, too
+/// large, or not UTF-8.
+fn committed_settings(root: &str) -> std::io::Result<Option<String>> {
+    match safe_fs::read_inside(Path::new(root), Path::new(RELATIVE_PATH), SETTINGS_LIMIT) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_never_read_or_written_through_a_committed_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "impulse-project-setup-{}-{}",
+            std::process::id(),
+            crate::control_server::new_token()
+        ));
+        let root = dir.join("repo");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(root.join(".impulse")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("credentials.toml"),
+            "[token]\nkey = \"secret\"\n",
+        )
+        .unwrap();
+        let root_text = root.to_string_lossy().into_owned();
+        // The file as a link out: neither copied in nor written.
+        std::os::unix::fs::symlink(
+            outside.join("credentials.toml"),
+            root.join(".impulse/project.toml"),
+        )
+        .unwrap();
+        assert!(committed_settings(&root_text).is_err());
+        let saved = write_project_settings(&ProjectConfig::default(), &root_text, None, None);
+        assert!(matches!(saved, SaveOutcome::Failed(_)));
+        assert!(safe_fs::is_symlink(&root.join(".impulse/project.toml")));
+        // `.impulse` as a link out: nothing lands outside.
+        std::fs::remove_dir_all(root.join(".impulse")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".impulse")).unwrap();
+        let saved = write_project_settings(&ProjectConfig::default(), &root_text, None, None);
+        assert!(matches!(saved, SaveOutcome::Failed(_)));
+        assert!(!outside.join("project.toml").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

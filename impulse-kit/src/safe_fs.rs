@@ -252,6 +252,16 @@ pub fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `read_limited` of `relative` under `root` when nothing on the way, the
+/// file included, is a symlink (`inside`).
+pub fn read_inside(root: &Path, relative: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let path = inside(root, relative)?;
+    if is_symlink(&path) {
+        return Err(refused(format!("{} is a symlink", path.display())));
+    }
+    read_limited(&path, limit)
+}
+
 /// `read_limited` as UTF-8 text.
 pub fn read_text_limited(path: &Path, limit: u64) -> io::Result<String> {
     String::from_utf8(read_limited(path, limit)?)
