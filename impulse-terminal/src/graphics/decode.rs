@@ -2,6 +2,7 @@
 //! a big PNG would otherwise hold the terminal (and its lock) while it
 //! decodes.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crossbeam_channel::Sender;
@@ -23,29 +24,46 @@ pub(crate) struct Job {
     pub height: u32,
 }
 
+/// The most data waiting to be decoded in one terminal: past it, a new
+/// image is dropped (as bad data) rather than queued.
+pub(crate) const MAX_QUEUED_BYTES: usize = 128 << 20;
+
 /// One decoding thread per terminal, started with its first image and
 /// ending with the store.
 pub(crate) struct Decoder {
     tx: Option<Sender<Job>>,
     /// Called after each image is done, to redraw.
     notify: Arc<dyn Fn() + Send + Sync>,
+    /// The bytes of the jobs waiting or being decoded.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Decoder {
     pub fn new(notify: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Decoder { tx: None, notify }
+        Decoder {
+            tx: None,
+            notify,
+            queued: Arc::default(),
+        }
     }
 
     pub fn decode(&mut self, job: Job) {
+        let size = job.data.len();
+        if self.queued.load(Ordering::SeqCst) + size > MAX_QUEUED_BYTES {
+            let _ = job.slot.set(None);
+            return;
+        }
         if self.tx.is_none() {
             let (tx, rx) = crossbeam_channel::unbounded::<Job>();
             let notify = Arc::clone(&self.notify);
+            let queued = Arc::clone(&self.queued);
             let spawned = std::thread::Builder::new()
                 .name("impulse-images".into())
                 .spawn(move || {
                     for job in rx {
                         let pixels = decode(&job).map(Arc::from);
                         let _ = job.slot.set(pixels);
+                        queued.fetch_sub(job.data.len(), Ordering::SeqCst);
                         notify();
                     }
                 });
@@ -56,7 +74,9 @@ impl Decoder {
             self.tx = Some(tx);
         }
         if let Some(tx) = &self.tx {
+            self.queued.fetch_add(size, Ordering::SeqCst);
             if let Err(error) = tx.send(job) {
+                self.queued.fetch_sub(size, Ordering::SeqCst);
                 let _ = error.0.slot.set(None);
             }
         }

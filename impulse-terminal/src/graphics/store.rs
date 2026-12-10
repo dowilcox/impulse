@@ -25,6 +25,11 @@ const MAX_TRANSMISSION_BYTES: usize = 64 << 20;
 const QUOTA_BYTES: usize = 256 << 20;
 /// The most placements a terminal keeps (the oldest go).
 const MAX_PLACEMENTS: usize = 4096;
+/// The most images a terminal keeps (the oldest unplaced go first), and
+/// what each counts against the quota besides its pixels: many tiny
+/// images cost entries, not bytes.
+const MAX_IMAGES: usize = 4096;
+const IMAGE_OVERHEAD_BYTES: usize = 4096;
 /// The most cells one placement spans either way.
 const MAX_CELLS: u32 = 2_000;
 
@@ -320,7 +325,7 @@ impl ImageStore {
             width,
             height,
         });
-        let bytes = width as usize * height as usize * 4;
+        let bytes = width as usize * height as usize * 4 + IMAGE_OVERHEAD_BYTES;
         let serial = self.next_serial();
         self.images.insert(
             id,
@@ -415,26 +420,50 @@ impl ImageStore {
     }
 
     /// Free images (the oldest unplaced first, then the oldest) until the
-    /// store is within its quota, keeping `keep`.
+    /// store is within its quota and its count, keeping `keep`: the victims
+    /// picked in one sorted pass and removed together.
     fn evict(&mut self, keep: u32) {
-        while self.bytes > QUOTA_BYTES {
-            let placed: std::collections::HashSet<u32> = self
-                .placements
-                .iter()
-                .map(|p| p.image_id)
-                .chain(self.virtuals.keys().map(|(id, _)| *id))
-                .collect();
-            let victim = self
-                .images
-                .iter()
-                .filter(|(id, _)| **id != keep)
-                .min_by_key(|(id, image)| (placed.contains(id), image.serial))
-                .map(|(id, _)| *id);
-            match victim {
-                Some(id) => self.remove_image(id, true),
-                None => break,
-            }
+        if self.bytes <= QUOTA_BYTES && self.images.len() <= MAX_IMAGES {
+            return;
         }
+        let placed: std::collections::HashSet<u32> = self
+            .placements
+            .iter()
+            .map(|p| p.image_id)
+            .chain(self.virtuals.keys().map(|(id, _)| *id))
+            .collect();
+        let mut candidates: Vec<(bool, u64, u32, usize)> = self
+            .images
+            .iter()
+            .filter(|(id, _)| **id != keep)
+            .map(|(id, image)| (placed.contains(id), image.serial, *id, image.bytes))
+            .collect();
+        candidates.sort_unstable();
+        let (mut bytes, mut count) = (self.bytes, self.images.len());
+        // Past the count, down to seven eighths of it: one pass frees room
+        // for many more, rather than one sort per new image.
+        let most = if count > MAX_IMAGES {
+            MAX_IMAGES - MAX_IMAGES / 8
+        } else {
+            MAX_IMAGES
+        };
+        let mut victims = std::collections::HashSet::new();
+        for (_, _, id, size) in candidates {
+            if bytes <= QUOTA_BYTES && count <= most {
+                break;
+            }
+            victims.insert(id);
+            bytes = bytes.saturating_sub(size);
+            count -= 1;
+        }
+        if victims.is_empty() {
+            return;
+        }
+        self.images.retain(|id, _| !victims.contains(id));
+        self.bytes = bytes;
+        self.placements.retain(|p| !victims.contains(&p.image_id));
+        self.virtuals
+            .retain(|(image, _), _| !victims.contains(image));
     }
 
     /// Forget an image and its direct placements (and its virtual ones
@@ -821,10 +850,24 @@ fn read_named_png(path: &[u8], offset: u32, size: u32) -> Result<Vec<u8>, &'stat
     use std::io::{Read, Seek};
     const REFUSED: &str = "EPERM:not a PNG Impulse may read";
     let path = std::str::from_utf8(path).map_err(|_| REFUSED)?;
-    let path = Path::new(path).canonicalize().map_err(|_| REFUSED)?;
+    // Under an automounter's folder, merely resolving the path mounts a
+    // share from the host it names: refused before anything touches it.
+    // This runs on the reader thread with the terminal locked, so neither
+    // may wait on a network.
+    let automounted = |path: &Path| {
+        ["/net", "/Network"]
+            .iter()
+            .any(|root| path.starts_with(root))
+    };
+    let named = Path::new(path);
+    if !named.is_absolute() || automounted(named) {
+        return Err(REFUSED);
+    }
+    let path = named.canonicalize().map_err(|_| REFUSED)?;
     if ["/proc", "/sys", "/dev"]
         .iter()
         .any(|root| path.starts_with(root))
+        || automounted(&path)
     {
         return Err(REFUSED);
     }
@@ -906,6 +949,66 @@ mod tests {
     fn png_base64(width: u32, height: u32) -> String {
         let pixels = vec![200u8; (width * height * 4) as usize];
         BASE64.encode(png(width, height, &pixels))
+    }
+
+    #[test]
+    fn many_tiny_images_are_capped_and_evicted_in_one_pass() {
+        let mut store = store();
+        let started = std::time::Instant::now();
+        for i in 1..=(MAX_IMAGES as u32 * 3) {
+            run(
+                &mut store,
+                &format!("Ga=t,i={i},f=24,s=1,v=1;AAAA"),
+                &at(0, 0),
+            );
+        }
+        assert!(store.images.len() <= MAX_IMAGES);
+        assert!(store.bytes <= QUOTA_BYTES);
+        // The newest stay.
+        assert!(store.images.contains_key(&(MAX_IMAGES as u32 * 3)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn named_files_under_an_automounter_are_never_touched() {
+        assert!(read_named_png(b"/net/example.com/share/a.png", 0, 0).is_err());
+        assert!(read_named_png(b"/Network/Servers/x/a.png", 0, 0).is_err());
+        assert!(read_named_png(b"relative.png", 0, 0).is_err());
+    }
+
+    #[test]
+    fn data_waiting_to_be_decoded_is_bounded() {
+        // A decoder whose thread is held up: what queues past the limit is
+        // dropped as bad data.
+        let (hold, release) = std::sync::mpsc::channel::<()>();
+        let release = std::sync::Mutex::new(release);
+        let mut decoder = decode::Decoder::new(Arc::new(move || {
+            let _ = release.lock().unwrap().recv();
+        }));
+        let job = |len: usize| decode::Job {
+            slot: Pixels::default(),
+            data: vec![0; len],
+            format: 32,
+            compressed: false,
+            width: 1,
+            height: 1,
+        };
+        let chunk = 32 << 20;
+        let mut slots = Vec::new();
+        for _ in 0..(decode::MAX_QUEUED_BYTES / chunk + 2) {
+            let job = job(chunk);
+            slots.push(Arc::clone(&job.slot));
+            decoder.decode(job);
+        }
+        // Never more than the limit waits; what didn't fit is done, with
+        // nothing.
+        let waiting = slots.iter().filter(|s| s.get().is_none()).count();
+        assert!(
+            waiting * chunk <= decode::MAX_QUEUED_BYTES,
+            "{waiting} waiting"
+        );
+        assert!(slots.iter().any(|s| s.get() == Some(&None)));
+        drop(hold);
     }
 
     /// Wait for the decoding thread.
