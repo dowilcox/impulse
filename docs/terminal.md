@@ -413,7 +413,7 @@ Impulse makes three kinds of text in the output clickable. Hover over one to und
 
 File references include paths with a slash or a file extension, with an optional `:line:column` or `(line,column)`, and Python traceback lines. Relative paths are resolved against the terminal's current folder, and only files that exist are linked. If you've changed folders since the output was printed, an old relative path may no longer resolve.
 
-Links from program output can point anywhere, so Impulse is careful about opening them: `http`, `https` and `mailto` links open directly, `file` links open files in the editor and show folders in Finder or your file manager (nothing is launched), and any other kind of link asks first, showing the full target.
+Links from program output can point anywhere, so Impulse is careful about opening them: `http`, `https` and `mailto` links open directly (a `mailto` link with just its address, without a subject, body or attachment it might name), `file` links open files in the editor and show folders in Finder or your file manager (nothing is launched), and any other kind of link asks first, showing the full target.
 
 To turn links off, turn off **Clickable links** (`terminal_allow_hyperlink`) in Settings ▸ Terminal.
 

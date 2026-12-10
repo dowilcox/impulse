@@ -178,6 +178,11 @@ impl FileChecks {
     }
 }
 
+/// A `mailto:` link without its query or fragment.
+pub(crate) fn mail_address_only(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).to_string()
+}
+
 /// Which block command (`perform_block_command`) an id names.
 pub const BLOCK_COMMANDS: &[&str] = &[
     "select_blocks",
@@ -904,7 +909,10 @@ impl TerminalView {
             .map(|(scheme, _)| scheme.to_ascii_lowercase())
             .unwrap_or_default();
         match scheme.as_str() {
-            "http" | "https" | "mailto" => cx.open_url(&url),
+            "http" | "https" => cx.open_url(&url),
+            // The address alone: a query can attach a file (attach=) or
+            // fill in the message, which a program shouldn't choose.
+            "mailto" => cx.open_url(&mail_address_only(&url)),
             "file" => {
                 // Looked up off the main thread: a path on a mount that
                 // stopped answering would freeze the window.
@@ -1153,6 +1161,18 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mail_links_open_with_their_address_alone() {
+        assert_eq!(
+            mail_address_only("mailto:x@example.com?attach=~/.ssh/id_rsa&body=hi"),
+            "mailto:x@example.com"
+        );
+        assert_eq!(
+            mail_address_only("mailto:x@example.com"),
+            "mailto:x@example.com"
+        );
+    }
 
     #[test]
     fn file_checks_are_queued_and_never_reach_an_automounter() {
