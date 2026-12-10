@@ -354,11 +354,17 @@ pub fn resolve_link(href: &str, folder: &std::path::Path) -> LinkTarget {
         return LinkTarget::Anchor(decoded.to_lowercase());
     }
     let lower = href.to_ascii_lowercase();
-    if ["http://", "https://", "mailto:"]
+    if ["http://", "https://"]
         .iter()
         .any(|scheme| lower.starts_with(scheme))
     {
         return LinkTarget::Web(href.to_string());
+    }
+    // The address alone: a query can attach a file (attach=) or fill in the
+    // message, which the file's author shouldn't choose.
+    if lower.starts_with("mailto:") {
+        let address = href.split(['?', '#']).next().unwrap_or(href);
+        return LinkTarget::Web(address.to_string());
     }
     let Ok(base) = url::Url::from_directory_path(folder) else {
         return LinkTarget::Other;
@@ -552,6 +558,10 @@ mod tests {
         assert_eq!(
             resolve_link("javascript:alert(1)", folder),
             LinkTarget::Other
+        );
+        assert_eq!(
+            resolve_link("mailto:x@example.com?attach=/etc/passwd&body=hi", folder),
+            LinkTarget::Web("mailto:x@example.com".into())
         );
     }
 
