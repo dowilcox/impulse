@@ -784,19 +784,27 @@ pub fn undo_stash_pop(
     let mut existed = HashSet::new();
     if !paths.is_empty() {
         if let Ok(result) = git(
-            &strings(
+            &literal(&strings(
                 &["ls-tree", "-r", "-z", "--name-only", &snapshot.commit, "--"],
                 &paths,
-            ),
+            )),
             root,
         ) {
             existed = split_nul(&result.stdout).into_iter().collect();
         }
     }
     for path in paths.iter().filter(|p| !existed.contains(*p)) {
+        // A name from the stash, never a way out of the checkout.
+        if Path::new(path)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
         let _ = std::fs::remove_file(Path::new(root).join(path));
+        // The name itself, never a pattern (`*` would match every file).
         let _ = git(
-            &["rm", "--cached", "-q", "--ignore-unmatch", "--", path],
+            &literal(&["rm", "--cached", "-q", "--ignore-unmatch", "--", path]),
             root,
         );
     }

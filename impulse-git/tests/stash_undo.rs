@@ -200,3 +200,24 @@ fn changed_paths_keep_non_ascii_names() {
         ["café.txt"]
     );
 }
+
+#[test]
+fn undoing_a_pop_takes_a_file_named_like_a_pattern_as_its_name() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n"), ("b.txt", "b\n")], "first");
+    // A new file named `*`, staged and stashed.
+    repo.write("*", "star\n");
+    repo.git(&["add", "--", ":(literal)*"]).unwrap();
+    stash("wip", &repo.root);
+    let sha = operations::stash_commit(0, &repo.root).unwrap();
+    let snapshot = safety::create("pop stash", &repo.root, OPLOG_PREFIX).unwrap();
+    operations::stash_apply(0, true, &repo.root).unwrap();
+    assert!(repo.exists("*"));
+
+    operations::undo_stash_pop(&sha, "On main: wip", &snapshot, &repo.root).unwrap();
+    assert!(!repo.exists("*"));
+    // git itself: every other file is still in the index.
+    let tracked = repo.git(&["ls-files"]).unwrap();
+    assert_eq!(tracked.lines().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+}
