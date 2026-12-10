@@ -293,3 +293,76 @@ fn blame_and_diffs_in_a_folder_that_isnt_trusted_run_no_diff_driver() {
     assert!(diff(&restricted).is_err());
     assert!(!std::path::Path::new(&ran).exists());
 }
+
+#[test]
+fn reads_in_a_folder_that_isnt_trusted_fetch_no_missing_object() {
+    setup();
+    let server = TempRepo::create();
+    server
+        .git(&["config", "uploadpack.allowFilter", "true"])
+        .unwrap();
+    server.commit(&[("a.txt", "1\n")], "one");
+    server.commit(&[("a.txt", "1\n2\n")], "two");
+    let parent = common::temp_dir("impulse-git-promisor");
+    let _parent = RemoveOnDrop(parent.clone());
+    let client_root = format!("{parent}/client");
+    common::run_git(
+        &parent,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &format!("file://{}", server.root),
+            &client_root,
+        ],
+        None,
+        &common::environment(),
+    )
+    .unwrap();
+    let client = TempRepo::at(client_root.clone());
+    // The promisor remote's upload-pack is a program the repository names.
+    let ran = format!("{parent}/upload-pack-ran");
+    let program = format!("{parent}/upload-pack");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\ntouch '{ran}'\nexec git-upload-pack \"$@\"\n"),
+    )
+    .unwrap();
+    set_executable(&program);
+    client
+        .git(&["config", "remote.origin.uploadpack", &program])
+        .unwrap();
+
+    // Blame needs the first commit's blob, which the clone left out.
+    let restricted = restricted_environment(&client.root, &git_overrides()).unwrap();
+    let blamed = impulse_git::cli::run(
+        &["blame", "--porcelain", "--", "a.txt"],
+        &client.root,
+        impulse_git::cli::RunOptions {
+            environment: Some(&restricted),
+            ..Default::default()
+        },
+    );
+    assert!(blamed.is_err());
+    assert!(!std::path::Path::new(&ran).exists());
+    // Each half on its own holds too: older git ignores GIT_NO_LAZY_FETCH,
+    // and then no transport is allowed.
+    let mut transport_only = restricted.clone();
+    transport_only.remove("GIT_NO_LAZY_FETCH");
+    let blamed = impulse_git::cli::run(
+        &["blame", "--porcelain", "--", "a.txt"],
+        &client.root,
+        impulse_git::cli::RunOptions {
+            environment: Some(&transport_only),
+            ..Default::default()
+        },
+    );
+    assert!(blamed.is_err());
+    assert!(!std::path::Path::new(&ran).exists());
+
+    // The oracle: git itself fetches it, running the program.
+    client
+        .git(&["blame", "--porcelain", "--", "a.txt"])
+        .unwrap();
+    assert!(std::path::Path::new(&ran).exists());
+}
