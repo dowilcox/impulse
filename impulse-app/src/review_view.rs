@@ -211,10 +211,16 @@ fn content_hash(diff: &FileDiff) -> String {
     } else {
         impulse_git::scoped_diff::change_identity(&diff.hunks)
     };
-    let text = format!(
+    let mut text = format!(
         "{}|{}|{}|{changes}",
         diff.path, diff.is_binary, diff.too_large
     );
+    // What isn't shown (a binary, too large or truncated file) counts by
+    // its content's identity, so a change there unmarks it too.
+    if !diff.content_id.is_empty() {
+        text.push('|');
+        text.push_str(&diff.content_id);
+    }
     Sha256::digest(text.as_bytes())[..8]
         .iter()
         .map(|b| format!("{b:02x}"))

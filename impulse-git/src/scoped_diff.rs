@@ -63,6 +63,12 @@ pub struct FileDiff {
     pub old_missing_newline_at_end: bool,
     /// The new side has none.
     pub new_missing_newline_at_end: bool,
+    /// For a diff whose content isn't all shown (binary, too large,
+    /// truncated): what both sides are (their objects and sizes, or the
+    /// file's size and modification time on disk), so a change past what's
+    /// shown still tells. Empty otherwise.
+    #[serde(skip)]
+    pub content_id: String,
 }
 
 /// Files changed in `scope`, with line counts (skipped above
@@ -138,9 +144,40 @@ pub fn file_diff(
             hunk_ids: Vec::new(),
             old_missing_newline_at_end: false,
             new_missing_newline_at_end: false,
+            content_id: String::new(),
         });
     };
-    Ok(extract_file_diff(&diff, index, &delta, path, language))
+    let mut file = extract_file_diff(&diff, index, &delta, path, language);
+    if file.is_binary || file.too_large || file.truncated {
+        file.content_id = content_id(&delta, &workdir);
+    }
+    Ok(file)
+}
+
+/// Both sides of `delta`: each object and size, and for a side not hashed
+/// (the working tree's), the file's size and modification time.
+fn content_id(delta: &DiffDelta, workdir: &str) -> String {
+    let side = |file: git2::DiffFile| {
+        if !file.id().is_zero() {
+            return format!("{}:{}", file.id(), file.size());
+        }
+        let on_disk = file
+            .path_bytes()
+            .map(|p| std::path::Path::new(workdir).join(lossy(p)))
+            .and_then(|p| std::fs::symlink_metadata(p).ok());
+        match on_disk {
+            Some(meta) => {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("disk:{}:{modified}", meta.len())
+            }
+            None => "none".into(),
+        }
+    };
+    format!("{}|{}", side(delta.old_file()), side(delta.new_file()))
 }
 
 /// Unified-diff text of one file in a stageable scope (`Unstaged` or
@@ -471,6 +508,7 @@ fn extract_file_diff(
         hunk_ids: Vec::new(),
         old_missing_newline_at_end: false,
         new_missing_newline_at_end: false,
+        content_id: String::new(),
     };
 
     if delta.flags().is_binary() {
@@ -584,6 +622,7 @@ fn extract_file_diff(
         hunk_ids,
         old_missing_newline_at_end: old_missing_newline,
         new_missing_newline_at_end: new_missing_newline,
+        content_id: String::new(),
     }
 }
 

@@ -935,3 +935,41 @@ fn snapshot_without_line_counts_lists_the_same_files() {
         .chain(&plain.untracked)
         .all(|c| c.added.is_none() && c.removed.is_none()));
 }
+
+#[test]
+fn a_diff_not_all_shown_still_tells_its_content_apart() {
+    setup();
+    let repo = TempRepo::create();
+    repo.write_bytes("image.bin", &[0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]);
+    repo.git(&["add", "-A"]).unwrap();
+    repo.git(&["commit", "-q", "-m", "files"]).unwrap();
+    let diff_of = |scope: DiffScope| {
+        file_diff(
+            &repo.root,
+            "image.bin",
+            None,
+            &scope,
+            &DiffOptions::default(),
+        )
+        .unwrap()
+    };
+    repo.write_bytes("image.bin", &[0x89, 0x50, 0x4E, 0x47, 0x00, 0x02]);
+    let first = diff_of(DiffScope::Unstaged);
+    assert!(first.is_binary && first.hunks.is_empty());
+    assert!(!first.content_id.is_empty());
+    // A second change, of the same size: nothing shown differs, the
+    // content's identity does (git sees it too).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    repo.write_bytes("image.bin", &[0x89, 0x50, 0x4E, 0x47, 0x00, 0x03]);
+    let second = diff_of(DiffScope::Unstaged);
+    assert_ne!(first.content_id, second.content_id);
+    // Staged, by its objects: the same as git's own.
+    repo.git(&["add", "image.bin"]).unwrap();
+    let staged = diff_of(DiffScope::Staged);
+    let blob = repo.git(&["rev-parse", ":image.bin"]).unwrap();
+    assert!(
+        staged.content_id.contains(blob.trim()),
+        "{}",
+        staged.content_id
+    );
+}
