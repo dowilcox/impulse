@@ -376,11 +376,14 @@ fn no_read_runs_the_repositorys_gpg_program() {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap();
     assert_eq!(entries[0].subject, "signed");
-    assert!(log::decorations(&repo.root).unwrap().contains_key(&signed));
-    assert!(log::details(&repo.root, &signed)
+    assert!(log::decorations(&repo.root, true)
+        .unwrap()
+        .contains_key(&signed));
+    assert!(log::details(&repo.root, &signed, true)
         .unwrap()
         .message
         .starts_with("signed"));

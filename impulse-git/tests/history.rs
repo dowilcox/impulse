@@ -20,6 +20,7 @@ fn entries(root: &str) -> Vec<log::LogEntry> {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap()
 }
@@ -114,6 +115,7 @@ fn reads_history_with_parents_and_refs() {
         &HistoryQuery::default(),
         1,
         2,
+        true,
     )
     .unwrap();
     assert_eq!(shas(&page), shas(&all[1..=2]));
@@ -126,6 +128,7 @@ fn reads_history_with_parents_and_refs() {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap();
     assert_eq!(file.len(), 1);
@@ -142,7 +145,7 @@ fn details_carry_the_whole_message() {
         "Second change\n\nWhy it matters.\nMore detail.",
     );
     let head = repo.head();
-    let details = log::details(&repo.root, "HEAD").unwrap();
+    let details = log::details(&repo.root, "HEAD", true).unwrap();
     assert_eq!(details.sha, head);
     assert_eq!(
         details.parents,
@@ -151,7 +154,7 @@ fn details_carry_the_whole_message() {
     assert_eq!(details.subject(), "Second change");
     assert_eq!(details.body(), "Why it matters.\nMore detail.");
     assert_eq!(details.author, "Impulse Test");
-    assert_eq!(log::details(&repo.root, "nope"), None);
+    assert_eq!(log::details(&repo.root, "nope", true), None);
 }
 
 #[test]
@@ -160,7 +163,7 @@ fn divergence_splits_incoming_and_outgoing() {
     let repo = TempRepo::create();
     repo.commit(&[("a.txt", "one\n")], "commit");
     assert!(
-        log::divergence(&repo.root, 2000).0.is_empty(),
+        log::divergence(&repo.root, 2000, true).0.is_empty(),
         "no upstream yet"
     );
     repo.git(&["branch", "up"]).unwrap();
@@ -172,7 +175,7 @@ fn divergence_splits_incoming_and_outgoing() {
     let theirs = repo.head();
     repo.git(&["checkout", "-q", "main"]).unwrap();
 
-    let (outgoing, incoming) = log::divergence(&repo.root, 2000);
+    let (outgoing, incoming) = log::divergence(&repo.root, 2000, true);
     assert_eq!(outgoing, HashSet::from([mine]));
     assert_eq!(incoming, HashSet::from([theirs]));
 }
@@ -201,6 +204,7 @@ fn query_limits_author_dates_and_path() {
             &HistoryQuery::parse(text),
             0,
             300,
+            true,
         )
         .unwrap()
     };
@@ -225,7 +229,7 @@ fn fork_point_from_the_default_branch() {
     repo.commit(&[("a.txt", "one\n")], "base");
     let base = repo.head();
     assert_eq!(
-        log::fork_point(&repo.root, 2000),
+        log::fork_point(&repo.root, 2000, true),
         None,
         "on the default branch itself"
     );
@@ -236,11 +240,15 @@ fn fork_point_from_the_default_branch() {
     repo.commit(&[("c.txt", "later\n")], "main moves on");
     repo.git(&["checkout", "-q", "topic"]).unwrap();
 
-    let fork = log::fork_point(&repo.root, 2000).unwrap();
+    let fork = log::fork_point(&repo.root, 2000, true).unwrap();
     assert_eq!(fork.base, "main");
     assert_eq!(fork.sha, base);
     assert_eq!(fork.branch_only, HashSet::from([work]));
-    assert_eq!(log::fork_point(&repo.root, 0), None, "too long to list");
+    assert_eq!(
+        log::fork_point(&repo.root, 0, true),
+        None,
+        "too long to list"
+    );
 }
 
 #[test]
@@ -259,6 +267,7 @@ fn all_branches_skips_private_refs() {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap();
     assert_eq!(all.len(), 1, "the snapshot commit isn't history");
@@ -284,6 +293,7 @@ fn folder_history_matches_git_log() {
                 &HistoryQuery::default(),
                 0,
                 300,
+                true,
             )
             .unwrap(),
         )
@@ -323,6 +333,7 @@ fn file_history_follows_renames() {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap();
     assert_eq!(shas(&history), expected);
@@ -347,6 +358,7 @@ fn branch_scope_lists_that_branch() {
         &HistoryQuery::default(),
         0,
         300,
+        true,
     )
     .unwrap();
     assert_eq!(subjects(&topic), ["topic work", "base"]);
@@ -412,6 +424,6 @@ fn a_commit_dated_past_what_a_clock_holds_reads_as_the_epoch() {
     // What git itself prints for the date: the oracle that it's huge.
     let printed = repo.git(&["show", "-s", "--format=%at", sha]).unwrap();
     assert!(printed.trim().parse::<f64>().unwrap() > 1e15, "{printed}");
-    let details = impulse_git::log::details(&repo.root, sha).expect("read");
+    let details = impulse_git::log::details(&repo.root, sha, true).expect("read");
     assert_eq!(details.date, std::time::UNIX_EPOCH);
 }

@@ -206,8 +206,9 @@ impl Workbench {
             Some(branch) => impulse_git::log::LogScope::Branch(branch),
             None => impulse_git::log::LogScope::Head,
         };
+        let trust = self.trust.clone();
         let history =
-            cx.new(|cx| HistoryView::new(root, path, scope, &theme, &palette, window, cx));
+            cx.new(|cx| HistoryView::new(root, path, scope, trust, &theme, &palette, window, cx));
         cx.observe(&history, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&history, window, |workbench, history, event, window, cx| {
             let root = history.read(cx).root.clone();
