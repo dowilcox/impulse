@@ -77,6 +77,11 @@ thread_local! {
     /// Tasks being created without asking, by repository (main checkout),
     /// which the limit counts before they're in the registry.
     static CREATING: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
+    /// Creations that have finished (their record written, or failed), by
+    /// repository: one that finishes between a request's reading of the
+    /// registry and its decision is in neither, so the limit counts these
+    /// too (`Creations`).
+    static FINISHED: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
 }
 
 fn creating(main: &str, delta: i64) -> usize {
@@ -86,6 +91,34 @@ fn creating(main: &str, delta: i64) -> usize {
         *count = (*count as i64 + delta).max(0) as usize;
         *count
     })
+}
+
+/// Agents' tasks being created without asking, as a request sees them
+/// across the time it reads the registry off the main thread: taken
+/// (`start`) before that read, counted (`count`) at the decision. Every
+/// creation is counted at least once: still under way then (`CREATING`),
+/// finished before the read (in the registry), or finished since `start`
+/// (`FINISHED`). One finishing while the registry is read may count twice,
+/// which only errs toward asking.
+struct Creations(HashMap<String, usize>);
+
+impl Creations {
+    fn start() -> Self {
+        Creations(FINISHED.with(|f| f.borrow().clone()))
+    }
+
+    /// What the limit adds to the registry's count for `main`.
+    fn count(&self, main: &str) -> usize {
+        let finished = FINISHED.with(|f| f.borrow().get(main).copied().unwrap_or(0));
+        creating(main, 0) + finished.saturating_sub(self.0.get(main).copied().unwrap_or(0))
+    }
+
+    /// A creation for `main` ended: it's out of `CREATING` and counted in
+    /// `FINISHED`, both at once on the main thread.
+    fn finished(main: &str) {
+        creating(main, -1);
+        FINISHED.with(|f| *f.borrow_mut().entry(main.to_string()).or_default() += 1);
+    }
 }
 
 /// Whether a request comes from inside an agent's task: where it says it
@@ -589,6 +622,7 @@ impl Workbench {
             agent_tasks: usize,
         }
         let caller_cwd = cwd.clone();
+        let creations = Creations::start();
         let work = cx.background_spawn(async move {
             let caller_root = repo_root(&cwd)?;
             let main = tasks::main_checkout_root(&caller_root);
@@ -649,7 +683,7 @@ impl Workbench {
                     Request {
                         repository_trusted: workbench.trust.is_trusted(&main),
                         project_trusted,
-                        agent_tasks: looked.agent_tasks + creating(&repository, 0),
+                        agent_tasks: looked.agent_tasks + creations.count(&repository),
                         from_agent_task: looked.from_agent_task,
                         moves_changes: moving,
                     },
@@ -719,7 +753,7 @@ impl Workbench {
                         );
                         cx.spawn_in(window, async move |workbench, cx| {
                             let heard = heard.recv().await.ok();
-                            creating(&repository, -1);
+                            Creations::finished(&repository);
                             let answered = workbench.update_in(cx, |w, window, cx| {
                                 w.reply_with_outcome(heard, false, caller_cwd, reply.clone(), window, cx)
                             });
@@ -1407,6 +1441,26 @@ mod tests {
             Some(&a.to_string_lossy())
         ));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_creation_finishing_while_the_registry_is_read_still_counts() {
+        let main = "/repo/limit-race";
+        // Another request's creation is under way when this one starts.
+        creating(main, 1);
+        let creations = Creations::start();
+        assert_eq!(creations.count(main), 1);
+        // It finishes (its record written) after this request read the
+        // registry, before this request decides: counted all the same.
+        Creations::finished(main);
+        assert_eq!(creations.count(main), 1);
+        // A later request reads the registry after it: only there.
+        assert_eq!(Creations::start().count(main), 0);
+        // One started and finished entirely in between is counted too.
+        let creations = Creations::start();
+        creating(main, 1);
+        Creations::finished(main);
+        assert_eq!(creations.count(main), 1);
     }
 
     #[test]
