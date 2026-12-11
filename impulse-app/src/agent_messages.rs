@@ -777,9 +777,10 @@ fn turn_reply(hook: &AgentHook, event: &str, message: Option<&str>) -> Option<Re
             text: None,
             ended: TurnEnd::Interrupted,
         },
+        // The error comes from the agent's hook as its text does.
         AgentHook::Failed(error) => Reply {
             text: None,
-            ended: TurnEnd::Failed(error.clone()),
+            ended: TurnEnd::Failed(cleaned(error)),
         },
         _ => return None,
     })
@@ -1427,6 +1428,15 @@ mod tests {
         assert_eq!(
             turn_reply(&AgentHook::Failed("429".into()), "StopFailure", None).map(|r| r.ended),
             Some(TurnEnd::Failed("429".into()))
+        );
+        assert_eq!(
+            turn_reply(
+                &AgentHook::Failed("429\x1b]52;c;eA==\x07\r\nlimit".into()),
+                "StopFailure",
+                None
+            )
+            .map(|r| r.ended),
+            Some(TurnEnd::Failed("429]52;c;eA==\nlimit".into()))
         );
         assert_eq!(
             turn_reply(&AgentHook::PromptSubmitted, "UserPromptSubmit", None),
