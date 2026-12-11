@@ -1172,6 +1172,17 @@ MESSAGE_ACTIONS = [
     f"> {MESSAGES / 'sent-opencode.txt'} 2>&1; touch {MESSAGES / 'sent-opencode-done'}",
     "until=20:sheet", "sheet-button=Send",
     f"until=60:file:{MESSAGES / 'sent-opencode-done'}", "sleep=1", "dump=messages-opencode",
+    # Two messages at once: the second's question waits for the first's
+    # answer, and its sender with it.
+    f"run=impulse tasks send --main --wait --timeout 90 --pane "
+    f"$(impulse tasks show trailhead | awk '/Pi in terminal/ {{print $4}}') 'Queued for Pi.' "
+    f"> {MESSAGES / 'queued-pi.txt'} 2>&1 & "
+    f"impulse tasks send --main --wait --timeout 90 --pane "
+    f"$(impulse tasks show trailhead | awk '/opencode in terminal/ {{print $4}}') 'Queued for opencode.' "
+    f"> {MESSAGES / 'queued-opencode.txt'} 2>&1; wait; touch {MESSAGES / 'queued-done'}",
+    "until=20:sheet", "sleep=2", "dump=messages-queued-first", "sheet-button=Send", "sleep=2",
+    "until=20:sheet", "dump=messages-queued-second", "sheet-button=Send",
+    f"until=90:file:{MESSAGES / 'queued-done'}", "sleep=1",
 ]
 
 
@@ -1198,7 +1209,8 @@ def check_messages(run) -> None:
     file = PI_OUT / "inbox-received.json"
     got = json.loads(file.read_text()) if file.exists() else {}
     received = got.get("received", [])
-    run.expect(got.get("refused") == 1 and len(received) == 1,
+    run.expect(got.get("refused") == 1
+               and sum("Say hello to the smoke test." in r["text"] for r in received) == 1,
                "a message Pi couldn't take is handed out again, and delivered once", got)
     if received:
         text = received[0]["text"]
@@ -1226,13 +1238,20 @@ def check_messages(run) -> None:
                "--pane picks opencode, whose plugin delivers it and reports the reply", sent)
     file = OPENCODE_OUT / "inbox-received.json"
     got = json.loads(file.read_text()) if file.exists() else {}
-    prompted = got.get("prompted", [])
+    prompted = [p for p in got.get("prompted", []) if "Queued for" not in p.get("text", "")]
     run.expect(len(prompted) == 1 and prompted[0].get("delivery") == "queue"
                and prompted[0].get("sessionID") == "ses_smokeinbox"
                and "Say hello to opencode." in prompted[0].get("text", ""),
                "the plugin prompts the session the terminal shows, queued behind its work", prompted)
     run.expect(any("Message from" in t.get("message", "") for t in got.get("toasts", [])),
                "opencode shows a toast that a message came", got.get("toasts"))
+    first = " ".join((run.dump("messages-queued-first").get("sheets") or [{}])[0].get("texts", []))
+    second = " ".join((run.dump("messages-queued-second").get("sheets") or [{}])[0].get("texts", []))
+    run.expect({"Queued for Pi." in first, "Queued for Pi." in second} == {True, False}
+               and {"Queued for opencode." in first, "Queued for opencode." in second} == {True, False},
+               "two messages sent at once are asked about one after the other", [first, second])
+    run.expect("answered" in read("queued-pi.txt") and "answered" in read("queued-opencode.txt"),
+               "and both go, their senders waiting meanwhile", [read("queued-pi.txt"), read("queued-opencode.txt")])
 
 
 def mcp_call(id: int, method: str, params: dict | None = None) -> str:
@@ -1635,7 +1654,8 @@ SCENARIOS = [
     {"name": "messages", "about": "impulse tasks send to a stand-in Pi in the main checkout: asked first, "
                                   "delivered through its extension's inbox (once again after Pi can't take it), "
                                   "the reply, tasks reply and tasks wait --main; then a stand-in opencode beside "
-                                  "it, picked with --pane, through its plugin",
+                                  "it, picked with --pane, through its plugin; two messages at once, asked about "
+                                  "in turn",
      "session": ONE, "setup": setup_messages, "actions": MESSAGE_ACTIONS, "check": check_messages},
     {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the New Task sheet, "
                              "an agent finishing its own task",

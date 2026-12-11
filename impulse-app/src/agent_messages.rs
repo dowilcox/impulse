@@ -24,7 +24,7 @@
 //! circle answers at once instead of hanging both agents.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -64,6 +64,16 @@ const TYPING_GAP: Duration = Duration::from_secs(2);
 /// handed, before answering.
 const HANDOFF_WAIT: Duration = Duration::from_secs(2);
 
+/// A message waiting for its question while another's is up in the same
+/// window: decided again when its turn comes, so what the user allowed for
+/// the one before (its sender's further messages) counts.
+struct Queued {
+    reply: ReplyTo,
+    decide: Decide,
+}
+
+type Decide = Box<dyn FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
+
 /// One extension's inbox call, waiting for a message.
 struct Inbox {
     serial: u64,
@@ -94,6 +104,8 @@ struct Store {
     typed: HashMap<String, Instant>,
     /// Windows with a message's question up.
     asking: HashSet<EntityId>,
+    /// Messages whose question comes after the one up, per window.
+    queued: HashMap<EntityId, VecDeque<Queued>>,
     /// Messages let through only because their repository was trusted
     /// (`agent_task_messages` set to trusted_projects), with that
     /// repository's main checkout: checked again before they go.
@@ -652,6 +664,32 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
     }
 }
 
+/// The next message's question in the window `me`, once the one up has
+/// closed: the first whose sender still waits for it.
+fn ask_next(me: EntityId, workbench: WeakEntity<Workbench>, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        // One the user has allowed since goes without a question: then the
+        // next is decided too.
+        while !with(|s| s.asking.contains(&me)) {
+            let next = with(|s| {
+                let queue = s.queued.get_mut(&me)?;
+                let next = std::iter::from_fn(|| queue.pop_front()).find(|q| !q.reply.is_closed());
+                if queue.is_empty() {
+                    s.queued.remove(&me);
+                }
+                next
+            });
+            let Some(next) = next else { return };
+            if workbench
+                .update(cx, |workbench, cx| (next.decide)(workbench, window, cx))
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+}
+
 fn waiting(id: &str, why: String) {
     with(|s| s.mailbox.waiting(id, why));
 }
@@ -945,6 +983,7 @@ pub(crate) fn stop_waiting(edge: Option<u64>) {
 // MARK: Sending
 
 /// What a message's sender is, as the request found it.
+#[derive(Clone)]
 struct Sender {
     pane: String,
     terminal: Entity<TerminalView>,
@@ -1045,6 +1084,15 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Decided again from the start if it has to wait for another
+        // message's question.
+        let again = (
+            sender.clone(),
+            resolved.clone(),
+            body.clone(),
+            pane.clone(),
+            reply.clone(),
+        );
         let agents = agents_at(&resolved.folder, Some((cx.entity_id(), self)), cx);
         let name = resolved.name.clone();
         let own = agents.iter().any(|a| a.pane == sender.pane);
@@ -1184,10 +1232,19 @@ impl Workbench {
             MessageDecision::Ask => {
                 let me = cx.entity_id();
                 if !with(|s| s.asking.insert(me)) {
-                    return failure(
-                        &reply,
-                        "Another agent's message is waiting for the user's answer. Try again once they've answered it.",
-                    );
+                    // One question at a time: this one comes once the user
+                    // has answered those before it, and its sender waits.
+                    let (sender, resolved, body, pane, reply) = again;
+                    let queued = Queued {
+                        reply: reply.clone(),
+                        decide: Box::new(move |workbench, window, cx| {
+                            workbench.send_resolved(
+                                sender, resolved, body, now, pane, wait, json, reply, window, cx,
+                            )
+                        }),
+                    };
+                    with(|s| s.queued.entry(me).or_default().push_back(queued));
+                    return;
                 }
                 let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
                 let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
@@ -1214,6 +1271,7 @@ impl Workbench {
             return;
         };
         let me = cx.entity_id();
+        let workbench = cx.entity().downgrade();
         let target = if message.target_is_main {
             format!("{} (the main checkout)", message.target_name)
         } else {
@@ -1248,11 +1306,13 @@ impl Workbench {
             let (id, allow, deliver, decided) =
                 (id.clone(), allow.clone(), deliver.clone(), decided.clone());
             let (sender_pane, folder) = (message.sender.clone(), message.target_folder.clone());
+            let workbench = workbench.clone();
             Rc::new(move |window, cx| {
                 window.close_dialog(cx);
                 if decided.replace(true) {
                     return;
                 }
+                ask_next(me, workbench.clone(), window, cx);
                 with(|s| {
                     s.asking.remove(&me);
                     s.mailbox.decide(&id, true);
@@ -1275,6 +1335,7 @@ impl Workbench {
                 if decided.replace(true) {
                     return;
                 }
+                ask_next(me, workbench.clone(), window, cx);
                 with(|s| {
                     s.asking.remove(&me);
                     s.mailbox.decide(&id, false);
@@ -1290,11 +1351,15 @@ impl Workbench {
             let reply = reply.clone();
             cx.on_release(move |_, _| {
                 if !decided.replace(true) {
-                    with(|s| {
+                    let queued = with(|s| {
                         s.asking.remove(&me);
                         s.mailbox.decide(&id, false);
+                        s.queued.remove(&me).unwrap_or_default()
                     });
                     failure(&reply, "The window closed.");
+                    for waiting in queued {
+                        failure(&waiting.reply, "The window closed.");
+                    }
                 }
             })
             .detach();

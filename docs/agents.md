@@ -512,7 +512,7 @@ impulse tasks reply fix-elevation
 
 ### Asking first
 
-A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit, or until that agent quits or starts a new session (the next one in the terminal is asked about again). Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
+A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit, or until that agent quits or starts a new session (the next one in the terminal is asked about again). The questions come one at a time: a message sent while another's question is up waits for its turn, and its sender waits with it, so several agents can send at once. A waiting message from a sender you've just allowed goes without asking. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
 
 | Value              | What happens                                                                                   |
 | ------------------ | ---------------------------------------------------------------------------------------------- |
