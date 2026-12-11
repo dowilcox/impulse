@@ -70,18 +70,60 @@ fn recording_environment(root: &str, trusted: bool) -> GitResult<HashMap<String,
         .ok_or_else(|| OperationError::Invalid("Couldn't read the repository's settings.".into()))
 }
 
+/// The largest index copied for a snapshot; past it, the snapshot is taken
+/// as if there were none (a real index is far smaller).
+const MAX_INDEX_BYTES: u64 = 2 << 30;
+
 /// A copy of the real index at `copy`, removed when dropped.
 struct TempIndex(String);
 
 impl TempIndex {
+    /// The real index is copied only when it's a regular file (not a link,
+    /// a FIFO or a device someone planted at `.git/index`) within
+    /// `MAX_INDEX_BYTES`, read from the handle that was checked; otherwise
+    /// the snapshot is taken as if there were no index.
     fn copy(git_dir: &str, name: &str) -> TempIndex {
         let path = Path::new(git_dir).join(name).to_string_lossy().into_owned();
         let real = Path::new(git_dir).join("index");
-        if real.exists() {
-            let _ = std::fs::copy(&real, &path);
-        }
+        let _ = copy_regular(&real, Path::new(&path), MAX_INDEX_BYTES);
         TempIndex(path)
     }
+}
+
+/// Copy `from`, when it's a regular file of at most `limit` bytes (opened
+/// without following a link or waiting on a FIFO), to `to`, created new.
+fn copy_regular(from: &Path, to: &Path, limit: u64) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let source = options.open(from)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(Error::new(ErrorKind::InvalidInput, "not an index to copy"));
+    }
+    let mut target = std::fs::OpenOptions::new();
+    target.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        target.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut target = target.open(to)?;
+    let copied = std::io::copy(&mut source.take(limit + 1), &mut target);
+    if !matches!(copied, Ok(n) if n <= limit) {
+        drop(target);
+        let _ = std::fs::remove_file(to);
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "the index grew past the limit",
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for TempIndex {

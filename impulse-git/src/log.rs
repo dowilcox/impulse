@@ -1,12 +1,17 @@
 //! Commit history for the History surface, read with `git log` in pages
-//! (the Swift `GitLog`).
+//! (the Swift `GitLog`). Every read takes `trusted`: in a folder that isn't,
+//! git runs with `cli::restricted_environment` (no lazy fetch from a
+//! partial clone's promisor remote, no transport, no program the
+//! repository's configuration names), as every read Impulse makes there on
+//! its own does.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use crate::cli::CliOutput;
 use crate::history_query::HistoryQuery;
-use crate::operations::{git, git_with, literal, Call, GitResult};
+use crate::operations::{git_in, literal, reading_environment, GitResult, OperationError};
 use crate::raw::unix_time;
 use crate::scoped_diff::default_base_branch;
 
@@ -50,12 +55,21 @@ impl LogScope {
     }
 }
 
-fn sixty_seconds() -> Call<'static> {
-    Call {
-        timeout: Duration::from_secs(60),
-        ..Default::default()
-    }
+/// `git` in `root`, restricted unless `trusted` (`reading_environment`).
+fn read<S: AsRef<str>>(
+    arguments: &[S],
+    root: &str,
+    trusted: bool,
+    timeout: Duration,
+) -> GitResult<CliOutput> {
+    let environment = reading_environment(root, trusted).ok_or_else(|| {
+        OperationError::Invalid("Couldn't read the repository's settings.".into())
+    })?;
+    Ok(git_in(arguments, root, &environment, timeout.as_secs())?)
 }
+
+const SIXTY_SECONDS: Duration = Duration::from_secs(60);
+const THIRTY_SECONDS: Duration = Duration::from_secs(30);
 
 /// A page of history, newest first in topological order. `path` limits it
 /// to commits touching that path (following renames for a single file);
@@ -67,6 +81,7 @@ pub fn entries(
     query: &HistoryQuery,
     skip: usize,
     limit: usize,
+    trusted: bool,
 ) -> GitResult<Vec<LogEntry>> {
     let mut args: Vec<String> = [
         "log",
@@ -84,7 +99,7 @@ pub fn entries(
     if let Some(path) = path {
         // --follow only works for a single file; on a folder it follows
         // whichever file git happens to pick.
-        if *scope != LogScope::All && !is_directory(path, root) {
+        if *scope != LogScope::All && !is_directory(path, root, trusted) {
             args.insert(1, "--follow".into());
         }
         args.extend(["--".to_string(), path.to_string()]);
@@ -94,14 +109,14 @@ pub fn entries(
         // Revisions only, even when a file has the same name.
         args.push("--".into());
     }
-    git_with(&args, root, sixty_seconds()).map(|r| parse(&r.stdout))
+    read(&args, root, trusted, SIXTY_SECONDS).map(|r| parse(&r.stdout))
 }
 
 /// Each decorated commit's refs, as `entries` shows them, read from the ref
 /// tips alone: when only refs moved, loaded history takes these instead of
 /// being read again.
-pub fn decorations(root: &str) -> GitResult<HashMap<String, Vec<String>>> {
-    let result = git_with(
+pub fn decorations(root: &str, trusted: bool) -> GitResult<HashMap<String, Vec<String>>> {
+    let result = read(
         &[
             "log",
             "--no-walk=unsorted",
@@ -112,7 +127,8 @@ pub fn decorations(root: &str) -> GitResult<HashMap<String, Vec<String>>> {
             "--",
         ],
         root,
-        sixty_seconds(),
+        trusted,
+        SIXTY_SECONDS,
     )?;
     let mut refs = HashMap::new();
     for record in result.stdout.split('\u{1e}') {
@@ -127,11 +143,11 @@ pub fn decorations(root: &str) -> GitResult<HashMap<String, Vec<String>>> {
 /// The commits (and tag objects) `scope`'s history starts from, sorted.
 /// While they're the same, so is the history `entries` reads, and only
 /// decorations can have moved. `None` when they can't be read.
-pub fn tips(root: &str, scope: &LogScope) -> Option<Vec<String>> {
+pub fn tips(root: &str, scope: &LogScope, trusted: bool) -> Option<Vec<String>> {
     let mut args = vec!["rev-parse".to_string()];
     args.extend(scope.revisions());
     args.push("--".into());
-    let result = git(&args, root).ok()?;
+    let result = read(&args, root, trusted, THIRTY_SECONDS).ok()?;
     let names: BTreeSet<String> = result
         .stdout
         .split('\n')
@@ -151,16 +167,18 @@ pub fn parse_refs(field: &str) -> Vec<String> {
 
 /// `path` is a folder: on disk, or (once deleted) in history; a pathspec
 /// ending in "/" only matches folders.
-fn is_directory(path: &str, root: &str) -> bool {
+fn is_directory(path: &str, root: &str, trusted: bool) -> bool {
     if path.ends_with('/') || path.is_empty() || path == "." {
         return true;
     }
     if let Ok(meta) = std::fs::metadata(Path::new(root).join(path)) {
         return meta.is_dir();
     }
-    git(
+    read(
         &literal(&["rev-list", "-1", "HEAD", "--", &format!("{path}/")]),
         root,
+        trusted,
+        THIRTY_SECONDS,
     )
     .is_ok_and(|r| !r.stdout.trim().is_empty())
 }
@@ -196,8 +214,8 @@ impl CommitDetails {
     }
 }
 
-pub fn details(root: &str, sha: &str) -> Option<CommitDetails> {
-    let result = git(
+pub fn details(root: &str, sha: &str, trusted: bool) -> Option<CommitDetails> {
+    let result = read(
         &[
             "show",
             "-s",
@@ -206,6 +224,8 @@ pub fn details(root: &str, sha: &str) -> Option<CommitDetails> {
             sha,
         ],
         root,
+        trusted,
+        THIRTY_SECONDS,
     )
     .ok()?;
     let fields: Vec<&str> = result.stdout.split('\u{1f}').collect();
@@ -230,8 +250,8 @@ pub fn details(root: &str, sha: &str) -> Option<CommitDetails> {
 
 /// Commits on HEAD that its upstream doesn't have yet (outgoing) and the
 /// other way round (incoming). Both empty without an upstream.
-pub fn divergence(root: &str, limit: usize) -> (HashSet<String>, HashSet<String>) {
-    let Ok(result) = git(
+pub fn divergence(root: &str, limit: usize, trusted: bool) -> (HashSet<String>, HashSet<String>) {
+    let Ok(result) = read(
         &[
             "rev-list",
             "--left-right",
@@ -239,6 +259,8 @@ pub fn divergence(root: &str, limit: usize) -> (HashSet<String>, HashSet<String>
             "HEAD...@{upstream}",
         ],
         root,
+        trusted,
+        THIRTY_SECONDS,
     ) else {
         return (HashSet::new(), HashSet::new());
     };
@@ -255,8 +277,8 @@ pub fn divergence(root: &str, limit: usize) -> (HashSet<String>, HashSet<String>
 }
 
 /// `user.name` for this repository ("My Commits").
-pub fn user_name(root: &str) -> Option<String> {
-    let result = git(&["config", "user.name"], root).ok()?;
+pub fn user_name(root: &str, trusted: bool) -> Option<String> {
+    let result = read(&["config", "user.name"], root, trusted, THIRTY_SECONDS).ok()?;
     Some(result.stdout.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -273,15 +295,27 @@ pub struct ForkPoint {
 
 /// HEAD's fork point from the default branch; `None` on the default branch
 /// itself, without one, or when the branch is too long to list.
-pub fn fork_point(root: &str, limit: usize) -> Option<ForkPoint> {
+pub fn fork_point(root: &str, limit: usize, trusted: bool) -> Option<ForkPoint> {
     let base = default_base_branch(root)?;
-    let head = git(&["rev-parse", "--abbrev-ref", "HEAD"], root).ok()?;
+    let head = read(
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        root,
+        trusted,
+        THIRTY_SECONDS,
+    )
+    .ok()?;
     let branch = head.stdout.trim();
     if branch == base || base.ends_with(&format!("/{branch}")) {
         return None;
     }
-    let merge_base = git(&["merge-base", "HEAD", &base], root).ok()?;
-    let list = git(
+    let merge_base = read(
+        &["merge-base", "HEAD", &base],
+        root,
+        trusted,
+        THIRTY_SECONDS,
+    )
+    .ok()?;
+    let list = read(
         &[
             "rev-list",
             &format!("--max-count={}", limit + 1),
@@ -289,6 +323,8 @@ pub fn fork_point(root: &str, limit: usize) -> Option<ForkPoint> {
             &format!("^{base}"),
         ],
         root,
+        trusted,
+        THIRTY_SECONDS,
     )
     .ok()?;
     let sha = merge_base.stdout.trim().to_string();

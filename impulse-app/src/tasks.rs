@@ -1143,8 +1143,11 @@ pub(crate) fn run_script(script: &str, directory: &str, extra: &[(String, String
 
 /// The untracked files a new task gets from `root`: `.worktreeinclude`'s
 /// patterns (or the defaults) plus the project settings' `[worktrees] copy`.
+/// The file is committed, so it's read as the settings are (no link, a
+/// regular file, at most `project::FILE_LIMIT`); one that can't be is left
+/// out, as if missing.
 pub(crate) fn task_copies(root: &str) -> Vec<String> {
-    let include = std::fs::read_to_string(Path::new(root).join(".worktreeinclude")).ok();
+    let include = impulse_kit::project::read_text(root, ".worktreeinclude");
     let mut patterns = worktree_tasks::include_patterns(include.as_deref());
     patterns.extend(
         project_config(root)
@@ -1887,5 +1890,37 @@ mod trust_key_tests {
         assert_ne!(one, two);
         assert_ne!(one, base.to_string_lossy());
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod task_copies_tests {
+    use super::*;
+
+    #[test]
+    fn a_worktreeinclude_that_isnt_a_small_file_is_left_out() {
+        let root = std::env::temp_dir().join(format!("impulse-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let default = worktree_tasks::DEFAULT_INCLUDE_PATTERNS[0];
+        std::fs::write(root.join(default), "A=1\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "x\n").unwrap();
+        let include = root.join(".worktreeinclude");
+        let copies = |root: &Path| task_copies(&root.to_string_lossy());
+        std::fs::write(&include, "notes.txt\n").unwrap();
+        assert_eq!(copies(&root), ["notes.txt"]);
+        // A link to a device that never ends: not read, as if missing.
+        std::fs::remove_file(&include).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", &include).unwrap();
+        let defaults = copies(&root);
+        assert!(defaults.contains(&default.to_string()), "{defaults:?}");
+        assert!(!defaults.contains(&"notes.txt".to_string()));
+        // Past the limit, too.
+        std::fs::remove_file(&include).unwrap();
+        let mut big = "notes.txt\n".to_string();
+        big.push_str(&"#".repeat(impulse_kit::project::FILE_LIMIT as usize));
+        std::fs::write(&include, big).unwrap();
+        assert!(!copies(&root).contains(&"notes.txt".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

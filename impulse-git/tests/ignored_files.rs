@@ -483,3 +483,74 @@ fn a_transport_the_repository_allows_stays_refused_where_reads_arent_trusted() {
     let _ = repo.git(&["ls-remote", "evil"]);
     assert!(std::path::Path::new(&ran).exists());
 }
+
+#[test]
+fn history_in_a_folder_that_isnt_trusted_fetches_no_missing_object() {
+    setup();
+    let server = TempRepo::create();
+    server
+        .git(&["config", "uploadpack.allowFilter", "true"])
+        .unwrap();
+    server.commit(&[("a.txt", "1\n")], "one");
+    server.commit(&[("a.txt", "1\n2\n"), ("b.txt", "b\n")], "two");
+    let parent = common::temp_dir("impulse-git-promisor-log");
+    let _parent = RemoveOnDrop(parent.clone());
+    let client_root = format!("{parent}/client");
+    common::run_git(
+        &parent,
+        &[
+            "clone",
+            "-q",
+            "--filter=tree:0",
+            &format!("file://{}", server.root),
+            &client_root,
+        ],
+        None,
+        &common::environment(),
+    )
+    .unwrap();
+    let client = TempRepo::at(client_root.clone());
+    let ran = format!("{parent}/upload-pack-ran");
+    let program = format!("{parent}/upload-pack");
+    std::fs::write(
+        &program,
+        format!("#!/bin/sh\ntouch '{ran}'\nexec git-upload-pack \"$@\"\n"),
+    )
+    .unwrap();
+    set_executable(&program);
+    client
+        .git(&["config", "remote.origin.uploadpack", &program])
+        .unwrap();
+
+    // A file's history needs the first commit's trees, which the clone
+    // left out.
+    use impulse_git::history_query::HistoryQuery;
+    use impulse_git::log::{self, LogScope};
+    let query = HistoryQuery::default();
+    let _ = log::entries(
+        &client.root,
+        &LogScope::Head,
+        Some("a.txt"),
+        &query,
+        0,
+        50,
+        false,
+    );
+    let _ = log::fork_point(&client.root, 100, false);
+    let _ = log::details(&client.root, "HEAD~1", false);
+    assert!(!std::path::Path::new(&ran).exists());
+
+    // The oracle: trusted, git fetches them, running the program.
+    let history = log::entries(
+        &client.root,
+        &LogScope::Head,
+        Some("a.txt"),
+        &query,
+        0,
+        50,
+        true,
+    )
+    .unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(std::path::Path::new(&ran).exists());
+}

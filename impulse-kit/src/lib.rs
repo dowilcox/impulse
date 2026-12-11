@@ -7,6 +7,7 @@
 
 pub mod accessible_text;
 pub mod agents;
+pub mod automount;
 pub mod bracket_pairs;
 pub mod buffer_edits;
 pub mod child_process;

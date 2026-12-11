@@ -134,3 +134,29 @@ fn files_containing_matches_the_content_search_without_a_limit() {
     assert_eq!(files_containing(&root, "needle", false).len(), 3);
     assert!(files_containing(&root, "", false).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn special_files_are_never_read() {
+    let (root, _cleanup) = make_tree();
+    let fifo = std::ffi::CString::new(format!("{root}/needle.fifo")).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    // The search runs aside: reading the FIFO would wait for a writer that
+    // never comes.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let searched = root.clone();
+    std::thread::spawn(move || {
+        let found = search_contents(&searched, "needle", 100, true);
+        let names = search_filenames(&searched, "needle", 100);
+        let _ = sender.send((found, names));
+    });
+    let (found, names) = receiver
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the search finished");
+    assert!(found.iter().any(|r| r.name == "needle_main.rs"));
+    assert!(!found.iter().any(|r| r.name == "needle.fifo"));
+    assert!(!names.iter().any(|r| r.name == "needle.fifo"));
+    assert!(files_containing(&root, "needle", true)
+        .iter()
+        .all(|p| !p.ends_with("needle.fifo")));
+}

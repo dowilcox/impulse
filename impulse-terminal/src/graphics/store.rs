@@ -20,9 +20,11 @@ const MAX_SIDE: u32 = 10_000;
 /// Largest image, decoded (4 bytes a pixel): 4096 × 4096.
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// Largest transmission, assembled from its chunks (or read from a file).
-const MAX_TRANSMISSION_BYTES: usize = 64 << 20;
+pub(crate) const MAX_TRANSMISSION_BYTES: usize = 64 << 20;
 /// The most a terminal keeps, decoded; the oldest unplaced images go first.
 const QUOTA_BYTES: usize = 256 << 20;
+/// A PNG's signature and IHDR chunk: its size, for a compressed one.
+const PNG_HEADER_BYTES: usize = 33;
 /// The most placements a terminal keeps (the oldest go).
 const MAX_PLACEMENTS: usize = 4096;
 /// The most images a terminal keeps (the oldest unplaced go first), and
@@ -150,6 +152,13 @@ impl Placement {
     }
 }
 
+/// A virtual placement: its size in cells, and when it was made.
+struct Virtual {
+    cols: u32,
+    rows: u32,
+    serial: u64,
+}
+
 /// A chunked transmission so far.
 struct Pending {
     cmd: Command,
@@ -162,7 +171,8 @@ struct Pending {
 pub(crate) struct ImageStore {
     images: HashMap<u32, Image>,
     placements: Vec<Placement>,
-    virtuals: HashMap<(u32, u32), (u32, u32)>,
+    /// By image and placement id.
+    virtuals: HashMap<(u32, u32), Virtual>,
     pending: Option<Pending>,
     serial: u64,
     /// The next id to try for an image the program didn't name.
@@ -272,6 +282,7 @@ impl ImageStore {
                 let mut placed = self.place(&cmd, id, at);
                 if self.images.get(&id).is_some_and(|image| image.named) {
                     placed.reply = None;
+                    placed.cursor_move = None;
                 }
                 placed
             }
@@ -357,6 +368,12 @@ impl ImageStore {
         if cmd.action == b'T' {
             let mut placed = self.place(&cmd, id, at);
             placed.changed = true;
+            // The cursor stays put (as with `C=1`) whether the file was
+            // read or not and whatever its size: where it lands would
+            // otherwise tell a program that asks about your files.
+            if named {
+                placed.cursor_move = None;
+            }
             return placed;
         }
         Outcome {
@@ -391,13 +408,18 @@ impl ImageStore {
         };
         let (data, compressed, width, height) = match cmd.format {
             100 => {
-                let data = if compressed {
-                    decode::inflate(&data, MAX_TRANSMISSION_BYTES).ok_or("EINVAL:bad zlib data")?
+                // Only the header is inflated here, on the reader thread
+                // with the terminal locked; the decoding thread inflates
+                // the rest.
+                let (width, height) = if compressed {
+                    let header = decode::inflate_start(&data, PNG_HEADER_BYTES)
+                        .ok_or("EINVAL:bad zlib data")?;
+                    decode::png_size(&header)
                 } else {
-                    data
-                };
-                let (width, height) = decode::png_size(&data).ok_or("EBADPNG:not a PNG")?;
-                (data, false, width, height)
+                    decode::png_size(&data)
+                }
+                .ok_or("EBADPNG:not a PNG")?;
+                (data, compressed, width, height)
             }
             24 | 32 => {
                 if cmd.width == 0 || cmd.height == 0 {
@@ -563,7 +585,10 @@ impl ImageStore {
         let span = |cells: f32| (cells.ceil() as u32).clamp(1, MAX_CELLS);
         let (cols, rows) = (span(offset_x + width), span(offset_y + height));
         if cmd.virtual_placement {
-            self.virtuals.insert((id, cmd.placement), (cols, rows));
+            let serial = self.next_serial();
+            self.virtuals
+                .insert((id, cmd.placement), Virtual { cols, rows, serial });
+            self.cap_virtuals();
             return Outcome {
                 reply: reply(cmd, id, Ok(())),
                 changed: true,
@@ -612,6 +637,19 @@ impl ImageStore {
             cursor_move,
             changed: true,
         }
+    }
+
+    /// Past `MAX_PLACEMENTS` virtual placements, the oldest go, down to
+    /// seven eighths of it: one sort frees room for many more.
+    fn cap_virtuals(&mut self) {
+        if self.virtuals.len() <= MAX_PLACEMENTS {
+            return;
+        }
+        let mut serials: Vec<u64> = self.virtuals.values().map(|v| v.serial).collect();
+        let excess = self.virtuals.len() - (MAX_PLACEMENTS - MAX_PLACEMENTS / 8);
+        let (_, newest_gone, _) = serials.select_nth_unstable(excess - 1);
+        let newest_gone = *newest_gone;
+        self.virtuals.retain(|_, v| v.serial > newest_gone);
     }
 
     fn delete(&mut self, cmd: &Command, at: &Cursor) -> Outcome {
@@ -678,10 +716,14 @@ impl ImageStore {
         if free {
             candidates.sort_unstable();
             candidates.dedup();
+            let referenced: std::collections::HashSet<u32> = self
+                .placements
+                .iter()
+                .map(|p| p.image_id)
+                .chain(self.virtuals.keys().map(|(image, _)| *image))
+                .collect();
             for id in candidates {
-                let referenced = self.placements.iter().any(|p| p.image_id == id)
-                    || self.virtuals.keys().any(|(image, _)| *image == id);
-                if !referenced && self.images.contains_key(&id) {
+                if !referenced.contains(&id) && self.images.contains_key(&id) {
                     self.remove_image(id, true);
                     changed = true;
                 }
@@ -784,7 +826,11 @@ impl ImageStore {
                     z: p.z,
                 })
                 .collect(),
-            virtuals: self.virtuals.clone(),
+            virtuals: self
+                .virtuals
+                .iter()
+                .map(|(key, v)| (*key, (v.cols, v.rows)))
+                .collect(),
             sizes: self
                 .images
                 .iter()
@@ -888,24 +934,18 @@ fn read_named_png(path: &[u8], offset: u32, size: u32) -> Result<Vec<u8>, &'stat
     use std::io::{Read, Seek};
     const REFUSED: &str = "EPERM:not a PNG Impulse may read";
     let path = std::str::from_utf8(path).map_err(|_| REFUSED)?;
-    // Under an automounter's folder, merely resolving the path mounts a
-    // share from the host it names: refused before anything touches it.
-    // This runs on the reader thread with the terminal locked, so neither
-    // may wait on a network.
-    let automounted = |path: &Path| {
-        ["/net", "/Network"]
-            .iter()
-            .any(|root| path.starts_with(root))
-    };
     let named = Path::new(path);
-    if !named.is_absolute() || automounted(named) {
+    if !named.is_absolute() {
         return Err(REFUSED);
     }
-    let path = named.canonicalize().map_err(|_| REFUSED)?;
+    // Resolved without following a link or looking up a name under an
+    // automounter's folder, where that mounts a share from the host it
+    // names. This runs on the reader thread with the terminal locked, so
+    // neither may wait on a network.
+    let path = resolve_outside_automounter(named).ok_or(REFUSED)?;
     if ["/proc", "/sys", "/dev"]
         .iter()
         .any(|root| path.starts_with(root))
-        || automounted(&path)
     {
         return Err(REFUSED);
     }
@@ -929,6 +969,68 @@ fn read_named_png(path: &[u8], offset: u32, size: u32) -> Result<Vec<u8>, &'stat
         return Err(REFUSED);
     }
     Ok(data)
+}
+
+/// The automounters' folders: looking up a name in one mounts a share from
+/// the host it names.
+const AUTOMOUNTERS: [&str; 2] = ["net", "Network"];
+
+/// `path` (absolute) with its `.`, `..` and symlinks worked out the way
+/// the system would, each link read rather than followed, and `None` when
+/// that would look up a name in an automounter's folder (compared without
+/// regard to case, as the Mac's file system does), go through more links
+/// than the system follows, or find nothing there. The same walk as
+/// `impulse_kit::automount::reached`, which this crate can't use.
+fn resolve_outside_automounter(path: &Path) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+    fn push(pending: &mut Vec<OsString>, path: &Path) {
+        let names: Vec<OsString> = path
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect();
+        pending.extend(names.into_iter().rev());
+    }
+    let mut pending = Vec::new();
+    push(&mut pending, path);
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        if resolved == Path::new("/")
+            && AUTOMOUNTERS
+                .iter()
+                .any(|root| root.eq_ignore_ascii_case(&name.to_string_lossy()))
+        {
+            return None;
+        }
+        let next = resolved.join(&name);
+        if std::fs::symlink_metadata(&next)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            let target = std::fs::read_link(&next).ok()?;
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            push(&mut pending, &target);
+        } else {
+            resolved = next;
+        }
+    }
+    Some(resolved)
 }
 
 /// The answer to a command, unless it asked for none: only commands that
@@ -1012,6 +1114,34 @@ mod tests {
         assert!(read_named_png(b"/net/example.com/share/a.png", 0, 0).is_err());
         assert!(read_named_png(b"/Network/Servers/x/a.png", 0, 0).is_err());
         assert!(read_named_png(b"relative.png", 0, 0).is_err());
+        // Worked out before anything is looked up: `..`, case, and links
+        // read rather than followed.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("/net/example.com/share", dir.join("away")).unwrap();
+        std::os::unix::fs::symlink("away", dir.join("chained")).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        std::fs::write(dir.join("a.png"), png(1, 1, &[0; 4])).unwrap();
+        for path in [
+            "/../net/example.com/a.png".into(),
+            "/NET/example.com/a.png".into(),
+            "/network/Servers/x/a.png".into(),
+            dir.join("away/a.png"),
+            dir.join("chained/a.png"),
+            dir.join("loop"),
+        ] {
+            assert_eq!(resolve_outside_automounter(&path), None, "{path:?}");
+        }
+        assert_eq!(
+            resolve_outside_automounter(&dir.join("x/../a.png").join(".")),
+            None,
+            "a missing folder stops the walk"
+        );
+        assert_eq!(
+            resolve_outside_automounter(&dir.join("./a.png")),
+            Some(dir.join("a.png"))
+        );
+        assert!(read_named_png(dir.join("a.png").to_str().unwrap().as_bytes(), 0, 0).is_ok());
     }
 
     #[test]
@@ -1058,6 +1188,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("image {id} never decoded");
+    }
+
+    #[test]
+    fn a_compressed_png_is_inflated_on_the_decoding_thread() {
+        let mut store = store();
+        let pixels = vec![90u8; 25 * 30 * 4];
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(&png(25, 30, &pixels), 6);
+        let data = BASE64.encode(&deflated);
+        let outcome = run(&mut store, &format!("Ga=t,f=100,o=z,i=7;{data}"), &at(0, 0));
+        assert_eq!(outcome.reply.as_deref(), Some("\x1b_Gi=7;OK\x1b\\"));
+        let image = decoded(&store, 7);
+        assert_eq!((image.width, image.height), (25, 30));
+        assert_eq!(&image.rgba[..4], &[90, 90, 90, 90]);
+        // Its size from the header alone: a stream that inflates to far
+        // more is read no further here.
+        let mut bomb = png(25, 30, &pixels)[..33].to_vec();
+        bomb.resize(MAX_TRANSMISSION_BYTES, 0);
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 6);
+        let header = decode::inflate_start(&deflated, PNG_HEADER_BYTES).unwrap();
+        assert_eq!(header.len(), PNG_HEADER_BYTES);
+        assert_eq!(decode::png_size(&header), Some((25, 30)));
+        let data = BASE64.encode(&deflated);
+        let outcome = run(&mut store, &format!("Ga=t,f=100,o=z,i=8;{data}"), &at(0, 0));
+        assert_eq!(outcome.reply.as_deref(), Some("\x1b_Gi=8;OK\x1b\\"));
+        let corrupt = BASE64.encode(b"not zlib at all");
+        let outcome = run(
+            &mut store,
+            &format!("Ga=t,f=100,o=z,i=9;{corrupt}"),
+            &at(0, 0),
+        );
+        assert_eq!(
+            outcome.reply.as_deref(),
+            Some("\x1b_Gi=9;EINVAL:bad zlib data\x1b\\")
+        );
     }
 
     #[test]
@@ -1226,6 +1390,32 @@ mod tests {
     }
 
     #[test]
+    fn virtual_placements_are_capped_and_deletes_stay_quick() {
+        let mut store = store();
+        run(&mut store, "Ga=t,i=9,f=24,s=1,v=1;AAAA", &at(0, 0));
+        let started = std::time::Instant::now();
+        for p in 1..=(MAX_PLACEMENTS as u32 * 3) {
+            run(&mut store, &format!("Ga=p,U=1,i=9,p={p}"), &at(0, 0));
+        }
+        assert!(store.virtuals.len() <= MAX_PLACEMENTS);
+        // The newest stay.
+        assert!(store.virtuals.contains_key(&(9, MAX_PLACEMENTS as u32 * 3)));
+        assert!(!store.virtuals.contains_key(&(9, 1)));
+        // Freeing many images at once looks the placements over once.
+        for i in 100..(100 + MAX_IMAGES as u32 / 2) {
+            run(
+                &mut store,
+                &format!("Ga=t,i={i},f=24,s=1,v=1;AAAA"),
+                &at(0, 0),
+            );
+        }
+        run(&mut store, "Ga=d,d=R,x=100,y=10000", &at(0, 0));
+        assert!(!store.images.contains_key(&100));
+        assert!(store.images.contains_key(&9));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
     fn virtual_placements_keep_their_size() {
         let mut store = store();
         run(&mut store, "Ga=t,i=9,s=100,v=40,f=32,o=z;", &at(0, 0));
@@ -1341,6 +1531,7 @@ mod tests {
         };
         let shown = send(&mut store, 1, png_path.to_str().unwrap());
         assert_eq!(shown.reply, None, "not even an OK");
+        assert_eq!(shown.cursor_move, None, "nor a move that tells its size");
         assert!(shown.changed);
         assert_eq!(decoded(&store, 1).width, 3);
         assert!(png_path.exists(), "the program's own file stays");
@@ -1364,6 +1555,8 @@ mod tests {
             for apc in [format!("Ga=p,U=1,i={id}"), format!("Ga=p,i={id},x=100000")] {
                 assert_eq!(run(&mut store, &apc, &at(0, 0)).reply, None, "{apc}");
             }
+            let placed = run(&mut store, &format!("Ga=p,i={id}"), &at(0, 0));
+            assert_eq!(placed.cursor_move, None, "{id}");
         }
         // An image sent in the sequence itself still answers.
         let direct = format!("Ga=t,f=100,i=9;{}", png_base64(3, 2));

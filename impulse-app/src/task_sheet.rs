@@ -1190,9 +1190,23 @@ impl Workbench {
                 }
                 // Started from someone else's work (a remote branch no
                 // local one or its upstream reaches): kept restricted, as
-                // New Task from Branch keeps such a branch.
-                let from_elsewhere =
-                    !base.is_empty() && !impulse_git::branches::is_own_commit(&root, &base);
+                // New Task from Branch keeps such a branch. The local
+                // branches New Task from Branch made to track someone
+                // else's don't count as the user's own.
+                let from_elsewhere = !base.is_empty() && {
+                    let not_own: Vec<String> =
+                        impulse_git::branches::common_git_directory(&root)
+                            .map(|common| {
+                                impulse_kit::git::task_registry::TaskRegistry::load(&common)
+                                    .tasks
+                                    .into_iter()
+                                    .filter(|t| t.from_remote == Some(true))
+                                    .map(|t| t.branch)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    !impulse_git::branches::is_own_commit_except(&root, &base, &not_own)
+                };
                 // Read (not yet trusted) only to pick a slot whose ports are free.
                 let config = tasks::project_config(&path);
                 let mut files = copies.clone();

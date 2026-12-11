@@ -53,25 +53,9 @@ impl WorkspaceTrust {
         let mut existed_before = false;
         if let Some(file) = &file {
             existed_before = file.exists();
-            if let Some(stored) = std::fs::read(file)
-                .ok()
-                .and_then(|data| serde_json::from_slice::<Stored>(&data).ok())
-            {
-                // An empty or relative entry would trust (or block) every
-                // folder: it's dropped.
-                state.folders = stored
-                    .trusted
-                    .iter()
-                    .map(|p| normalize(p))
-                    .filter(|p| is_folder(p))
-                    .collect();
-                state.restricted = stored
-                    .restricted
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|p| normalize(p))
-                    .filter(|p| is_folder(p))
-                    .collect();
+            if let Some((folders, restricted)) = read_stored(file) {
+                state.folders = folders;
+                state.restricted = restricted;
             }
         }
         Self {
@@ -143,34 +127,18 @@ impl WorkspaceTrust {
     /// branch there).
     pub fn trust(&self, folder: &str) {
         let folder = normalize(folder);
-        if !is_folder(&folder) {
-            return;
+        if is_folder(&folder) {
+            self.change(Change::Trust(&folder), |_| ());
         }
-        {
-            let mut state = self.state.lock().unwrap();
-            state.restricted.remove(&folder);
-            if trusting_folder(&state, &folder).is_none() {
-                // Folders inside it are covered now.
-                state.folders.retain(|f| !contains(&folder, f));
-                state.folders.insert(folder);
-            }
-        }
-        self.save();
     }
 
     /// Keep `folder` restricted even inside a trusted folder, until it's
     /// trusted itself.
     pub fn restrict(&self, folder: &str) {
         let folder = normalize(folder);
-        if !is_folder(&folder) {
-            return;
+        if is_folder(&folder) {
+            self.change(Change::Restrict(&folder), |_| ());
         }
-        {
-            let mut state = self.state.lock().unwrap();
-            state.folders.retain(|f| !contains(&folder, f));
-            state.restricted.insert(folder);
-        }
-        self.save();
     }
 
     /// Stop trusting `folder`, and anything trusted inside it. Returns the
@@ -178,50 +146,116 @@ impl WorkspaceTrust {
     /// restrict `folder`), or `None` when it's restricted now.
     pub fn revoke(&self, folder: &str) -> Option<String> {
         let folder = normalize(folder);
-        let above = {
-            let mut state = self.state.lock().unwrap();
-            state.folders.retain(|f| !contains(&folder, f));
-            trusting_folder(&state, &folder)
-        };
-        self.save();
-        above
+        self.change(Change::Revoke(&folder), |state| {
+            trusting_folder(state, &folder)
+        })
     }
 
     /// Write the list (so the store exists even with nothing trusted).
     pub fn persist(&self) {
-        self.save();
+        self.change(Change::Nothing, |_| ());
     }
 
     /// Stop trusting every folder. Restrictions stay: a folder kept
     /// restricted (someone else's branch) stays so until it's trusted
     /// itself, not when a folder above it is trusted again.
     pub fn revoke_all(&self) {
-        self.state.lock().unwrap().folders.clear();
-        self.save();
+        self.change(Change::RevokeAll, |_| ());
     }
 
-    /// Written while the state is locked, so two changes on different
-    /// threads can't land in the wrong order (one restriction lost), through
-    /// a temporary file of this process's own.
-    fn save(&self) {
-        let Some(file) = &self.file else { return };
-        let state = self.state.lock().unwrap();
+    /// Make `change` to the list as it's saved now, then save it: another
+    /// Impulse (a release and a debug build, or a second instance) may have
+    /// written it since this one read it, and a restriction it added must
+    /// not be lost when this one writes. The file is locked meanwhile
+    /// (`trusted-folders.lock` beside it), and the in-memory state is
+    /// locked too, so two changes on different threads can't land in the
+    /// wrong order. Written through a temporary file of this process's own.
+    /// `after` reads the state with the change made.
+    fn change<T>(&self, change: Change, after: impl FnOnce(&State) -> T) -> T {
+        let mut state = self.state.lock().unwrap();
+        let Some(file) = &self.file else {
+            change.apply(&mut state);
+            return after(&state);
+        };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        let lock = options.open(file.with_extension("lock")).ok();
+        if let Some(lock) = &lock {
+            let _ = lock.lock();
+        }
+        if let Some(stored) = read_stored(file) {
+            state.folders = stored.0;
+            state.restricted = stored.1;
+        }
+        change.apply(&mut state);
         let stored = Stored {
             version: 1,
             trusted: state.folders.iter().cloned().collect(),
             restricted: Some(state.restricted.iter().cloned().collect()),
         };
-        let Ok(data) = serde_json::to_vec(&stored) else {
-            return;
-        };
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        if let Ok(data) = serde_json::to_vec(&stored) {
+            let temp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+            if std::fs::write(&temp, data).is_ok() {
+                let _ = std::fs::rename(&temp, file);
+            }
         }
-        let temp = file.with_extension(format!("json.{}.tmp", std::process::id()));
-        if std::fs::write(&temp, data).is_ok() {
-            let _ = std::fs::rename(&temp, file);
+        // The file lock goes with `lock`, after the write.
+        after(&state)
+    }
+}
+
+/// A change to the trusted and restricted folders (normalized already).
+enum Change<'a> {
+    Trust(&'a str),
+    Restrict(&'a str),
+    Revoke(&'a str),
+    RevokeAll,
+    Nothing,
+}
+
+impl Change<'_> {
+    fn apply(&self, state: &mut State) {
+        match *self {
+            Change::Trust(folder) => {
+                state.restricted.remove(folder);
+                if trusting_folder(state, folder).is_none() {
+                    // Folders inside it are covered now.
+                    state.folders.retain(|f| !contains(folder, f));
+                    state.folders.insert(folder.to_string());
+                }
+            }
+            Change::Restrict(folder) => {
+                state.folders.retain(|f| !contains(folder, f));
+                state.restricted.insert(folder.to_string());
+            }
+            Change::Revoke(folder) => state.folders.retain(|f| !contains(folder, f)),
+            Change::RevokeAll => state.folders.clear(),
+            Change::Nothing => {}
         }
     }
+}
+
+/// The trusted and restricted folders `file` holds, when it reads (an
+/// empty or relative entry, which would trust or block every folder,
+/// dropped).
+fn read_stored(file: &Path) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let data = std::fs::read(file).ok()?;
+    let stored = serde_json::from_slice::<Stored>(&data).ok()?;
+    let folders = |list: &[String]| -> BTreeSet<String> {
+        list.iter()
+            .map(|p| normalize(p))
+            .filter(|p| is_folder(p))
+            .collect()
+    };
+    Some((
+        folders(&stored.trusted),
+        folders(&stored.restricted.unwrap_or_default()),
+    ))
 }
 
 /// Absolute, with `~` expanded, symlinks resolved (so /tmp and /private/tmp
@@ -453,6 +487,25 @@ mod tests {
         third.trust(&code);
         assert!(third.is_trusted(&format!("{code}/app")));
         assert!(!third.is_trusted(&format!("{code}/other")));
+    }
+
+    #[test]
+    fn another_impulses_restriction_survives_this_ones_save() {
+        let s = scratch();
+        let file = PathBuf::from(format!("{}/data/trusted-folders.json", s.root));
+        let code = format!("{}/Code", s.root);
+        let release = WorkspaceTrust::new(Some(file.clone()));
+        let debug = WorkspaceTrust::new(Some(file.clone()));
+        release.trust(&code);
+        // The other one restricts a task's folder; this one, which read the
+        // file before that, then trusts something else.
+        debug.restrict(&format!("{code}/other"));
+        release.trust(&format!("{}/Code/app-2", s.root));
+        let later = WorkspaceTrust::new(Some(file));
+        assert!(!later.is_trusted(&format!("{code}/other")));
+        assert!(later.is_trusted(&format!("{code}/app")));
+        // And this one follows it too once it changes anything.
+        assert!(!release.is_trusted(&format!("{code}/other")));
     }
 
     #[test]

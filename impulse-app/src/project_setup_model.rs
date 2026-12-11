@@ -811,14 +811,7 @@ fn names(list: &[Pair]) -> BTreeSet<&str> {
         .collect()
 }
 
-pub fn is_variable_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
+pub use impulse_kit::project::task_environment::is_variable_name;
 
 /// The `{NAME}` placeholders in a value (not other braces, as in JSON).
 pub fn placeholders(value: &str) -> Vec<String> {
@@ -880,26 +873,67 @@ pub fn saved_settings(
     (project, Some(LocalFile::HandEdited { overrides }))
 }
 
-/// The bytes a folder takes on disk (its files' allocated blocks), not
-/// following symbolic links.
-pub fn folder_size(path: &Path) -> u64 {
-    let mut total = 0;
-    let mut pending = vec![path.to_path_buf()];
+/// The most entries `folder_size` looks at: past it, the size is a lower
+/// bound.
+pub const FOLDER_SIZE_ENTRIES: usize = 200_000;
+
+/// What `folder_size` found: the bytes counted, and whether that's all of
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderSize {
+    pub bytes: u64,
+    pub complete: bool,
+}
+
+impl FolderSize {
+    /// "212 MB", or "over 212 MB" when the count stopped early.
+    pub fn label(self) -> String {
+        if self.complete {
+            byte_count(self.bytes)
+        } else {
+            format!("over {}", byte_count(self.bytes))
+        }
+    }
+}
+
+/// The bytes `relative` (a folder the settings name, committed with the
+/// repository) takes under `root` on disk: its files' allocated blocks,
+/// following no symbolic link (nor `relative` itself when it's one, nor a
+/// folder on the way), at most `FOLDER_SIZE_ENTRIES` entries. `None` when
+/// `relative` isn't a plain path inside `root` (absolute, or climbing out
+/// with `..`).
+pub fn folder_size(root: &Path, relative: &Path) -> Option<FolderSize> {
+    let path = impulse_kit::safe_fs::inside(root, relative).ok()?;
+    let mut size = FolderSize {
+        bytes: 0,
+        complete: true,
+    };
+    if std::fs::symlink_metadata(&path).map_or(true, |m| !m.is_dir()) {
+        return Some(size);
+    }
+    let mut seen = 0;
+    let mut pending = vec![path];
     while let Some(folder) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
         for entry in entries.flatten() {
+            seen += 1;
+            if seen > FOLDER_SIZE_ENTRIES {
+                size.complete = false;
+                return Some(size);
+            }
+            // The entry itself, never what a link points at.
             let Ok(metadata) = entry.metadata() else {
                 continue;
             };
-            total += allocated(&metadata);
+            size.bytes += allocated(&metadata);
             if metadata.is_dir() {
                 pending.push(entry.path());
             }
         }
     }
-    total
+    Some(size)
 }
 
 #[cfg(unix)]
@@ -1278,5 +1312,39 @@ mod tests {
         assert_eq!(byte_count(212_000_000), "212 MB");
         assert_eq!(byte_count(212_340_000), "212.3 MB");
         assert_eq!(byte_count(1_234_567_890), "1.23 GB");
+    }
+
+    #[test]
+    fn clone_sizes_stay_inside_the_repository_and_follow_no_link() {
+        let base = std::env::temp_dir().join(format!("impulse-clone-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("storage/a")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("storage/a/f"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(outside.join("big"), vec![1u8; 256 * 1024]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("storage/link")).unwrap();
+        let size = |relative: &str| folder_size(&root, Path::new(relative));
+        let storage = size("storage").unwrap();
+        assert!(storage.complete);
+        assert!(storage.bytes >= 64 * 1024 && storage.bytes < 256 * 1024);
+        // A link, at the top or inside, isn't followed.
+        assert_eq!(size("linked").unwrap().bytes, 0);
+        assert_eq!(size("linked/big"), None, "a link on the way");
+        // Outside the repository isn't measured at all.
+        assert_eq!(size("../outside"), None);
+        assert_eq!(size(&outside.to_string_lossy()), None);
+        assert_eq!(size("/"), None);
+        assert_eq!(
+            FolderSize {
+                bytes: 2_000_000,
+                complete: false
+            }
+            .label(),
+            "over 2 MB"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

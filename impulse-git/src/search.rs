@@ -61,14 +61,13 @@ pub fn search_filenames(root: &str, query: &str, limit: usize) -> Vec<SearchResu
     results
 }
 
-/// The lines of a searchable file: `None` when it's too large, unreadable or
-/// binary. Lines that aren't UTF-8 are `None` (and skipped, as
-/// `BufRead::lines` skipped them).
+/// The lines of a searchable file: `None` when it's too large, unreadable,
+/// binary or not a regular file (a FIFO would block the read forever; it's
+/// opened without waiting and looked at before anything is read). Lines
+/// that aren't UTF-8 are `None` (and skipped, as `BufRead::lines` skipped
+/// them).
 fn searchable_lines(path: &str) -> Option<Vec<Option<String>>> {
-    if std::fs::metadata(path).ok()?.len() > MAX_CONTENT_FILE_SIZE {
-        return None;
-    }
-    let data = std::fs::read(path).ok()?;
+    let data = crate::raw::read_git_file(Path::new(path), MAX_CONTENT_FILE_SIZE)?;
     if data[..data.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
         return None;
     }
@@ -237,7 +236,9 @@ fn descend(
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        // Symlinks, and anything that's neither a folder nor a file (a
+        // FIFO, a socket, a device), are passed over.
+        if !meta.is_dir() && !meta.is_file() {
             continue;
         }
         let is_directory = meta.is_dir();

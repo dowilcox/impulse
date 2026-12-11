@@ -34,9 +34,10 @@ fn decorations_match_the_log() {
             &HistoryQuery::default(),
             0,
             300,
+            true,
         )
         .unwrap();
-        let decorations = log::decorations(&repo.root).unwrap();
+        let decorations = log::decorations(&repo.root, true).unwrap();
         for entry in &entries {
             assert_eq!(
                 decorations.get(&entry.sha).cloned().unwrap_or_default(),
@@ -68,34 +69,34 @@ fn tips_follow_where_history_starts() {
     repo.commit(&[("a.txt", "two\n")], "two");
     let head = repo.head();
     assert_eq!(
-        log::tips(&repo.root, &LogScope::Head),
+        log::tips(&repo.root, &LogScope::Head, true),
         Some(vec![head.clone()])
     );
 
-    let all = log::tips(&repo.root, &LogScope::All).unwrap();
+    let all = log::tips(&repo.root, &LogScope::All, true).unwrap();
     repo.git(&["branch", "old", "HEAD~1"]).unwrap();
     assert_eq!(
-        log::tips(&repo.root, &LogScope::Head),
+        log::tips(&repo.root, &LogScope::Head, true),
         Some(vec![head]),
         "a branch elsewhere"
     );
     assert_ne!(
-        log::tips(&repo.root, &LogScope::All),
+        log::tips(&repo.root, &LogScope::All, true),
         Some(all),
         "a new branch is a new start"
     );
     assert_eq!(
-        log::tips(&repo.root, &LogScope::Branch("old".into())),
+        log::tips(&repo.root, &LogScope::Branch("old".into()), true),
         Some(vec![repo.git(&["rev-parse", "HEAD~1"]).unwrap()])
     );
 
     repo.commit(&[("a.txt", "three\n")], "three");
     assert_eq!(
-        log::tips(&repo.root, &LogScope::Head),
+        log::tips(&repo.root, &LogScope::Head, true),
         Some(vec![repo.head()])
     );
     assert_eq!(
-        log::tips(&repo.root, &LogScope::Branch("missing".into())),
+        log::tips(&repo.root, &LogScope::Branch("missing".into()), true),
         None
     );
 }

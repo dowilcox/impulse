@@ -29,7 +29,7 @@ use impulse_kit::project::{compose_file, detector, settings_file, task_environme
 use impulse_kit::safe_fs;
 
 use crate::project_setup_model::{
-    byte_count, folder_size, list, saved_settings, Database, Field, LocalFile, Pair, SetupModel,
+    folder_size, list, saved_settings, Database, Field, LocalFile, Pair, SetupModel,
 };
 use crate::settings_view::{icon_button, mono_field, MONO_FONT};
 use crate::tasks::{self, toast, Then, ToastKind};
@@ -2000,7 +2000,10 @@ impl Workbench {
             paths
                 .into_iter()
                 .map(|path| {
-                    let size = byte_count(folder_size(&Path::new(&root).join(&path)));
+                    // Committed paths: measured only inside the
+                    // repository, through no link, and so far.
+                    let size = folder_size(Path::new(&root), Path::new(&path))
+                        .map_or_else(|| "outside the repository".to_string(), |s| s.label());
                     (path, size)
                 })
                 .collect::<Vec<_>>()

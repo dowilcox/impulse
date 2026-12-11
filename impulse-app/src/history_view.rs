@@ -39,6 +39,7 @@ use impulse_kit::dates;
 use impulse_kit::git::commit_graph::{GraphCommit, GraphRow, Layout as GraphLayout};
 use impulse_kit::git::refs::RefDecoration;
 use impulse_kit::theme::ResolvedTheme;
+use impulse_kit::trust::WorkspaceTrust;
 
 use crate::repository_state::{RepositoryEvent, RepositoryStore};
 use crate::review_view::ReviewView;
@@ -118,8 +119,15 @@ impl SearchKey {
     }
 }
 
+/// Whether `root` is trusted, or every folder is (`ask_to_trust_folders`
+/// off).
+fn is_trusted(trust: &WorkspaceTrust, root: &str, cx: &App) -> bool {
+    !crate::settings_store::SettingsStore::get(cx).ask_to_trust_folders || trust.is_trusted(root)
+}
+
 pub struct HistoryView {
     pub root: String,
+    trust: std::sync::Arc<WorkspaceTrust>,
     /// The file or folder it follows (repository-relative), if any.
     pub path: Option<String>,
     pub scope: LogScope,
@@ -174,6 +182,7 @@ impl HistoryView {
         root: String,
         path: Option<String>,
         scope: LogScope,
+        trust: std::sync::Arc<WorkspaceTrust>,
         theme: &ResolvedTheme,
         palette: &ChromePalette,
         window: &mut Window,
@@ -225,6 +234,7 @@ impl HistoryView {
         };
         let mut view = HistoryView {
             root,
+            trust,
             path,
             scope,
             filter,
@@ -340,6 +350,13 @@ impl HistoryView {
     }
 
     /// The next page of history (the first when there's none yet).
+    /// Whether the repository's folder is trusted (every folder is with
+    /// "Ask before trusting folders" off): History's git reads are
+    /// restricted otherwise (`impulse_git::log`).
+    fn trusted(&self, cx: &App) -> bool {
+        is_trusted(&self.trust, &self.root, cx)
+    }
+
     fn load_page(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.exhausted {
             return;
@@ -352,11 +369,12 @@ impl HistoryView {
             self.entries.len(),
             self.generation,
         );
+        let trusted = self.trusted(cx);
         let task = cx.background_spawn(async move {
             // Read before the first page, so a ref moving meanwhile shows
             // next time.
             let tips = (skip == 0)
-                .then(|| impulse_git::log::tips(&root, &request.scope))
+                .then(|| impulse_git::log::tips(&root, &request.scope, trusted))
                 .flatten();
             let page = impulse_git::log::entries(
                 &root,
@@ -365,6 +383,7 @@ impl HistoryView {
                 &request.query,
                 skip,
                 PAGE,
+                trusted,
             );
             (tips, page)
         });
@@ -469,9 +488,10 @@ impl HistoryView {
     /// Divergence from the upstream, the fork point, and the menus' context.
     fn load_surroundings(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
+        let trusted = self.trusted(cx);
         let task = cx.background_spawn(async move {
-            let divergence = impulse_git::log::divergence(&root, SURROUNDINGS_LIMIT);
-            let fork = impulse_git::log::fork_point(&root, SURROUNDINGS_LIMIT);
+            let divergence = impulse_git::log::divergence(&root, SURROUNDINGS_LIMIT, trusted);
+            let fork = impulse_git::log::fork_point(&root, SURROUNDINGS_LIMIT, trusted);
             let context = HistoryContext {
                 branch: impulse_git::operations::current_branch(&root),
                 remotes: impulse_git::operations::remotes(&root),
@@ -544,10 +564,11 @@ impl HistoryView {
             self.tips.clone(),
             self.generation,
         );
+        let trusted = self.trusted(cx);
         let task = cx.background_spawn(async move {
-            let current = impulse_git::log::tips(&root, &request.scope);
+            let current = impulse_git::log::tips(&root, &request.scope, trusted);
             if current.is_some() && current == loaded {
-                let decorations = impulse_git::log::decorations(&root).ok();
+                let decorations = impulse_git::log::decorations(&root, trusted).ok();
                 (current, decorations, None)
             } else {
                 let page = impulse_git::log::entries(
@@ -557,6 +578,7 @@ impl HistoryView {
                     &request.query,
                     0,
                     count,
+                    trusted,
                 )
                 .ok();
                 (current, None, page)
@@ -665,7 +687,9 @@ impl HistoryView {
             }
         });
         let root = self.root.clone();
-        let task = cx.background_spawn(async move { impulse_git::log::details(&root, &sha) });
+        let trusted = self.trusted(cx);
+        let task =
+            cx.background_spawn(async move { impulse_git::log::details(&root, &sha, trusted) });
         cx.spawn(async move |this, cx| {
             let details = task.await;
             let _ = this.update(cx, |view, cx| {
@@ -1008,8 +1032,11 @@ impl HistoryView {
                         let (mine, clear) = (view.clone(), view.clone());
                         let menu = MenuSpec::new()
                             .item("My Commits", move |window, cx| {
-                                let root = mine.read(cx).root.clone();
-                                let Some(name) = impulse_git::log::user_name(&root) else {
+                                let (root, trusted) = {
+                                    let view = mine.read(cx);
+                                    (view.root.clone(), view.trusted(cx))
+                                };
+                                let Some(name) = impulse_git::log::user_name(&root, trusted) else {
                                     return;
                                 };
                                 mine.update(cx, |view, cx| {

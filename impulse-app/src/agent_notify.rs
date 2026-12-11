@@ -264,8 +264,18 @@ fn linux_arguments(
     // `--`, one starting with `-` stays text instead of becoming an option.
     arguments.push("--".to_string());
     arguments.push(title.to_string());
-    arguments.push(lines(subtitle, body));
+    arguments.push(markup_escaped(&lines(subtitle, body)));
     arguments
+}
+
+/// `text` with `&`, `<` and `>` escaped: notification servers read the
+/// body as markup (`<a href>`, `<img src>`), and a program's text must
+/// show as it is, not add a link or load an image.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn markup_escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(target_os = "linux")]
@@ -467,6 +477,21 @@ mod tests {
         assert!(!linux_arguments("Bell", "", "", Options::default(), false)
             .iter()
             .any(|a| a.contains("suppress-sound")));
+    }
+
+    #[test]
+    fn the_body_is_text_not_markup() {
+        let arguments = linux_arguments(
+            "Build",
+            "",
+            "<a href=\"https://example.com\">click</a> <img src=\"file:///x\"/> & done",
+            Options::default(),
+            false,
+        );
+        assert_eq!(
+            arguments.last().unwrap(),
+            "&lt;a href=\"https://example.com\"&gt;click&lt;/a&gt; &lt;img src=\"file:///x\"/&gt; &amp; done"
+        );
     }
 
     #[test]

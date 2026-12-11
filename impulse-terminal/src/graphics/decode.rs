@@ -17,8 +17,7 @@ pub(crate) struct Job {
     pub data: Vec<u8>,
     /// 24 (RGB), 32 (RGBA) or 100 (PNG).
     pub format: u32,
-    /// zlib-compressed (raw formats only; a PNG is inflated before its
-    /// size is read).
+    /// zlib-compressed: inflated here, on the decoding thread.
     pub compressed: bool,
     pub width: u32,
     pub height: u32,
@@ -88,6 +87,18 @@ pub(crate) fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit).ok()
 }
 
+/// The first `len` bytes zlib data inflates to (fewer when that's all
+/// there is): enough to read a header without inflating the rest.
+pub(crate) fn inflate_start(data: &[u8], len: usize) -> Option<Vec<u8>> {
+    match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, len) {
+        Ok(all) => Some(all),
+        Err(error) if error.status == miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+            Some(error.output)
+        }
+        Err(_) => None,
+    }
+}
+
 /// A PNG's width and height, from its header.
 pub(crate) fn png_size(data: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -127,6 +138,11 @@ pub(crate) fn decode(job: &Job) -> Option<Vec<u8>> {
                 rgba
             })
         }
+        100 if job.compressed => decode_png(
+            &inflate(&job.data, super::store::MAX_TRANSMISSION_BYTES)?,
+            job.width,
+            job.height,
+        ),
         100 => decode_png(&job.data, job.width, job.height),
         _ => None,
     }

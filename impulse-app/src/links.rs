@@ -50,6 +50,16 @@ pub(crate) fn action(url: &str) -> LinkAction {
     }
 }
 
+/// Whether a `Local` link's path is a file, and whether it exists: off the
+/// main thread. One whose symlinks lead under an automounter's folder is
+/// neither, and isn't looked up.
+pub(crate) fn look_up(path: &std::path::Path) -> (bool, bool) {
+    if impulse_kit::automount::reached(path) {
+        return (false, false);
+    }
+    (path.is_file(), path.exists())
+}
+
 /// A `mailto:` link without its query or fragment.
 pub(crate) fn mail_address_only(url: &str) -> String {
     url.split(['?', '#']).next().unwrap_or(url).to_string()
@@ -72,7 +82,7 @@ fn open_from_language_server(url: &str, window: &mut Window, cx: &mut App) {
             let lookup = {
                 let path = path.clone();
                 cx.background_executor()
-                    .spawn(async move { (path.is_file(), path.exists()) })
+                    .spawn(async move { look_up(&path) })
             };
             cx.spawn(async move |cx| {
                 let (is_file, exists) = lookup.await;
@@ -125,10 +135,14 @@ mod tests {
             action("file:///Users/me/project/src/lib.rs"),
             LinkAction::Local("/Users/me/project/src/lib.rs".into())
         );
-        assert_eq!(
-            action("file:///net/attacker.example/share/x"),
-            LinkAction::Ignore
-        );
+        for automounted in [
+            "file:///net/attacker.example/share/x",
+            "file:///tmp/../net/attacker.example/share/x",
+            "file:///NET/attacker.example/x",
+            "file:///Network/Servers/attacker.example/x",
+        ] {
+            assert_eq!(action(automounted), LinkAction::Ignore, "{automounted}");
+        }
         for other in [
             "smb://host/share",
             "vscode://open?x",

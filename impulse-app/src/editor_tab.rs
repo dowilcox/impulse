@@ -1257,7 +1257,7 @@ impl EditorTab {
             || !impulse_kit::svg_preview::fits_preview(source, 2.0)
         {
             gpui_kit::div()
-                .child("This SVG is too large to preview.")
+                .child("This SVG is too large to preview, or its size can't be read.")
                 .into_any_element()
         } else {
             let svg = impulse_kit::svg_preview::sanitize_svg(source);

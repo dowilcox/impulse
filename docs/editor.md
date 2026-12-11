@@ -361,7 +361,7 @@ Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`) can be shown rend
 
 ![README.md in the editor with its rendered preview beside it, including a shell code block with a Run button](images/editor-markdown-preview.png)
 
-The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder, as long as they stay inside its repository (or its folder, outside one) and go through no symlink; absolute paths and remote images show their alt text. Clicking a web or `mailto:` link opens your browser (or mail app, with just the address); clicking a link to a local file opens it in an editor tab; `#anchor` links scroll the page.
+The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder, as long as they stay inside its repository (or its folder, outside one) and go through no symlink; absolute paths and remote images show their alt text. Clicking a web or `mailto:` link opens your browser (or mail app, with just the address); clicking a link to a local file opens it in an editor tab, under the same rule as images (inside the file's repository, or its folder outside one, through no symlink); `#anchor` links scroll the page.
 
 Raw HTML in the Markdown isn't rendered: it's left out of the preview, and unsafe link targets are removed. This is deliberate, so a repository's README can't run anything in Impulse. Files over 1 MB aren't previewed.
 
@@ -376,7 +376,7 @@ For example, a `trailhead` README block containing `$ npm install` and `$ npm ru
 
 ### SVG
 
-SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB, or declaring a size too large to draw (past about 32 million pixels on a Retina display), aren't previewed.
+SVG files open as text, highlighted as XML. **Toggle Markdown Preview** (⇧⌘M) and **Open Preview to the Side** show the drawing instead, centered on your theme's background. The side preview redraws as you edit. Scripts, `foreignObject` elements, event handlers and `javascript:` links are removed before the drawing is shown, and files over 1 MB, or declaring a size too large to draw (past about 32 million pixels on a Retina display) or one that can't be read for certain (entities defined in the file itself), aren't previewed.
 
 ### Image tabs
 

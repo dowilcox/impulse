@@ -214,10 +214,7 @@ fn local_image(folder: &Path, url: &str) -> Option<PathBuf> {
     if relative.has_root() {
         return None;
     }
-    let root = folder
-        .ancestors()
-        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
-        .unwrap_or(folder);
+    let root = preview_root(folder);
     // `..` and `.` worked out by name; one that climbs out of the root is
     // refused.
     let mut within = PathBuf::new();
@@ -238,6 +235,34 @@ fn local_image(folder: &Path, url: &str) -> Option<PathBuf> {
         .ok()
         .filter(|meta| meta.file_type().is_file())?;
     Some(path)
+}
+
+/// What a Markdown file in `folder` may reach from its preview: its
+/// repository, or its folder outside one.
+fn preview_root(folder: &Path) -> &Path {
+    folder
+        .ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .unwrap_or(folder)
+}
+
+/// The file or folder a link's `path` (absolute, `..` already worked out
+/// by `markdown_blocks::resolve_link`) names, when it's in the Markdown
+/// file's repository (or its folder, outside one) and reached through no
+/// link, as images are (`local_image`). Anything else isn't opened: a file
+/// could otherwise open any path, one under an automounter's folder
+/// (`/net/<host>/…`) contacting that host.
+fn local_link(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let root = preview_root(folder);
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    let found = impulse_kit::safe_fs::inside(root, relative).ok()?;
+    std::fs::symlink_metadata(&found)
+        .ok()
+        .filter(|meta| !meta.file_type().is_symlink())?;
+    Some(found)
 }
 
 /// The preview of `blocks`, for the editor tab of a file in `folder`.
@@ -629,6 +654,9 @@ fn link_opener(page: &Page) -> Rc<dyn Fn(&str, &mut App)> {
                 }
             }
             markdown_blocks::LinkTarget::File(path) => {
+                let Some(path) = local_link(&folder, &path) else {
+                    return;
+                };
                 let _ = editor.update(cx, |_, cx| {
                     cx.emit(crate::editor_git::EditorGitAction {
                         action: format!("open:{}", path.display()),
@@ -1083,6 +1111,20 @@ mod tests {
         assert_eq!(local_image(&docs, "link.png"), None);
         assert_eq!(local_image(&docs, "https://example.com/x.png"), None);
         assert_eq!(local_image(&docs, "missing.png"), None);
+        // Links open the same way: inside the repository, through no link.
+        std::fs::write(repo.join("docs/guide.md"), "# Guide").unwrap();
+        let link = |href: &str| match markdown_blocks::resolve_link(href, &docs) {
+            markdown_blocks::LinkTarget::File(path) => local_link(&docs, &path),
+            _ => None,
+        };
+        assert_eq!(link("guide.md"), Some(repo.join("docs/guide.md")));
+        assert_eq!(link("../assets"), Some(repo.join("assets")));
+        assert_eq!(link("../../outside.png"), None);
+        assert_eq!(link("file:///net/example.com/share/x.md"), None);
+        assert_eq!(link("/net/example.com/share/x.md"), None);
+        assert_eq!(link("/etc/passwd"), None);
+        assert_eq!(link("link.png"), None);
+        assert_eq!(link("missing.md"), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
