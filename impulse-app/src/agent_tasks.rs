@@ -21,7 +21,7 @@ use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EntityId, Window
 use impulse_kit::agents::known_agents::{self, AgentKind};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::task_requests::{self, Decision, Request, Setting};
-use impulse_kit::git::task_registry::{self, TaskRecord};
+use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_protocol::agent_tools::{
     Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
 };
@@ -86,6 +86,28 @@ fn creating(main: &str, delta: i64) -> usize {
         *count = (*count as i64 + delta).max(0) as usize;
         *count
     })
+}
+
+/// Whether a request comes from inside an agent's task: where it says it
+/// runs (`caller_root`, whose repository's registry is `registry`), or the
+/// caller's workspace (a `cd` doesn't leave it), which may be a task of
+/// another repository and is looked up in that one's own registry. A chain
+/// of agents' tasks always asks first, whichever repository it reaches.
+fn from_agent_task(
+    caller_root: &str,
+    registry: Option<&TaskRegistry>,
+    workspace_root: Option<&str>,
+) -> bool {
+    let in_registry = |path: &str| {
+        registry
+            .and_then(|r| r.record_for_path(path))
+            .is_some_and(TaskRecord::is_from_agent)
+    };
+    in_registry(caller_root)
+        || workspace_root.is_some_and(|workspace| {
+            in_registry(workspace)
+                || tasks::record_for_path(workspace).is_some_and(|r| r.is_from_agent())
+        })
 }
 
 /// The agent `id` names (by id or command), or why not.
@@ -571,16 +593,11 @@ impl Workbench {
             let caller_root = repo_root(&cwd)?;
             let main = tasks::main_checkout_root(&caller_root);
             let registry = tasks::registry(&main);
-            // From inside an agent's task: where the request says it runs,
-            // or the caller's workspace (a `cd` doesn't leave it).
-            let is_agents = |path: &str| {
-                registry
-                    .as_ref()
-                    .and_then(|r| r.record_for_path(path))
-                    .is_some_and(TaskRecord::is_from_agent)
-            };
-            let from_agent_task =
-                is_agents(&caller_root) || caller_workspace_root.as_deref().is_some_and(is_agents);
+            let from_agent_task = from_agent_task(
+                &caller_root,
+                registry.as_ref(),
+                caller_workspace_root.as_deref(),
+            );
             let installed = agent.is_none_or(|kind| {
                 kind.names
                     .first()
@@ -1337,6 +1354,60 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_task_in_another_repository_still_counts_as_a_chain() {
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let base = std::env::temp_dir().join(format!("impulse-chain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        for repo in [&a, &b] {
+            std::fs::create_dir_all(repo).unwrap();
+            git(repo, &["init", "-q"]);
+            git(repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        }
+        // An agent's task of repository a.
+        git(
+            &a,
+            &["worktree", "add", "-q", "-b", "fix", "../a.worktrees/fix"],
+        );
+        let task = base.join("a.worktrees/fix").to_string_lossy().into_owned();
+        let common = impulse_git::branches::common_git_directory(&a.to_string_lossy()).unwrap();
+        TaskRegistry::update(&common, |r| {
+            r.add(TaskRecord {
+                created_by: Some("agent".into()),
+                ..TaskRecord::new(task.clone(), "fix")
+            })
+        })
+        .unwrap();
+        // Its agent asks from repository b (it `cd`ed there): b's registry
+        // knows nothing of it, a's does.
+        let b_root = b.to_string_lossy().into_owned();
+        let b_registry = tasks::registry(&b_root);
+        assert!(!from_agent_task(&b_root, b_registry.as_ref(), None));
+        assert!(from_agent_task(&b_root, b_registry.as_ref(), Some(&task)));
+        // And from inside the task itself.
+        let a_registry = tasks::registry(&task);
+        assert!(from_agent_task(&task, a_registry.as_ref(), None));
+        // A workspace that's no agent's task isn't one.
+        assert!(!from_agent_task(
+            &b_root,
+            b_registry.as_ref(),
+            Some(&a.to_string_lossy())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn agents_are_named_by_id_or_command() {
