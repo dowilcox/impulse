@@ -8,7 +8,6 @@
 use std::path::PathBuf;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Window};
-use impulse_kit::layout_tree::SplitAxis;
 use impulse_protocol::control::ControlResponse;
 
 use crate::control_server::{descends, Incoming};
@@ -123,8 +122,15 @@ impl Workbench {
             && ["new", "finish", "archive", "send"]
                 .iter()
                 .any(|k| args.contains_key(*k));
-        let needs_shell =
-            matches!(request.command.as_str(), "split" | "tab" | "checkpoint") || changes_tasks;
+        // Opening or closing a workspace or terminal changes what the user
+        // has in front of them, and the editor's selection is their text.
+        let changes_workspaces = request.command == "workspaces"
+            && ["open", "close"].iter().any(|k| args.contains_key(*k));
+        let needs_shell = matches!(
+            request.command.as_str(),
+            "split" | "tab" | "checkpoint" | "close-terminal" | "editor"
+        ) || changes_tasks
+            || changes_workspaces;
         if needs_shell && !from_shell {
             if terminal.is_none() {
                 return answer(inside_terminal());
@@ -196,6 +202,14 @@ impl Workbench {
                         )));
                     }
                 }
+                // An agent opens folders with open_workspace, which asks
+                // what agent_workspaces says to and keeps the user's view.
+                if path.is_dir() && request.via_mcp() {
+                    return answer(ControlResponse::failure(format!(
+                        "{} is a folder: open it with open_workspace.",
+                        path.display()
+                    )));
+                }
                 if path.is_dir() {
                     self.open_workspace(&path, window, cx);
                     return answer(ControlResponse::ok());
@@ -252,28 +266,11 @@ impl Workbench {
                 }
             }
             "split" | "tab" => {
-                let dir = cwd
-                    .map(PathBuf::from)
-                    .filter(|d| d.is_dir())
-                    .unwrap_or_else(crate::workspace::home);
-                let commands: Vec<String> = args.get("command").cloned().into_iter().collect();
-                let surface = self.new_terminal(dir, commands, window, cx);
-                if request.command == "tab" {
-                    let active = self.active;
-                    self.add_tab(active, surface, window, cx);
-                } else {
-                    if let Some(terminal) = terminal.as_ref() {
-                        self.reveal_surface(&Surface::Terminal(terminal.clone()), cx);
-                    }
-                    let axis = if args.get("direction").map(String::as_str) == Some("down") {
-                        SplitAxis::Vertical
-                    } else {
-                        SplitAxis::Horizontal
-                    };
-                    self.split_focused(surface, axis, window, cx);
-                }
-                answer(ControlResponse::ok());
+                self.open_terminal_control(&request, terminal, cwd, reply, window, cx)
             }
+            "close-terminal" => self.close_terminal_control(&request, terminal, reply, window, cx),
+            "workspaces" => self.handle_workspaces_control(&request, terminal, reply, window, cx),
+            "editor" => answer(self.editor_context(&request, terminal.as_ref(), cx)),
             "checkpoint" => {
                 let Some(cwd) = cwd else {
                     return answer(inside_terminal());

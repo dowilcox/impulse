@@ -603,6 +603,9 @@ pub struct TerminalView {
     last_input: Instant,
     /// `IMPULSE_PANE_TOKEN`: how `impulse` in this terminal names it.
     pub token: String,
+    /// The id of the terminal whose agent opened this one (open_terminal):
+    /// that agent may close it.
+    pub opened_by: Option<String>,
     /// The shell's startup files, removed when the terminal closes.
     temp_paths: Vec<std::path::PathBuf>,
 
@@ -910,6 +913,7 @@ impl TerminalView {
             title: String::new(),
             temp_paths: launch.temp_paths,
             token,
+            opened_by: None,
             cwd,
             last_duration_ms: None,
             exited: None,

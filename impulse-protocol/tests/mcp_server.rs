@@ -348,6 +348,45 @@ fn tool_arguments_map_to_the_commands_arguments() {
             .request(&arguments, &context)
             .ok()
     };
+    let list = request("list_workspaces", json!({})).unwrap();
+    assert_eq!(list.command, "workspaces");
+    assert_eq!(list.argument("via"), Some("mcp"));
+    let opened = request("open_workspace", json!({"path": "../web"})).unwrap();
+    assert_eq!(opened.argument("open"), Some("/web"));
+    assert_eq!(opened.argument("focus"), None);
+    assert_eq!(
+        request("open_workspace", json!({"path": "/w", "focus": true}))
+            .unwrap()
+            .argument("focus"),
+        Some("1")
+    );
+    let closed = request("close_workspace", json!({"workspace": "web"})).unwrap();
+    assert_eq!(closed.argument("close"), Some("web"));
+    assert!(closed.wait);
+    assert_eq!(
+        request("close_workspace", json!({"workspace": "./web"}))
+            .unwrap()
+            .argument("close"),
+        Some("/repo/web")
+    );
+    assert_eq!(request("close_workspace", json!({})), None);
+    let tab = request("open_terminal", json!({"command": " npm run dev "})).unwrap();
+    assert_eq!(tab.command, "tab");
+    assert_eq!(tab.argument("command"), Some("npm run dev"));
+    assert_eq!(tab.argument("background"), Some("1"));
+    let split = request("open_terminal", json!({"placement": "down", "focus": true})).unwrap();
+    assert_eq!(split.command, "split");
+    assert_eq!(split.argument("direction"), Some("down"));
+    assert_eq!(split.argument("background"), None);
+    assert_eq!(split.argument("command"), None);
+    assert_eq!(request("open_terminal", json!({"placement": "left"})), None);
+    let close = request("close_terminal", json!({"terminal": "1a2b3c4d"})).unwrap();
+    assert_eq!(close.command, "close-terminal");
+    assert_eq!(close.argument("terminal"), Some("1a2b3c4d"));
+    assert_eq!(
+        request("get_editor_context", json!({})).unwrap().command,
+        "editor"
+    );
     let open = request("open_file", json!({"path": "src/a.ts", "line": 12})).unwrap();
     assert_eq!(open.command, "open");
     assert_eq!(open.argument("path"), Some("/repo/src/a.ts"));

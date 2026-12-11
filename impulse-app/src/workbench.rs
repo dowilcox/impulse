@@ -669,6 +669,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let at = self.insert_tab(index, surface);
+        self.workspaces[index].active = at;
+        self.active = index;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Put `surface` in a new tab of workspace `index`, where `add_tab`
+    /// would, without showing it; its position comes back.
+    pub(crate) fn insert_tab(&mut self, index: usize, surface: Surface) -> usize {
         let (tab_id, pane) = (self.next_id(), self.next_id());
         let workspace = &mut self.workspaces[index];
         // After the active tab, as the Swift app inserts them; never among
@@ -688,11 +698,9 @@ impl Workbench {
         let opener = workspace.tabs.get(workspace.active).map(|t| t.id);
         let mut tab = Tab::new(tab_id, pane, surface);
         tab.opener = opener;
+        // Always after the active tab, which stays where it is.
         workspace.tabs.insert(at, tab);
-        workspace.active = at;
-        self.active = index;
-        self.focus_active(window, cx);
-        cx.notify();
+        at
     }
 
     /// Give the focused pane of the active tab the keyboard.
@@ -1757,13 +1765,20 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (index, _) = self.add_workspace(folder);
+        self.activate_workspace(index, window, cx);
+    }
+
+    /// The workspace for `folder`, added (not shown) if there's none: its
+    /// index, and whether it was added.
+    pub(crate) fn add_workspace(&mut self, folder: &Path) -> (usize, bool) {
         let folder = crate::workspace::normalize(folder);
         let existing = self
             .workspaces
             .iter()
             .position(|w| w.kind == Kind::Folder && w.root == folder);
-        let index = match existing {
-            Some(index) => index,
+        match existing {
+            Some(index) => (index, false),
             None => {
                 let id = self.next_id();
                 // Before Scratch, which stays last.
@@ -1778,10 +1793,13 @@ impl Workbench {
                 );
                 self.workspaces
                     .insert(at, Workspace::new(id, Kind::Folder, folder));
-                at
+                // Inserted before the one shown: it stays shown.
+                if self.active >= at && self.workspaces.len() > 1 {
+                    self.active += 1;
+                }
+                (at, true)
             }
-        };
-        self.activate_workspace(index, window, cx);
+        }
     }
 
     /// Close a workspace and its tabs (Scratch only beside others: a
@@ -1905,6 +1923,7 @@ impl Render for Workbench {
         self.sync_editor_watch(cx);
         self.sync_tree_watch();
         self.follow_active_repository();
+        self.note_viewed_editor();
         let sidebar = self.sidebar_shown;
         let root = self.menu_actions(div().id("workbench"), cx);
         let p = &self.palette;

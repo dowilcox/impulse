@@ -1414,6 +1414,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
                 "active": index == workbench.active,
                 "trusted": workbench.trust.is_trusted(&w.root.to_string_lossy()),
                 "tabs": w.tabs.len(),
+                "openedByAgent": w.opened_by_agent.is_some(),
                 "collapsed": workbench.repository_collapsed(&crate::tasks::group_key(w)),
                 "subagent": w.subagent(cx).map(|s| json!({
                     "id": s.id, "running": s.is_running(),
@@ -1529,6 +1530,7 @@ fn describe(surface: &Surface, cx: &App) -> Value {
                     impulse_kit::agents::known_agents::resume_command(agent, session)
                 }),
                 "input": t.editor_text(cx),
+                "openedBy": t.opened_by,
                 "rejection": t.bar_rejection(),
                 "blocks": blocks,
                 "transcript": t.backend.transcript(400, false),

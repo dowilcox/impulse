@@ -89,6 +89,7 @@ pub fn all() -> &'static [McpTool] {
         let mut tools = tasks();
         tools.extend(extras());
         tools.extend(context());
+        tools.extend(window());
         tools.extend(task_actions());
         tools
     })
@@ -280,7 +281,8 @@ fn extras() -> Vec<McpTool> {
             "open_file",
             "Open a file for the user",
             "Open a file in Impulse's editor, in your window, at a line if given: to show the user where \
-             something is. It doesn't take focus from another app. The file must exist.",
+             something is. It doesn't take focus from another app. The file must exist; a folder opens with \
+             open_workspace.",
         )
         .property("path", string("The file, absolute or relative to your working directory."))
         .property("line", json!({"type": "integer", "minimum": 1}))
@@ -546,6 +548,140 @@ fn context() -> Vec<McpTool> {
         )
         .read_only()
         .build(|_, context| Ok(request("project", context, &[], false))),
+    ]
+}
+
+// MARK: The window: workspaces, terminals, the editor
+
+/// A workspace named by its folder (a path) or by its listed name (no
+/// slash).
+fn workspace_value(value: &str, cwd: &str) -> String {
+    if value.contains('/') || value.starts_with('.') || value.starts_with('~') {
+        absolute(value, cwd)
+    } else {
+        value.to_string()
+    }
+}
+
+fn window() -> Vec<McpTool> {
+    vec![
+        Tool::new(
+            "list_workspaces",
+            "List the window's workspaces",
+            "The workspaces open in your Impulse window, whatever their repository: each one's name, folder, kind \
+             (folder, task or scratch), branch, whether it's yours or the one shown, whether Impulse trusts it, its \
+             tab and unsaved-file counts, the ports its processes listen on, and its agents with their state and \
+             terminal id.",
+        )
+        .read_only()
+        .build(|_, context| Ok(request("workspaces", context, &[], false))),
+        Tool::new(
+            "open_workspace",
+            "Open a folder as a workspace",
+            "Open a folder as a workspace in your window's sidebar, for the user to switch to: a project your work \
+             spans, say. It opens without taking the window from what the user is looking at unless focus is true, \
+             and nothing runs in a folder the user hasn't trusted. A folder that's already open is left as it is.",
+        )
+        .property("path", string("The folder, absolute or relative to your working directory."))
+        .property(
+            "focus",
+            json!({"type": "boolean", "description": "Show it now, taking the window to it (default false)."}),
+        )
+        .required(&["path"])
+        .idempotent()
+        .build(|arguments, context| {
+            let path = required("path", arguments)?;
+            let mut values = vec![("open", absolute(&path, &context.cwd))];
+            if json::bool(arguments.get("focus")) == Some(true) {
+                values.push(("focus", "1".to_string()));
+            }
+            Ok(request("workspaces", context, &values, false))
+        }),
+        Tool::new(
+            "close_workspace",
+            "Close a workspace",
+            "Close a workspace in your window, and its tabs: by folder, or by the name list_workspaces gives. \
+             Impulse asks the user first (unless you opened it and nothing runs in it), then about unsaved files \
+             and running commands, and offers Undo. Never your own workspace, and never Scratch while it's the \
+             only one.",
+        )
+        .property(
+            "workspace",
+            string("The workspace's folder (absolute, or relative to your working directory) or its listed name."),
+        )
+        .required(&["workspace"])
+        .destructive()
+        .waits()
+        .build(|arguments, context| {
+            let workspace = required("workspace", arguments)?;
+            Ok(request(
+                "workspaces",
+                context,
+                &[("close", workspace_value(&workspace, &context.cwd))],
+                true,
+            ))
+        }),
+        Tool::new(
+            "open_terminal",
+            "Open a terminal for the user",
+            "Open a terminal in your workspace, as a new tab or beside your own, for something the user should \
+             watch or that keeps running: a dev server, a watcher, a long test run. By default the command is \
+             typed into it for the user to run with Return; Impulse's agent_terminal_commands setting can let it \
+             run at once. Answers with the terminal's id, for list_command_blocks, get_block_output and \
+             close_terminal.",
+        )
+        .property("command", string("A command for the terminal's shell. Optional."))
+        .property(
+            "placement",
+            json!({
+                "type": "string", "enum": ["tab", "right", "down"],
+                "description": "A new tab (default), or a split beside your terminal: right or down.",
+            }),
+        )
+        .property(
+            "focus",
+            json!({"type": "boolean", "description": "Show it and give it the keyboard (default false)."}),
+        )
+        .build(|arguments, context| {
+            let placement = json::string(arguments.get("placement")).unwrap_or("tab");
+            if !["tab", "right", "down"].contains(&placement) {
+                return Err(McpToolError("placement must be tab, right or down.".into()));
+            }
+            let mut values = Vec::new();
+            let command = optional("command", arguments);
+            if !command.trim().is_empty() {
+                values.push(("command", command.trim().to_string()));
+            }
+            if placement != "tab" {
+                values.push(("direction", placement.to_string()));
+            }
+            if json::bool(arguments.get("focus")) != Some(true) {
+                values.push(("background", "1".to_string()));
+            }
+            let command = if placement == "tab" { "tab" } else { "split" };
+            Ok(request(command, context, &values, false))
+        }),
+        Tool::new(
+            "close_terminal",
+            "Close a terminal you opened",
+            "Close a terminal you opened with open_terminal, stopping what runs in it. Only your own terminals.",
+        )
+        .property("terminal", string("The terminal's id, from open_terminal."))
+        .required(&["terminal"])
+        .destructive()
+        .build(|arguments, context| {
+            let terminal = required("terminal", arguments)?;
+            Ok(request("close-terminal", context, &[("terminal", terminal)], false))
+        }),
+        Tool::new(
+            "get_editor_context",
+            "See what the user has open in the editor",
+            "The file the user is looking at in your workspace's editor (or looked at last), its cursor and the \
+             text they selected, and the other files open there, with which have unsaved edits. Use it when the \
+             user says \"this\" or \"here\".",
+        )
+        .read_only()
+        .build(|_, context| Ok(request("editor", context, &[], false))),
     ]
 }
 

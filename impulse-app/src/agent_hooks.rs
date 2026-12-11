@@ -106,7 +106,7 @@ fn busy(state: AgentState) -> bool {
     matches!(state, AgentState::Working | AgentState::NeedsInput)
 }
 
-fn describe(state: AgentState) -> &'static str {
+pub(crate) fn describe(state: AgentState) -> &'static str {
     match state {
         AgentState::Working => "working",
         AgentState::NeedsInput => "needs input",
@@ -411,6 +411,12 @@ pub fn disabled_mcp_tools(settings: &impulse_kit::settings::Settings) -> Vec<&'s
     }
     if settings.agent_task_messages == "off" {
         off.extend(["send_to_task", "get_task_reply"]);
+    }
+    if settings.agent_workspaces == "off" {
+        off.extend(["open_workspace", "close_workspace"]);
+    }
+    if settings.agent_terminal_commands == "off" {
+        off.extend(["open_terminal", "close_terminal"]);
     }
     off
 }

@@ -34,6 +34,7 @@ mod context_menu;
 mod control_commands;
 mod control_review;
 mod control_server;
+mod control_window;
 #[cfg(debug_assertions)]
 mod debug_snapshot;
 mod dependency_prompts;

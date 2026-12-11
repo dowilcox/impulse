@@ -17,6 +17,7 @@ mod project;
 mod task_detail;
 mod task_listing;
 mod turns;
+mod workspaces;
 
 use serde::Serialize;
 
@@ -31,6 +32,10 @@ pub use project::{
 pub use task_detail::{Commit, TaskDetail};
 pub use task_listing::{hook_reply, TaskListing, Workspace};
 pub use turns::{Turn, TurnList};
+pub use workspaces::{
+    CurrentEditor, EditorContext, OpenEditor, OpenedTerminal, Selection, WindowWorkspace,
+    WorkspaceAgent, WorkspaceList, SELECTION_LIMIT,
+};
 
 use crate::json::{self, Style};
 

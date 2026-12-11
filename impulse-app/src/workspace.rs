@@ -303,6 +303,11 @@ pub struct Workspace {
     pub ports: Vec<impulse_kit::listening_ports::ListeningPort>,
     /// Listed for a subagent working in this worktree.
     pub subagent: Option<SubagentLink>,
+    /// The id of the terminal whose agent opened it (open_workspace), for
+    /// this run: that agent may close it without asking while it's idle.
+    pub opened_by_agent: Option<String>,
+    /// The editor last shown in it (`get_editor_context`).
+    pub viewed_editor: Option<gpui_kit::WeakEntity<crate::editor_tab::EditorTab>>,
 }
 
 impl Workspace {
@@ -329,6 +334,8 @@ impl Workspace {
             task,
             ports: Vec::new(),
             subagent: None,
+            opened_by_agent: None,
+            viewed_editor: None,
         };
         workspace.refresh_branch();
         // The folders left open in this project last time.

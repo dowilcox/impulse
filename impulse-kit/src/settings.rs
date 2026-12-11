@@ -176,6 +176,12 @@ settings! {
     agent_task_messages: String = "agent_task_messages" => "ask".into(),
     /// workspace, window or off.
     agent_tool_terminal_output: String = "agent_tool_terminal_output" => "workspace".into(),
+    /// allow, ask or off: agents opening and closing workspaces
+    /// (open_workspace, close_workspace, `impulse workspaces open|close`).
+    agent_workspaces: String = "agent_workspaces" => "allow".into(),
+    /// type, run or off: the command in a terminal an agent opens
+    /// (open_terminal).
+    agent_terminal_commands: String = "agent_terminal_commands" => "type".into(),
     quick_terminal_enabled: bool = "quick_terminal_enabled" => false,
     quick_terminal_shortcut: String = "quick_terminal_shortcut" => "Ctrl+`".into(),
     /// on, off, offUnlessPressed, onUnlessPressed.
@@ -314,6 +320,12 @@ impl Settings {
         }
         if !["workspace", "window", "off"].contains(&self.agent_tool_terminal_output.as_str()) {
             self.agent_tool_terminal_output = "workspace".into();
+        }
+        if !["allow", "ask", "off"].contains(&self.agent_workspaces.as_str()) {
+            self.agent_workspaces = "allow".into();
+        }
+        if !["type", "run", "off"].contains(&self.agent_terminal_commands.as_str()) {
+            self.agent_terminal_commands = "type".into();
         }
         self.window_width = self.window_width.clamp(400, 10000);
         self.window_height = self.window_height.clamp(300, 10000);
@@ -1046,6 +1058,12 @@ pub fn catalog() -> Vec<SettingItem> {
         choice("agent_tool_terminal_output", "Agents may read terminal output", Terminal, "Agents",
             &[("workspace", "In their own workspace"), ("window", "In the whole window"), ("off", "Never")],
             Some("The commands and output of other terminals, through the MCP server's list_command_blocks and get_block_output (and impulse blocks). Output can hold secrets.")),
+        choice("agent_workspaces", "When an agent opens or closes a workspace", Terminal, "Agents",
+            &[("allow", "Open freely, ask to close"), ("ask", "Ask me"), ("off", "Don't allow it")],
+            Some("From the MCP server's open_workspace and close_workspace (and impulse workspaces open and close). A folder an agent opens goes into the sidebar without taking the window, and nothing runs in it until you trust it. Closing asks unless the agent opened the workspace and nothing runs there, then asks about unsaved files and running commands as usual, with Undo.")),
+        choice("agent_terminal_commands", "Commands in terminals agents open", Terminal, "Agents",
+            &[("type", "Type them for me to run"), ("run", "Run them"), ("off", "Don't let agents open terminals")],
+            Some("From the MCP server's open_terminal, for a dev server or a watcher you can see. Typed in, a command waits in the terminal's input bar for Return. Running it at once lets an agent run commands its own permission prompts never see.")),
         toggle("terminal_copy_on_select", "Copy on select", Terminal, "Behavior", none),
         toggle("terminal_scroll_on_output", "Scroll to bottom on output", Terminal, "Behavior", none),
         toggle("terminal_allow_hyperlink", "Clickable links", Terminal, "Behavior", none),
@@ -1253,7 +1271,8 @@ mod tests {
             "font_size": 400, "terminal_scrollback": 5, "terminal_minimum_contrast": 50.0,
             "sidebar_width": 20, "terminal_cursor_shape": "Bar", "terminal_option_as_meta": "LEFT",
             "agent_task_creation": "sometimes", "agent_tool_terminal_output": "all",
-            "agent_task_messages": "always",
+            "agent_task_messages": "always", "agent_workspaces": "sometimes",
+            "agent_terminal_commands": "yes",
             "window_width": 100, "window_height": 99999,
         }));
         settings.validate();
@@ -1266,6 +1285,8 @@ mod tests {
         assert_eq!(settings.agent_task_creation, "ask");
         assert_eq!(settings.agent_task_messages, "ask");
         assert_eq!(settings.agent_tool_terminal_output, "workspace");
+        assert_eq!(settings.agent_workspaces, "allow");
+        assert_eq!(settings.agent_terminal_commands, "type");
         assert_eq!(
             (settings.window_width, settings.window_height),
             (400, 10000)

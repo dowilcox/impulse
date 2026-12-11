@@ -30,28 +30,31 @@ If your shell startup files replace `PATH` outright (rather than adding to it), 
 
 ## Commands
 
-| Command                                                     | What it does                                                                                    |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| `impulse open <file>[:line[:column]]`                       | Open a file in the editor (a folder opens as a workspace).                                      |
-| `impulse edit <file>`                                       | Open a file and wait until its tab closes. For `$EDITOR`.                                       |
-| `impulse review [last-turn\|uncommitted\|staged\|unstaged]` | Open Review on the current repository.                                                          |
-| `impulse split [right\|down] [command…]`                    | Split this pane, optionally running a command in the new pane.                                  |
-| `impulse tab [command…]`                                    | Open a new terminal tab, optionally running a command.                                          |
-| `impulse notify <title> [message…]`                         | Flag this pane and send a desktop notification.                                                 |
-| `impulse status <working\|waiting\|done\|idle> [message…]`  | Report an agent state from a program running in this pane.                                      |
-| `impulse checkpoint [message…]`                             | Snapshot the repository's files.                                                                |
-| `impulse tasks [--json]`                                    | List the repository's workspaces: branches, agents, uncommitted files, files shared with yours. |
-| `impulse tasks show\|wait\|finish\|archive <task>`          | Look at one task, wait for its agent, finish it or archive it.                                  |
-| `impulse tasks new <title…> [options]`                      | Ask for a new task, with an agent started on a brief. Impulse asks you first.                   |
-| `impulse turns [--limit <n>] [--json]`                      | This pane's latest agent turns (10 unless `--limit`) and their checkpoints.                     |
-| `impulse comments [<file>] [--json]`                        | The repository's review comments. `comments resolve <id> <note…>` marks one addressed.          |
-| `impulse problems [<file>] [--errors] [--json]`             | The language servers' problems in this workspace.                                               |
-| `impulse blocks [--json]`, `impulse blocks show <id>`       | This workspace's terminals and their commands; one command's output.                            |
-| `impulse unsaved [--json]`                                  | Files open in the editor with unsaved edits.                                                    |
-| `impulse project [--json]`                                  | The trusted project settings: check and setup scripts, actions, `[on_change]` rules.            |
-| `impulse hook <claude\|codex\|opencode> [event]`            | Used by agent hooks (and Impulse's opencode plugin).                                            |
-| `impulse mcp`                                               | Impulse's MCP server, for agents. See [`impulse mcp`](#impulse-mcp).                            |
-| `impulse help`                                              | Print the usage summary. `-h` and `--help` do the same, as does `impulse` alone.                |
+| Command                                                                                 | What it does                                                                                    |
+| --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `impulse open <file>[:line[:column]]`                                                   | Open a file in the editor (a folder opens as a workspace).                                      |
+| `impulse edit <file>`                                                                   | Open a file and wait until its tab closes. For `$EDITOR`.                                       |
+| `impulse review [last-turn\|uncommitted\|staged\|unstaged]`                             | Open Review on the current repository.                                                          |
+| `impulse split [right\|down] [command…]`                                                | Split this pane, optionally running a command in the new pane.                                  |
+| `impulse tab [command…]`                                                                | Open a new terminal tab, optionally running a command.                                          |
+| `impulse notify <title> [message…]`                                                     | Flag this pane and send a desktop notification.                                                 |
+| `impulse status <working\|waiting\|done\|idle> [message…]`                              | Report an agent state from a program running in this pane.                                      |
+| `impulse checkpoint [message…]`                                                         | Snapshot the repository's files.                                                                |
+| `impulse tasks [--json]`                                                                | List the repository's workspaces: branches, agents, uncommitted files, files shared with yours. |
+| `impulse tasks show\|wait\|finish\|archive <task>`                                      | Look at one task, wait for its agent, finish it or archive it.                                  |
+| `impulse tasks new <title…> [options]`                                                  | Ask for a new task, with an agent started on a brief. Impulse asks you first.                   |
+| `impulse turns [--limit <n>] [--json]`                                                  | This pane's latest agent turns (10 unless `--limit`) and their checkpoints.                     |
+| `impulse comments [<file>] [--json]`                                                    | The repository's review comments. `comments resolve <id> <note…>` marks one addressed.          |
+| `impulse problems [<file>] [--errors] [--json]`                                         | The language servers' problems in this workspace.                                               |
+| `impulse blocks [--json]`, `impulse blocks show <id>`                                   | This workspace's terminals and their commands; one command's output.                            |
+| `impulse unsaved [--json]`                                                              | Files open in the editor with unsaved edits.                                                    |
+| `impulse project [--json]`                                                              | The trusted project settings: check and setup scripts, actions, `[on_change]` rules.            |
+| `impulse workspaces [--json]`                                                           | This window's workspaces: folders, branches, agents, ports.                                     |
+| `impulse workspaces open <folder> [--focus]`, `impulse workspaces close <folder\|name>` | Open a folder as a workspace in the background, or close one (asking first).                    |
+| `impulse editor [--json]`                                                               | The file open in this workspace's editor, its cursor and selection, and the other open files.   |
+| `impulse hook <claude\|codex\|opencode> [event]`                                        | Used by agent hooks (and Impulse's opencode plugin).                                            |
+| `impulse mcp`                                                                           | Impulse's MCP server, for agents. See [`impulse mcp`](#impulse-mcp).                            |
+| `impulse help`                                                                          | Print the usage summary. `-h` and `--help` do the same, as does `impulse` alone.                |
 
 Relative paths are resolved against your current directory, and `~` is expanded.
 
@@ -137,7 +140,7 @@ Like `tab` and `checkpoint`, `split` only works from the terminal's own shell, n
 impulse tab [command…]
 ```
 
-Opens a new terminal tab in your current directory, in the workspace you're looking at, and runs the command if you give one:
+Opens a new terminal tab in your current directory, in the workspace this terminal is in, and runs the command if you give one:
 
 ```sh
 impulse tab npm run dev
@@ -329,6 +332,26 @@ impulse project [--json]
 
 How the repository is set up and checked, from its [project settings](project-config.md): the check, setup and archive scripts, the actions, the `[on_change]` rules, the env file's name and, in a task, its slot and ports. Commands are only listed from settings you've trusted; before that, it lists what Impulse found itself (lock files and their install commands, a Compose file).
 
+### `impulse workspaces`
+
+```
+impulse workspaces [--json]
+impulse workspaces open <folder> [--focus]
+impulse workspaces close <folder|name>
+```
+
+Lists the workspaces open in this window, whatever their repository: each one's name, folder, kind (folder, task or scratch), branch, whether it's yours or the one shown, whether it's trusted, its tabs and unsaved files, the ports its processes listen on, and its agents with their state.
+
+`open` adds a folder to the sidebar without switching the window to it (`--focus` switches), as an agent's `open_workspace` does; nothing runs in it until you trust it. `close` closes a workspace by folder or listed name, asking first (unless an agent opened it and nothing runs there), then about unsaved files and running commands, with **Undo**. Neither works in the workspace you run it from, and the [`agent_workspaces`](agents.md#settings) setting decides whether they ask or work at all.
+
+### `impulse editor`
+
+```
+impulse editor [--json]
+```
+
+The file you're looking at in this workspace's editor, or the one you looked at last: its path, cursor, whether it has unsaved edits, and the text you selected (up to 32 KB). Then every file open in the workspace's editors. It's what an agent's `get_editor_context` reads when you say "this function".
+
 ### `impulse mcp`
 
 ```
@@ -378,7 +401,7 @@ Outside an Impulse terminal, or when Impulse isn't running, `impulse hook` does 
 
 ## Inside tmux or screen
 
-`IMPULSE_PANE_TOKEN` names a pane, but any program that can see a shell's environment could read it. So the commands that start programs, run git or change what's saved where they're asked to, and the one that reads other terminals' output, also check where the request comes from: `split`, `tab`, `checkpoint`, `tasks new`, `tasks finish`, `tasks archive`, `comments resolve`, `blocks`, and `edit` of a file that doesn't exist yet only work from the pane's own shell or a program started from it (an agent's `impulse mcp` is one). The others (`open`, `edit` of an existing file, `review`, `notify`, `status`, `tasks`, `turns`, `comments`, `problems`, `unsaved`, `project` and `hook`) only need the token.
+`IMPULSE_PANE_TOKEN` names a pane, but any program that can see a shell's environment could read it. So the commands that start programs, run git or change what's saved where they're asked to, and the one that reads other terminals' output, also check where the request comes from: `split`, `tab`, `checkpoint`, `tasks new`, `tasks finish`, `tasks archive`, `comments resolve`, `blocks`, `workspaces open`, `workspaces close`, `editor`, and `edit` of a file that doesn't exist yet only work from the pane's own shell or a program started from it (an agent's `impulse mcp` is one). The others (`open`, `edit` of an existing file, `review`, `notify`, `status`, `tasks`, `turns`, `comments`, `problems`, `unsaved`, `project`, `workspaces` and `hook`) only need the token.
 
 tmux and screen run their shells in a server of their own, not under the shell you started them from, and their panes keep the token of the Impulse pane the server started in. Inside them:
 

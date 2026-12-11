@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use impulse_protocol::args::{self, split_location, UsageError};
 use impulse_protocol::command::{
     AgentStatus, Blocks, Command, Comments, NewTask, ReviewScope, SendMessage, Target, Tasks,
+    Workspaces,
 };
 use impulse_protocol::control::{self, BRIEF_LIMIT, TOKEN_KEY};
 use impulse_protocol::{ControlRequest, ControlResponse};
@@ -539,6 +540,35 @@ fn workspace_commands() {
         arguments(&["project", "--json"]),
         Some(map(&[("json", "1")]))
     );
+    assert_eq!(parse(&["editor", "--json"]).unwrap().command, "editor");
+    assert_eq!(parse(&["editor", "now"]), None);
+}
+
+#[test]
+fn window_workspaces() {
+    assert_eq!(arguments(&["workspaces"]), Some(map(&[])));
+    assert_eq!(
+        arguments(&["workspaces", "--json"]),
+        Some(map(&[("json", "1")]))
+    );
+    let open = parse(&["workspaces", "open", "../web", "--focus"]).unwrap();
+    assert_eq!(
+        open.arguments,
+        map(&[("open", "/repo/web"), ("focus", "1")])
+    );
+    assert!(!open.wait);
+    assert_eq!(parse(&["workspaces", "open"]), None);
+    assert_eq!(parse(&["workspaces", "open", "a", "b"]), None);
+    let close = parse(&["workspaces", "close", "web"]).unwrap();
+    assert_eq!(close.arguments, map(&[("close", "web")]), "a listed name");
+    assert!(close.wait);
+    assert_eq!(
+        arguments(&["workspaces", "close", "../web"]),
+        Some(map(&[("close", "/repo/web")])),
+        "a folder"
+    );
+    assert_eq!(parse(&["workspaces", "close"]), None);
+    assert_eq!(parse(&["workspaces", "shut", "web"]), None);
 }
 
 #[test]
@@ -798,6 +828,37 @@ fn requests_read_as_commands() {
             id: "ab:1".into(),
             lines: Some(5)
         })
+    );
+    assert_eq!(
+        command(&["workspaces", "open", "/w", "--focus"]),
+        Command::Workspaces(Workspaces::Open {
+            path: "/w".into(),
+            focus: true
+        })
+    );
+    assert_eq!(
+        command(&["workspaces", "close", "web"]),
+        Command::Workspaces(Workspaces::Close("web".into()))
+    );
+    assert_eq!(
+        command(&["workspaces"]),
+        Command::Workspaces(Workspaces::List)
+    );
+    assert_eq!(command(&["editor"]), Command::Editor);
+    assert_eq!(
+        command(&["tab", "npm", "start"]),
+        Command::Tab {
+            command: Some("npm start".into()),
+            background: false
+        }
+    );
+    let mut close = ControlRequest::new("close-terminal");
+    close.arguments.insert("terminal".into(), "1a2b".into());
+    assert_eq!(
+        close.parsed(),
+        Command::CloseTerminal {
+            terminal: "1a2b".into()
+        }
     );
     assert_eq!(ControlRequest::new("mcp-tools").parsed(), Command::McpTools);
     assert_eq!(

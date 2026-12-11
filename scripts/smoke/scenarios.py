@@ -1348,6 +1348,195 @@ SCRATCH_ACTIONS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# The window's tools: an agent opens a folder as a workspace (in the
+# background, then asked), lists the workspaces, reads the editor's
+# selection, opens terminals (its command typed for the user, then run)
+# and closes one, and closes workspaces (quietly its own idle one, then
+# asked, kept and closed).
+
+
+WINDOW_DIR = HOME / "mcp-window"
+OTHER = HOME / "Code" / "other-project"
+
+# One tool call per run of `impulse mcp`, so the calls happen in order:
+# `{name}.json` gets the call's answer. `{earlier.key}` in the arguments is
+# a value from an earlier answer's structured content.
+MCP_TOOL = r"""
+import json, os, re, subprocess, sys
+
+folder, name, tool, arguments = sys.argv[1:5]
+
+def earlier(match):
+    with open(os.path.join(folder, match.group(1) + ".json")) as file:
+        return str(json.load(file)["result"]["structuredContent"][match.group(2)])
+
+arguments = re.sub(r"\{([\w-]+)\.(\w+)\}", earlier, arguments)
+server = subprocess.Popen([os.environ.get("IMPULSE_CLI") or "impulse", "mcp"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+def send(message):
+    server.stdin.write(json.dumps(message) + "\n")
+    server.stdin.flush()
+
+send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+      "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                 "clientInfo": {"name": "smoke", "version": "1"}}})
+send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+if tool == "tools/list":
+    send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+else:
+    send({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+          "params": {"name": tool, "arguments": json.loads(arguments)}})
+answer = {}
+for line in server.stdout:
+    message = json.loads(line)
+    if message.get("id") == 2:
+        answer = message
+        break
+server.stdin.close()
+server.wait(timeout=10)
+with open(os.path.join(folder, name + ".json.part"), "w") as file:
+    json.dump(answer, file)
+os.rename(os.path.join(folder, name + ".json.part"), os.path.join(folder, name + ".json"))
+"""
+
+
+def setup_window() -> None:
+    write(WINDOW_DIR / "tool.py", MCP_TOOL)
+    write(OTHER / "README.md", "# other-project\n\nA second project.\n")
+
+
+def tool_call(name: str, tool: str, arguments: dict | None = None, background: bool = False) -> list[str]:
+    """Actions that call `tool` through `impulse mcp` in the active terminal and
+    wait for its answer (unless `background`: a dialog comes first)."""
+    import shlex
+    command = " ".join(shlex.quote(word) for word in [
+        "python3", "-I", str(WINDOW_DIR / "tool.py"), str(WINDOW_DIR), name, tool, json.dumps(arguments or {})])
+    if background:
+        return ["until=20:prompt", f"run={command} &"]
+    return ["until=20:prompt", f"run={command}", f"until=30:file:{WINDOW_DIR / (name + '.json')}"]
+
+
+def answered(name: str) -> list[str]:
+    return [f"until=60:file:{WINDOW_DIR / (name + '.json')}", "sleep=1"]
+
+
+WINDOW_ACTIONS = [
+    "until=prompt",
+    *tool_call("tools", "tools/list"),
+    *tool_call("folder", "open_file", {"path": str(OTHER)}),
+    *tool_call("open", "open_workspace", {"path": str(OTHER)}), "sleep=1", "dump=opened",
+    *tool_call("list", "list_workspaces"),
+    "open=README.md", "edit=selected:select 1:1-1:8", "sleep=1", "select-terminal",
+    *tool_call("editor", "get_editor_context"),
+    *tool_call("typed", "open_terminal", {"command": "echo typed-by-agent"}), "sleep=2", "dump=typed",
+    "setting=agent_terminal_commands=run",
+    *tool_call("ran", "open_terminal", {"command": "echo ran-by-agent", "placement": "right"}),
+    "sleep=3", "dump=ran",
+    *tool_call("not-yours", "close_terminal", {"terminal": "00000000"}),
+    *tool_call("close-terminal", "close_terminal", {"terminal": "{ran.terminal}"}), "sleep=1",
+    "dump=terminal-closed",
+    *tool_call("own", "close_workspace", {"workspace": "trailhead"}),
+    *tool_call("quiet", "close_workspace", {"workspace": "other-project"}), "sleep=1", "dump=quiet-closed",
+    "setting=agent_workspaces=ask",
+    *tool_call("asked-open", "open_workspace", {"path": str(OTHER)}, background=True),
+    "until=30:sheet", "dump=open-asks", "sheet-button=Open", *answered("asked-open"),
+    *tool_call("kept", "close_workspace", {"workspace": "other-project"}, background=True),
+    "until=30:sheet", "dump=close-asks", "sheet-button=Keep Open", *answered("kept"), "dump=kept",
+    *tool_call("closed", "close_workspace", {"workspace": str(OTHER)}, background=True),
+    "until=30:sheet", "sheet-button=Close Workspace", *answered("closed"), "dump=closed",
+]
+
+
+def check_window(run) -> None:
+    def answer(name: str) -> dict:
+        file = WINDOW_DIR / (name + ".json")
+        return json.loads(file.read_text()).get("result", {}) if file.exists() else {}
+
+    def text_of(result: dict) -> str:
+        return " ".join(c.get("text", "") for c in result.get("content", []))
+
+    def workspace(dump: dict, name: str) -> dict | None:
+        return next((w for w in dump["workspaces"] if w["name"] == name), None)
+
+    tools = {t["name"] for t in answer("tools").get("tools", [])}
+    run.expect({"list_workspaces", "open_workspace", "close_workspace", "open_terminal", "close_terminal",
+                "get_editor_context"} <= tools, "tools/list offers the window's tools", sorted(tools))
+    folder = answer("folder")
+    run.expect(folder.get("isError") is True and "open_workspace" in text_of(folder),
+               "open_file refuses a folder and points to open_workspace", folder)
+
+    opened = run.dump("opened")
+    other = workspace(opened, "other-project")
+    run.expect(other is not None and other["openedByAgent"] and not other["active"],
+               "open_workspace adds the folder without showing it", other)
+    run.expect(workspace(opened, "trailhead")["active"], "the window still shows trailhead", opened["workspaces"])
+    run.expect(answer("open").get("structuredContent", {}).get("path") == str(OTHER),
+               "open_workspace answers with the workspace", answer("open"))
+
+    listed = answer("list").get("structuredContent", {}).get("workspaces", [])
+    mine = next((w for w in listed if w["name"] == "trailhead"), {})
+    theirs = next((w for w in listed if w["name"] == "other-project"), {})
+    run.expect(mine.get("isCaller") and mine.get("isShown") and not theirs.get("isShown")
+               and theirs.get("openedByAgent"), "list_workspaces marks the caller's, the shown and the opened",
+               listed)
+
+    context = answer("editor").get("structuredContent", {})
+    current = context.get("current") or {}
+    first_line = (HOME / "Code" / "trailhead" / "README.md").read_text().splitlines()[0]
+    run.expect(current.get("path") == "README.md" and current.get("visible") is False,
+               "get_editor_context gives the editor last looked at, not on screen", context)
+    run.expect((current.get("selection") or {}).get("text") == first_line[:7],
+               "get_editor_context gives the selection", current.get("selection"))
+    run.expect(any(f["path"] == "README.md" for f in context.get("open", [])), "and the open files", context)
+
+    typed = run.dump("typed")
+    drafted = [s for s in surfaces(typed, "terminal") if s.get("openedBy")]
+    run.expect(len(drafted) == 1 and drafted[0]["input"] == "echo typed-by-agent"
+               and not any("typed-by-agent" in (b.get("command") or "") for b in drafted[0]["blocks"]),
+               "open_terminal types the command for the user to run", drafted)
+    run.expect(any(t["selected"] and t["workspace"] == "trailhead" and len(t["surfaces"]) == 1
+                   and t["surfaces"][0].get("openedBy") is None for t in typed["tabs"]),
+               "the new tab opens behind the caller's", typed["tabs"])
+    run.expect(answer("typed").get("structuredContent", {}).get("typed") is True,
+               "open_terminal says the command was typed", answer("typed"))
+
+    ran = run.dump("ran")
+    split = next((t for t in ran["tabs"] if t["selected"]), {})
+    beside = [s for s in split.get("surfaces", []) if s.get("openedBy")]
+    run.expect(len(split.get("surfaces", [])) == 2 and len(beside) == 1
+               and any("ran-by-agent" in (b.get("command") or "") for b in beside[0]["blocks"]),
+               "with agent_terminal_commands run, the split beside the caller runs it", split)
+    run.expect(answer("not-yours").get("isError") is True, "close_terminal refuses a terminal it didn't open",
+               answer("not-yours"))
+    closed_terminal = run.dump("terminal-closed")
+    left = next((t for t in closed_terminal["tabs"] if t["selected"]), {})
+    run.expect(answer("close-terminal").get("isError") is False and len(left.get("surfaces", [])) == 1
+               and len([s for s in surfaces(closed_terminal, "terminal") if s.get("openedBy")]) == 1,
+               "close_terminal closes the terminal it opened, and only that", left)
+
+    run.expect(answer("own").get("isError") is True and "running in" in text_of(answer("own")),
+               "close_workspace refuses the caller's own workspace", answer("own"))
+    quiet = run.dump("quiet-closed")
+    run.expect(answer("quiet").get("isError") is False and workspace(quiet, "other-project") is None,
+               "an idle workspace the agent opened closes without asking", answer("quiet"))
+    run.expect(any("other-project" in m for m in toast_messages(quiet)), "with Undo", toast_messages(quiet))
+
+    asks = run.dump("open-asks")
+    sheet = json.dumps(asks.get("sheets"))
+    run.expect("Open other-project?" in sheet and "wants to open" in sheet,
+               "with agent_workspaces ask, opening asks, saying who wants it", asks.get("sheets"))
+    run.expect(answer("asked-open").get("isError") is False, "and opens once allowed", answer("asked-open"))
+    close_asks = json.dumps(run.dump("close-asks").get("sheets"))
+    run.expect("Close other-project?" in close_asks, "closing asks", close_asks)
+    run.expect(answer("kept").get("isError") is True and "kept other-project open" in text_of(answer("kept"))
+               and workspace(run.dump("kept"), "other-project") is not None,
+               "Keep Open answers the agent and leaves it open", answer("kept"))
+    run.expect(answer("closed").get("isError") is False and workspace(run.dump("closed"), "other-project") is None,
+               "Close Workspace closes it and answers", answer("closed"))
+
+
 def check_scratch(run) -> None:
     def scratches(name: str) -> list[dict]:
         return [w for w in run.dump(name)["workspaces"] if w["kind"] == "scratch"]
@@ -1452,6 +1641,10 @@ SCENARIOS = [
                              "an agent finishing its own task",
      "session": folder_session(REPO_ROOT), "setup": setup_mcp, "actions": MCP_ACTIONS, "check": check_mcp,
      "timeout": 360},
+    {"name": "mcp-window", "about": "the window's tools: open_workspace (in the background, then asked), "
+                                    "list_workspaces, get_editor_context, open_terminal typed and run, "
+                                    "close_terminal, close_workspace quietly, kept and closed",
+     "session": ONE, "setup": setup_window, "actions": WINDOW_ACTIONS, "check": check_window},
     {"name": "session", "about": "workspaces, tabs, splits, editors and output survive a relaunch",
      "session": ONE, "persist": True, "actions": SESSION_ACTIONS, "relaunch": ["sleep=4", "dump=after", "select-workspace=trailhead", "dump=switched"],
      "check": check_session},

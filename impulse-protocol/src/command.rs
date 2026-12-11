@@ -29,9 +29,12 @@ pub enum Command {
     Split {
         down: bool,
         command: Option<String>,
+        /// An agent's `open_terminal`: the user's focus stays where it is.
+        background: bool,
     },
     Tab {
         command: Option<String>,
+        background: bool,
     },
     Notify {
         title: Option<String>,
@@ -60,6 +63,14 @@ pub enum Command {
     Blocks(Blocks),
     Unsaved,
     Project,
+    Workspaces(Workspaces),
+    /// close_terminal: one the caller opened.
+    CloseTerminal {
+        terminal: String,
+    },
+    /// What the user has open in the editor (`impulse editor`,
+    /// get_editor_context).
+    Editor,
     /// `impulse mcp` asking which tools the settings turn off; answered
     /// with `{"disabled": [names]}` as data.
     McpTools,
@@ -189,6 +200,19 @@ pub enum Comments {
     },
 }
 
+/// The window's workspaces (`impulse workspaces`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Workspaces {
+    List,
+    Open {
+        path: String,
+        /// Show it now.
+        focus: bool,
+    },
+    /// By folder (absolute) or listed name.
+    Close(String),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocks {
     List,
@@ -246,9 +270,11 @@ impl ControlRequest {
             "split" => Command::Split {
                 down: self.argument("direction") == Some("down"),
                 command: arg("command"),
+                background: has("background"),
             },
             "tab" => Command::Tab {
                 command: arg("command"),
+                background: has("background"),
             },
             "notify" => Command::Notify {
                 title: arg("title"),
@@ -354,6 +380,20 @@ impl ControlRequest {
             }),
             "unsaved" => Command::Unsaved,
             "project" => Command::Project,
+            "workspaces" => Command::Workspaces(if let Some(path) = arg("open") {
+                Workspaces::Open {
+                    path,
+                    focus: has("focus"),
+                }
+            } else if let Some(workspace) = arg("close") {
+                Workspaces::Close(workspace)
+            } else {
+                Workspaces::List
+            }),
+            "close-terminal" => Command::CloseTerminal {
+                terminal: arg("terminal").unwrap_or_default(),
+            },
+            "editor" => Command::Editor,
             "mcp-tools" => Command::McpTools,
             other => Command::Unknown(other.to_string()),
         }

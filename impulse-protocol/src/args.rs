@@ -46,6 +46,15 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
   impulse blocks show <id> [--lines <n>] one command's output
   impulse unsaved [--json]              files open with unsaved edits
   impulse project [--json]              the trusted project settings: scripts, actions
+  impulse workspaces [--json]           this window's workspaces: folders, branches, agents
+  impulse workspaces open <folder> [--focus]
+                                        open a folder as a workspace (in the background
+                                        unless --focus)
+  impulse workspaces close <folder|name>
+                                        close a workspace (asks about unsaved files and
+                                        running commands, with Undo)
+  impulse editor [--json]               the file open in this workspace's editor, its
+                                        cursor and selection, and the other open files
   impulse hook <claude|codex|opencode|pi> [event]
                                         for agent hooks (reads hook input on stdin)
   impulse hook <pi|opencode> inbox [--ack <id>]
@@ -289,7 +298,51 @@ pub fn request(
             }
         }
 
-        "turns" | "unsaved" | "project" => {
+        "workspaces" => {
+            let mut words = rest;
+            take_flag("--json", &mut words, arguments, "json");
+            match words.first().map(String::as_str) {
+                None => {}
+                Some("open") => {
+                    let usage = "usage: impulse workspaces open <folder> [--focus]";
+                    let mut operands: Vec<String> = words[1..].to_vec();
+                    if let Some(index) = operands.iter().position(|w| w == "--focus") {
+                        operands.remove(index);
+                        arguments.insert("focus".into(), "1".into());
+                    }
+                    if operands.len() != 1 || operands[0].starts_with('-') {
+                        return Err(UsageError::new(usage));
+                    }
+                    arguments.insert("open".into(), absolute(&operands[0], cwd));
+                }
+                Some("close") => {
+                    if words.len() != 2 || words[1].starts_with('-') {
+                        return Err(UsageError::new(
+                            "usage: impulse workspaces close <folder|name>",
+                        ));
+                    }
+                    let target = &words[1];
+                    let value = if target.contains('/')
+                        || target.starts_with('.')
+                        || target.starts_with('~')
+                    {
+                        absolute(target, cwd)
+                    } else {
+                        target.clone()
+                    };
+                    arguments.insert("close".into(), value);
+                    // Until you answer its questions.
+                    request.wait = true;
+                }
+                Some(word) => {
+                    return Err(UsageError::new(format!(
+                        "impulse workspaces: unknown argument '{word}'\n\n{USAGE}"
+                    )));
+                }
+            }
+        }
+
+        "turns" | "unsaved" | "project" | "editor" => {
             let mut words = rest;
             take_flag("--json", &mut words, arguments, "json");
             if command == "turns" {

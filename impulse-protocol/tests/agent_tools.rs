@@ -308,3 +308,95 @@ fn answers_encode_as_the_swift_app_encodes_them() {
         "{\n  \"disabled\" : [\n\n  ]\n}"
     );
 }
+
+#[test]
+fn window_answers_read_as_text_and_json() {
+    use agent_tools::{
+        CurrentEditor, EditorContext, OpenEditor, OpenedTerminal, Selection, WindowWorkspace,
+        WorkspaceAgent, WorkspaceList, SELECTION_LIMIT,
+    };
+    let list = WorkspaceList {
+        workspaces: vec![WindowWorkspace {
+            name: "web".into(),
+            path: Some("/code/web".into()),
+            kind: "folder".into(),
+            branch: Some("main".into()),
+            is_caller: true,
+            is_shown: true,
+            trusted: true,
+            tabs: 2,
+            unsaved: 1,
+            agents: vec![WorkspaceAgent {
+                name: "Claude Code".into(),
+                state: "working".into(),
+                terminal: "1a2b3c4d".into(),
+            }],
+            ports: vec![3000],
+            opened_by_agent: false,
+        }],
+    };
+    assert_eq!(
+        list.text(),
+        "1 workspace in this window:\n\nweb (folder, main) /code/web [shown, yours]\n  \
+         2 tabs · trusted · 1 unsaved file · ports 3000\n  Claude Code: working (terminal 1a2b3c4d)"
+    );
+    let json = agent_tools::pretty(&list);
+    assert!(json.contains("\"isCaller\" : true") || json.contains("\"isCaller\": true"));
+    assert!(json.contains("openedByAgent"));
+    assert_eq!(
+        WorkspaceList::default().text(),
+        "No workspaces are open in this window."
+    );
+
+    let typed = OpenedTerminal {
+        terminal: "1a2b3c4d".into(),
+        folder: "/code/web".into(),
+        command: Some("npm run dev".into()),
+        typed: true,
+    };
+    assert!(typed.text().contains("typed into it for the user to run"));
+    let ran = OpenedTerminal {
+        typed: false,
+        ..typed
+    };
+    assert!(ran
+        .text()
+        .starts_with("Opened terminal 1a2b3c4d in /code/web, running `npm run dev`."));
+
+    let long = "é".repeat(SELECTION_LIMIT);
+    let cut = Selection::new(&long, 1, 1);
+    assert!(cut.truncated);
+    assert!(cut.text.len() <= SELECTION_LIMIT);
+    assert!(!Selection::new("x", 1, 1).truncated);
+
+    let context = EditorContext {
+        workspace: "/code/web".into(),
+        current: Some(CurrentEditor {
+            path: "src/a.ts".into(),
+            line: 12,
+            column: 5,
+            unsaved: true,
+            visible: true,
+            selection: Some(Selection::new("let a = `b`;", 12, 12)),
+        }),
+        open: vec![
+            OpenEditor {
+                path: "src/a.ts".into(),
+                unsaved: true,
+            },
+            OpenEditor {
+                path: "src/b.ts".into(),
+                unsaved: false,
+            },
+        ],
+    };
+    assert_eq!(
+        context.text(),
+        "The user is looking at src/a.ts, line 12, column 5 (with unsaved edits).\n\n\
+         Selected, line 12:\n```\nlet a = `b`;\n```\n\nOpen files: src/a.ts (unsaved), src/b.ts"
+    );
+    assert_eq!(
+        EditorContext::default().text(),
+        "No file is open in the editor in this workspace."
+    );
+}
