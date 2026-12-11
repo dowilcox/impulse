@@ -123,6 +123,15 @@ fn copy_regular(from: &Path, to: &Path, limit: u64) -> std::io::Result<()> {
             "the index grew past the limit",
         ));
     }
+    // The copy keeps the index's modification time: git takes an entry
+    // changed in the same second the index was written as racy and reads
+    // the file again, and a newer copy would skip that, missing an edit
+    // that kept the file's size.
+    if let Err(error) = meta.modified().and_then(|time| target.set_modified(time)) {
+        drop(target);
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
     Ok(())
 }
 

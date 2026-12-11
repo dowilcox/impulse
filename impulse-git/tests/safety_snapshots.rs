@@ -204,3 +204,32 @@ fn an_index_that_isnt_a_file_is_taken_as_none() {
     assert_eq!(recorded, "two");
     std::fs::remove_file(&index).unwrap();
 }
+
+#[test]
+fn a_same_size_edit_in_the_index_s_second_is_recorded() {
+    setup();
+    let repo = TempRepo::create();
+    repo.git(&["config", "core.trustctime", "false"]).unwrap();
+    let written = SystemTime::now() - Duration::from_secs(100);
+    let set_modified = |relative: &str| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.path(relative))
+            .unwrap()
+            .set_modified(written)
+            .unwrap();
+    };
+    repo.commit(&[("a.txt", "one\n")], "commit");
+    set_modified("a.txt");
+    repo.git(&["add", "a.txt"]).unwrap();
+    // An edit of the same size, its time and the index's alike: only
+    // git's racy check, which needs the index's own time, can see it.
+    repo.write("a.txt", "two\n");
+    set_modified("a.txt");
+    set_modified(".git/index");
+    let snapshot = safety::create("turn start", &repo.root, OPLOG_PREFIX).unwrap();
+    let recorded = repo
+        .git(&["show", &format!("{}:a.txt", snapshot.commit)])
+        .unwrap();
+    assert_eq!(recorded, "two");
+}
