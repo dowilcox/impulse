@@ -64,6 +64,14 @@ pub fn common_git_directory(path: &str) -> Option<String> {
 /// another remote branch reaches is someone else's. False when it doesn't
 /// resolve.
 pub fn is_own_commit(path: &str, revision: &str) -> bool {
+    is_own_commit_except(path, revision, &[])
+}
+
+/// `is_own_commit`, with the local branches named in `not_own` (and their
+/// upstreams) left out: branches Impulse made to track someone else's
+/// remote branch (New Task from Branch), which hold their work, not the
+/// user's.
+pub fn is_own_commit_except(path: &str, revision: &str, not_own: &[String]) -> bool {
     let Ok(repo) = open_repo(path) else {
         return false;
     };
@@ -83,6 +91,10 @@ pub fn is_own_commit(path: &str, revision: &str) -> bool {
         return false;
     };
     for (branch, _) in branches.flatten() {
+        let name = branch.name().ok().flatten().unwrap_or_default();
+        if not_own.iter().any(|other| other == name) {
+            continue;
+        }
         if reaches(branch.get().target()) {
             return true;
         }

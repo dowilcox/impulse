@@ -819,6 +819,27 @@ fn only_what_a_local_branch_or_its_upstream_reaches_is_ones_own() {
     assert!(impulse_git::branches::is_own_commit(root, "main"));
     assert!(impulse_git::branches::is_own_commit(root, "HEAD"));
     assert!(!impulse_git::branches::is_own_commit(root, "no-such-ref"));
+
+    // A local branch made to track their branch (New Task from Branch)
+    // reaches their work, but doesn't make it the user's own.
+    repo.git(&["branch", "-q", "--track", "theirs", "origin/theirs"])
+        .unwrap();
+    assert!(reachable("origin/theirs", "theirs"));
+    assert!(impulse_git::branches::is_own_commit(root, "theirs"));
+    let not_own = ["theirs".to_string()];
+    for theirs in ["theirs", "origin/theirs"] {
+        assert!(!impulse_git::branches::is_own_commit_except(
+            root, theirs, &not_own
+        ));
+    }
+    assert!(impulse_git::branches::is_own_commit_except(
+        root, "main", &not_own
+    ));
+    assert!(impulse_git::branches::is_own_commit_except(
+        root,
+        "origin/main",
+        &not_own
+    ));
 }
 
 #[test]
