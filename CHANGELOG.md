@@ -2,6 +2,12 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.3.3
+
+### Fixes
+
+- Safety snapshots (taken before Impulse discards, resets or aborts anything, and for each agent turn) again record an edit that kept a file the same size when it was made in the same second git last wrote its index. 1.3.2 could miss such an edit, so **Undo** after aborting a merge, or restoring a turn, could bring back the file's earlier text.
+
 ## 1.3.2
 
 ### Security
