@@ -888,24 +888,18 @@ fn read_named_png(path: &[u8], offset: u32, size: u32) -> Result<Vec<u8>, &'stat
     use std::io::{Read, Seek};
     const REFUSED: &str = "EPERM:not a PNG Impulse may read";
     let path = std::str::from_utf8(path).map_err(|_| REFUSED)?;
-    // Under an automounter's folder, merely resolving the path mounts a
-    // share from the host it names: refused before anything touches it.
-    // This runs on the reader thread with the terminal locked, so neither
-    // may wait on a network.
-    let automounted = |path: &Path| {
-        ["/net", "/Network"]
-            .iter()
-            .any(|root| path.starts_with(root))
-    };
     let named = Path::new(path);
-    if !named.is_absolute() || automounted(named) {
+    if !named.is_absolute() {
         return Err(REFUSED);
     }
-    let path = named.canonicalize().map_err(|_| REFUSED)?;
+    // Resolved without following a link or looking up a name under an
+    // automounter's folder, where that mounts a share from the host it
+    // names. This runs on the reader thread with the terminal locked, so
+    // neither may wait on a network.
+    let path = resolve_outside_automounter(named).ok_or(REFUSED)?;
     if ["/proc", "/sys", "/dev"]
         .iter()
         .any(|root| path.starts_with(root))
-        || automounted(&path)
     {
         return Err(REFUSED);
     }
@@ -929,6 +923,68 @@ fn read_named_png(path: &[u8], offset: u32, size: u32) -> Result<Vec<u8>, &'stat
         return Err(REFUSED);
     }
     Ok(data)
+}
+
+/// The automounters' folders: looking up a name in one mounts a share from
+/// the host it names.
+const AUTOMOUNTERS: [&str; 2] = ["net", "Network"];
+
+/// `path` (absolute) with its `.`, `..` and symlinks worked out the way
+/// the system would, each link read rather than followed, and `None` when
+/// that would look up a name in an automounter's folder (compared without
+/// regard to case, as the Mac's file system does), go through more links
+/// than the system follows, or find nothing there. The same walk as
+/// `impulse_kit::automount::reached`, which this crate can't use.
+fn resolve_outside_automounter(path: &Path) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+    fn push(pending: &mut Vec<OsString>, path: &Path) {
+        let names: Vec<OsString> = path
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect();
+        pending.extend(names.into_iter().rev());
+    }
+    let mut pending = Vec::new();
+    push(&mut pending, path);
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        if resolved == Path::new("/")
+            && AUTOMOUNTERS
+                .iter()
+                .any(|root| root.eq_ignore_ascii_case(&name.to_string_lossy()))
+        {
+            return None;
+        }
+        let next = resolved.join(&name);
+        if std::fs::symlink_metadata(&next)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            links += 1;
+            if links > 40 {
+                return None;
+            }
+            let target = std::fs::read_link(&next).ok()?;
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            push(&mut pending, &target);
+        } else {
+            resolved = next;
+        }
+    }
+    Some(resolved)
 }
 
 /// The answer to a command, unless it asked for none: only commands that
@@ -1012,6 +1068,34 @@ mod tests {
         assert!(read_named_png(b"/net/example.com/share/a.png", 0, 0).is_err());
         assert!(read_named_png(b"/Network/Servers/x/a.png", 0, 0).is_err());
         assert!(read_named_png(b"relative.png", 0, 0).is_err());
+        // Worked out before anything is looked up: `..`, case, and links
+        // read rather than followed.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("/net/example.com/share", dir.join("away")).unwrap();
+        std::os::unix::fs::symlink("away", dir.join("chained")).unwrap();
+        std::os::unix::fs::symlink("loop", dir.join("loop")).unwrap();
+        std::fs::write(dir.join("a.png"), png(1, 1, &[0; 4])).unwrap();
+        for path in [
+            "/../net/example.com/a.png".into(),
+            "/NET/example.com/a.png".into(),
+            "/network/Servers/x/a.png".into(),
+            dir.join("away/a.png"),
+            dir.join("chained/a.png"),
+            dir.join("loop"),
+        ] {
+            assert_eq!(resolve_outside_automounter(&path), None, "{path:?}");
+        }
+        assert_eq!(
+            resolve_outside_automounter(&dir.join("x/../a.png").join(".")),
+            None,
+            "a missing folder stops the walk"
+        );
+        assert_eq!(
+            resolve_outside_automounter(&dir.join("./a.png")),
+            Some(dir.join("a.png"))
+        );
+        assert!(read_named_png(dir.join("a.png").to_str().unwrap().as_bytes(), 0, 0).is_ok());
     }
 
     #[test]
