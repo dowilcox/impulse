@@ -216,7 +216,7 @@ Manual checkpoints don't appear in an agent's **Turns** menu. Like agent checkpo
 
 ```
 impulse tasks [--json]
-impulse tasks wait <task>|--main [--timeout <seconds>]
+impulse tasks wait (<task>|<path>|--main)... [--timeout <seconds>]
 ```
 
 Lists the workspaces of the repository the terminal is in: its main checkout and every [task](tasks.md) Impulse made, open or not. For each: its branch, the base it was made from and how far ahead of and behind it the branch is, its commit, its folder, the agent working there and its state, its uncommitted files, and the files it changes that your workspace changes too. Your own workspace is marked `← you`.
@@ -238,7 +238,7 @@ fix-elevation (task)
 
 It's meant for agents as much as for you: an agent only knows its own folder, and this shows it what the others are doing before it merges a branch or makes sweeping edits. `--json` prints the same as JSON, for scripts.
 
-`impulse tasks wait <task>` waits until no agent is working (or waiting for input) in that task, named by its folder or branch, and every [message](agents.md#messages-between-agents) sent to it is answered, then exits: a way to let a branch stop moving before merging it. `--main` waits on the main checkout, and `--timeout` gives up after that many seconds. Press ⌃C to stop waiting. It doesn't wait on an agent that's waiting on you: then it says so at once.
+`impulse tasks wait <task>` waits until no agent is working (or waiting for input) in that task, named by its folder or branch, and every [message](agents.md#messages-between-agents) sent to it is answered, then exits: a way to let a branch stop moving before merging it. `--main` waits on the main checkout, and `--timeout` gives up after that many seconds. A task or main checkout in another repository is named by its folder's absolute path. Name several to wait for whichever stops first: it then lists each one, stopped or working, with its agents' states (`finished`, `idle`, `needs input`), so a task whose agent you told to pause can be told from one that's done by what its agent said last. Press ⌃C to stop waiting. It doesn't wait on an agent that's waiting on you: then it says so at once.
 
 ### `impulse tasks show`, `new`, `finish` and `archive`
 

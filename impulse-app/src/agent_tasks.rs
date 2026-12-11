@@ -23,7 +23,7 @@ use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::task_requests::{self, Decision, Request, Setting};
 use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_protocol::agent_tools::{
-    Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
+    AgentPane, Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
 };
 use impulse_protocol::command::{Command, Target, Tasks};
 use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
@@ -31,7 +31,7 @@ use serde::Serialize;
 
 use crate::agent_hooks::{build_listing, fill_agents};
 use crate::agent_messages::{
-    agent_panes, agents_at, folder_busy, resolve, start_waiting, stop_waiting,
+    agent_panes, agents_at, folder_busy, resolve_anywhere, start_waiting, stop_waiting, Resolved,
 };
 use crate::settings_store::SettingsStore;
 use crate::task_finish::{Status, TaskFinishView};
@@ -383,11 +383,14 @@ impl Workbench {
             return self.project_summary(cwd, args.contains_key("json"), reply, cx);
         }
         if args.contains_key("wait") {
-            let Command::Tasks(Tasks::Wait { task, timeout }) = request.parsed() else {
+            let Command::Tasks(Tasks::Wait { tasks, timeout }) = request.parsed() else {
                 return failure(&reply, "usage: impulse tasks wait <task>|--main");
             };
+            if tasks.is_empty() {
+                return failure(&reply, "usage: impulse tasks wait <task>|--main");
+            }
             let caller = terminal.as_ref().map(|t| t.read(cx).agent.id.clone());
-            return self.wait_for_task(task, caller, cwd, timeout, reply, cx);
+            return self.wait_for_task(tasks, caller, cwd, timeout, reply, cx);
         }
         if args.contains_key("send") {
             return self.send_task_message(request, cwd, terminal, reply, window, cx);
@@ -483,72 +486,171 @@ impl Workbench {
         });
     }
 
-    /// Answer once the workspace's agents stop working and every message
-    /// sent to it is answered (checked every 2 seconds), or after `timeout`
-    /// seconds (wait_for_task), or stop checking when the caller gives up.
-    /// It doesn't wait on an agent that's waiting on the caller.
+    /// Answer once the agents of one of `tasks` stop working and every
+    /// message sent to it is answered (checked every 2 seconds), or after
+    /// `timeout` seconds (wait_for_task), or stop checking when the caller
+    /// gives up. A task in another repository is named by its folder's
+    /// path. It doesn't wait on an agent that's waiting on the caller.
     fn wait_for_task(
         &mut self,
-        task: Target,
+        tasks: Vec<Target>,
         caller: Option<String>,
         cwd: String,
         timeout: Option<f64>,
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
+        /// One of the workspaces waited on.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Waited {
+            task: String,
+            path: String,
+            stopped: bool,
+            agents: Vec<AgentPane>,
+        }
         #[derive(Serialize)]
         struct WaitAnswer {
+            /// The first that stopped, or the first named.
             task: String,
             /// False when it gave up waiting (its timeout), or wouldn't
             /// wait.
             stopped: bool,
+            tasks: Vec<Waited>,
         }
-        let lookup = cx.background_spawn(async move { resolve(&cwd, &task) });
+        let lookup = cx.background_spawn(async move {
+            let mut found: Vec<Resolved> = Vec::new();
+            for task in &tasks {
+                let resolved = resolve_anywhere(&cwd, task)?;
+                if !found.iter().any(|f| f.folder == resolved.folder) {
+                    found.push(resolved);
+                }
+            }
+            Ok::<_, String>(found)
+        });
         cx.spawn(async move |_, cx| {
-            let resolved = match lookup.await {
-                Ok(resolved) => resolved,
+            let found = match lookup.await {
+                Ok(found) => found,
                 Err(message) => return failure(&reply, message),
             };
-            let name = resolved.name.clone();
-            let folder = resolved.folder.clone();
-            let answer = |stopped: bool, text: String| {
+            // Named as the caller named them, with their repository when
+            // they're in more than one.
+            let one_repository = found.iter().all(|f| f.main == found[0].main);
+            let labels: Vec<String> = found
+                .iter()
+                .map(|f| match (one_repository, f.is_main) {
+                    (true, _) => f.name.clone(),
+                    (false, true) => format!("{} (main checkout)", f.repository),
+                    (false, false) => format!("{}/{}", f.repository, f.name),
+                })
+                .collect();
+            let folders: Vec<String> = found.iter().map(|f| f.folder.clone()).collect();
+            let busy = |cx: &mut AsyncApp| {
+                cx.update(|cx| folders.iter().map(|f| folder_busy(f, cx)).collect::<Vec<bool>>())
+            };
+            // Each one's agents and their states, as the answer gives them.
+            let answer = |stopped: bool, lead: String, busy: &[bool], cx: &mut AsyncApp| {
+                let waited: Vec<Waited> = cx.update(|cx| {
+                    found
+                        .iter()
+                        .zip(&labels)
+                        .zip(busy)
+                        .map(|((f, label), busy)| Waited {
+                            task: label.clone(),
+                            path: f.folder.clone(),
+                            stopped: !busy,
+                            agents: agent_panes(&agents_at(&f.folder, None, cx)),
+                        })
+                        .collect()
+                });
+                let describe = |w: &Waited| {
+                    if w.agents.is_empty() {
+                        "no agent running".to_string()
+                    } else {
+                        w.agents
+                            .iter()
+                            .map(|a| format!("{} {}", a.agent, a.state))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                };
+                let mut text = lead;
+                if waited.len() > 1 {
+                    for w in &waited {
+                        text += &format!(
+                            "\n  {}: {} ({})",
+                            w.task,
+                            if w.stopped { "stopped" } else { "working" },
+                            describe(w)
+                        );
+                    }
+                } else if let Some(w) = waited.first() {
+                    text += &format!(" ({}.)", describe(w));
+                }
                 let value = WaitAnswer {
-                    task: name.clone(),
+                    task: waited
+                        .iter()
+                        .find(|w| w.stopped)
+                        .or(waited.first())
+                        .map(|w| w.task.clone())
+                        .unwrap_or_default(),
                     stopped,
+                    tasks: waited,
                 };
                 send(&reply, with_data(true, text, &value));
             };
-            let busy_now = |cx: &mut AsyncApp| cx.update(|cx| folder_busy(&folder, cx));
-            if !busy_now(cx) {
-                return answer(true, format!("{name}: no agent is working."));
-            }
-            let edge = match &caller {
-                Some(caller) => match cx.update(|cx| start_waiting(caller, &folder, cx)) {
-                    Ok(edge) => edge,
-                    Err(why) => return answer(false, format!("{name}: {why}")),
-                },
-                None => None,
+            let stopped_lead = |busy: &[bool], at_start: bool| {
+                let first = busy.iter().position(|b| !b).unwrap_or(0);
+                if at_start {
+                    format!("{}: no agent is working.", labels[first])
+                } else {
+                    format!("{}: its agent stopped working.", labels[first])
+                }
             };
+            let now = busy(cx);
+            if now.iter().any(|b| !b) {
+                return answer(true, stopped_lead(&now, true), &now, cx);
+            }
+            let mut edges = Vec::new();
+            if let Some(caller) = &caller {
+                for (folder, label) in folders.iter().zip(&labels) {
+                    match cx.update(|cx| start_waiting(caller, folder, cx)) {
+                        Ok(edge) => edges.push(edge),
+                        Err(why) => {
+                            edges.into_iter().for_each(stop_waiting);
+                            return answer(false, format!("{label}: {why}"), &now, cx);
+                        }
+                    }
+                }
+            }
+            let stop_all = |edges: Vec<Option<u64>>| edges.into_iter().for_each(stop_waiting);
             let started = Instant::now();
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 if reply.is_closed() {
-                    return stop_waiting(edge);
+                    return stop_all(edges);
                 }
-                if !busy_now(cx) {
-                    stop_waiting(edge);
-                    return answer(true, format!("{name}: its agent stopped working."));
+                let now = busy(cx);
+                if now.iter().any(|b| !b) {
+                    stop_all(edges);
+                    return answer(true, stopped_lead(&now, false), &now, cx);
                 }
                 if let Some(timeout) = timeout {
                     if started.elapsed().as_secs_f64() >= timeout {
-                        stop_waiting(edge);
-                        return answer(
-                            false,
+                        stop_all(edges);
+                        let lead = if labels.len() == 1 {
                             format!(
-                                "{name}: its agent is still working (or has messages to answer) after {} seconds. Wait again, or check on it with get_task.",
+                                "{}: its agent is still working (or has messages to answer) after {} seconds. Wait again, or check on it with get_task.",
+                                labels[0], timeout as i64
+                            )
+                        } else {
+                            format!(
+                                "All {} are still working (or have messages to answer) after {} seconds. Wait again, or check on them with get_task.",
+                                labels.len(),
                                 timeout as i64
-                            ),
-                        );
+                            )
+                        };
+                        return answer(false, lead, &now, cx);
                     }
                 }
             }

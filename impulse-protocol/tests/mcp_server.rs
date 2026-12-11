@@ -454,6 +454,15 @@ fn tool_arguments_map_to_the_commands_arguments() {
             .argument("main"),
         Some("1")
     );
+    let several = request(
+        "wait_for_task",
+        json!({"task": "a", "tasks": ["/r/b.worktrees/fix", " "], "main": true}),
+    )
+    .unwrap();
+    assert_eq!(several.argument("wait"), Some("a\n/r/b.worktrees/fix"));
+    assert_eq!(several.argument("main"), Some("1"));
+    assert_eq!(request("wait_for_task", json!({"tasks": []})), None);
+    assert_eq!(request("wait_for_task", json!({"tasks": [1]})), None);
     assert_eq!(request("set_status", json!({"state": "busy"})), None);
     assert_eq!(
         request(

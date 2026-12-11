@@ -135,17 +135,56 @@ fn tasks() -> Vec<McpTool> {
             "Wait for a task's agent",
             "Wait until no agent is working (or waiting for input) in a task or the main checkout, and every \
              message sent to it is answered, so its branch has stopped moving before you merge it, or a reply to \
-             your send_to_task is in. Answers when that happens or when timeout_seconds pass, saying which; call \
-             it again to keep waiting. It doesn't wait on an agent that is itself waiting on you: then it answers \
-             at once and says so.",
+             your send_to_task is in. Answers when that happens or when timeout_seconds pass, saying which, with \
+             each agent's state (finished, idle, needs input); call it again to keep waiting. Give several in \
+             `tasks` to wait for whichever stops first. A task in another repository is named by its folder's \
+             absolute path (as list_workspaces shows it), and so is another repository's main checkout. It \
+             doesn't wait on an agent that is itself waiting on you: then it answers at once and says so.",
         )
         .property("task", string(TASK))
+        .property(
+            "tasks",
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Several tasks, as `task` names one (or absolute paths, in any repository): it answers when the first of them stops.",
+            }),
+        )
         .property("main", main_property())
         .property("timeout_seconds", timeout_property())
         .read_only()
         .waits()
         .build(|arguments, context| {
-            let mut values = target(arguments, "wait")?;
+            let mut names: Vec<String> = json::string(arguments.get("task"))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            if let Some(Value::Array(tasks)) = arguments.get("tasks") {
+                for task in tasks {
+                    let Some(task) = task.as_str() else {
+                        return Err(McpToolError("tasks holds task names or paths.".into()));
+                    };
+                    names.push(task.to_string());
+                }
+            }
+            let names: Vec<String> = names
+                .iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            if names.iter().any(|name| name.contains('\n')) {
+                return Err(McpToolError("A task's name can't hold a line break.".into()));
+            }
+            let main = json::bool(arguments.get("main")) == Some(true);
+            if names.is_empty() && !main {
+                return Err(McpToolError(
+                    "task or tasks is required (or main for the main checkout).".into(),
+                ));
+            }
+            let mut values = vec![("wait", names.join("\n"))];
+            if main {
+                values.push(("main", "1".to_string()));
+            }
             values.push(("timeout", timeout(arguments).to_string()));
             Ok(request("tasks", context, &values, true))
         }),

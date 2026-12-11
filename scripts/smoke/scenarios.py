@@ -1134,6 +1134,7 @@ def check_pi(run) -> None:
 # reply, then again through `impulse tasks reply`.
 
 MESSAGES = HOME / "messages"
+OTHER_REPOSITORY = HOME / "Code" / "trail-ui"
 
 
 def setup_messages() -> None:
@@ -1147,6 +1148,8 @@ def setup_messages() -> None:
     for source in OPENCODE_PLUGIN_SOURCE.iterdir():
         write(OPENCODE_CONFIG / "plugins" / "impulse" / source.name, source.read_bytes())
     MESSAGES.mkdir(parents=True, exist_ok=True)
+    # Another repository, for waiting across repositories.
+    subprocess.run(["git", "init", "-q", str(OTHER_REPOSITORY)], check=True)
 
 
 MESSAGE_ACTIONS = [
@@ -1188,6 +1191,11 @@ MESSAGE_ACTIONS = [
     "until=20:sheet", "sleep=2", "dump=messages-queued-first", "sheet-button=Send", "sleep=2",
     "until=20:sheet", "dump=messages-queued-second", "sheet-button=Send",
     f"until=90:file:{MESSAGES / 'queued-done'}", "sleep=1",
+    # Waiting on the first of several, another repository's by its path.
+    f"run=impulse tasks wait --main {OTHER_REPOSITORY} --timeout 10 > {MESSAGES / 'wait-several.txt'} 2>&1; "
+    f"impulse tasks wait /nowhere --timeout 5 > {MESSAGES / 'wait-nowhere.txt'} 2>&1; "
+    f"touch {MESSAGES / 'wait-several-done'}",
+    f"until=30:file:{MESSAGES / 'wait-several-done'}",
 ]
 
 
@@ -1257,6 +1265,13 @@ def check_messages(run) -> None:
                "the plugin prompts the session the terminal shows, queued behind its work", prompted)
     run.expect(any("Message from" in t.get("message", "") for t in got.get("toasts", [])),
                "opencode shows a toast that a message came", got.get("toasts"))
+    several = read("wait-several.txt")
+    run.expect("trailhead (main checkout): stopped (Pi " in several
+               and "trail-ui (main checkout): stopped (no agent running)" in several,
+               "tasks wait takes several workspaces, one in another repository by its path, "
+               "and lists each with its agents' states", several)
+    run.expect("isn't in a git repository" in read("wait-nowhere.txt"),
+               "a path outside any repository is refused", read("wait-nowhere.txt"))
     first = " ".join((run.dump("messages-queued-first").get("sheets") or [{}])[0].get("texts", []))
     second = " ".join((run.dump("messages-queued-second").get("sheets") or [{}])[0].get("texts", []))
     run.expect({"Queued for Pi." in first, "Queued for Pi." in second} == {True, False}
@@ -1667,7 +1682,7 @@ SCENARIOS = [
                                   "delivered through its extension's inbox (once again after Pi can't take it), "
                                   "the reply, tasks reply and tasks wait --main; then a stand-in opencode beside "
                                   "it, picked with --pane, through its plugin; two messages at once, asked about "
-                                  "in turn",
+                                  "in turn; tasks wait across repositories",
      "session": ONE, "setup": setup_messages, "actions": MESSAGE_ACTIONS, "check": check_messages},
     {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the New Task sheet, "
                              "an agent finishing its own task",

@@ -388,6 +388,10 @@ fn tasks_send_and_reply() {
         Some(map(&[("wait", ""), ("main", "1")]))
     );
     assert_eq!(parse(&["tasks", "wait", "a", "--timeout"]), None);
+    assert_eq!(
+        arguments(&["tasks", "wait", "a", "/r/b", "--main"]),
+        Some(map(&[("wait", "a\n/r/b"), ("main", "1")]))
+    );
 }
 
 #[test]
@@ -772,15 +776,27 @@ fn requests_read_as_commands() {
     assert_eq!(
         command(&["tasks", "wait", "x"]),
         Command::Tasks(Tasks::Wait {
-            task: Target::Named("x".into()),
+            tasks: vec![Target::Named("x".into())],
             timeout: None
         })
     );
     assert_eq!(
         command(&["tasks", "wait", "--main", "--timeout", "30"]),
         Command::Tasks(Tasks::Wait {
-            task: Target::MainCheckout,
+            tasks: vec![Target::MainCheckout],
             timeout: Some(30.0)
+        })
+    );
+    // Several, in any repository by path, waited on until the first stops.
+    assert_eq!(
+        command(&["tasks", "wait", "a", "/r/b.worktrees/fix", "--main"]),
+        Command::Tasks(Tasks::Wait {
+            tasks: vec![
+                Target::Named("a".into()),
+                Target::Named("/r/b.worktrees/fix".into()),
+                Target::MainCheckout
+            ],
+            timeout: None
         })
     );
     assert_eq!(

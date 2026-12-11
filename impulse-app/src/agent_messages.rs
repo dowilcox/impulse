@@ -296,6 +296,37 @@ pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
     }
 }
 
+/// `resolve`, where a name may also be an absolute path: a task's folder
+/// or a main checkout's, in any repository (`tasks wait` across
+/// repositories).
+pub(crate) fn resolve_anywhere(cwd: &str, target: &Target) -> Result<Resolved, String> {
+    let Target::Named(name) = target else {
+        return resolve(cwd, target);
+    };
+    let path = name.trim();
+    if !std::path::Path::new(path).is_absolute() {
+        return resolve(cwd, target);
+    }
+    let root = impulse_git::branches::repo_root(path)
+        .map(|r| r.trim_end_matches('/').to_string())
+        .ok_or_else(|| format!("{path} isn't in a git repository."))?;
+    let main = crate::tasks::main_checkout_root(&root);
+    if task_registry::canonical(&root) == task_registry::canonical(&main) {
+        return resolve(&root, &Target::MainCheckout);
+    }
+    let task = crate::tasks::registry(&main)
+        .map(|r| r.tasks)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|t| task_registry::canonical(&t.path) == task_registry::canonical(&root))
+        .ok_or_else(|| {
+            format!(
+                "{path} is in a checkout that's neither a task nor a repository's main checkout."
+            )
+        })?;
+    resolve(&root, &Target::Named(task.branch))
+}
+
 // MARK: Answers
 
 fn task_message(message: &Message, extra: Option<&str>) -> TaskMessage {

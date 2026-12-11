@@ -693,24 +693,31 @@ fn timeout_value(word: Option<&String>, usage: &str) -> Result<String, UsageErro
         .ok_or_else(|| UsageError::new(usage))
 }
 
-/// `impulse tasks wait`'s words.
+/// `impulse tasks wait`'s words: one or more tasks (names, or paths in any
+/// repository) and `--main`, waited on until the first stops.
 fn wait_for(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
-    let usage = "usage: impulse tasks wait <task>|--main [--timeout <seconds>]";
+    let usage = "usage: impulse tasks wait (<task>|<path>|--main)... [--timeout <seconds>]";
     let mut values = Vec::new();
-    let mut name: Option<&String> = None;
+    let mut names: Vec<&str> = Vec::new();
     let mut main = false;
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
             "--main" => main = true,
             "--timeout" => values.push(("timeout".into(), timeout_value(words.next(), usage)?)),
-            _ if word.starts_with('-') => return Err(UsageError::new(usage)),
-            _ if name.is_none() => name = Some(word),
-            _ => return Err(UsageError::new(usage)),
+            _ if word.starts_with('-') || word.trim().is_empty() || word.contains('\n') => {
+                return Err(UsageError::new(usage))
+            }
+            _ => names.push(word),
         }
     }
-    values.extend(target(name, main, usage)?);
-    values.push(("wait".into(), name.cloned().unwrap_or_default()));
+    if names.is_empty() && !main {
+        return Err(UsageError::new(usage));
+    }
+    if main {
+        values.push(("main".into(), "1".into()));
+    }
+    values.push(("wait".into(), names.join("\n")));
     Ok(values)
 }
 

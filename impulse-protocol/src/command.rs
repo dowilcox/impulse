@@ -134,8 +134,9 @@ pub enum Tasks {
     /// The repository's workspaces (`impulse tasks`, `list_tasks`).
     List,
     Show(String),
+    /// Until the first of `tasks` stops.
     Wait {
-        task: Target,
+        tasks: Vec<Target>,
         /// Seconds; `None` waits as long as it takes.
         timeout: Option<f64>,
     },
@@ -158,7 +159,9 @@ pub enum Tasks {
 /// Which workspace a request is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// A task's folder or branch, or the main checkout's listed name.
+    /// A task's folder or branch, or the main checkout's listed name; for
+    /// `tasks wait`, also an absolute path to a task's or a main
+    /// checkout's folder, in any repository.
     Named(String),
     /// The main checkout (`--main`), whatever it's called.
     MainCheckout,
@@ -315,7 +318,14 @@ impl ControlRequest {
             })),
             "tasks" => Command::Tasks(if let Some(task) = arg("wait") {
                 Tasks::Wait {
-                    task: self.target(task),
+                    // One name per line, then the main checkout (`--main`).
+                    tasks: task
+                        .lines()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| Target::Named(name.to_string()))
+                        .chain(has("main").then_some(Target::MainCheckout))
+                        .collect(),
                     timeout: self.argument("timeout").and_then(|t| t.parse().ok()),
                 }
             } else if let Some(task) = arg("send") {
