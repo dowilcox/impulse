@@ -250,6 +250,7 @@ pub fn guides(text: &str, pairs: &[Pair], tab_size: usize) -> Vec<Guide> {
         let i = at.partition_point(|&(byte, _)| byte < offset);
         at.get(i).map_or(0, |&(_, column)| column)
     };
+    let mut indent_ends: std::collections::HashMap<usize, usize> = Default::default();
     pairs
         .iter()
         .filter_map(|pair| {
@@ -257,11 +258,15 @@ pub fn guides(text: &str, pairs: &[Pair], tab_size: usize) -> Vec<Guide> {
             if close_line <= open_line + 1 {
                 return None;
             }
-            let start = starts[open_line];
-            let indent_end = start
-                + text[start..line_end(open_line)]
-                    .find(|c: char| c != ' ' && c != '\t')
-                    .unwrap_or(0);
+            // Found once per line: many pairs opening on a long indented
+            // line don't each walk its indentation again.
+            let indent_end = *indent_ends.entry(open_line).or_insert_with(|| {
+                let start = starts[open_line];
+                start
+                    + text[start..line_end(open_line)]
+                        .find(|c: char| c != ' ' && c != '\t')
+                        .unwrap_or(0)
+            });
             let indent = visible(open_line, indent_end.min(pair.open));
             let close_column = visible(close_line, pair.close);
             Some(Guide {
@@ -303,6 +308,24 @@ mod tests {
             vec![('(', Unexpected), (']', Unexpected)]
         );
         assert_eq!(levels(")", "plaintext"), vec![(')', Unexpected)]);
+    }
+
+    #[test]
+    fn guides_on_one_long_indented_line_cost_one_walk_of_it() {
+        // A long run of indentation, then many pairs opening on that line
+        // and closing lines below.
+        let count = 20_000;
+        let mut text = " ".repeat(400_000);
+        text.push_str(&"(".repeat(count));
+        text.push_str("\n\n");
+        text.push_str(&")".repeat(count));
+        let found = pairs(&text, "rust");
+        assert_eq!(found.len(), count);
+        let started = std::time::Instant::now();
+        let all = guides(&text, &found, 4);
+        assert_eq!(all.len(), count);
+        assert!(all.iter().all(|g| g.lines == (1..2)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
