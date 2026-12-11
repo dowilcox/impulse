@@ -65,13 +65,27 @@ pub fn expand(template: &str, task: &str, slot: i64, ports: &BTreeMap<String, i6
     result
 }
 
+/// Whether `name` can be a variable in an env file: a letter or `_`, then
+/// letters, digits and `_`. Anything else could start a new line or shell
+/// syntax where the file is sourced.
+pub fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
 /// A task's values: its ports, then the `[worktrees.env]` values, each
 /// sorted by name. A port the slot doesn't have (the settings changed since
-/// the slot was given) is left out.
+/// the slot was given) is left out, as is any name that isn't a variable
+/// name (`is_variable_name`; Project Setup marks it to be fixed).
 pub fn values(config: &ProjectConfig, task: &str, slot: i64) -> Vec<EnvValue> {
     let ports: BTreeMap<String, i64> = config
         .ports
         .iter()
+        .filter(|(name, _)| is_variable_name(name))
         .filter_map(|(name, &value)| Some((name.clone(), port(value, slot, config.port_offset)?)))
         .collect();
     let mut values: Vec<EnvValue> = ports
@@ -79,17 +93,26 @@ pub fn values(config: &ProjectConfig, task: &str, slot: i64) -> Vec<EnvValue> {
         .map(|(name, port)| EnvValue::new(name.clone(), port.to_string()))
         .collect();
     values.extend(
-        config.worktree_env.iter().map(|(name, template)| {
-            EnvValue::new(name.clone(), expand(template, task, slot, &ports))
-        }),
+        config
+            .worktree_env
+            .iter()
+            .filter(|(name, _)| is_variable_name(name))
+            .map(|(name, template)| {
+                EnvValue::new(name.clone(), expand(template, task, slot, &ports))
+            }),
     );
     values
 }
 
 /// `text` (a dotenv file) with `values` set: a key already in it is changed
 /// in place (every line that sets it), a missing one is added at the end
-/// under `comment`. Everything else stays as it is.
+/// under `comment`. Everything else stays as it is. A key that isn't a
+/// variable name (`is_variable_name`) is never written.
 pub fn applying(values: &[EnvValue], text: &str, comment: &str) -> String {
+    let values: Vec<&EnvValue> = values
+        .iter()
+        .filter(|value| is_variable_name(&value.key))
+        .collect();
     let mut lines: Vec<String> = if text.is_empty() {
         Vec::new()
     } else {
@@ -448,6 +471,33 @@ it'sfine
             .filter(|e| e.file_name().to_string_lossy().starts_with("PWNED"))
             .count();
         assert_eq!(made, 0);
+    }
+
+    #[test]
+    fn names_that_arent_variable_names_are_never_written() {
+        let config = ProjectConfig {
+            ports: map(&[("APP_PORT", 8000), ("X=1\ntouch PWNED;Y", 8001)]),
+            worktree_env: map(&[
+                ("NAME", "app".to_string()),
+                ("$(touch PWNED)", "x".to_string()),
+                ("A B", "x".to_string()),
+                ("1A", "x".to_string()),
+            ]),
+            ..ProjectConfig::default()
+        };
+        let written = values(&config, "t", 1);
+        let keys: Vec<&str> = written.iter().map(|v| v.key.as_str()).collect();
+        assert_eq!(keys, ["APP_PORT", "NAME"]);
+        let text = applying(
+            &[EnvValue::new("OK", "1"), EnvValue::new("BAD\nLINE", "2")],
+            "",
+            "c",
+        );
+        assert_eq!(text, "# c\nOK=1\n");
+        assert!(is_variable_name("_A1") && is_variable_name("APP_PORT"));
+        for bad in ["", "1A", "É", "A-B", "A B", "A=B", "export A"] {
+            assert!(!is_variable_name(bad), "{bad}");
+        }
     }
 
     #[test]

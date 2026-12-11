@@ -811,14 +811,7 @@ fn names(list: &[Pair]) -> BTreeSet<&str> {
         .collect()
 }
 
-pub fn is_variable_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
+pub use impulse_kit::project::task_environment::is_variable_name;
 
 /// The `{NAME}` placeholders in a value (not other braces, as in JSON).
 pub fn placeholders(value: &str) -> Vec<String> {
