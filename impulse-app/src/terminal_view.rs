@@ -1247,7 +1247,7 @@ impl TerminalView {
                         use std::io::Write as _;
                         let mut reply = Vec::new();
                         let _ = write!(reply, "\x1b]52;c;{}\x07", base64(text.as_bytes()));
-                        self.backend.write(&reply);
+                        self.backend.reply(&reply);
                     }
                 }
                 TerminalEvent::Bell => cx.emit(TerminalViewEvent::Bell),

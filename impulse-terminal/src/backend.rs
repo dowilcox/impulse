@@ -1146,9 +1146,11 @@ enum BackendMsg {
 const MAX_PENDING_REPLIES: usize = 64 * 1024;
 
 /// Queue `data` for the program: what the user typed always, an answer
-/// to a query only while little waits.
+/// to a query only while little waits (or nothing does: one answer longer
+/// than the limit, such as the clipboard's text, still goes to a program
+/// that reads).
 fn queue_input(pending: &mut VecDeque<u8>, data: Vec<u8>, reply: bool) {
-    if reply && pending.len() + data.len() > MAX_PENDING_REPLIES {
+    if reply && !pending.is_empty() && pending.len() + data.len() > MAX_PENDING_REPLIES {
         return;
     }
     pending.extend(data);
@@ -1296,7 +1298,7 @@ const MAX_ALERTS_PER_POLL: usize = 8;
 
 /// Thin out one poll's events, so a flood of output can't fan out into
 /// thousands of UI updates: one bell; only the last title, cwd, names, PATH,
-/// progress and clipboard write; session status merged between block
+/// progress, clipboard write and clipboard read; session status merged between block
 /// events; the newest few alerts; and the newest few blocks without command
 /// text.
 fn coalesce_events(events: Vec<TerminalEvent>) -> Vec<TerminalEvent> {
@@ -1308,6 +1310,7 @@ fn coalesce_events(events: Vec<TerminalEvent>) -> Vec<TerminalEvent> {
     let last_path = last(|e| matches!(e, E::ShellPath(_)));
     let last_progress = last(|e| matches!(e, E::Progress { .. }));
     let last_clipboard = last(|e| matches!(e, E::ClipboardStore(_)));
+    let last_clipboard_read = last(|e| matches!(e, E::ClipboardLoad));
     let last_images = last(|e| matches!(e, E::ImagesChanged));
     let count = |kind: fn(&TerminalEvent) -> bool| events.iter().filter(|e| kind(e)).count();
     let mut skip_notifications =
@@ -1355,6 +1358,7 @@ fn coalesce_events(events: Vec<TerminalEvent>) -> Vec<TerminalEvent> {
             E::ShellPath(_) => Some(index) == last_path,
             E::Progress { .. } => Some(index) == last_progress,
             E::ClipboardStore(_) => Some(index) == last_clipboard,
+            E::ClipboardLoad => Some(index) == last_clipboard_read,
             E::ImagesChanged => Some(index) == last_images,
             E::SessionStatus(fields) => {
                 status.extend(fields.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -1803,6 +1807,16 @@ impl TerminalBackend {
     pub fn write(&self, data: &[u8]) {
         if !data.is_empty() {
             let _ = self.cmd_tx.send(BackendMsg::Input(data.to_vec()));
+            let _ = self.poller.notify();
+        }
+    }
+
+    /// Send the terminal's answer to a program's query (the clipboard's
+    /// text for OSC 52): dropped while the program leaves too much unread
+    /// (`queue_input`).
+    pub fn reply(&self, data: &[u8]) {
+        if !data.is_empty() {
+            let _ = self.cmd_tx.send(BackendMsg::Reply(data.to_vec()));
             let _ = self.poller.notify();
         }
     }
@@ -2961,6 +2975,12 @@ mod tests {
             queue_input(&mut pending, b"\x1b[?62;22c".to_vec(), true);
         }
         assert!(pending.len() <= MAX_PENDING_REPLIES);
+        // One long answer goes to a program that has read everything.
+        let mut empty = VecDeque::new();
+        queue_input(&mut empty, vec![b'c'; MAX_PENDING_REPLIES * 2], true);
+        assert_eq!(empty.len(), MAX_PENDING_REPLIES * 2);
+        queue_input(&mut empty, b"\x1b[?62;22c".to_vec(), true);
+        assert_eq!(empty.len(), MAX_PENDING_REPLIES * 2);
         // What the user types still goes in.
         let before = pending.len();
         queue_input(&mut pending, vec![b'x'; 100_000], false);
@@ -3579,6 +3599,8 @@ mod tests {
             E::CwdChanged("/b".into()),
             status("status", "Done"),
             E::Bell,
+            E::ClipboardLoad,
+            E::ClipboardLoad,
         ];
         assert_eq!(
             debug(&coalesce_events(events)),
@@ -3587,6 +3609,7 @@ mod tests {
                 "PromptStart",
                 r#"TitleChanged("b")"#,
                 r#"CwdChanged("/b")"#,
+                "ClipboardLoad",
                 r#"SessionStatus({"detail": "x", "status": "Done"})"#,
             ]
         );
