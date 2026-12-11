@@ -1,15 +1,71 @@
 //! Characters that hide what text says when it's drawn: control
 //! characters, bidirectional overrides and isolates (which reorder what
-//! follows: "Trojan Source"), and zero-width and other invisible format
-//! characters. Where someone must see exactly what a text holds (a command
+//! follows: "Trojan Source"), zero-width and other invisible format
+//! characters, the rest of Unicode's default-ignorable ones (Hangul
+//! fillers, variation selectors, the combining grapheme joiner, tags),
+//! line and paragraph separators, and the blank Braille pattern. Where someone must see exactly what a text holds (a command
 //! about to run, a diff under review) they're written out as `\u{202E}`.
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// A character that hides or rearranges text: a control character other
-/// than a tab, or a format character (category Cf).
+/// than a tab, a format character (category Cf), a line or paragraph
+/// separator (Zl, Zp), any other default-ignorable code point, or U+2800
+/// (a Braille pattern with no dots, drawn as a blank).
 pub fn is_hidden(c: char) -> bool {
-    c != '\t' && (c.is_control() || c.general_category() == GeneralCategory::Format)
+    c != '\t'
+        && (c.is_control()
+            || matches!(
+                c.general_category(),
+                GeneralCategory::Format
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+            )
+            || is_default_ignorable(c)
+            || c == '\u{2800}')
+}
+
+/// Unicode's Default_Ignorable_Code_Point (DerivedCoreProperties.txt):
+/// characters a renderer draws as nothing.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// A variation selector: picks how the character before it is drawn (text
+/// or emoji, a glyph variant of an ideograph).
+fn is_variation_selector(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Whether a variation selector after `before` does what it's for: it
+/// follows a visible character it can vary (not a space, a selector, or
+/// ASCII other than a keycap's digit, `#` or `*`). A run of selectors, or
+/// one with nothing to vary, carries nothing you can see.
+fn varies(before: Option<char>) -> bool {
+    before.is_some_and(|b| {
+        !b.is_whitespace()
+            && !is_hidden(b)
+            && (!b.is_ascii() || b.is_ascii_digit() || b == '#' || b == '*')
+    })
 }
 
 /// `text` with each hidden character written out as `\u{XXXX}`.
@@ -24,9 +80,12 @@ pub fn revealed(text: &str) -> String {
     shown
 }
 
-/// Push `c` onto `out`, written out when it's hidden.
+/// Push `c` onto `out`, written out when it's hidden; a variation selector
+/// is kept as it is right after a character it varies (an emoji's
+/// `\u{FE0F}`), judged by what `out` ends with, so a written-out
+/// character never counts.
 pub fn push_revealed(out: &mut String, c: char) {
-    if is_hidden(c) {
+    if is_hidden(c) && !(is_variation_selector(c) && varies(out.chars().next_back())) {
         out.push_str(&format!("\\u{{{:X}}}", c as u32));
     } else {
         out.push(c);
@@ -51,5 +110,29 @@ mod tests {
             "a\\u{200B}b\\u{FEFF}c\\u{1B}[31m"
         );
         assert_eq!(revealed("tab\tand café ✓ 日本"), "tab\tand café ✓ 日本");
+    }
+
+    #[test]
+    fn invisible_characters_outside_format_are_written_out_too() {
+        assert_eq!(revealed("a\u{3164}b"), "a\\u{3164}b");
+        assert_eq!(revealed("a\u{115F}\u{FFA0}b"), "a\\u{115F}\\u{FFA0}b");
+        assert_eq!(revealed("a\u{034F}b"), "a\\u{34F}b");
+        assert_eq!(revealed("a\u{2028}b\u{2029}c"), "a\\u{2028}b\\u{2029}c");
+        assert_eq!(revealed("a\u{2800}b"), "a\\u{2800}b");
+        assert_eq!(revealed("a\u{E0041}b"), "a\\u{E0041}b");
+        // A selector on its own, after ASCII, or in a run (data hidden in
+        // selectors) is written out; one choosing an emoji's look isn't.
+        assert_eq!(revealed("\u{FE0F}x"), "\\u{FE0F}x");
+        assert_eq!(revealed("a\u{FE0F}"), "a\\u{FE0F}");
+        assert_eq!(
+            revealed("❤\u{FE0F} 1\u{FE0F}\u{20E3}"),
+            "❤\u{FE0F} 1\u{FE0F}\u{20E3}"
+        );
+        assert_eq!(
+            revealed("❤\u{FE0F}\u{FE0F}\u{E0100}"),
+            "❤\u{FE0F}\\u{FE0F}\\u{E0100}"
+        );
+        assert_eq!(revealed("葛\u{E0100}"), "葛\u{E0100}");
+        assert!(is_hidden('\u{FE0F}') && is_hidden('\u{3164}'));
     }
 }
