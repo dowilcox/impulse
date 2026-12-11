@@ -123,11 +123,11 @@ const FILE_CHECK_QUEUE: usize = 32;
 
 /// A path under an automounter's folder: looking it up mounts a share from
 /// the host it names (macOS's `/net` and `/Network`), so printed text
-/// would choose a host to contact. Hovering never looks one up.
+/// would choose a host to contact. Hovering never looks one up: judged by
+/// name here (`impulse_kit::automount::named`), and by its symlinks on the
+/// lookup thread (`automount::reached`).
 pub(crate) fn is_automounted(path: &std::path::Path) -> bool {
-    ["/net", "/Network"]
-        .iter()
-        .any(|root| path.starts_with(root))
+    impulse_kit::automount::named(path)
 }
 
 impl FileChecks {
@@ -166,7 +166,7 @@ impl FileChecks {
                 .name("impulse-file-checks".into())
                 .spawn(move || {
                     while let Ok(path) = receiver.recv() {
-                        let is_file = path.is_file();
+                        let is_file = !impulse_kit::automount::reached(&path) && path.is_file();
                         checks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -907,7 +907,7 @@ impl TerminalView {
                 // stopped answering would freeze the window.
                 let lookup = {
                     let path = path.clone();
-                    cx.background_spawn(async move { (path.is_file(), path.exists()) })
+                    cx.background_spawn(async move { crate::links::look_up(&path) })
                 };
                 cx.spawn(async move |this, cx| {
                     let (is_file, exists) = lookup.await;
@@ -1153,10 +1153,30 @@ mod tests {
     #[test]
     fn file_checks_are_queued_and_never_reach_an_automounter() {
         let checks = FileChecks::default();
-        assert_eq!(
-            checks.is_file(&PathBuf::from("/net/example.com/share/f")),
-            Some(false)
-        );
+        for named in [
+            "/net/example.com/share/f",
+            "/NET/example.com/share/f",
+            "/tmp/../net/example.com/share/f",
+        ] {
+            assert_eq!(
+                checks.is_file(&PathBuf::from(named)),
+                Some(false),
+                "{named}"
+            );
+        }
+        // A symlink into one is read on the lookup thread, not followed.
+        let dir = std::env::temp_dir().join(format!("impulse-automount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("share");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/net/example.com/share", &link).unwrap();
+        let through = link.join("f");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while checks.is_file(&through) != Some(false) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
         // Many distinct paths at once: some queued, the rest asked again
         // later, and nothing past the queue waiting.
         for i in 0..1_000 {

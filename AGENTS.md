@@ -31,6 +31,8 @@ impulse-kit/              pure logic (no UI, testable on any OS), its
                           ChromePalette, TextFile, WorkspaceTrust, AppPaths,
                           safe_fs (reads and writes inside a folder that
                           follow no symlink, reads with a size limit),
+                          automount (a path under /net or /Network, by
+                          name and through its symlinks, never looked up),
                           hidden_text (direction overrides and invisible
                           characters written out, as Review shows them),
                           Settings + the settings catalog (settings.json,
