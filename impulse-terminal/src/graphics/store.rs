@@ -150,6 +150,13 @@ impl Placement {
     }
 }
 
+/// A virtual placement: its size in cells, and when it was made.
+struct Virtual {
+    cols: u32,
+    rows: u32,
+    serial: u64,
+}
+
 /// A chunked transmission so far.
 struct Pending {
     cmd: Command,
@@ -162,7 +169,8 @@ struct Pending {
 pub(crate) struct ImageStore {
     images: HashMap<u32, Image>,
     placements: Vec<Placement>,
-    virtuals: HashMap<(u32, u32), (u32, u32)>,
+    /// By image and placement id.
+    virtuals: HashMap<(u32, u32), Virtual>,
     pending: Option<Pending>,
     serial: u64,
     /// The next id to try for an image the program didn't name.
@@ -563,7 +571,10 @@ impl ImageStore {
         let span = |cells: f32| (cells.ceil() as u32).clamp(1, MAX_CELLS);
         let (cols, rows) = (span(offset_x + width), span(offset_y + height));
         if cmd.virtual_placement {
-            self.virtuals.insert((id, cmd.placement), (cols, rows));
+            let serial = self.next_serial();
+            self.virtuals
+                .insert((id, cmd.placement), Virtual { cols, rows, serial });
+            self.cap_virtuals();
             return Outcome {
                 reply: reply(cmd, id, Ok(())),
                 changed: true,
@@ -612,6 +623,19 @@ impl ImageStore {
             cursor_move,
             changed: true,
         }
+    }
+
+    /// Past `MAX_PLACEMENTS` virtual placements, the oldest go, down to
+    /// seven eighths of it: one sort frees room for many more.
+    fn cap_virtuals(&mut self) {
+        if self.virtuals.len() <= MAX_PLACEMENTS {
+            return;
+        }
+        let mut serials: Vec<u64> = self.virtuals.values().map(|v| v.serial).collect();
+        let excess = self.virtuals.len() - (MAX_PLACEMENTS - MAX_PLACEMENTS / 8);
+        let (_, newest_gone, _) = serials.select_nth_unstable(excess - 1);
+        let newest_gone = *newest_gone;
+        self.virtuals.retain(|_, v| v.serial > newest_gone);
     }
 
     fn delete(&mut self, cmd: &Command, at: &Cursor) -> Outcome {
@@ -678,10 +702,14 @@ impl ImageStore {
         if free {
             candidates.sort_unstable();
             candidates.dedup();
+            let referenced: std::collections::HashSet<u32> = self
+                .placements
+                .iter()
+                .map(|p| p.image_id)
+                .chain(self.virtuals.keys().map(|(image, _)| *image))
+                .collect();
             for id in candidates {
-                let referenced = self.placements.iter().any(|p| p.image_id == id)
-                    || self.virtuals.keys().any(|(image, _)| *image == id);
-                if !referenced && self.images.contains_key(&id) {
+                if !referenced.contains(&id) && self.images.contains_key(&id) {
                     self.remove_image(id, true);
                     changed = true;
                 }
@@ -784,7 +812,11 @@ impl ImageStore {
                     z: p.z,
                 })
                 .collect(),
-            virtuals: self.virtuals.clone(),
+            virtuals: self
+                .virtuals
+                .iter()
+                .map(|(key, v)| (*key, (v.cols, v.rows)))
+                .collect(),
             sizes: self
                 .images
                 .iter()
@@ -1307,6 +1339,32 @@ mod tests {
         run(&mut store, "Ga=d", &later);
         assert_eq!(store.placements.len(), 1);
         assert_eq!(store.placements[0].row, 100);
+    }
+
+    #[test]
+    fn virtual_placements_are_capped_and_deletes_stay_quick() {
+        let mut store = store();
+        run(&mut store, "Ga=t,i=9,f=24,s=1,v=1;AAAA", &at(0, 0));
+        let started = std::time::Instant::now();
+        for p in 1..=(MAX_PLACEMENTS as u32 * 3) {
+            run(&mut store, &format!("Ga=p,U=1,i=9,p={p}"), &at(0, 0));
+        }
+        assert!(store.virtuals.len() <= MAX_PLACEMENTS);
+        // The newest stay.
+        assert!(store.virtuals.contains_key(&(9, MAX_PLACEMENTS as u32 * 3)));
+        assert!(!store.virtuals.contains_key(&(9, 1)));
+        // Freeing many images at once looks the placements over once.
+        for i in 100..(100 + MAX_IMAGES as u32 / 2) {
+            run(
+                &mut store,
+                &format!("Ga=t,i={i},f=24,s=1,v=1;AAAA"),
+                &at(0, 0),
+            );
+        }
+        run(&mut store, "Ga=d,d=R,x=100,y=10000", &at(0, 0));
+        assert!(!store.images.contains_key(&100));
+        assert!(store.images.contains_key(&9));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
     }
 
     #[test]
