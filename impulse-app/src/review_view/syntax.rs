@@ -19,6 +19,8 @@ use impulse_git::scoped_diff::FileDiff;
 
 /// More diff lines than this aren't highlighted.
 const MAX_LINES: usize = 5_000;
+/// Nor a side with more text than this: the lines can be any length.
+const MAX_SIDE_BYTES: usize = 256 * 1024;
 
 /// A line's colored byte ranges of its content.
 pub(super) type LineColors = Vec<(Range<usize>, Hsla)>;
@@ -135,7 +137,7 @@ pub(super) fn highlight(diff: &FileDiff, theme: &HighlightTheme) -> FileSyntax {
                 text.push('\n');
             }
         }
-        if text.is_empty() {
+        if text.is_empty() || text.len() > MAX_SIDE_BYTES {
             continue;
         }
         let tokens = tokenize(grammar, &text);
@@ -185,6 +187,12 @@ fn tokenize(grammar: &str, text: &str) -> Vec<u8> {
         Vec::new()
     };
     let mut tokens = vec![PLAIN; text.len()];
+    // The substitutions (sorted by start, as the captures are) starting
+    // before the capture at hand, and the farthest any of them reaches: a
+    // capture is inside one exactly when that's past its end. One walk
+    // along both, not a search of every substitution for each capture.
+    let mut started = 0;
+    let mut reach = 0;
     for (range, name) in &captures {
         let range = range.start.min(text.len())..range.end.min(text.len());
         if range.is_empty()
@@ -195,9 +203,11 @@ fn tokenize(grammar: &str, text: &str) -> Vec<u8> {
         }
         let mut paint = scoped(name, grammar);
         if script {
-            let inside = substitutions
-                .iter()
-                .any(|s| s.start < range.start && range.end <= s.end);
+            while started < substitutions.len() && substitutions[started].start < range.start {
+                reach = reach.max(substitutions[started].end);
+                started += 1;
+            }
+            let inside = started > 0 && range.end <= reach;
             paint = script_paint(name, paint, text, range.clone(), inside);
         }
         // Nothing inside a comment takes another color (JSDoc's tags are
@@ -466,6 +476,24 @@ mod tests {
                 "{word} colored in {w:?}"
             );
         }
+    }
+
+    /// Many substitutions in one template string cost one walk, not one
+    /// search of them all for each capture.
+    #[test]
+    fn many_template_substitutions_stay_quick() {
+        let mut code = "const s = `".to_string();
+        for i in 0..20_000 {
+            code.push_str(&format!("${{f(a{i}, 1)}}x"));
+        }
+        code.push_str("`;\n");
+        let started = std::time::Instant::now();
+        let tokens = tokenize("typescript", &code);
+        assert_eq!(tokens.len(), code.len());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // What's inside `${…}` still takes the substitution's rule.
+        let w = words("typescript", "const s = `${API}?t=${encode(trail.id)}`;\n");
+        assert!(!w.iter().any(|x| x.starts_with("API:")), "{w:?}");
     }
 
     /// Conflict markers are left out of the parse (GPUI Kit's
