@@ -361,7 +361,7 @@ Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`) can be shown rend
 
 ![README.md in the editor with its rendered preview beside it, including a shell code block with a Run button](images/editor-markdown-preview.png)
 
-The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder, as long as they stay inside its repository (or its folder, outside one) and go through no symlink; absolute paths and remote images show their alt text. Clicking a web or `mailto:` link opens your browser (or mail app, with just the address); clicking a link to a local file opens it in an editor tab; `#anchor` links scroll the page.
+The preview renders GitHub-flavored Markdown, including tables, strikethrough and task lists, in your theme's colors, with syntax highlighting in code blocks. Relative image paths load from the file's folder, as long as they stay inside its repository (or its folder, outside one) and go through no symlink; absolute paths and remote images show their alt text. Clicking a web or `mailto:` link opens your browser (or mail app, with just the address); clicking a link to a local file opens it in an editor tab, under the same rule as images (inside the file's repository, or its folder outside one, through no symlink); `#anchor` links scroll the page.
 
 Raw HTML in the Markdown isn't rendered: it's left out of the preview, and unsafe link targets are removed. This is deliberate, so a repository's README can't run anything in Impulse. Files over 1 MB aren't previewed.
 
