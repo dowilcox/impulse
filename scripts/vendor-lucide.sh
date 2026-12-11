@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Vendor the Lucide icon subset used by Impulse's chrome.
 #
-# Downloads each SVG from the pinned lucide-static release into vendor/lucide/,
-# which the app reads at run time (impulse-app/src/resources.rs) and the
-# packages copy. Lucide is ISC-licensed; the license is vendored alongside the
+# Downloads the pinned lucide-static release from the npm registry, checks it
+# against its pinned checksum, and copies the icons listed below into
+# vendor/lucide/, which the app reads at run time (impulse-app/src/resources.rs)
+# and the packages copy. Lucide is ISC-licensed; the license is vendored alongside the
 # icons.
 #
 # Usage: ./scripts/vendor-lucide.sh            (add names to ICONS below first)
 set -euo pipefail
 
 VERSION="1.52.0"
-BASE="https://unpkg.com/lucide-static@${VERSION}"
+# SHA256 of the lucide-static npm tarball (checked against the registry's
+# sha512 integrity). To update: download the new tarball, compare it with
+# `npm view lucide-static@<version> dist.integrity`, then `shasum -a 256` it.
+SHA256="4d2aa079171e4eba4c704844b8b0c9edb6e4cfb2fb8bd86f7b14353994f04a87"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT}/vendor/lucide"
 
@@ -30,12 +34,23 @@ ICONS=(
   shield-alert shield-check flag palette repeat-2 split
 )
 
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+curl -fsSL "https://registry.npmjs.org/lucide-static/-/lucide-static-${VERSION}.tgz" \
+  -o "${WORK_DIR}/lucide.tgz"
+echo "${SHA256}  ${WORK_DIR}/lucide.tgz" | shasum -a 256 -c - >/dev/null || {
+  echo "ERROR: lucide-static download checksum verification failed!" >&2
+  exit 1
+}
+tar -xzf "${WORK_DIR}/lucide.tgz" -C "${WORK_DIR}"
+
 mkdir -p "${OUT_DIR}/icons"
-curl -fsSL "${BASE}/LICENSE" -o "${OUT_DIR}/LICENSE"
+cp "${WORK_DIR}/package/LICENSE" "${OUT_DIR}/LICENSE"
 echo "${VERSION}" > "${OUT_DIR}/VERSION"
 
 for name in "${ICONS[@]}"; do
-  curl -fsSL "${BASE}/icons/${name}.svg" -o "${OUT_DIR}/icons/${name}.svg" \
+  cp "${WORK_DIR}/package/icons/${name}.svg" "${OUT_DIR}/icons/${name}.svg" \
     || { echo "missing icon: ${name}" >&2; exit 1; }
 done
 
