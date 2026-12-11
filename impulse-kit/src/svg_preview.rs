@@ -21,22 +21,15 @@ pub const MAX_SVG_PIXELS: f64 = 32.0 * 1024.0 * 1024.0;
 
 /// The size the root `<svg>` element declares, in CSS pixels, as an SVG
 /// renderer takes it: its `width` and `height`, else its `viewBox`'s,
-/// else 100 × 100. `None` when it has no root element.
+/// else 100 × 100. `None` when the root element can't be read for certain
+/// (`root_attributes`), so the size could be other than it looks.
 pub fn declared_size(source: &str) -> Option<(f64, f64)> {
-    static ROOT: OnceLock<Regex> = OnceLock::new();
-    static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
-    let root = ROOT.get_or_init(|| Regex::new(r"(?is)<svg\b([^>]*)>").unwrap());
-    let attribute = ATTRIBUTE.get_or_init(|| {
-        Regex::new(r#"(?is)\b(width|height|viewBox)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
-    });
-    let attributes = root.captures(source)?.get(1)?.as_str();
     let (mut width, mut height, mut view_box) = (None, None, None);
-    for found in attribute.captures_iter(attributes) {
-        let value = found.get(2).or(found.get(3)).map_or("", |m| m.as_str());
-        match found[1].to_ascii_lowercase().as_str() {
-            "width" => width = length(value),
-            "height" => height = length(value),
-            _ => {
+    for (name, value) in root_attributes(source)? {
+        match name.as_str() {
+            "width" => width = length(&value),
+            "height" => height = length(&value),
+            "viewBox" => {
                 let numbers: Vec<f64> = value
                     .split(|c: char| c.is_whitespace() || c == ',')
                     .filter(|s| !s.is_empty())
@@ -46,6 +39,7 @@ pub fn declared_size(source: &str) -> Option<(f64, f64)> {
                     view_box = Some((w, h));
                 }
             }
+            _ => {}
         }
     }
     let (box_width, box_height) = view_box.unwrap_or((100.0, 100.0));
@@ -56,6 +50,107 @@ pub fn declared_size(source: &str) -> Option<(f64, f64)> {
         (None, Some(h)) if box_height > 0.0 => (h * box_width / box_height, h),
         _ => (box_width, box_height),
     })
+}
+
+/// The root element's attributes, read as an XML parser reads them: past
+/// the XML declaration, comments and processing instructions, a `>` inside
+/// a quoted value not ending the tag, character and the predefined entity
+/// references worked out. `None` when the first element isn't a plain
+/// `<svg>`, or anything could make the parser read it otherwise: a
+/// DOCTYPE with an internal subset (which can define entities), an entity
+/// it doesn't define, a malformed tag.
+fn root_attributes(source: &str) -> Option<Vec<(String, String)>> {
+    let mut rest = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(after) = rest.strip_prefix("<?") {
+            rest = &after[after.find("?>")? + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            rest = &after[after.find("-->")? + 3..];
+        } else if let Some(after) = rest.strip_prefix("<!DOCTYPE") {
+            // Up to its `>`, with no internal subset (`[`) on the way.
+            let mut quote = None;
+            let end = after.char_indices().find(|&(_, c)| match quote {
+                Some(q) => {
+                    if c == q {
+                        quote = None;
+                    }
+                    false
+                }
+                None => {
+                    if c == '"' || c == '\'' {
+                        quote = Some(c);
+                    }
+                    c == '>' || c == '['
+                }
+            })?;
+            if end.1 == '[' {
+                return None;
+            }
+            rest = &after[end.0 + 1..];
+        } else {
+            break;
+        }
+    }
+    let mut rest = rest.strip_prefix("<svg")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/') {
+        return None;
+    }
+    let mut attributes = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            return Some(attributes);
+        }
+        let name_end =
+            rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))?;
+        let (name, after) = rest.split_at(name_end);
+        if name.is_empty() {
+            return None;
+        }
+        let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let after = after.strip_prefix('=')?;
+        let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let quote = after.chars().next().filter(|&c| c == '"' || c == '\'')?;
+        let value_end = after[1..].find(quote)? + 1;
+        let value = unescape(&after[1..value_end])?;
+        attributes.push((name.to_string(), value));
+        rest = &after[value_end + 1..];
+    }
+}
+
+/// An attribute's value with its references worked out; `None` for `<` or
+/// an entity XML doesn't predefine.
+fn unescape(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find(['&', '<']) {
+        out.push_str(&rest[..at]);
+        if rest[at..].starts_with('<') {
+            return None;
+        }
+        let end = rest[at..].find(';')? + at;
+        let entity = &rest[at + 1..end];
+        let c = match entity {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = entity.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    entity.strip_prefix('#')?.parse().ok()?
+                };
+                char::from_u32(code)?
+            }
+        };
+        out.push(c);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// A length in CSS pixels; `None` for a percentage or nonsense (the
@@ -83,10 +178,11 @@ fn length(value: &str) -> Option<f64> {
 }
 
 /// Whether the SVG can be drawn for the preview at `scale` (the display's
-/// pixels per point) within [`MAX_SVG_PIXELS`].
+/// pixels per point) within [`MAX_SVG_PIXELS`]: false when its size can't
+/// be read for certain (`declared_size`).
 pub fn fits_preview(source: &str, scale: f64) -> bool {
     let Some((width, height)) = declared_size(source) else {
-        return true;
+        return false;
     };
     let pixels = width.abs() * scale * height.abs() * scale;
     pixels.is_finite() && pixels <= MAX_SVG_PIXELS
@@ -199,6 +295,47 @@ mod tests {
             r#"<svg width="100%" height="100%" viewBox="0 0 90000 90000">"#,
             1.0
         ));
+    }
+
+    #[test]
+    fn the_root_element_is_read_as_the_parser_reads_it() {
+        // What exporters write before the root is read past.
+        let exported = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- Generator: an editor <svg width="1"> -->
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16">"#;
+        assert_eq!(declared_size(exported), Some((24.0, 16.0)));
+        // A `>` in a value, a comment or a decoy doesn't end the tag early,
+        // and references are worked out.
+        assert!(!fits_preview(
+            r#"<svg data-x="a>b" width="100000" height="100000">"#,
+            1.0
+        ));
+        assert!(!fits_preview(
+            r#"<!-- <svg width="1" height="1"> --><svg width="100000" height="100000">"#,
+            1.0
+        ));
+        assert!(!fits_preview(
+            r#"<svg width="&#49;&#x30;0000" height="100000">"#,
+            1.0
+        ));
+        assert_eq!(
+            declared_size(r#"<svg width="&#49;0" height='2'/>"#),
+            Some((10.0, 2.0))
+        );
+        // What can't be read for certain isn't previewed.
+        for unsure in [
+            r#"<!DOCTYPE svg [<!ENTITY w "100000">]><svg width="&w;" height="100000">"#,
+            r#"<svg width="&w;" height="1">"#,
+            r#"<x:svg xmlns:x="http://www.w3.org/2000/svg" width="100000" height="100000">"#,
+            r#"<svg width="1" height="1"#,
+            r#"<svg width=1 height=1>"#,
+            "not an svg",
+            "<svgx>",
+        ] {
+            assert_eq!(declared_size(unsure), None, "{unsure}");
+            assert!(!fits_preview(unsure, 1.0), "{unsure}");
+        }
     }
 
     #[test]
