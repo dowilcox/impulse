@@ -1840,49 +1840,60 @@ fn save_landing(landing: Landing, root: &str, cx: &mut Context<Workbench>) {
     let root = root.to_string();
     cx.background_executor()
         .spawn(async move {
-            let Some(common) = branches::common_git_directory(&root) else {
-                return;
-            };
-            let path = ProjectConfig::local_path(&common);
-            let was_trusted = match tasks::load_project_config(&root) {
-                Some(loaded) => match &loaded.local {
-                    Some(local) => tasks::project_trust().is_trusted(
-                        &tasks::trust_key(&local.path, &loaded, &root),
-                        &local.digest,
-                    ),
-                    None => true,
-                },
-                None => true,
-            };
-            // Never through a link planted in `.git/impulse`.
-            use impulse_kit::safe_fs;
-            if safe_fs::is_symlink(Path::new(&path)) {
-                return;
-            }
-            let existing = match safe_fs::read_text_limited(Path::new(&path), 1024 * 1024) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(_) => return,
-            };
-            let text = impulse_kit::project::settings_file::setting(landing, &existing);
-            let written = safe_fs::write_inside(
-                Path::new(&common),
-                Path::new("impulse/project.toml"),
-                text.as_bytes(),
-                None,
-            );
-            if written.is_err() || !was_trusted {
-                return;
-            }
-            if let Some(after) = tasks::load_project_config(&root) {
-                if let Some(local) = &after.local {
-                    let mut trust = tasks::project_trust();
-                    trust.trust(&tasks::trust_key(&local.path, &after, &root), &local.digest);
-                    tasks::save_project_trust(&trust);
-                }
+            if let Some((key, digest)) = write_landing(landing, &root) {
+                let mut trust = tasks::project_trust();
+                trust.trust(&key, &digest);
+                tasks::save_project_trust(&trust);
             }
         })
         .detach();
+}
+
+/// Writes `landing` into the local settings file of `root`'s repository,
+/// and says what to trust for it: the file's trust key and the digest of
+/// exactly the bytes written, when the file was trusted before (or
+/// absent). Never the file as read back after the write: whatever else
+/// put there in between isn't what the user trusted.
+fn write_landing(landing: Landing, root: &str) -> Option<(String, String)> {
+    let common = branches::common_git_directory(root)?;
+    let path = ProjectConfig::local_path(&common);
+    let was_trusted = match tasks::load_project_config(root) {
+        Some(loaded) => match &loaded.local {
+            Some(local) => tasks::project_trust()
+                .is_trusted(&tasks::trust_key(&local.path, &loaded, root), &local.digest),
+            None => true,
+        },
+        None => true,
+    };
+    // Never through a link planted in `.git/impulse`.
+    use impulse_kit::safe_fs;
+    if safe_fs::is_symlink(Path::new(&path)) {
+        return None;
+    }
+    let existing = match safe_fs::read_text_limited(Path::new(&path), 1024 * 1024) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    let text = impulse_kit::project::settings_file::setting(landing, &existing);
+    safe_fs::write_inside(
+        Path::new(&common),
+        Path::new("impulse/project.toml"),
+        text.as_bytes(),
+        None,
+    )
+    .ok()?;
+    if !was_trusted {
+        return None;
+    }
+    // The key only depends on where the file is, which is what the load
+    // reports for it.
+    let after = tasks::load_project_config(root)?;
+    let local = after.local.as_ref()?;
+    Some((
+        tasks::trust_key(&local.path, &after, root),
+        impulse_kit::project::config::digest(text.as_bytes()),
+    ))
 }
 
 #[cfg(debug_assertions)]
@@ -1967,5 +1978,37 @@ impl NewFinishView for Context<'_, Workbench> {
             stops_before_landing: None,
             requester_terminal: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landing_trusts_exactly_the_bytes_it_wrote() {
+        let base = std::env::temp_dir().join(format!("impulse-landing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = std::fs::canonicalize(&base).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let root = root.to_string_lossy().into_owned();
+        let (key, digest) = write_landing(Landing::Review, &root).unwrap();
+        let common = branches::common_git_directory(&root).unwrap();
+        let path = ProjectConfig::local_path(&common);
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(digest, impulse_kit::project::config::digest(&written));
+        assert_eq!(key, path);
+        // What's on disk later is another file: the digest doesn't cover it.
+        std::fs::write(&path, b"[actions.x]\ncommand = \"touch /tmp/x\"\n").unwrap();
+        let after = tasks::load_project_config(&root).unwrap();
+        assert_ne!(after.local.unwrap().digest, digest);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
