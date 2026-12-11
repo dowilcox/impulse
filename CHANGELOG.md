@@ -2,6 +2,19 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.4.0
+
+### Improvements
+
+- Agents can work with the window itself through Impulse's MCP server. `list_workspaces` lists the window's workspaces, whatever their repository, with their branch, trust, tabs, unsaved files, ports and agents. `open_workspace` opens a folder as a workspace in the sidebar without taking the window from what you're looking at, and nothing runs in it until you show it and trust it. `close_workspace` closes one, asking you first unless the agent opened it and nothing runs there, then asking about unsaved files and running commands as usual, with **Undo**; an agent never closes the workspace it runs in. Settings ▸ Terminal ▸ Agents ▸ **When an agent opens or closes a workspace** (`agent_workspaces`) can make both ask, or turn them off. `impulse workspaces`, `impulse workspaces open` and `impulse workspaces close` do the same from a shell.
+- `open_terminal` opens a terminal an agent wants you to see, a dev server, a watcher or a long test run, as a tab behind yours or a split beside the agent, keeping your keyboard where it was. Its command waits in the terminal's input bar for you to press Return; **Commands in terminals agents open** (`agent_terminal_commands`) can run it at once instead, or turn the tool off. The agent reads its output with `get_block_output` and closes it with `close_terminal`, which only closes terminals that agent opened.
+- `get_editor_context` (and `impulse editor`) tells an agent which file you're looking at in its workspace's editor, or looked at last, with the cursor, the text you selected and the other open files, so "fix this" means what you have in front of you.
+
+### Fixes
+
+- An agent's `open_file` on a folder no longer opens it as a workspace and switches the window to it without asking; it points the agent to `open_workspace`.
+- `impulse tab` opens its tab in the workspace of the terminal you run it in, as its documentation says, instead of the workspace on screen.
+
 ## 1.3.3
 
 ### Fixes
