@@ -175,3 +175,32 @@ fn snapshot_works_without_any_commits() {
     safety::restore(&snapshot, &[] as &[&str], &repo.root).unwrap();
     assert_eq!(repo.read("first.txt"), "hello\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_index_that_isnt_a_file_is_taken_as_none() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n")], "commit");
+    repo.write("a.txt", "two\n");
+    let index = repo.path(".git/index");
+    std::fs::remove_file(&index).unwrap();
+    let fifo = std::ffi::CString::new(index.to_string_lossy().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    // Copying the FIFO would wait for a writer that never comes.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let root = repo.root.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(safety::create("turn start", &root, OPLOG_PREFIX));
+    });
+    let snapshot = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the snapshot finished")
+        .unwrap();
+    // The working tree is recorded all the same.
+    let recorded = repo
+        .git(&["show", &format!("{}:a.txt", snapshot.commit)])
+        .unwrap();
+    assert_eq!(recorded, "two");
+    std::fs::remove_file(&index).unwrap();
+}
