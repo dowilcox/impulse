@@ -1538,7 +1538,9 @@ impl ReviewView {
                     .diff
                     .as_ref()
                     .and_then(|d| d.hunks.get(h))
-                    .map(|h| h.header.clone())
+                    // Its function context is the file's own text: written
+                    // out where it hides or reorders characters.
+                    .map(|h| impulse_kit::hidden_text::revealed(&h.header))
                     .unwrap_or_default();
                 let focused = self.focused == Some((f, h));
                 let truncated = self.files[f].diff.as_ref().is_some_and(|d| d.truncated);
@@ -1755,22 +1757,30 @@ impl ReviewView {
                     .whitespace_nowrap()
                     .text_size(px(12.))
                     .tooltip(help(path.clone()))
-                    .when_some(file.change.old_path.clone(), |d, old| {
-                        d.child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis_start()
-                                .text_color(hsla(p.text_tertiary))
-                                .line_through()
-                                .child(old),
-                        )
-                        .child(div().flex_none().px(px(4.)).child(icon(
-                            "chevron-right",
-                            10.,
-                            p.text_tertiary,
-                        )))
-                    })
+                    .when_some(
+                        file.change
+                            .old_path
+                            .as_deref()
+                            .map(impulse_kit::hidden_text::revealed),
+                        |d, old| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis_start()
+                                    .text_color(hsla(p.text_tertiary))
+                                    .line_through()
+                                    .child(old),
+                            )
+                            .child(
+                                div().flex_none().px(px(4.)).child(icon(
+                                    "chevron-right",
+                                    10.,
+                                    p.text_tertiary,
+                                )),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .min_w_0()
