@@ -20,9 +20,11 @@ const MAX_SIDE: u32 = 10_000;
 /// Largest image, decoded (4 bytes a pixel): 4096 × 4096.
 pub(crate) const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// Largest transmission, assembled from its chunks (or read from a file).
-const MAX_TRANSMISSION_BYTES: usize = 64 << 20;
+pub(crate) const MAX_TRANSMISSION_BYTES: usize = 64 << 20;
 /// The most a terminal keeps, decoded; the oldest unplaced images go first.
 const QUOTA_BYTES: usize = 256 << 20;
+/// A PNG's signature and IHDR chunk: its size, for a compressed one.
+const PNG_HEADER_BYTES: usize = 33;
 /// The most placements a terminal keeps (the oldest go).
 const MAX_PLACEMENTS: usize = 4096;
 /// The most images a terminal keeps (the oldest unplaced go first), and
@@ -399,13 +401,18 @@ impl ImageStore {
         };
         let (data, compressed, width, height) = match cmd.format {
             100 => {
-                let data = if compressed {
-                    decode::inflate(&data, MAX_TRANSMISSION_BYTES).ok_or("EINVAL:bad zlib data")?
+                // Only the header is inflated here, on the reader thread
+                // with the terminal locked; the decoding thread inflates
+                // the rest.
+                let (width, height) = if compressed {
+                    let header = decode::inflate_start(&data, PNG_HEADER_BYTES)
+                        .ok_or("EINVAL:bad zlib data")?;
+                    decode::png_size(&header)
                 } else {
-                    data
-                };
-                let (width, height) = decode::png_size(&data).ok_or("EBADPNG:not a PNG")?;
-                (data, false, width, height)
+                    decode::png_size(&data)
+                }
+                .ok_or("EBADPNG:not a PNG")?;
+                (data, compressed, width, height)
             }
             24 | 32 => {
                 if cmd.width == 0 || cmd.height == 0 {
@@ -1174,6 +1181,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("image {id} never decoded");
+    }
+
+    #[test]
+    fn a_compressed_png_is_inflated_on_the_decoding_thread() {
+        let mut store = store();
+        let pixels = vec![90u8; 25 * 30 * 4];
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(&png(25, 30, &pixels), 6);
+        let data = BASE64.encode(&deflated);
+        let outcome = run(&mut store, &format!("Ga=t,f=100,o=z,i=7;{data}"), &at(0, 0));
+        assert_eq!(outcome.reply.as_deref(), Some("\x1b_Gi=7;OK\x1b\\"));
+        let image = decoded(&store, 7);
+        assert_eq!((image.width, image.height), (25, 30));
+        assert_eq!(&image.rgba[..4], &[90, 90, 90, 90]);
+        // Its size from the header alone: a stream that inflates to far
+        // more is read no further here.
+        let mut bomb = png(25, 30, &pixels)[..33].to_vec();
+        bomb.resize(MAX_TRANSMISSION_BYTES, 0);
+        let deflated = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 6);
+        let header = decode::inflate_start(&deflated, PNG_HEADER_BYTES).unwrap();
+        assert_eq!(header.len(), PNG_HEADER_BYTES);
+        assert_eq!(decode::png_size(&header), Some((25, 30)));
+        let data = BASE64.encode(&deflated);
+        let outcome = run(&mut store, &format!("Ga=t,f=100,o=z,i=8;{data}"), &at(0, 0));
+        assert_eq!(outcome.reply.as_deref(), Some("\x1b_Gi=8;OK\x1b\\"));
+        let corrupt = BASE64.encode(b"not zlib at all");
+        let outcome = run(
+            &mut store,
+            &format!("Ga=t,f=100,o=z,i=9;{corrupt}"),
+            &at(0, 0),
+        );
+        assert_eq!(
+            outcome.reply.as_deref(),
+            Some("\x1b_Gi=9;EINVAL:bad zlib data\x1b\\")
+        );
     }
 
     #[test]
