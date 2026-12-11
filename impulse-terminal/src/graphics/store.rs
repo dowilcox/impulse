@@ -282,6 +282,7 @@ impl ImageStore {
                 let mut placed = self.place(&cmd, id, at);
                 if self.images.get(&id).is_some_and(|image| image.named) {
                     placed.reply = None;
+                    placed.cursor_move = None;
                 }
                 placed
             }
@@ -367,6 +368,12 @@ impl ImageStore {
         if cmd.action == b'T' {
             let mut placed = self.place(&cmd, id, at);
             placed.changed = true;
+            // The cursor stays put (as with `C=1`) whether the file was
+            // read or not and whatever its size: where it lands would
+            // otherwise tell a program that asks about your files.
+            if named {
+                placed.cursor_move = None;
+            }
             return placed;
         }
         Outcome {
@@ -1524,6 +1531,7 @@ mod tests {
         };
         let shown = send(&mut store, 1, png_path.to_str().unwrap());
         assert_eq!(shown.reply, None, "not even an OK");
+        assert_eq!(shown.cursor_move, None, "nor a move that tells its size");
         assert!(shown.changed);
         assert_eq!(decoded(&store, 1).width, 3);
         assert!(png_path.exists(), "the program's own file stays");
@@ -1547,6 +1555,8 @@ mod tests {
             for apc in [format!("Ga=p,U=1,i={id}"), format!("Ga=p,i={id},x=100000")] {
                 assert_eq!(run(&mut store, &apc, &at(0, 0)).reply, None, "{apc}");
             }
+            let placed = run(&mut store, &format!("Ga=p,i={id}"), &at(0, 0));
+            assert_eq!(placed.cursor_move, None, "{id}");
         }
         // An image sent in the sequence itself still answers.
         let direct = format!("Ga=t,f=100,i=9;{}", png_base64(3, 2));
