@@ -32,8 +32,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{div, prelude::*, px, App, AsyncApp, Context, Entity, EntityId, WeakEntity, Window};
 use impulse_kit::agents::state_machine::{AgentHook, AgentState};
 use impulse_kit::agents::task_messages::{
-    self, typing, AgentActivity, Allowances, Mailbox, Message, Mode, NewMessage, Reply, State,
-    TurnEnd, Typing, WaitGraph,
+    self, typing, AgentActivity, Allowances, Mailbox, Message, Mode, NewMessage, Reply, SavedReply,
+    State, TurnEnd, Typing, WaitGraph,
 };
 use impulse_kit::agents::task_requests::{self, MessageDecision, MessageRequest, Setting};
 use impulse_kit::git::task_registry;
@@ -690,6 +690,37 @@ fn ask_next(me: EntityId, workbench: WeakEntity<Workbench>, window: &mut Window,
     });
 }
 
+/// A turn of `pane`'s agent ended: the messages delivered to it before
+/// now are answered with `reply`, and saved in their repository so the
+/// reply outlives this run.
+fn answer(s: &mut Store, pane: &str, reply: &Reply) {
+    let now = SystemTime::now();
+    let saved: Vec<SavedReply> = s
+        .mailbox
+        .turn_ended(pane, reply)
+        .iter()
+        .filter_map(|id| s.mailbox.get(id))
+        .filter_map(|message| SavedReply::from_message(message, now))
+        .collect();
+    if !saved.is_empty() {
+        std::thread::spawn(move || save_replies(saved));
+    }
+}
+
+/// Write replies to their repositories' files, one save at a time.
+fn save_replies(saved: Vec<SavedReply>) {
+    static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _saving = SAVING.lock();
+    for reply in saved {
+        let Some(common) = impulse_git::branches::common_git_directory(&reply.target_folder) else {
+            continue;
+        };
+        if let Err(error) = task_messages::save_reply(&common, reply) {
+            log::warn!("Couldn't save a task's reply: {error}");
+        }
+    }
+}
+
 fn waiting(id: &str, why: String) {
     with(|s| s.mailbox.waiting(id, why));
 }
@@ -765,7 +796,8 @@ pub(crate) fn state_changed(
 ) {
     with(|s| {
         if turn_ended && !reports_by_hook && before == AgentState::Working {
-            s.mailbox.turn_ended(
+            answer(
+                s,
                 pane,
                 &Reply {
                     text: None,
@@ -850,7 +882,8 @@ pub(crate) fn hook_event(
                 // turn that had it was stopped (Claude Code reports no Stop
                 // when the user presses Esc).
                 if s.mailbox.answering(pane) && !s.prompted.insert(pane.to_string()) {
-                    s.mailbox.turn_ended(
+                    answer(
+                        s,
                         pane,
                         &Reply {
                             text: None,
@@ -868,7 +901,7 @@ pub(crate) fn hook_event(
             agent == Some("codex") && event == "agent-turn-complete" && s.stop_hooks.contains(pane);
         if let Some(reply) = hook.and_then(|hook| turn_reply(hook, event, message)) {
             if !from_notify {
-                s.mailbox.turn_ended(pane, &reply);
+                answer(s, pane, &reply);
                 s.prompted.remove(pane);
             }
         }
@@ -994,6 +1027,19 @@ struct Sender {
 }
 
 impl Workbench {
+    /// The workspace `terminal` is in.
+    fn workspace_of_terminal(
+        &self,
+        terminal: &Entity<TerminalView>,
+    ) -> Option<&crate::workspace::Workspace> {
+        let id = terminal.entity_id();
+        self.workspaces.iter().find(|w| {
+            w.all_surfaces()
+                .filter_map(Surface::terminal)
+                .any(|t| t.entity_id() == id)
+        })
+    }
+
     /// `impulse tasks send` (send_to_task).
     pub(crate) fn send_task_message(
         &mut self,
@@ -1020,12 +1066,7 @@ impl Workbench {
         }
         let sender = {
             let tracker = &terminal.read(cx).agent;
-            let id = terminal.entity_id();
-            let workspace = self.workspaces.iter().find(|w| {
-                w.all_surfaces()
-                    .filter_map(Surface::terminal)
-                    .any(|t| t.entity_id() == id)
-            });
+            let workspace = self.workspace_of_terminal(&terminal);
             Sender {
                 pane: tracker.id.clone(),
                 terminal: terminal.clone(),
@@ -1171,6 +1212,11 @@ impl Workbench {
                 &resolved.repository,
                 caller_is_main,
             ),
+            sender_root: sender
+                .root
+                .as_deref()
+                .map(task_registry::canonical)
+                .unwrap_or_default(),
             target: target.pane.clone(),
             target_folder: resolved.folder.clone(),
             target_name: name.clone(),
@@ -1427,21 +1473,44 @@ impl Workbench {
         };
         let json = request.wants_json();
         let caller = terminal.read(cx).agent.id.clone();
-        let work = cx.background_spawn(async move { resolve(&cwd, &task) });
+        let caller_root = self
+            .workspace_of_terminal(&terminal)
+            .map(|w| task_registry::canonical(&w.root.to_string_lossy()));
+        // The reply saved in the repository, for a message sent before
+        // Impulse restarted.
+        let work = cx.background_spawn(async move {
+            let resolved = resolve(&cwd, &task)?;
+            let saved = caller_root.and_then(|root| {
+                let common = impulse_git::branches::common_git_directory(&resolved.main)?;
+                let replies = task_messages::saved_replies(&common);
+                task_messages::saved_reply(&replies, &root, &resolved.folder).cloned()
+            });
+            Ok::<_, String>((resolved, saved))
+        });
         cx.spawn_in(window, async move |_, cx| {
-            let resolved = match work.await {
-                Ok(resolved) => resolved,
+            let (resolved, saved) = match work.await {
+                Ok(found) => found,
                 Err(message) => return failure(&reply, message),
             };
             let Some(message) = with(|s| s.mailbox.last_sent(&caller, &resolved.folder).cloned())
             else {
-                return failure(
-                    &reply,
-                    format!(
-                        "You haven't sent {} a message since Impulse started (replies aren't kept across restarts).",
-                        resolved.name
+                return match saved {
+                    Some(saved) => send(
+                        &reply,
+                        message_answer(
+                            &saved.message(),
+                            Some("Saved in the repository: the last reply to a message from this workspace, sent from another terminal or before Impulse restarted."),
+                            json,
+                        ),
                     ),
-                );
+                    None => failure(
+                        &reply,
+                        format!(
+                            "You haven't sent {} a message since Impulse started, and it has no reply to you saved from before.",
+                            resolved.name
+                        ),
+                    ),
+                };
             };
             match wait {
                 Some(timeout) if message.state.is_pending() => {
@@ -1532,6 +1601,7 @@ mod tests {
                 NewMessage {
                     sender: sender.into(),
                     sender_label: "Pi in workspace a (a task of r)".into(),
+                    sender_root: "/r/a".into(),
                     target: pane.into(),
                     target_folder: format!("/r/{pane}"),
                     target_name: pane.into(),

@@ -20,9 +20,21 @@
 //! - **declined** or **failed**: the user said no, or the agent quit.
 //!
 //! Panes are named by any string the app keeps stable for a terminal.
+//!
+//! Messages live in memory for the run, but the last reply each workspace
+//! gave each sender's workspace is also saved in the repository's
+//! `.git/impulse/replies.json` ([`SavedReply`]), so a reply written before
+//! Impulse restarted can still be read.
 
 use std::collections::{HashMap, HashSet};
-use std::time::SystemTime;
+use std::io;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::git::task_registry::{join, TaskRegistry};
+use crate::safe_fs;
 
 /// How many messages one pane may send one task (or the main checkout) in
 /// a turn the user started, before the user is asked again even when they
@@ -90,7 +102,8 @@ impl State {
 }
 
 /// How the turn that answers a message ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum TurnEnd {
     Finished,
     /// Stopped by the user (Esc) before it finished.
@@ -101,7 +114,7 @@ pub enum TurnEnd {
 
 /// What came back: the agent's last text in the turn (when it says), and
 /// how the turn ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub text: Option<String>,
     pub ended: TurnEnd,
@@ -136,6 +149,9 @@ pub struct Message {
     /// The sending pane, and how the receiver is told who sent it.
     pub sender: String,
     pub sender_label: String,
+    /// The folder of the sender's workspace (canonical), which outlives its
+    /// pane: a saved reply is found by it after a restart.
+    pub sender_root: String,
     /// The receiving pane, its folder (canonical) and the name the sender
     /// used for it.
     pub target: String,
@@ -160,6 +176,7 @@ pub struct Message {
 pub struct NewMessage {
     pub sender: String,
     pub sender_label: String,
+    pub sender_root: String,
     pub target: String,
     pub target_folder: String,
     pub target_name: String,
@@ -207,6 +224,7 @@ impl Mailbox {
             id: id.clone(),
             sender: new.sender,
             sender_label: new.sender_label,
+            sender_root: new.sender_root,
             target: new.target,
             target_folder: new.target_folder,
             target_name: new.target_name,
@@ -601,6 +619,143 @@ pub enum Typing {
     Never,
 }
 
+/// An answered message as it's kept across restarts: enough to answer
+/// `tasks reply` (get_task_reply) for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedReply {
+    pub id: String,
+    pub sender_root: String,
+    pub sender_label: String,
+    pub target_folder: String,
+    pub target_name: String,
+    pub target_is_main: bool,
+    pub agent: String,
+    pub body: String,
+    pub reply: Reply,
+    /// Seconds since the Unix epoch.
+    pub sent: u64,
+    pub answered: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SavedReplies {
+    replies: Vec<SavedReply>,
+}
+
+/// The most replies a repository's file keeps; the oldest go first.
+pub const SAVED_REPLIES: usize = 100;
+
+/// The most of the file that's read back.
+const SAVED_REPLIES_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl SavedReply {
+    /// `message` as it's saved, if it was answered.
+    pub fn from_message(message: &Message, answered: SystemTime) -> Option<SavedReply> {
+        let State::Answered(reply) = &message.state else {
+            return None;
+        };
+        Some(SavedReply {
+            id: message.id.clone(),
+            sender_root: message.sender_root.clone(),
+            sender_label: message.sender_label.clone(),
+            target_folder: message.target_folder.clone(),
+            target_name: message.target_name.clone(),
+            target_is_main: message.target_is_main,
+            agent: message.agent.clone(),
+            body: message.body.clone(),
+            reply: reply.clone(),
+            sent: seconds(message.sent),
+            answered: seconds(answered),
+        })
+    }
+
+    /// The answered message again, its panes unknown (they belonged to the
+    /// run that saved it).
+    pub fn message(&self) -> Message {
+        Message {
+            id: self.id.clone(),
+            sender: String::new(),
+            sender_label: self.sender_label.clone(),
+            sender_root: self.sender_root.clone(),
+            target: String::new(),
+            target_folder: self.target_folder.clone(),
+            target_name: self.target_name.clone(),
+            target_is_main: self.target_is_main,
+            agent: self.agent.clone(),
+            body: self.body.clone(),
+            text: framed(&self.sender_label, &self.body),
+            mode: Mode::FollowUp,
+            state: State::Answered(self.reply.clone()),
+            waiting_for: None,
+            sent: UNIX_EPOCH + Duration::from_secs(self.sent),
+        }
+    }
+}
+
+/// `.git/impulse/replies.json`, for the repository whose common git
+/// directory is `common_git_directory`.
+pub fn saved_replies_path(common_git_directory: &str) -> String {
+    join(
+        &TaskRegistry::directory(common_git_directory),
+        "replies.json",
+    )
+}
+
+/// The replies saved in a repository, oldest first; none when the file is
+/// missing or unreadable.
+pub fn saved_replies(common_git_directory: &str) -> Vec<SavedReply> {
+    safe_fs::read_limited(
+        Path::new(&saved_replies_path(common_git_directory)),
+        SAVED_REPLIES_LIMIT,
+    )
+    .ok()
+    .and_then(|data| serde_json::from_slice::<SavedReplies>(&data).ok())
+    .map(|saved| saved.replies)
+    .unwrap_or_default()
+}
+
+/// The last reply the workspace at `folder` gave the sender's workspace at
+/// `sender_root` (both canonical), among `replies`.
+pub fn saved_reply<'a>(
+    replies: &'a [SavedReply],
+    sender_root: &str,
+    folder: &str,
+) -> Option<&'a SavedReply> {
+    replies
+        .iter()
+        .rev()
+        .find(|r| r.sender_root == sender_root && r.target_folder == folder)
+}
+
+/// Save `reply` in the repository's file, in place of the one before it
+/// from the same sender's workspace to the same workspace, keeping the last
+/// [`SAVED_REPLIES`]. Written through nothing planted in `.git/impulse`
+/// (`safe_fs::write_inside`). Callers serialize their saves.
+pub fn save_reply(common_git_directory: &str, reply: SavedReply) -> io::Result<()> {
+    let mut replies = saved_replies(common_git_directory);
+    replies.retain(|r| {
+        !(r.sender_root == reply.sender_root && r.target_folder == reply.target_folder)
+    });
+    replies.push(reply);
+    let extra = replies.len().saturating_sub(SAVED_REPLIES);
+    replies.drain(..extra);
+    let data = serde_json::to_vec_pretty(&SavedReplies { replies })
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    safe_fs::write_inside(
+        Path::new(common_git_directory),
+        Path::new("impulse/replies.json"),
+        &data,
+        Some(0o600),
+    )
+}
+
 pub fn typing(activity: AgentActivity, draft: &DraftGuard) -> Typing {
     match activity {
         AgentActivity::Gone => Typing::Never,
@@ -618,6 +773,7 @@ mod tests {
         NewMessage {
             sender: sender.into(),
             sender_label: "Claude Code in workspace app (the main checkout of app)".into(),
+            sender_root: format!("/r/{sender}"),
             target: target.into(),
             target_folder: folder.into(),
             target_name: "fix".into(),
@@ -633,6 +789,56 @@ mod tests {
             text: Some(text.into()),
             ended: TurnEnd::Finished,
         }
+    }
+
+    #[test]
+    fn answered_messages_are_saved_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let common = format!("{}/.git", dir.path().display());
+        std::fs::create_dir(&common).unwrap();
+        let mut mailbox = Mailbox::default();
+        let id = mailbox.add(new("a", "p", "/r/fix"), true, SystemTime::now());
+        assert!(SavedReply::from_message(mailbox.get(&id).unwrap(), SystemTime::now()).is_none());
+        mailbox.delivered(&id);
+        mailbox.turn_ended("p", &finished("Done: 3 commits."));
+        let saved = SavedReply::from_message(mailbox.get(&id).unwrap(), SystemTime::now()).unwrap();
+        save_reply(&common, saved.clone()).unwrap();
+        assert_eq!(
+            saved_replies_path(&common),
+            format!("{common}/impulse/replies.json")
+        );
+        let replies = saved_replies(&common);
+        let found = saved_reply(&replies, "/r/a", "/r/fix").unwrap();
+        assert_eq!(found, &saved);
+        let message = found.message();
+        assert_eq!(message.state, State::Answered(finished("Done: 3 commits.")));
+        assert_eq!(message.target_name, "fix");
+        assert_eq!(saved_reply(&replies, "/r/b", "/r/fix"), None);
+        assert_eq!(saved_reply(&replies, "/r/a", "/r/other"), None);
+
+        // A later reply to the same sender replaces it; another sender's
+        // stays, and the file keeps the last SAVED_REPLIES.
+        let mut later = saved.clone();
+        later.reply = finished("Done again.");
+        save_reply(&common, later).unwrap();
+        let mut other = saved.clone();
+        other.sender_root = "/r/b".into();
+        save_reply(&common, other).unwrap();
+        let replies = saved_replies(&common);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(
+            saved_reply(&replies, "/r/a", "/r/fix").unwrap().reply,
+            finished("Done again.")
+        );
+        for n in 0..SAVED_REPLIES + 5 {
+            let mut more = saved.clone();
+            more.target_folder = format!("/r/t{n}");
+            save_reply(&common, more).unwrap();
+        }
+        let replies = saved_replies(&common);
+        assert_eq!(replies.len(), SAVED_REPLIES);
+        assert_eq!(saved_reply(&replies, "/r/a", "/r/fix"), None);
+        assert!(saved_reply(&replies, "/r/a", &format!("/r/t{}", SAVED_REPLIES + 4)).is_some());
     }
 
     #[test]

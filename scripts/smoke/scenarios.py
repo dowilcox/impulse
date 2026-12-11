@@ -1163,6 +1163,11 @@ MESSAGE_ACTIONS = [
     f"until=20:file:{MESSAGES / 'reply-done'}",
     f"run=impulse tasks wait --main --timeout 10 > {MESSAGES / 'wait.txt'} 2>&1; touch {MESSAGES / 'wait-done'}",
     f"until=30:file:{MESSAGES / 'wait-done'}", "sleep=1", "dump=messages-done",
+    # The reply is saved in the repository: another terminal of the
+    # workspace (as one after a restart) reads it there.
+    "newtab", "until=prompt",
+    f"run=impulse tasks reply --main > {MESSAGES / 'saved-reply.txt'} 2>&1; touch {MESSAGES / 'saved-done'}",
+    f"until=20:file:{MESSAGES / 'saved-done'}",
     # A second agent in the same checkout: opencode, then --pane.
     "newtab", "until=prompt", "run=opencode inbox", f"until=40:file:{OPENCODE_OUT / 'inbox.json'}", "sleep=3",
     "newtab", "until=prompt",
@@ -1228,6 +1233,13 @@ def check_messages(run) -> None:
     run.expect(reply.get("state") == "answered" and reply.get("reply") == "Hello from Pi (message 1)."
                and reply.get("isMainCheckout") is True,
                "tasks reply --main reads the same reply", reply)
+    file = PROJECT / ".git" / "impulse" / "replies.json"
+    saved = json.loads(file.read_text()).get("replies", []) if file.exists() else []
+    run.expect(len(saved) == 1 and saved[0].get("targetIsMain")
+               and saved[0].get("reply", {}).get("text", "").startswith("Hello from"),
+               "the last reply from the workspace is saved in the repository's .git/impulse/replies.json", saved)
+    run.expect("Hello from Pi (message 1)." in read("saved-reply.txt") and "Saved in the repository" in read("saved-reply.txt"),
+               "where another terminal of the workspace reads it, as one after a restart would", read("saved-reply.txt"))
     run.expect("no agent is working" in read("wait.txt") or "stopped working" in read("wait.txt"),
                "tasks wait --main answers once Pi is done and the message answered", read("wait.txt"))
     two = read("two-agents.txt")

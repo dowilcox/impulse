@@ -266,7 +266,7 @@ impulse tasks reply <task>|--main [--wait [--timeout <seconds>]] [--json]
 
 `send` sends the agent running in a task, or with `--main` in the main checkout, a message: the words after the options, the file `--file` names, or standard input (`-`), at most 16 KB. Impulse asks you first unless you've allowed it. It prints the message's id and how far it got: delivered, queued (and why), or declined. `--now` gives it to an agent that can take it mid-turn (Pi, opencode) as soon as its current tool calls finish; `--pane` picks the agent when the workspace runs more than one, by the terminal id `impulse tasks show` lists; `--wait` waits for the reply and prints it. `send` only works from the pane's own shell or a program it started, like `split`.
 
-`reply` prints the reply to the last message you sent that workspace, or says it hasn't come yet; `--wait` waits for it. `--json` prints the message as JSON: its `id`, `task`, `agent`, `pane`, `state` (`awaiting approval`, `queued`, `handed out`, `delivered`, `answered`, `declined` or `failed`), `note`, `reply` and `turnEnded`.
+`reply` prints the reply to the last message you sent that workspace, or says it hasn't come yet; `--wait` waits for it. The last reply a workspace gave yours is also saved in the repository (`.git/impulse/replies.json`), so after Impulse restarts, or from another terminal of your workspace, `reply` still prints it. `--json` prints the message as JSON: its `id`, `task`, `agent`, `pane`, `state` (`awaiting approval`, `queued`, `handed out`, `delivered`, `answered`, `declined` or `failed`), `note`, `reply` and `turnEnded`.
 
 ```
 $ impulse tasks send fix-elevation --wait "Also convert the trail lengths."
