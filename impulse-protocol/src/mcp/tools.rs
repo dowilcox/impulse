@@ -194,8 +194,11 @@ fn tasks() -> Vec<McpTool> {
             "Send a message to the agent running in a task, or in the main checkout, and optionally wait for its \
              reply: follow-up work after reviewing a task, a question for the agent that coordinates from the main \
              checkout. The agent gets it with a line saying it's from you, through Impulse. Impulse asks the user \
-             first unless they allowed it, and answers with the message's id and whether it was delivered, queued \
-             (and why) or declined. By default the message reaches a working agent once it has finished; `now` \
+             first unless they allowed it; while it's asking about another message, yours waits its turn (send \
+             several at once and they're asked about one after another, or go without asking once the user allows \
+             you). It answers with the message's id and whether it was delivered, queued (and why) or declined. \
+             An agent create_task started on a brief needs no message to begin: one sent before the brief has \
+             started waits for it. By default the message reaches a working agent once it has finished; `now` \
              gives it to the agent as soon as its current tool calls finish (where the agent can take it that \
              way). The reply is the agent's last message at the end of the turn that handles it: wait for it \
              here, or later with get_task_reply. Name the task by its folder or branch, or the main checkout by \
@@ -250,7 +253,9 @@ fn tasks() -> Vec<McpTool> {
             "The reply to the last message you sent a task's agent (or the main checkout's) with send_to_task: \
              its last message at the end of the turn that handled yours. If it hasn't answered yet, it says so \
              (and how far the message got) rather than giving older text; with `wait`, it waits for the reply up \
-             to timeout_seconds.",
+             to timeout_seconds. Replies are saved in the repository, so the last one each workspace gave yours is \
+             still there after Impulse restarts, or when you ask from another terminal of your workspace: it says \
+             when the answer comes from there.",
         )
         .property("task", string(TASK))
         .property("main", main_property())
@@ -735,7 +740,10 @@ fn task_actions() -> Vec<McpTool> {
              as a workspace, optionally with an agent started there on a brief you write. Use it to split work \
              into independent pieces that can run in parallel. Impulse shows the user its New Task sheet filled \
              in from this, and waits: the answer is the task they created (with any changes they made) or that \
-             they declined. Setup scripts and copied files are the project's own, as for any new task.",
+             they declined. Setup scripts and copied files are the project's own, as for any new task. An agent \
+             started with a brief begins on it by itself, with no message from you; if it shows needs input \
+             before its first turn, it is asking the user something at start-up (allowing a project's MCP server, \
+             say), and starts on the brief once they answer.",
         )
         .property(
             "title",
