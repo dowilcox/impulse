@@ -2,6 +2,14 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.4.2
+
+### Improvements
+
+- Every task tool works in other repositories, so one agent can run tasks across several repositories from one place. `list_tasks`, `get_task`, `wait_for_task`, `send_to_task`, `get_task_reply`, `create_task`, `finish_task` and `archive_task` take a `repository` (the absolute path of any of its checkouts), or a task's or main checkout's folder path in place of its name. From a shell, `impulse tasks --repo <path> …`. A task in another repository is started only while that repository is open in the window (`open_workspace` opens it), and only an agent's own processes in the terminal can name another repository, as a `cd` there would.
+- Messages can go to another repository's agents. Impulse asks about each workspace they go to, as before, and with **Send it in trusted projects** a message from another repository is still asked about unless you allowed that sender for that workspace.
+- The task tools' descriptions tell agents what 1.4.1 changed: messages sent while you're asked about another wait their turn, replies are saved and outlive a restart, and an agent started on a brief needs no message to begin.
+
 ## 1.4.1
 
 ### Improvements
