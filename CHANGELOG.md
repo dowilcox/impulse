@@ -2,6 +2,18 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.4.1
+
+### Improvements
+
+- `wait_for_task` (`impulse tasks wait`) waits on tasks in any repository, named by their folder's path, and on several at once: give it `tasks` (or several names) and it answers when the first stops, listing each one, stopped or working, with its agents' states (`finished`, `idle`, `needs input`), so an agent coordinating tasks across repositories needs no shell loops.
+- A task's reply now outlives a restart. The last reply each workspace gave yours is saved in the repository (`.git/impulse/replies.json`), and `get_task_reply` (`impulse tasks reply`) gives it after Impulse restarts, saying where it came from.
+
+### Fixes
+
+- Several agents can send messages at once. While Impulse asks you about one, the others wait their turn, and their senders with them, instead of being refused with "Another agent's message is waiting for the user's answer". One from a sender you've just allowed goes without asking.
+- A task's Pi no longer loses its brief. An extension that asks at start-up, such as an MCP extension asking to allow a project's server, held the brief until answered while Impulse showed Pi as idle. An agent that then sent it a message made Pi drop the brief once you answered. Pi now shows **Needs your input** for such a question, and other agents' messages wait until its brief has started. Reinstall the Pi extension from Agent Integration (it shows as out of date) to get this.
+
 ## 1.4.0
 
 ### Improvements
