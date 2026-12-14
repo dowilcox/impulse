@@ -45,6 +45,10 @@ pub enum AgentHook {
     /// The user stopped the turn (Esc): back to idle with nothing to flag,
     /// as when Claude Code's hooks fall silent after one.
     Interrupted,
+    /// A question asked outside a turn (one of Pi's extensions asking at
+    /// start-up, before its first prompt goes) was answered: back to idle,
+    /// or to the turn the prompt then starts.
+    Answered,
     /// The turn ended with subagents still running in the background: the
     /// agent takes another turn when they finish, so it's still working.
     AwaitingSubagents,
@@ -213,6 +217,7 @@ impl AgentStateMachine {
                     | AgentHook::Stopped
                     | AgentHook::Failed(_)
                     | AgentHook::Interrupted
+                    | AgentHook::Answered
                     | AgentHook::Status(_)
             )
         );
@@ -255,6 +260,10 @@ impl AgentStateMachine {
                         self.transition(AgentState::Done, now)
                     }
                     AgentHook::Interrupted => self.transition(AgentState::Idle, now),
+                    AgentHook::Answered => {
+                        self.state == AgentState::NeedsInput
+                            && self.transition(AgentState::Idle, now)
+                    }
                     AgentHook::UsedTool(tool) => {
                         // Tools also run in parallel subagents and after Stop
                         // (background tasks): only the one that was waiting
@@ -792,6 +801,28 @@ mod tests {
             states,
             [Idle, Working, NeedsInput, Working, Done, Working, Done]
         );
+
+        // A question at start-up (an extension asking before the first
+        // prompt goes) needs the user until it's answered, then the agent
+        // is idle, or works on that prompt.
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        let start = [
+            ("SessionStart", None),
+            ("prompt.start", Some("Allow project MCP server?")),
+            ("prompt.closed", None),
+            ("UserPromptSubmit", None),
+            ("prompt.closed", None),
+        ];
+        let mut states = Vec::new();
+        for (offset, (name, message)) in start.into_iter().enumerate() {
+            hook(
+                &mut machine,
+                event(name, None, message).unwrap(),
+                c.at(offset as f64),
+            );
+            states.push(machine.state());
+        }
+        assert_eq!(states, [Idle, NeedsInput, Idle, Working, Working]);
     }
 
     #[test]

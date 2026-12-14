@@ -21,8 +21,14 @@
 //   pi inbox    waits at its prompt for other agents' messages: the first
 //               it can't take (as while compacting), so Impulse hands it
 //               out again; each it takes runs a turn that answers it
+//   pi startup -- <brief>
+//               started with a first prompt that an extension's question
+//               at start-up holds (an MCP server's approval) until
+//               ~/pi/startup-answer appears; then the prompt runs. Real Pi
+//               drops that prompt if a message comes first, so the order
+//               they ran in is saved
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -42,6 +48,8 @@ const tools = new Map();
 const received = [];
 const notes = [];
 let refused = 0;
+// What ran, in order: the first prompt ("brief") and messages.
+const order = [];
 const pi = {
   // Pi's sendUserMessage: idle, it starts a turn at once.
   sendUserMessage(text, options) {
@@ -50,6 +58,7 @@ const pi = {
       throw new Error("Agent is compacting");
     }
     received.push({ text, deliverAs: options?.deliverAs ?? null });
+    order.push("message");
     void answer(text);
   },
   on(event, handler) {
@@ -138,7 +147,7 @@ await emit("session_start", { reason: "startup" });
 result.tools = [...tools.keys()];
 console.log(`Pi (stand-in): ${mode}`);
 
-if (mode !== "idle" && mode !== "inbox") {
+if (mode !== "idle" && mode !== "inbox" && mode !== "startup") {
   const options = { sections: {}, selectedTools: [] };
   await emit("before_agent_start", {
     messageType: "user",
@@ -178,6 +187,22 @@ if (mode === "turn" || mode === "nested") {
     errorMessage: "429 Too Many Requests: rate limited",
   });
   console.log("Error: 429 Too Many Requests: rate limited");
+} else if (mode === "startup") {
+  // An extension asks at start-up, holding the first prompt.
+  const title = "Allow project MCP server “laravel-boost”?";
+  await emit("ui_prompt_start", { reason: "ui_prompt", kind: "select", title });
+  const answered = join(home, "pi", "startup-answer");
+  while (!existsSync(answered)) await pause(0.5);
+  await emit("ui_prompt_end", { reason: "ui_prompt", kind: "select", title });
+  order.push("brief");
+  await emit("agent_start");
+  await pause(1);
+  await settle({
+    role: "assistant",
+    stopReason: "stop",
+    content: [{ type: "text", text: "Brief done." }],
+  });
+  writeFileSync(join(home, "pi", "startup-order.json"), JSON.stringify({ order }));
 } else if (mode === "aborted") {
   // Pi's own words for a run stopped with Esc.
   await pause(2);
@@ -205,6 +230,6 @@ async function answer(text) {
   console.log("Done.");
   writeFileSync(
     join(home, "pi", `${mode}-received.json`),
-    JSON.stringify({ received, notes, refused }),
+    JSON.stringify({ received, notes, refused, order }),
   );
 }

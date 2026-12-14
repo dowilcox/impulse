@@ -37,6 +37,9 @@ pub fn hook(
                 title => format!("Pi needs your input: {title}"),
             }),
             "prompt.end" => AgentHook::UsedTool(None),
+            // A dialog before Pi's first turn (an extension asking at
+            // start-up, which holds the first prompt) was answered.
+            "prompt.closed" => AgentHook::Answered,
             // Stopped with Esc: nothing to flag, as when Claude Code is.
             "Interrupted" => AgentHook::Interrupted,
             _ => return None,
@@ -319,6 +322,7 @@ mod tests {
             Some(AgentHook::Notification("Pi needs your input".into()))
         );
         assert_eq!(pi("prompt.end", None), Some(AgentHook::UsedTool(None)));
+        assert_eq!(pi("prompt.closed", None), Some(AgentHook::Answered));
         assert_eq!(pi("ProjectTrust", None), None);
         // opencode's names mean nothing from Pi.
         assert_eq!(pi("session.execution.started", None), None);

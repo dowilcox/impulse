@@ -28,6 +28,13 @@ import { resolve } from "node:path";
 
 const cli = process.env.IMPULSE_CLI;
 
+// How long other agents' messages wait for Pi's first prompt to start
+// (counted from the session's start, or a start-up dialog's answer), and a
+// moment more after a dialog outside a turn closes, for the prompt it held
+// to go first.
+const FIRST_PROMPT_WAIT = 60_000;
+const SETTLE_AFTER_DIALOG = 3_000;
+
 // The tools whose results Impulse may have a note for.
 const editTools = new Set(["edit", "write"]);
 const shellTool = "bash";
@@ -286,6 +293,25 @@ export default function (pi) {
   let said;
   // Other agents' messages, while a session runs.
   let messages;
+  // Pi was started with a first prompt (`pi -- <brief>`, as New Task starts
+  // it). Until its run starts, a message given to Pi makes it drop that
+  // prompt ("Agent is already processing"): an extension can hold the
+  // prompt back, asking a question at start-up (an MCP server's approval)
+  // or starting its servers. So messages wait for that run, for a dialog
+  // up outside a turn, and for a moment after one closes.
+  const firstPrompt = (() => {
+    const at = process.argv.indexOf("--");
+    return at >= 0 && process.argv.slice(at + 1).some((word) => word.trim() !== "");
+  })();
+  let awaitingFirst = firstPrompt;
+  // A turn has started in this session; dialogs up outside a turn; when
+  // messages may go at the latest while the first prompt is awaited.
+  let started = false;
+  let dialogs = 0;
+  let asked = false;
+  let holdUntil = 0;
+  const mayDeliver = () =>
+    working || (dialogs === 0 && (!awaitingFirst || Date.now() >= holdUntil));
   // Impulse's MCP server and its tools, for this session.
   let mcp;
   let tools = [];
@@ -341,10 +367,21 @@ export default function (pi) {
 
   pi.on("session_start", async (event, ctx) => {
     cwd = ctx.cwd ?? cwd;
+    // Before any wait: a start-up dialog may open meanwhile. Only the
+    // session Pi starts with has a first prompt.
+    if (event.reason !== "startup") {
+      awaitingFirst = false;
+      started = false;
+      dialogs = 0;
+      asked = false;
+    }
+    holdUntil = Math.max(holdUntil, Date.now() + FIRST_PROMPT_WAIT);
     await startTools();
     if (nested) return;
     messages?.stop();
     messages = inbox((message) => {
+      // Impulse hands it out again shortly.
+      if (!mayDeliver()) return false;
       try {
         pi.sendUserMessage(message.text, {
           deliverAs: message.mode === "steer" ? "steer" : "followUp",
@@ -400,6 +437,8 @@ export default function (pi) {
   pi.on("agent_start", async () => {
     failed = undefined;
     said = undefined;
+    started = true;
+    awaitingFirst = false;
     if (working) return;
     working = true;
     await send("UserPromptSubmit");
@@ -424,14 +463,32 @@ export default function (pi) {
   });
 
   // A dialog (an extension's question, the merge question below) waits for
-  // you mid-turn.
+  // you mid-turn, or before the first turn: an extension asking at
+  // start-up holds Pi's first prompt until you answer. One you open
+  // between turns yourself isn't reported.
   pi.on("ui_prompt_start", async (event) => {
-    if (!working) return;
-    await send("prompt.start", { message: event.title ?? "" });
+    if (!working) dialogs += 1;
+    if (working || !started) {
+      if (!working) asked = true;
+      await send("prompt.start", { message: event.title ?? "" });
+    }
   });
   pi.on("ui_prompt_end", async () => {
-    if (!working) return;
-    await send("prompt.end");
+    if (working) {
+      await send("prompt.end");
+      return;
+    }
+    dialogs = Math.max(0, dialogs - 1);
+    if (dialogs > 0) return;
+    // The first prompt goes on now: messages wait a moment longer.
+    holdUntil = Math.max(
+      Date.now() + SETTLE_AFTER_DIALOG,
+      awaitingFirst ? Date.now() + FIRST_PROMPT_WAIT : 0,
+    );
+    if (asked) {
+      asked = false;
+      await send("prompt.closed");
+    }
   });
 
   // Before a shell command: whether it merges a branch a task is still

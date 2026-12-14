@@ -1281,6 +1281,34 @@ def check_messages(run) -> None:
                "and both go, their senders waiting meanwhile", [read("queued-pi.txt"), read("queued-opencode.txt")])
 
 
+# Pi started with its brief (`pi -- <brief>`), held by an extension's
+# question at start-up: Impulse shows it needs input, and another agent's
+# message waits until the brief has started (real Pi drops its first prompt
+# when a message comes first).
+
+PI_STARTUP_ACTIONS = [
+    "until=prompt", "run=pi startup -- 'Apply the upgrade guide.'", "sleep=5", "dump=pi-startup-asking",
+    "newtab", "until=prompt",
+    f"run=impulse tasks show trailhead > {MESSAGES / 'startup-show.txt'} 2>&1",
+    f"run=impulse tasks send --main 'Please start on your brief.' > {MESSAGES / 'startup-sent.txt'} 2>&1",
+    "until=20:sheet", "sheet-button=Send", "sleep=8",
+    f"run=mkdir -p {PI_OUT} && touch {PI_OUT / 'startup-answer'}",
+    f"until=40:file:{PI_OUT / 'startup-received.json'}", "sleep=2", "dump=pi-startup-done",
+]
+
+
+def check_pi_startup(run) -> None:
+    show = (MESSAGES / "startup-show.txt").read_text() if (MESSAGES / "startup-show.txt").exists() else ""
+    run.expect("Pi in terminal" in show and "(needs input)" in show,
+               "a question at start-up shows Pi as needing input, not idle", show)
+    file = PI_OUT / "startup-received.json"
+    got = json.loads(file.read_text()) if file.exists() else {}
+    run.expect(got.get("order") == ["brief", "message"],
+               "another agent's message waits for the question's answer and the brief's start", got)
+    run.expect(got.get("received", [{}])[0].get("deliverAs") == "followUp",
+               "then goes as a follow-up", got.get("received"))
+
+
 def mcp_call(id: int, method: str, params: dict | None = None) -> str:
     return json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params or {}})
 
@@ -1684,6 +1712,9 @@ SCENARIOS = [
                                   "it, picked with --pane, through its plugin; two messages at once, asked about "
                                   "in turn; tasks wait across repositories",
      "session": ONE, "setup": setup_messages, "actions": MESSAGE_ACTIONS, "check": check_messages},
+    {"name": "pi-startup", "about": "Pi started with its brief and held by an extension's question at start-up: "
+                                    "needs input, and a message waits for the brief",
+     "session": ONE, "setup": setup_messages, "actions": PI_STARTUP_ACTIONS, "check": check_pi_startup},
     {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the New Task sheet, "
                              "an agent finishing its own task",
      "session": folder_session(REPO_ROOT), "setup": setup_mcp, "actions": MCP_ACTIONS, "check": check_mcp,
