@@ -235,18 +235,16 @@ pub(crate) struct Resolved {
 }
 
 /// The repository of the workspace at `root`, as a message's sender
-/// names it: its name, and whether `root` is its main checkout. `None`
-/// outside one.
+/// names it: its main checkout (canonical), and whether `root` is it.
+/// `None` outside one.
 fn sender_repository(root: &str) -> (Option<String>, bool) {
     let Some(own) = impulse_git::branches::repo_root(root) else {
         return (None, false);
     };
     let own = own.trim_end_matches('/');
-    let main = crate::tasks::main_checkout_root(own);
-    (
-        Some(name_of(&main)),
-        task_registry::canonical(own) == task_registry::canonical(&main),
-    )
+    let main = task_registry::canonical(&crate::tasks::main_checkout_root(own));
+    let in_main = task_registry::canonical(own) == main;
+    (Some(main), in_main)
 }
 
 /// The workspace `target` names, from the repository of `cwd`: a task by
@@ -1049,8 +1047,8 @@ struct Sender {
     workspace: Option<String>,
     /// Its workspace's folder.
     root: Option<String>,
-    /// That folder's repository, by name (looked up off the main thread),
-    /// and whether it's the main checkout.
+    /// That folder's repository, by its main checkout (canonical, looked
+    /// up off the main thread), and whether it's the main checkout.
     repository: Option<String>,
     in_main: bool,
 }
@@ -1247,7 +1245,7 @@ impl Workbench {
             sender_label: task_messages::sender_label(
                 &sender.agent,
                 &workspace,
-                sender.repository.as_deref(),
+                sender.repository.as_deref().map(name_of).as_deref(),
                 sender.in_main,
             ),
             sender_root: sender
@@ -1281,6 +1279,8 @@ impl Workbench {
                 project_trusted,
                 allowed_until_quit: allowed,
                 sent_this_turn: sent,
+                from_other_repository: sender.repository.as_deref()
+                    != Some(task_registry::canonical(&resolved.main).as_str()),
             },
         );
         // Let through by trust alone, not by the user: checked again before

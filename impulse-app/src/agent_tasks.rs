@@ -484,6 +484,7 @@ impl Workbench {
 
     /// `impulse tasks show <task>` (get_task): a task of the repository at
     /// `place`, or the one whose folder `name` is.
+    #[allow(clippy::too_many_arguments)]
     fn show_task(
         &mut self,
         name: String,
@@ -1270,6 +1271,12 @@ impl Workbench {
                     .root
                     .to_string_lossy()
                     .into_owned();
+                // A task named by its path is answered about by its name.
+                let name = if Path::new(&name).is_absolute() {
+                    name_of(&root)
+                } else {
+                    name
+                };
                 workbench.open_finish_task(Some(index), window, cx);
                 let view = workbench.workspaces.get(index).and_then(|w| {
                     w.all_surfaces().find_map(|s| match s {
@@ -1404,6 +1411,12 @@ impl Workbench {
             };
             let id = workbench.workspaces[index].id;
             let root = workbench.workspaces[index].root.clone();
+            // A task named by its path is answered about by its name.
+            let name = if Path::new(&name).is_absolute() {
+                name_of(&root.to_string_lossy())
+            } else {
+                name
+            };
             if !crate::agent_notify::app_in_front(cx) {
                 window.request_attention();
             }

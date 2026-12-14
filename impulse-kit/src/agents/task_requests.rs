@@ -171,6 +171,9 @@ pub struct MessageRequest {
     /// Messages this pane sent that workspace since its user last started
     /// a turn.
     pub sent_this_turn: usize,
+    /// The sender's workspace is in another repository (or none): trusting
+    /// the receiving one says nothing about where the message came from.
+    pub from_other_repository: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +202,8 @@ pub fn decide_message(setting: Setting, request: MessageRequest) -> MessageDecis
     }
     let trusted = setting == Setting::TrustedProjects
         && request.repository_trusted
-        && request.project_trusted;
+        && request.project_trusted
+        && !request.from_other_repository;
     if trusted || request.allowed_until_quit {
         MessageDecision::Send
     } else {
@@ -393,6 +397,7 @@ mod tests {
             project_trusted: project,
             allowed_until_quit: allowed,
             sent_this_turn: sent,
+            from_other_repository: false,
         };
         assert_eq!(
             decide_message(Setting::Ask, message(true, true, false, 0)),
@@ -428,6 +433,20 @@ mod tests {
             MessageDecision::Refuse(why) => assert!(why.contains("agent_task_messages"), "{why}"),
             other => panic!("off refuses: {other:?}"),
         }
+        // From another repository, perhaps an untrusted one, into a trusted
+        // one: trusting the receiver isn't enough, but allowing the sender is.
+        let elsewhere = |allowed| MessageRequest {
+            from_other_repository: true,
+            ..message(true, true, allowed, 0)
+        };
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, elsewhere(false)),
+            MessageDecision::Ask
+        );
+        assert_eq!(
+            decide_message(Setting::TrustedProjects, elsewhere(true)),
+            MessageDecision::Send
+        );
     }
 
     #[test]

@@ -1135,6 +1135,7 @@ def check_pi(run) -> None:
 
 MESSAGES = HOME / "messages"
 OTHER_REPOSITORY = HOME / "Code" / "trail-ui"
+OTHER_TASK = HOME / "Code" / "trail-ui.worktrees" / "other-work"
 
 
 def setup_messages() -> None:
@@ -1148,8 +1149,10 @@ def setup_messages() -> None:
     for source in OPENCODE_PLUGIN_SOURCE.iterdir():
         write(OPENCODE_CONFIG / "plugins" / "impulse" / source.name, source.read_bytes())
     MESSAGES.mkdir(parents=True, exist_ok=True)
-    # Another repository, for waiting across repositories.
-    subprocess.run(["git", "init", "-q", str(OTHER_REPOSITORY)], check=True)
+    # Another repository, for its tasks from this one.
+    git(OTHER_REPOSITORY.parent, "init", "-q", "-b", "main", str(OTHER_REPOSITORY))
+    write(OTHER_REPOSITORY / "README.md", "# trail-ui\n")
+    make_demo.commit("Start", "maya", 1, cwd=OTHER_REPOSITORY)
 
 
 MESSAGE_ACTIONS = [
@@ -1204,6 +1207,15 @@ MESSAGE_ACTIONS = [
     f"impulse tasks --repo /nowhere > {MESSAGES / 'other-nowhere.txt'} 2>&1; "
     f"touch {MESSAGES / 'other-done'}",
     f"until=30:file:{MESSAGES / 'other-done'}",
+    # Once it's open in the window, a task there, then archived by its path.
+    f"run=impulse workspaces open {OTHER_REPOSITORY} && "
+    f"impulse tasks --repo {OTHER_REPOSITORY} new 'Other work' > {MESSAGES / 'other-created.txt'} 2>&1",
+    "until=30:sheet", "sleep=2", "dump=other-asks",
+    "task-sheet-create", f"until=60:file:{OTHER_TASK}", "sleep=4",
+    "select-workspace=trailhead", "newtab", "until=prompt",
+    f"run=impulse tasks show {OTHER_TASK} > {MESSAGES / 'other-task.txt'} 2>&1; "
+    f"impulse tasks archive {OTHER_TASK} > {MESSAGES / 'other-archived.txt'} 2>&1",
+    "until=10:sheet", "sheet-button=Archive", f"until=30:no-file:{OTHER_TASK}", "sleep=2",
 ]
 
 
@@ -1297,6 +1309,15 @@ def check_messages(run) -> None:
                "a task in another repository needs it open in the window, and says how", read("other-new.txt"))
     run.expect("/nowhere isn't in a git repository" in read("other-nowhere.txt"),
                "a --repo outside any repository is refused", read("other-nowhere.txt"))
+    sheet = run.dump("other-asks").get("taskSheet") or {}
+    run.expect(sheet.get("title") == "Other work" and "trailhead" in (sheet.get("requestedBy") or ""),
+               "once open, tasks --repo new shows New Task for that repository, saying who asked", sheet)
+    run.expect("Started task other-work" in read("other-created.txt"),
+               "and answers with the task it started there", read("other-created.txt"))
+    run.expect("other-work" in read("other-task.txt") and "no task named" not in read("other-task.txt"),
+               "tasks show takes another repository's task by its path", read("other-task.txt"))
+    run.expect("Archived other-work" in read("other-archived.txt") and not OTHER_TASK.exists(),
+               "and tasks archive archives it by its path, asking first", read("other-archived.txt"))
     first = " ".join((run.dump("messages-queued-first").get("sheets") or [{}])[0].get("texts", []))
     second = " ".join((run.dump("messages-queued-second").get("sheets") or [{}])[0].get("texts", []))
     run.expect({"Queued for Pi." in first, "Queued for Pi." in second} == {True, False}

@@ -1054,7 +1054,7 @@ pub fn catalog() -> Vec<SettingItem> {
             Some("No limit"), Some("Per repository. Archive or finish one to make room.")),
         choice("agent_task_messages", "When an agent sends another agent a message", Terminal, "Agents",
             &[("ask", "Ask me"), ("trusted_projects", "Send it in trusted projects"), ("off", "Don't allow it")],
-            Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Past 5 messages in one of its turns, it always asks.")),
+            Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout, of the sender's repository or another one. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Trusted projects: a trusted repository whose project settings you trusted, from an agent in that same repository, otherwise ask. Past 5 messages in one of its turns, it always asks.")),
         choice("agent_tool_terminal_output", "Agents may read terminal output", Terminal, "Agents",
             &[("workspace", "In their own workspace"), ("window", "In the whole window"), ("off", "Never")],
             Some("The commands and output of other terminals, through the MCP server's list_command_blocks and get_block_output (and impulse blocks). Output can hold secrets.")),

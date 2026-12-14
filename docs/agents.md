@@ -517,11 +517,11 @@ impulse tasks reply fix-elevation
 
 A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit, or until that agent quits or starts a new session (the next one in the terminal is asked about again). The questions come one at a time: a message sent while another's question is up waits for its turn, and its sender waits with it, so several agents can send at once. A waiting message from a sender you've just allowed goes without asking. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
 
-| Value              | What happens                                                                                   |
-| ------------------ | ---------------------------------------------------------------------------------------------- |
-| `ask` (default)    | Impulse asks, unless you allowed that sender's messages to that workspace until Impulse quits. |
-| `trusted_projects` | Messages go without asking when the repository is trusted and so are its project settings.     |
-| `off`              | Agents can't send messages; the MCP server doesn't offer `send_to_task` or `get_task_reply`.   |
+| Value              | What happens                                                                                                                                                                                              |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ask` (default)    | Impulse asks, unless you allowed that sender's messages to that workspace until Impulse quits.                                                                                                            |
+| `trusted_projects` | Messages go without asking when the repository is trusted and so are its project settings, and the sender works in that same repository: a message from another repository is asked about, as with `ask`. |
+| `off`              | Agents can't send messages; the MCP server doesn't offer `send_to_task` or `get_task_reply`.                                                                                                              |
 
 Whatever the setting, after 5 messages from one terminal to one workspace since its user last pressed Return in it, Impulse asks again: two agents can't keep each other going on their own (a state an agent reports itself doesn't count). The message is at most 16 KB, without control characters, and so is the reply passed back. A message still waiting when you turn messages `off`, or, when it went without asking because the repository was trusted, when you restrict the repository, isn't delivered.
 
