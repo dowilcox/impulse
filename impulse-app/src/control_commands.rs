@@ -122,6 +122,17 @@ impl Workbench {
             && ["new", "finish", "archive", "send"]
                 .iter()
                 .any(|k| args.contains_key(*k));
+        // Another repository's tasks, named by `--repo` or a task's path,
+        // are for the pane's own processes, as a `cd` there would be.
+        let elsewhere = request.command == "tasks"
+            && (args.contains_key("repository")
+                || ["show", "reply", "wait"].iter().any(|k| {
+                    args.get(*k).is_some_and(|names| {
+                        names
+                            .lines()
+                            .any(|name| std::path::Path::new(name.trim()).is_absolute())
+                    })
+                }));
         // Opening or closing a workspace or terminal changes what the user
         // has in front of them, and the editor's selection is their text.
         let changes_workspaces = request.command == "workspaces"
@@ -130,6 +141,7 @@ impl Workbench {
             request.command.as_str(),
             "split" | "tab" | "checkpoint" | "close-terminal" | "editor"
         ) || changes_tasks
+            || elsewhere
             || changes_workspaces;
         if needs_shell && !from_shell {
             if terminal.is_none() {

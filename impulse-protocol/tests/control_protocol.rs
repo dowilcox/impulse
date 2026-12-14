@@ -304,6 +304,30 @@ fn tasks_lists_and_waits() {
 }
 
 #[test]
+fn tasks_take_another_repository() {
+    assert_eq!(
+        arguments(&["tasks", "--repo", "../app", "--json"]),
+        Some(map(&[("repository", "/repo/app"), ("json", "1")]))
+    );
+    assert_eq!(
+        arguments(&["tasks", "--json", "--repo", "/code/app", "show", "fix"]),
+        Some(map(&[
+            ("json", "1"),
+            ("repository", "/code/app"),
+            ("show", "fix")
+        ]))
+    );
+    let send = arguments(&["tasks", "--repo", "/code/app", "send", "--main", "Hi"]).unwrap();
+    assert_eq!(
+        send.get("repository").map(String::as_str),
+        Some("/code/app")
+    );
+    assert_eq!(send.get("main").map(String::as_str), Some("1"));
+    assert_eq!(parse(&["tasks", "--repo"]), None);
+    assert_eq!(parse(&["tasks", "--repo", "--json"]), None);
+}
+
+#[test]
 fn tasks_send_and_reply() {
     let send = parse(&["tasks", "send", "fix-login", "Also", "add", "a", "test"]).unwrap();
     assert_eq!(

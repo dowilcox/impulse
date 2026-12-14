@@ -159,9 +159,9 @@ pub enum Tasks {
 /// Which workspace a request is about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// A task's folder or branch, or the main checkout's listed name; for
-    /// `tasks wait`, also an absolute path to a task's or a main
-    /// checkout's folder, in any repository.
+    /// A task's folder or branch, or the main checkout's listed name; or
+    /// an absolute path to a task's or a main checkout's folder, in any
+    /// repository.
     Named(String),
     /// The main checkout (`--main`), whatever it's called.
     MainCheckout,

@@ -156,11 +156,19 @@ fn recent_workspace_changes(main: &str) -> Vec<Changes> {
 /// point of view of the workspace at `cwd`, agents not yet filled in. Off
 /// the main thread; `None` outside a repository.
 pub fn build_listing(cwd: &str) -> Option<TaskListing> {
-    let caller_root = repo_root(cwd)?;
-    let main = crate::tasks::main_checkout_root(&caller_root);
+    build_listing_of(cwd, cwd)
+}
+
+/// `build_listing` for the repository at `place`, seen from the workspace
+/// at `caller`, which may be in another repository: then none is the
+/// caller's and none shares its files.
+pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
+    let main = crate::tasks::main_checkout_root(&repo_root(place)?);
     let common = impulse_git::branches::common_git_directory(&main)?;
     let (tasks, changes) = workspace_changes(&main);
-    let caller = task_registry::canonical(&caller_root);
+    let caller = repo_root(caller)
+        .map(|root| task_registry::canonical(&root))
+        .unwrap_or_default();
     // The task's own env file (its ports and values) is no overlap.
     let env_file = crate::tasks::project_config(&main)
         .map(|c| c.env_file)

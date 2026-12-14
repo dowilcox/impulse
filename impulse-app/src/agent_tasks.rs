@@ -29,7 +29,7 @@ use impulse_protocol::command::{Command, Target, Tasks};
 use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
 use serde::Serialize;
 
-use crate::agent_hooks::{build_listing, fill_agents};
+use crate::agent_hooks::{build_listing_of, fill_agents};
 use crate::agent_messages::{
     agent_panes, agents_at, folder_busy, resolve_anywhere, start_waiting, stop_waiting, Resolved,
 };
@@ -69,6 +69,10 @@ fn name_of(path: &str) -> String {
 
 fn repo_root(path: &str) -> Option<String> {
     impulse_git::branches::repo_root(path).map(|r| r.trim_end_matches('/').to_string())
+}
+
+fn not_a_repository(place: &str) -> String {
+    format!("{place} isn't in a git repository.")
 }
 
 thread_local! {
@@ -160,8 +164,8 @@ fn agent_named(id: &str) -> Result<&'static AgentKind, String> {
         })
 }
 
-/// One workspace in detail (`impulse tasks show`, get_task). Off the main
-/// thread.
+/// One workspace in detail (`impulse tasks show`, get_task), of the
+/// repository at `cwd`. Off the main thread.
 pub fn task_detail(workspace: Workspace, cwd: &str, trusted: bool) -> TaskDetail {
     let mut detail = TaskDetail::new(workspace);
     let workspace = &detail.workspace;
@@ -382,6 +386,23 @@ impl Workbench {
             }
             return self.project_summary(cwd, args.contains_key("json"), reply, cx);
         }
+        // The repository the request is about: the caller's, or another one
+        // it names (`--repo`, the tools' `repository`) by any of its
+        // checkouts. Task names may be absolute paths too.
+        let place = match args
+            .get("repository")
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+        {
+            Some(path) if !Path::new(path).is_absolute() => {
+                return failure(
+                    &reply,
+                    "The repository is named by the absolute path of one of its checkouts.",
+                )
+            }
+            Some(path) => path.trim_end_matches('/').to_string(),
+            None => cwd.clone(),
+        };
         if args.contains_key("wait") {
             let Command::Tasks(Tasks::Wait { tasks, timeout }) = request.parsed() else {
                 return failure(&reply, "usage: impulse tasks wait <task>|--main");
@@ -390,48 +411,64 @@ impl Workbench {
                 return failure(&reply, "usage: impulse tasks wait <task>|--main");
             }
             let caller = terminal.as_ref().map(|t| t.read(cx).agent.id.clone());
-            return self.wait_for_task(tasks, caller, cwd, timeout, reply, cx);
+            return self.wait_for_task(tasks, caller, place, timeout, reply, cx);
         }
         if args.contains_key("send") {
-            return self.send_task_message(request, cwd, terminal, reply, window, cx);
+            return self.send_task_message(request, place, terminal, reply, window, cx);
         }
         if args.contains_key("reply") {
-            return self.task_reply(request, cwd, terminal, reply, window, cx);
+            return self.task_reply(request, place, terminal, reply, window, cx);
         }
         if let Some(name) = args.get("show").cloned() {
-            return self.show_task(name, cwd, args.contains_key("json"), reply, window, cx);
+            return self.show_task(
+                name,
+                place,
+                cwd,
+                args.contains_key("json"),
+                reply,
+                window,
+                cx,
+            );
         }
         if args.contains_key("new") {
-            return self.request_task_from_agent(request, cwd, terminal, reply, window, cx);
+            return self.request_task_from_agent(request, place, cwd, terminal, reply, window, cx);
         }
         if let Some(name) = args.get("finish").cloned() {
-            return self.finish_task_from_agent(name, cwd, terminal, reply, window, cx);
+            return self.finish_task_from_agent(name, place, terminal, reply, window, cx);
         }
         if let Some(name) = args.get("archive").cloned() {
-            return self.archive_task_from_agent(name, cwd, reply, window, cx);
+            return self.archive_task_from_agent(name, place, reply, window, cx);
         }
         let json = args.contains_key("json");
-        self.task_listing(cwd, window, cx, move |_, listing, _, _| match listing {
-            Some(listing) => send(
-                &reply,
-                ControlResponse::answer(&listing, listing.text(), json),
-            ),
-            None => failure(&reply, "Not in a git repository."),
-        });
+        let missing = not_a_repository(&place);
+        self.task_listing(
+            place,
+            cwd,
+            window,
+            cx,
+            move |_, listing, _, _| match listing {
+                Some(listing) => send(
+                    &reply,
+                    ControlResponse::answer(&listing, listing.text(), json),
+                ),
+                None => failure(&reply, missing),
+            },
+        );
     }
 
-    /// The repository's workspaces as `impulse tasks` shows them, from the
-    /// point of view of the workspace at `cwd`: worked out off the main
-    /// thread, with the agents filled in on it.
+    /// The workspaces of the repository at `place` as `impulse tasks` shows
+    /// them, from the point of view of the workspace at `caller`: worked out
+    /// off the main thread, with the agents filled in on it.
     fn task_listing(
         &mut self,
-        cwd: String,
+        place: String,
+        caller: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Workbench, Option<TaskListing>, &mut Window, &mut Context<Workbench>)
             + 'static,
     ) {
-        let work = cx.background_spawn(async move { build_listing(&cwd) });
+        let work = cx.background_spawn(async move { build_listing_of(&place, &caller) });
         cx.spawn_in(window, async move |workbench, cx| {
             let mut listing = work.await;
             // Every window's agents, outside any window's update.
@@ -445,45 +482,66 @@ impl Workbench {
         .detach();
     }
 
-    /// `impulse tasks show <task>` (get_task).
+    /// `impulse tasks show <task>` (get_task): a task of the repository at
+    /// `place`, or the one whose folder `name` is.
     fn show_task(
         &mut self,
         name: String,
-        cwd: String,
+        place: String,
+        caller: String,
         json: bool,
         reply: Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let caller = cwd.clone();
-        self.task_listing(cwd, window, cx, move |workbench, listing, _, cx| {
-            let Some(listing) = listing else {
-                return failure(&reply, "Not in a git repository.");
-            };
-            let Some(workspace) = listing
-                .workspaces
-                .into_iter()
-                .find(|w| w.name == name || w.branch.as_deref() == Some(name.as_str()))
-            else {
-                return failure(&reply, format!("impulse tasks: no task named {name}"));
-            };
-            // Git reads in a folder that isn't trusted run no hooks or filters.
-            let trusted = workbench.trust.is_trusted(&workspace.path);
-            let agents = agent_panes(&agents_at(
-                &workspace.path,
-                Some((cx.entity_id(), &*workbench)),
-                cx,
-            ));
-            cx.background_spawn(async move {
-                let mut detail = task_detail(workspace, &caller, trusted);
-                detail.agents = agents;
-                send(
-                    &reply,
-                    ControlResponse::answer(&detail, detail.text(), json),
-                );
-            })
-            .detach();
-        });
+        let name = name.trim().trim_end_matches('/').to_string();
+        let by_path = Path::new(&name).is_absolute();
+        let place = if by_path { name.clone() } else { place };
+        let missing = not_a_repository(&place);
+        let repository = place.clone();
+        self.task_listing(
+            place,
+            caller,
+            window,
+            cx,
+            move |workbench, listing, _, cx| {
+                let Some(listing) = listing else {
+                    return failure(&reply, missing);
+                };
+                let folder = by_path
+                    .then(|| repo_root(&name).map(|root| task_registry::canonical(&root)))
+                    .flatten();
+                let Some(workspace) = listing.workspaces.into_iter().find(|w| match &folder {
+                    Some(folder) => &w.path == folder,
+                    None => w.name == name || w.branch.as_deref() == Some(name.as_str()),
+                }) else {
+                    return failure(
+                        &reply,
+                        if by_path {
+                            format!("{name} is neither a task nor a repository's main checkout.")
+                        } else {
+                            format!("impulse tasks: no task named {name}")
+                        },
+                    );
+                };
+                // Git reads in a folder that isn't trusted run no hooks or filters.
+                let trusted = workbench.trust.is_trusted(&workspace.path);
+                let agents = agent_panes(&agents_at(
+                    &workspace.path,
+                    Some((cx.entity_id(), &*workbench)),
+                    cx,
+                ));
+                cx.background_spawn(async move {
+                    let mut detail = task_detail(workspace, &repository, trusted);
+                    detail.agents = agents;
+                    send(
+                        &reply,
+                        ControlResponse::answer(&detail, detail.text(), json),
+                    );
+                })
+                .detach();
+            },
+        );
     }
 
     /// Answer once the agents of one of `tasks` stop working and every
@@ -660,10 +718,13 @@ impl Workbench {
 
     // MARK: New Task
 
-    /// `impulse tasks new` / create_task.
+    /// `impulse tasks new` / create_task: a task of the repository at
+    /// `place`, asked for from `cwd`.
+    #[allow(clippy::too_many_arguments)]
     fn request_task_from_agent(
         &mut self,
         request: &ControlRequest,
+        place: String,
         cwd: String,
         terminal: Option<Entity<TerminalView>>,
         reply: Reply,
@@ -723,11 +784,13 @@ impl Workbench {
             has_settings: bool,
             agent_tasks: usize,
         }
-        let caller_cwd = cwd.clone();
+        let (outcome_place, caller_cwd) = (place.clone(), cwd.clone());
+        let missing = not_a_repository(&place);
         let creations = Creations::start();
         let work = cx.background_spawn(async move {
-            let caller_root = repo_root(&cwd)?;
-            let main = tasks::main_checkout_root(&caller_root);
+            let main = tasks::main_checkout_root(&repo_root(&place)?);
+            // The caller may be in another repository, or none.
+            let caller_root = repo_root(&cwd).unwrap_or(cwd);
             let registry = tasks::registry(&main);
             let from_agent_task = from_agent_task(
                 &caller_root,
@@ -752,7 +815,7 @@ impl Workbench {
         let terminal_for_attention = terminal.clone();
         cx.spawn_in(window, async move |workbench, cx| {
             let Some(looked) = work.await else {
-                return failure(&reply, "Not in a git repository.");
+                return failure(&reply, missing);
             };
             let _ = workbench.update_in(cx, |workbench, window, cx| {
                 if let (Some(agent), false) = (agent, looked.installed) {
@@ -766,8 +829,8 @@ impl Workbench {
                     .and_then(|i| workbench.workspaces.get(i))
                     .map(|w| w.name())
                     .unwrap_or_else(|| name_of(&looked.caller_root));
-                let is_main =
-                    task_registry::canonical(&looked.caller_root) == task_registry::canonical(&main);
+                let is_main = task_registry::canonical(&looked.caller_root)
+                    == task_registry::canonical(&tasks::main_checkout_root(&looked.caller_root));
                 let requester = AgentRequest {
                     requested_by: format!(
                         "{agent_name} in {place}{}",
@@ -812,8 +875,9 @@ impl Workbench {
                             return failure(
                                 &reply,
                                 format!(
-                                    "{} isn't open in this Impulse window, so a task can't be started there. Ask the user to open it.",
-                                    name_of(&main)
+                                    "{} isn't open in this Impulse window, so a task can't be started there. Open it first with open_workspace (impulse workspaces open {}).",
+                                    name_of(&main),
+                                    main
                                 ),
                             );
                         };
@@ -839,7 +903,7 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             ASKING.with(|a| a.borrow_mut().remove(&me));
                             let answered = workbench.update_in(cx, |w, window, cx| {
-                                w.reply_with_outcome(heard, true, caller_cwd, reply.clone(), window, cx)
+                                w.reply_with_outcome(heard, true, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
                                 failure(&reply, "The window closed.");
@@ -857,7 +921,7 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             Creations::finished(&repository);
                             let answered = workbench.update_in(cx, |w, window, cx| {
-                                w.reply_with_outcome(heard, false, caller_cwd, reply.clone(), window, cx)
+                                w.reply_with_outcome(heard, false, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
                                 failure(&reply, "The window closed.");
@@ -879,6 +943,7 @@ impl Workbench {
         &mut self,
         heard: Option<Outcome>,
         asked: bool,
+        place: String,
         cwd: String,
         reply: Reply,
         window: &mut Window,
@@ -893,8 +958,8 @@ impl Workbench {
             Some(Outcome::Created { path, branch }) => (path, branch),
         };
         let wanted = task_registry::canonical(&path);
-        let caller = cwd.clone();
-        self.task_listing(cwd, window, cx, move |workbench, listing, _, cx| {
+        let repository = place.clone();
+        self.task_listing(place, cwd, window, cx, move |workbench, listing, _, cx| {
             let workspace =
                 listing.and_then(|l| l.workspaces.into_iter().find(|w| w.path == wanted));
             let Some(workspace) = workspace else {
@@ -905,7 +970,7 @@ impl Workbench {
             };
             let trusted = workbench.trust.is_trusted(&path);
             cx.background_spawn(async move {
-                let detail = task_detail(workspace, &caller, trusted);
+                let detail = task_detail(workspace, &repository, trusted);
                 let text = format!("Started task {branch}.\n\n{}", detail.text());
                 send(&reply, with_data(true, text, &detail));
             })
@@ -1114,12 +1179,13 @@ impl Workbench {
 
     // MARK: Finish and archive
 
-    /// The task `name` (folder or branch) and its workspace in this
-    /// window, opened if it isn't.
+    /// The task `name` (folder or branch) of the repository at `place`, or
+    /// the one whose folder `name` is, and its workspace in this window,
+    /// opened if it isn't.
     fn agent_task_workspace(
         &mut self,
         name: String,
-        cwd: String,
+        place: String,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Workbench, Result<usize, String>, &mut Window, &mut Context<Workbench>)
@@ -1128,9 +1194,14 @@ impl Workbench {
         let lookup = {
             let name = name.clone();
             cx.background_spawn(async move {
-                repo_root(&cwd)
+                let name = name.trim().trim_end_matches('/');
+                if Path::new(name).is_absolute() {
+                    let root = repo_root(name)?;
+                    return tasks::registry(&root)?.record_for_path(&root).cloned();
+                }
+                repo_root(&place)
                     .and_then(|root| tasks::registry(&root))
-                    .and_then(|registry| registry.record_named(&name).cloned())
+                    .and_then(|registry| registry.record_named(name).cloned())
             })
         };
         cx.spawn_in(window, async move |workbench, cx| {

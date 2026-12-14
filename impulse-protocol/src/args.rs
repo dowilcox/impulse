@@ -22,6 +22,8 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
   impulse checkpoint [message…]         snapshot the repository
   impulse tasks [--json]                this repository's workspaces: branches, agents,
                                         uncommitted files, files shared with yours
+  impulse tasks --repo <path> …         any of these for another repository, named by
+                                        one of its checkouts
   impulse tasks wait <task>|--main [--timeout <s>]
                                         wait until that workspace's agent stops working
                                         (and answers the messages sent to it)
@@ -64,7 +66,8 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
                                         same commands as tools
 
 Tasks are named by their folder or branch, as `impulse tasks` lists them;
-the main checkout by its listed name too, or --main.
+the main checkout by its listed name too, or --main. A task or main checkout
+in any repository can also be named by its folder's absolute path.
 
 Outside an Impulse terminal, `impulse hook` does nothing and exits 0, and
 `impulse mcp` offers no tools.";
@@ -246,9 +249,24 @@ pub fn request(
 
         "tasks" => {
             let mut words = rest;
-            if words.first().map(String::as_str) == Some("--json") {
-                arguments.insert("json".into(), "1".into());
-                words.remove(0);
+            loop {
+                match words.first().map(String::as_str) {
+                    Some("--json") => {
+                        arguments.insert("json".into(), "1".into());
+                        words.remove(0);
+                    }
+                    // Another repository's tasks, by any of its checkouts.
+                    Some("--repo") => {
+                        let Some(path) = words.get(1).filter(|p| !p.starts_with('-')) else {
+                            return Err(UsageError::new(
+                                "usage: impulse tasks --repo <path> [wait|show|new|finish|archive|send|reply …]",
+                            ));
+                        };
+                        arguments.insert("repository".into(), absolute(path, cwd));
+                        words.drain(..2);
+                    }
+                    _ => break,
+                }
             }
             match words.first().map(String::as_str) {
                 None => {}

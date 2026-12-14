@@ -198,11 +198,18 @@ pub fn framed(sender_label: &str, body: &str) -> String {
 
 /// "Claude Code in workspace fix-login (a task of trailhead)": how a
 /// message names who sent it.
-pub fn sender_label(agent: &str, workspace: &str, repository: &str, is_main: bool) -> String {
-    if is_main {
-        format!("{agent} in workspace {workspace} (the main checkout of {repository})")
-    } else {
-        format!("{agent} in workspace {workspace} (a task of {repository})")
+pub fn sender_label(
+    agent: &str,
+    workspace: &str,
+    repository: Option<&str>,
+    is_main: bool,
+) -> String {
+    match repository {
+        Some(repository) if is_main => {
+            format!("{agent} in workspace {workspace} (the main checkout of {repository})")
+        }
+        Some(repository) => format!("{agent} in workspace {workspace} (a task of {repository})"),
+        None => format!("{agent} in workspace {workspace}"),
     }
 }
 
@@ -1013,12 +1020,16 @@ mod tests {
     #[test]
     fn senders_are_named_for_the_model() {
         assert_eq!(
-            sender_label("Claude Code", "fix-login", "trailhead", false),
+            sender_label("Claude Code", "fix-login", Some("trailhead"), false),
             "Claude Code in workspace fix-login (a task of trailhead)"
         );
         assert_eq!(
-            sender_label("Pi", "trailhead", "trailhead", true),
+            sender_label("Pi", "trailhead", Some("trailhead"), true),
             "Pi in workspace trailhead (the main checkout of trailhead)"
+        );
+        assert_eq!(
+            sender_label("Claude Code", "Scratch", None, false),
+            "Claude Code in workspace Scratch"
         );
         assert_eq!(Mode::Steer.as_str(), "steer");
     }

@@ -72,7 +72,24 @@ impl McpTool {
         arguments: &Arguments,
         context: &McpContext,
     ) -> Result<ControlRequest, McpToolError> {
-        (self.make_request)(arguments, context)
+        let mut request = (self.make_request)(arguments, context)?;
+        // Another repository's tasks, for the tools that take `repository`.
+        if self.input_schema["properties"].get("repository").is_some() {
+            if let Some(repository) = json::string(arguments.get("repository"))
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                if !std::path::Path::new(repository).is_absolute() {
+                    return Err(McpToolError(
+                        "repository is the absolute path of one of its checkouts.".into(),
+                    ));
+                }
+                request
+                    .arguments
+                    .insert("repository".into(), repository.to_string());
+            }
+        }
+        Ok(request)
     }
 }
 
@@ -106,13 +123,14 @@ fn tasks() -> Vec<McpTool> {
         Tool::new(
             "list_tasks",
             "List tasks",
-            "The repository's workspaces: its main checkout and every task (a branch in its own worktree folder) \
-             Impulse made, with each one's branch, base, how far ahead and behind its base it is, its agent and \
+            "The repository's workspaces (yours, or another one's with `repository`): its main checkout and \
+             every task (a branch in its own worktree folder) Impulse made, with each one's branch, base, how far ahead and behind its base it is, its agent and \
              that agent's state (working, needs input, finished, idle), how many files are uncommitted, and the files it \
              changes that your workspace changes too. Yours is marked isCaller; the main checkout isMainCheckout, \
              named after its folder. Check it before merging a branch or making sweeping edits: another agent may \
              be working on the same files.",
         )
+        .any_repository()
         .read_only()
         .build(|_, context| Ok(request("tasks", context, &[], false))),
         Tool::new(
@@ -124,6 +142,7 @@ fn tasks() -> Vec<McpTool> {
              its folder or branch, as list_tasks shows (the main checkout by its listed name).",
         )
         .property("task", string(TASK))
+        .any_repository()
         .required(&["task"])
         .read_only()
         .build(|arguments, context| {
@@ -151,6 +170,7 @@ fn tasks() -> Vec<McpTool> {
             }),
         )
         .property("main", main_property())
+        .any_repository()
         .property("timeout_seconds", timeout_property())
         .read_only()
         .waits()
@@ -202,7 +222,8 @@ fn tasks() -> Vec<McpTool> {
              gives it to the agent as soon as its current tool calls finish (where the agent can take it that \
              way). The reply is the agent's last message at the end of the turn that handles it: wait for it \
              here, or later with get_task_reply. Name the task by its folder or branch, or the main checkout by \
-             its name in list_tasks or `main`. Only agents in your own repository, not your own terminal.",
+             its name in list_tasks or `main`; in another repository, by its folder's path or with \
+             `repository`. Any agent but your own terminal.",
         )
         .property("task", string(TASK))
         .property("main", main_property())
@@ -210,6 +231,7 @@ fn tasks() -> Vec<McpTool> {
             "message",
             string("What to tell the agent (at most 16 KB). Say what you need back: its reply comes to you."),
         )
+        .any_repository()
         .property(
             "now",
             json!({"type": "boolean", "description": "Deliver it as soon as the agent's current tool calls finish, instead of when it's done."}),
@@ -263,6 +285,7 @@ fn tasks() -> Vec<McpTool> {
             "wait",
             json!({"type": "boolean", "description": "Wait for the reply when it hasn't come yet."}),
         )
+        .any_repository()
         .property("timeout_seconds", timeout_property())
         .read_only()
         .waits()
@@ -279,7 +302,14 @@ fn tasks() -> Vec<McpTool> {
 }
 
 /// How the task tools describe `task`.
-const TASK: &str = "The task's folder name or branch, as list_tasks shows it; the main checkout's name (or `main`) for the main checkout.";
+const TASK: &str = "The task's folder name or branch, as list_tasks shows it; the main checkout's name (or `main`) for the main checkout. Or the absolute path of its folder, in any repository.";
+
+/// How finish_task and archive_task describe `task`.
+const TASK_ONLY: &str =
+    "The task's folder name or branch, or the absolute path of its folder, in any repository.";
+
+/// How the task tools describe `repository`.
+const REPOSITORY: &str = "Another repository than yours: the absolute path of its main checkout or of any of its tasks' folders (as list_workspaces shows them). Names and `main` then mean its tasks and its main checkout.";
 
 fn main_property() -> Value {
     json!({"type": "boolean", "description": "The repository's main checkout, whatever it's called (instead of task)."})
@@ -740,7 +770,9 @@ fn task_actions() -> Vec<McpTool> {
              as a workspace, optionally with an agent started there on a brief you write. Use it to split work \
              into independent pieces that can run in parallel. Impulse shows the user its New Task sheet filled \
              in from this, and waits: the answer is the task they created (with any changes they made) or that \
-             they declined. Setup scripts and copied files are the project's own, as for any new task. An agent \
+             they declined. Setup scripts and copied files are the project's own, as for any new task. With \
+             `repository` the task is another repository's, which must be open in your window (open_workspace \
+             opens it). An agent \
              started with a brief begins on it by itself, with no message from you; if it shows needs input \
              before its first turn, it is asking the user something at start-up (allowing a project's MCP server, \
              say), and starts on the brief once they answer.",
@@ -765,6 +797,7 @@ fn task_actions() -> Vec<McpTool> {
             "move_changes",
             json!({"type": "boolean", "description": "Take the main checkout's uncommitted files into the task."}),
         )
+        .any_repository()
         .required(&["title"])
         .waits()
         .build(|arguments, context| {
@@ -795,7 +828,8 @@ fn task_actions() -> Vec<McpTool> {
              Landing (for a task already merged, the clean-up) always waits for the user. Answers with the step \
              it stopped at and why, so you can fix a failing check and call again.",
         )
-        .property("task", string("The task's folder name or branch."))
+        .property("task", string(TASK_ONLY))
+        .any_repository()
         .required(&["task"])
         .destructive()
         .waits()
@@ -809,7 +843,8 @@ fn task_actions() -> Vec<McpTool> {
             "Archive a task: close its workspace, snapshot any uncommitted work and remove its folder, keeping \
              its branch. Impulse asks the user first, and offers Undo.",
         )
-        .property("task", string("The task's folder name or branch."))
+        .property("task", string(TASK_ONLY))
+        .any_repository()
         .required(&["task"])
         .destructive()
         .waits()
@@ -852,6 +887,12 @@ impl Tool {
     fn property(mut self, name: &str, schema: Value) -> Self {
         self.properties.insert(name.to_string(), schema);
         self
+    }
+
+    /// The task tools: `repository` names another repository than the
+    /// caller's.
+    fn any_repository(self) -> Self {
+        self.property("repository", string(REPOSITORY))
     }
 
     fn required(mut self, names: &[&'static str]) -> Self {

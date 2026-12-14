@@ -231,26 +231,22 @@ pub(crate) struct Resolved {
     pub is_main: bool,
     pub main: String,
     pub repository: String,
-    pub caller_root: String,
     pub has_settings: bool,
 }
 
-/// `resolve`, for a message: `cwd` must be in the repository of
-/// `sender_root`, the folder of the sender's own workspace. An agent
-/// reaches only its own repository's agents, wherever it `cd`s.
-fn resolve_for_sender(cwd: &str, target: &Target, sender_root: &str) -> Result<Resolved, String> {
-    let resolved = resolve(cwd, target)?;
-    let own = impulse_git::branches::repo_root(sender_root)
-        .map(|root| crate::tasks::main_checkout_root(root.trim_end_matches('/')));
-    if own.as_deref().map(task_registry::canonical)
-        != Some(task_registry::canonical(&resolved.main))
-    {
-        return Err(format!(
-            "Messages go only to agents in your own workspace's repository, and {} isn't it.",
-            resolved.repository
-        ));
-    }
-    Ok(resolved)
+/// The repository of the workspace at `root`, as a message's sender
+/// names it: its name, and whether `root` is its main checkout. `None`
+/// outside one.
+fn sender_repository(root: &str) -> (Option<String>, bool) {
+    let Some(own) = impulse_git::branches::repo_root(root) else {
+        return (None, false);
+    };
+    let own = own.trim_end_matches('/');
+    let main = crate::tasks::main_checkout_root(own);
+    (
+        Some(name_of(&main)),
+        task_registry::canonical(own) == task_registry::canonical(&main),
+    )
 }
 
 /// The workspace `target` names, from the repository of `cwd`: a task by
@@ -259,7 +255,7 @@ fn resolve_for_sender(cwd: &str, target: &Target, sender_root: &str) -> Result<R
 pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
     let caller_root = impulse_git::branches::repo_root(cwd)
         .map(|r| r.trim_end_matches('/').to_string())
-        .ok_or("Not in a git repository.")?;
+        .ok_or_else(|| format!("{cwd} isn't in a git repository."))?;
     let main = crate::tasks::main_checkout_root(&caller_root);
     let repository = name_of(&main);
     let has_settings = crate::tasks::load_project_config(&main).is_some();
@@ -269,7 +265,6 @@ pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
         is_main,
         main: main.clone(),
         repository: repository.clone(),
-        caller_root: caller_root.clone(),
         has_settings,
     };
     let name = match target {
@@ -297,8 +292,7 @@ pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
 }
 
 /// `resolve`, where a name may also be an absolute path: a task's folder
-/// or a main checkout's, in any repository (`tasks wait` across
-/// repositories).
+/// or a main checkout's, in any repository.
 pub(crate) fn resolve_anywhere(cwd: &str, target: &Target) -> Result<Resolved, String> {
     let Target::Named(name) = target else {
         return resolve(cwd, target);
@@ -1053,8 +1047,12 @@ struct Sender {
     terminal: Entity<TerminalView>,
     agent: String,
     workspace: Option<String>,
-    /// Its workspace's folder: its repository is the only one it reaches.
+    /// Its workspace's folder.
     root: Option<String>,
+    /// That folder's repository, by name (looked up off the main thread),
+    /// and whether it's the main checkout.
+    repository: Option<String>,
+    in_main: bool,
 }
 
 impl Workbench {
@@ -1109,6 +1107,8 @@ impl Workbench {
                     .unwrap_or_else(|| "the terminal".into()),
                 workspace: workspace.map(|w| w.name()),
                 root: workspace.map(|w| w.root.to_string_lossy().into_owned()),
+                repository: None,
+                in_main: false,
             }
         };
         let Some(sender_root) = sender.root.clone() else {
@@ -1116,13 +1116,21 @@ impl Workbench {
         };
         remember(&sender.pane, &terminal);
         let target = send.task.clone();
-        let work =
-            cx.background_spawn(async move { resolve_for_sender(&cwd, &target, &sender_root) });
+        // Any repository's agents: the user is asked about each workspace
+        // it sends to, as for its own repository's.
+        let work = cx.background_spawn(async move {
+            let resolved = resolve_anywhere(&cwd, &target)?;
+            Ok::<_, String>((resolved, sender_repository(&sender_root)))
+        });
         cx.spawn_in(window, async move |workbench, cx| {
             let resolved = work.await;
             let answered = workbench.update_in(cx, |workbench, window, cx| match resolved {
-                Ok(resolved) => workbench.send_resolved(
-                    sender,
+                Ok((resolved, (repository, in_main))) => workbench.send_resolved(
+                    Sender {
+                        repository,
+                        in_main,
+                        ..sender
+                    },
                     resolved,
                     body,
                     send.now,
@@ -1229,19 +1237,18 @@ impl Workbench {
         } else {
             Mode::FollowUp
         };
-        let caller_is_main = task_registry::canonical(&resolved.caller_root)
-            == task_registry::canonical(&resolved.main);
         let workspace = sender
             .workspace
             .clone()
-            .unwrap_or_else(|| name_of(&resolved.caller_root));
+            .or_else(|| sender.root.as_deref().map(name_of))
+            .unwrap_or_default();
         let new = NewMessage {
             sender: sender.pane.clone(),
             sender_label: task_messages::sender_label(
                 &sender.agent,
                 &workspace,
-                &resolved.repository,
-                caller_is_main,
+                sender.repository.as_deref(),
+                sender.in_main,
             ),
             sender_root: sender
                 .root
@@ -1510,7 +1517,7 @@ impl Workbench {
         // The reply saved in the repository, for a message sent before
         // Impulse restarted.
         let work = cx.background_spawn(async move {
-            let resolved = resolve(&cwd, &task)?;
+            let resolved = resolve_anywhere(&cwd, &task)?;
             let saved = caller_root.and_then(|root| {
                 let common = impulse_git::branches::common_git_directory(&resolved.main)?;
                 let replies = task_messages::saved_replies(&common);

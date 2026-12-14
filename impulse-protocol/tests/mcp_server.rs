@@ -462,6 +462,61 @@ fn tool_arguments_map_to_the_commands_arguments() {
     assert_eq!(several.argument("wait"), Some("a\n/r/b.worktrees/fix"));
     assert_eq!(several.argument("main"), Some("1"));
     assert_eq!(request("wait_for_task", json!({"tasks": []})), None);
+    // Another repository's tasks.
+    for (tool, arguments) in [
+        ("list_tasks", json!({"repository": "/code/app"})),
+        (
+            "get_task",
+            json!({"task": "fix", "repository": "/code/app"}),
+        ),
+        (
+            "send_to_task",
+            json!({"main": true, "message": "Hi", "repository": "/code/app"}),
+        ),
+        (
+            "get_task_reply",
+            json!({"main": true, "repository": "/code/app"}),
+        ),
+        (
+            "wait_for_task",
+            json!({"main": true, "repository": "/code/app"}),
+        ),
+        (
+            "create_task",
+            json!({"title": "Fix", "repository": "/code/app"}),
+        ),
+        (
+            "finish_task",
+            json!({"task": "fix", "repository": "/code/app"}),
+        ),
+        (
+            "archive_task",
+            json!({"task": "fix", "repository": "/code/app"}),
+        ),
+    ] {
+        let made = request(tool, arguments).unwrap_or_else(|| panic!("{tool}"));
+        assert_eq!(made.argument("repository"), Some("/code/app"), "{tool}");
+    }
+    assert_eq!(
+        request("list_tasks", json!({"repository": "code/app"})),
+        None
+    );
+    assert_eq!(
+        request("list_tasks", json!({"repository": " "}))
+            .unwrap()
+            .argument("repository"),
+        None
+    );
+    // Only the task tools take it.
+    assert_eq!(
+        request(
+            "open_file",
+            json!({"path": "/a", "repository": "/code/app"})
+        )
+        .unwrap()
+        .argument("repository"),
+        None
+    );
     assert_eq!(request("wait_for_task", json!({"tasks": [1]})), None);
     assert_eq!(request("set_status", json!({"state": "busy"})), None);
     assert_eq!(

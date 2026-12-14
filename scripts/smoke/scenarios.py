@@ -1196,6 +1196,14 @@ MESSAGE_ACTIONS = [
     f"impulse tasks wait /nowhere --timeout 5 > {MESSAGES / 'wait-nowhere.txt'} 2>&1; "
     f"touch {MESSAGES / 'wait-several-done'}",
     f"until=30:file:{MESSAGES / 'wait-several-done'}",
+    # Another repository's tasks, named by --repo or a path.
+    f"run=impulse tasks --repo {OTHER_REPOSITORY} --json > {MESSAGES / 'other-list.json'} 2>&1; "
+    f"impulse tasks show {OTHER_REPOSITORY} > {MESSAGES / 'other-show.txt'} 2>&1; "
+    f"impulse tasks --repo {OTHER_REPOSITORY} send --main Hi > {MESSAGES / 'other-send.txt'} 2>&1; "
+    f"impulse tasks --repo {OTHER_REPOSITORY} new 'Other work' > {MESSAGES / 'other-new.txt'} 2>&1; "
+    f"impulse tasks --repo /nowhere > {MESSAGES / 'other-nowhere.txt'} 2>&1; "
+    f"touch {MESSAGES / 'other-done'}",
+    f"until=30:file:{MESSAGES / 'other-done'}",
 ]
 
 
@@ -1272,6 +1280,23 @@ def check_messages(run) -> None:
                "and lists each with its agents' states", several)
     run.expect("isn't in a git repository" in read("wait-nowhere.txt"),
                "a path outside any repository is refused", read("wait-nowhere.txt"))
+    try:
+        other = json.loads(read("other-list.json"))
+    except json.JSONDecodeError:
+        other = {}
+    workspaces = other.get("workspaces", [])
+    run.expect(other.get("repository") == "trail-ui" and len(workspaces) == 1
+               and workspaces[0].get("isMainCheckout") and not workspaces[0].get("isCaller"),
+               "tasks --repo lists another repository's workspaces, none of them the caller's", other)
+    run.expect("trail-ui" in read("other-show.txt") and "no task named" not in read("other-show.txt"),
+               "tasks show takes another repository's main checkout by its path", read("other-show.txt"))
+    run.expect("trail-ui: no agent is running." in read("other-send.txt"),
+               "a message can go to another repository's agents", read("other-send.txt"))
+    run.expect("isn't open in this Impulse window" in read("other-new.txt")
+               and "open_workspace" in read("other-new.txt"),
+               "a task in another repository needs it open in the window, and says how", read("other-new.txt"))
+    run.expect("/nowhere isn't in a git repository" in read("other-nowhere.txt"),
+               "a --repo outside any repository is refused", read("other-nowhere.txt"))
     first = " ".join((run.dump("messages-queued-first").get("sheets") or [{}])[0].get("texts", []))
     second = " ".join((run.dump("messages-queued-second").get("sheets") or [{}])[0].get("texts", []))
     run.expect({"Queued for Pi." in first, "Queued for Pi." in second} == {True, False}
