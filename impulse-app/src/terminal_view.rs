@@ -605,6 +605,36 @@ impl DrainPace {
     }
 }
 
+/// Damage taken from the backend, which reports it once, for the two who
+/// want it: the grid is read again, and the view is told to draw itself.
+struct GridDamage {
+    /// The grid read last is from before it.
+    unread: bool,
+    /// No drain has asked for a frame for it. One that finds nothing new
+    /// asks for what was taken before it, which a frame needn't have shown:
+    /// a pointer moving reads the grid outside of one, and a frame takes it
+    /// after laying out the bar by the mode before.
+    untold: bool,
+}
+
+impl Default for GridDamage {
+    fn default() -> Self {
+        Self {
+            unread: true,
+            untold: false,
+        }
+    }
+}
+
+impl GridDamage {
+    fn take(&mut self, backend: &TerminalBackend) {
+        if !matches!(backend.take_damage(), Some(rows) if rows.is_empty()) {
+            self.unread = true;
+            self.untold = true;
+        }
+    }
+}
+
 pub struct TerminalView {
     pub(crate) backend: TerminalBackend,
     /// The grid's keyboard focus.
@@ -623,7 +653,7 @@ pub struct TerminalView {
     /// The last grid snapshot, with the scroll place and size it was read
     /// at; read again only after damage (output, selection, search).
     grid_cache: Option<(Rc<Grid>, GridKey)>,
-    grid_dirty: bool,
+    damage: GridDamage,
     /// The images programs show, as GPU textures.
     textures: Textures,
     /// The output the last drain saw (`TerminalBackend::output_version`).
@@ -981,7 +1011,7 @@ impl TerminalView {
             fitted: false,
             buffer: Vec::new(),
             grid_cache: None,
-            grid_dirty: true,
+            damage: GridDamage::default(),
             textures: Textures::default(),
             output_seen: 0,
             pace: DrainPace::default(),
@@ -1346,11 +1376,8 @@ impl TerminalView {
                 _ => {}
             }
         }
-        let damaged = !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty());
-        if damaged {
-            self.grid_dirty = true;
-            changed = true;
-        }
+        self.damage.take(&self.backend);
+        changed |= std::mem::take(&mut self.damage.untold);
         let output = self.backend.output_version();
         if output != self.output_seen {
             self.output_seen = output;
@@ -1412,16 +1439,14 @@ impl TerminalView {
             self.part_row = 0.0;
         }
         self.backend.set_extra_row(self.part_row > 0.0);
-        if !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty()) {
-            self.grid_dirty = true;
-        }
+        self.damage.take(&self.backend);
         let key = (
             self.backend.display_offset(),
             self.backend.dimensions(),
             self.part_row > 0.0,
         );
         let grid = match &self.grid_cache {
-            Some((grid, at)) if !self.grid_dirty && *at == key => Some(grid.clone()),
+            Some((grid, at)) if !self.damage.unread && *at == key => Some(grid.clone()),
             _ => {
                 let needed = self.backend.grid_buffer_size();
                 if self.buffer.len() < needed {
@@ -1430,7 +1455,7 @@ impl TerminalView {
                 let written = self.backend.write_grid_to_buffer(&mut self.buffer);
                 let grid = Grid::read(&self.buffer[..written]).map(Rc::new);
                 self.grid_cache = grid.clone().map(|grid| (grid, key));
-                self.grid_dirty = false;
+                self.damage.unread = false;
                 grid
             }
         };
@@ -4551,6 +4576,32 @@ mod pace_tests {
 
     const NONE: Duration = Duration::ZERO;
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn damage_a_reader_took_still_asks_for_a_frame() {
+        let config = TerminalConfig {
+            shell_path: "/bin/sh".into(),
+            shell_args: vec!["-c".into(), "printf done; sleep 60".into()],
+            ..TerminalConfig::default()
+        };
+        let backend = TerminalBackend::new(config, 20, 3, 8, 16).expect("a shell");
+        let end = Instant::now() + Duration::from_secs(20);
+        while !backend.transcript(3, false).contains("done") {
+            assert!(Instant::now() < end, "no output");
+            std::thread::sleep(MS(5));
+        }
+        let mut damage = GridDamage::default();
+        // The pointer moves: the grid is read before the drain.
+        damage.take(&backend);
+        damage.unread = false;
+        // The drain finds none left, and still has a frame to ask for.
+        damage.take(&backend);
+        assert!(std::mem::take(&mut damage.untold));
+        assert!(!damage.unread, "the grid read is the newest");
+        // Once.
+        damage.take(&backend);
+        assert!(!damage.untold);
+    }
 
     #[test]
     fn a_trackpad_scrolls_by_parts_of_a_row() {
