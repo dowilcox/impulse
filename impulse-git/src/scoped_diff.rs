@@ -4,7 +4,7 @@
 //! diff, so hunk and line indices line up exactly (git's own diff can split
 //! hunks differently because of its heuristics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use git2::{
     Commit, Delta, Diff, DiffDelta, Index, IndexEntry, IndexTime, ObjectType, Oid, Patch,
@@ -142,17 +142,24 @@ pub fn diffs_in_scope(
     let workdir = workdir(&repo)?;
     let mut diff = make_diff(&repo, scope, &[], options)?;
     let sizes = SideSizes::new(&diff);
+    // A path can be listed twice: a file that became a symlink is deleted
+    // and added. Which of the two comes first, the one `file_diff` takes (and
+    // so staging one of its hunks), depends on whether there are renames
+    // among the files diffed: such a file is diffed by itself.
+    let mut listed = HashSet::new();
+    let mut twice = HashSet::new();
+    for path in diff.deltas().filter_map(|d| Some(file_change(&d)?.path)) {
+        if let Some(path) = listed.replace(path) {
+            twice.insert(path);
+        }
+    }
     let _ = diff.find_similar(None);
 
     let mut changes = Vec::with_capacity(diff.deltas().len());
     let mut indices = Vec::with_capacity(diff.deltas().len());
-    // A path listed twice (a file that became a symlink: deleted and added)
-    // shows the first of the two both times, as `find_delta` has it for
-    // `file_diff`, and so for staging one of its hunks.
-    let mut first = HashMap::new();
     for (index, delta) in diff.deltas().enumerate() {
         if let Some(change) = file_change(&delta) {
-            indices.push(*first.entry(change.path.clone()).or_insert(index));
+            indices.push((!twice.contains(&change.path)).then_some(index));
             changes.push(change);
         }
     }
@@ -170,13 +177,14 @@ pub fn diffs_in_scope(
     Ok(())
 }
 
-/// One file's diff, taken from the whole scope's.
+/// One file's diff, taken from the whole scope's, where it's delta `index`,
+/// or made by itself without one.
 #[allow(clippy::too_many_arguments)]
 fn scope_file_diff(
     repo: &Repository,
     workdir: &str,
     diff: &Diff,
-    index: usize,
+    index: Option<usize>,
     sizes: &SideSizes,
     change: &FileChange,
     scope: &DiffScope,
@@ -187,7 +195,7 @@ fn scope_file_diff(
         let old_path = change.old_path.as_deref();
         file_diff_in(repo, workdir, &change.path, old_path, scope, options)
     };
-    let Some(delta) = diff.get_delta(index) else {
+    let Some((index, delta)) = index.and_then(|i| Some((i, diff.get_delta(i)?))) else {
         return alone();
     };
     // Looking for renames reads the size of a blob whose size wasn't known,

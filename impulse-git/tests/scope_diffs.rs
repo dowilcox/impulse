@@ -134,8 +134,9 @@ fn a_staged_link_in_a_file_s_place_is_shown_and_unstaged() {
     std::os::unix::fs::symlink("b.txt", format!("{}/a.txt", repo.root)).unwrap();
     repo.git(&["add", "-A"]).unwrap();
     let options = DiffOptions::default();
-    compare(&repo.root, &DiffScope::Staged, "a staged link");
-    compare(&repo.root, &DiffScope::Uncommitted, "a staged link");
+    for scope in [DiffScope::Staged, DiffScope::Uncommitted] {
+        assert_eq!(compare(&repo.root, &scope, "a staged link"), 2);
+    }
     let (_, diffs) = at_once(&repo.root, &DiffScope::Staged, &options).unwrap();
     let link = diffs
         .iter()
@@ -156,6 +157,34 @@ fn a_staged_link_in_a_file_s_place_is_shown_and_unstaged() {
         &repo.root,
     )
     .unwrap();
+}
+
+#[test]
+fn a_link_in_a_file_s_place_is_the_same_beside_a_rename() {
+    setup();
+    let repo = TempRepo::create();
+    let text: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    repo.commit(
+        &[("a.txt", "a file\n"), ("b.txt", "b\n"), ("c.txt", &text)],
+        "one",
+    );
+    // libgit2 sorts a diff again once it has found a rename in it, and the
+    // diff of one file has none.
+    repo.git(&["mv", "c.txt", "d.txt"]).unwrap();
+    for staged in [false, true] {
+        repo.remove("a.txt");
+        std::os::unix::fs::symlink("b.txt", format!("{}/a.txt", repo.root)).unwrap();
+        if staged {
+            repo.git(&["add", "-A"]).unwrap();
+        }
+        for scope in [
+            DiffScope::Uncommitted,
+            DiffScope::Unstaged,
+            DiffScope::Staged,
+        ] {
+            compare(&repo.root, &scope, &format!("staged: {staged}"));
+        }
+    }
 }
 
 #[test]
