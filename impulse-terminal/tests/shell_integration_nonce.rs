@@ -102,15 +102,7 @@ fn bash_marks_carry_the_nonce() {
 
 #[test]
 fn fish_marks_carry_the_nonce() {
-    let Some(fish) = [
-        "/opt/homebrew/bin/fish",
-        "/usr/local/bin/fish",
-        "/usr/bin/fish",
-    ]
-    .into_iter()
-    .find(|path| Path::new(path).exists()) else {
-        return;
-    };
+    let Some(fish) = fish() else { return };
     let body = format!(
         "source '{}'; emit fish_prompt; emit fish_preexec 'echo hi'; echo hi; \
          emit fish_prompt; {FORGED}; sleep 1",
@@ -118,4 +110,101 @@ fn fish_marks_carry_the_nonce() {
     );
     let (events, backend) = run(fish, vec!["--no-config".into(), "-c".into(), body]);
     check("fish", &events, &backend);
+}
+
+fn fish() -> Option<&'static str> {
+    [
+        "/opt/homebrew/bin/fish",
+        "/usr/local/bin/fish",
+        "/usr/bin/fish",
+    ]
+    .into_iter()
+    .find(|path| Path::new(path).exists())
+}
+
+/// The command each shell reports for the contents of a file, sent as a
+/// command typed: what the app's block and history keep.
+fn reported(command: &str) -> Vec<(&'static str, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("command");
+    std::fs::write(&file, command).unwrap();
+    let file = file.display();
+    let source = |name: &str| script(name).display().to_string();
+    let mut shells = Vec::new();
+    for shell in ["/bin/zsh", "/bin/bash"] {
+        if !Path::new(shell).exists() {
+            continue;
+        }
+        let name = shell.trim_start_matches("/bin/");
+        let body = format!(
+            "source '{}'; trap - DEBUG; IFS= read -r -d '' typed < '{file}'; \
+             printf '\\e]6973;Command=%s;Nonce=%s\\a' \"$(__impulse_urlencode \"$typed\")\" \
+             \"$__impulse_nonce\"; printf '\\e]133;C;Nonce=%s\\a' \"$__impulse_nonce\"; sleep 0.3",
+            source(&format!("{name}.sh"))
+        );
+        let no_startup = if name == "zsh" { "-f" } else { "--norc" };
+        shells.push((shell, vec![no_startup.into(), "-c".into(), body]));
+    }
+    if let Some(fish) = fish() {
+        let body = format!(
+            "source '{}'; read -z typed < '{file}'; __impulse_preexec \"$typed\"; sleep 0.3",
+            source("fish.sh")
+        );
+        shells.push((fish, vec!["--no-config".into(), "-c".into(), body]));
+    }
+    shells
+        .into_iter()
+        .map(|(shell, args)| {
+            let (_, backend) = run(shell, args);
+            let blocks = backend.command_block_summaries();
+            let command = blocks.last().and_then(|block| block.command.clone());
+            (shell, command.unwrap_or_default())
+        })
+        .collect()
+}
+
+#[test]
+fn commands_arrive_as_typed() {
+    let command = "echo \"caf\u{e9} '\u{65e5}\u{672c}\u{8a9e}' \u{1f389}\" 100% %41 `a` $b \\\\ \
+                   *.{rs,toml} [x] ~ #y & ; |\n\tfor i in 1 2; do\n\t\tprintf '\u{1}\u{7f}'\ndone";
+    // Once on its own, once over several of the pieces it's encoded in.
+    for command in [command.to_string(), [command; 12].join("\n")] {
+        for (shell, reported) in reported(&command) {
+            assert_eq!(reported, command, "{shell}");
+        }
+    }
+}
+
+#[test]
+fn a_very_long_command_is_cut_between_characters() {
+    for start in ["", "x"] {
+        let command = format!("{start}{}", "a \u{e9}\u{65e5}\u{1f389}".repeat(6000));
+        for (shell, reported) in reported(&command) {
+            assert!(reported.len() > 15_000, "{shell}: {}", reported.len());
+            assert!(command.starts_with(&reported), "{shell}");
+        }
+    }
+}
+
+#[test]
+fn fish_lists_names_again_only_when_they_may_have_changed() {
+    let Some(fish) = fish() else { return };
+    let body = format!(
+        "source '{}'; emit fish_prompt; sleep 0.2; \
+         emit fish_preexec 'echo function'; emit fish_prompt; sleep 0.2; \
+         emit fish_preexec 'ls -la | cat'; emit fish_prompt; sleep 0.2; \
+         function my_new_one; end; \
+         emit fish_preexec 'true; function my_new_one; end'; emit fish_prompt; sleep 1",
+        script("fish.sh").display()
+    );
+    let (events, _) = run(fish, vec!["--no-config".into(), "-c".into(), body]);
+    let names: Vec<bool> = events
+        .iter()
+        .filter_map(|e| match e {
+            TerminalEvent::ShellNames(names) => Some(names.iter().any(|n| n == "my_new_one")),
+            _ => None,
+        })
+        .collect();
+    // `echo function` may have, for all the script knows.
+    assert_eq!(names, [false, false, true]);
 }

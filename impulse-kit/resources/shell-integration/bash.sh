@@ -15,21 +15,39 @@ __impulse_path_sent=""
 __impulse_history_mark=""
 __impulse_urlencode() {
     # Byte by byte in the C locale, so non-ASCII text is sent as its UTF-8
-    # bytes (bash 3.2 reports bytes above 0x7F as negative numbers).
+    # bytes (bash 3.2 reports bytes above 0x7F as negative numbers), in
+    # pieces, as bash takes longer for each byte of a long string: in each,
+    # every kind of byte to escape at once, % first. The terminal drops
+    # anything over 64 KB, so what's longer encoded is cut, before a
+    # character rather than inside it.
     local LC_ALL=C
-    local string="$1" i c v
-    local encoded=""
-    for (( i=0; i<${#string}; i++ )); do
-        c="${string:$i:1}"
-        case "$c" in
-            [a-zA-Z0-9._~/-]) encoded+="$c" ;;
-            *)
-                printf -v v '%d' "'$c"
-                (( v < 0 )) && (( v += 256 ))
-                printf -v encoded '%s%%%02X' "$encoded" "$v"
-                ;;
-        esac
+    local string="$1" encoded="" piece rest i c v
+    for (( i=0; i<${#string} && ${#encoded}<=60000; i+=256 )); do
+        piece="${string:$i:256}"
+        piece="${piece//%/%25}"
+        rest="$piece"
+        while true; do
+            # On to the next byte to escape.
+            rest="${rest#"${rest%%[!a-zA-Z0-9._~/%-]*}"}"
+            [ -n "$rest" ] || break
+            c="${rest:0:1}"
+            rest="${rest//"$c"/}"
+            printf -v v '%d' "'$c"
+            (( v < 0 )) && (( v += 256 ))
+            printf -v v '%%%02X' "$v"
+            piece="${piece//"$c"/$v}"
+        done
+        encoded+="$piece"
     done
+    if (( ${#encoded} > 60000 )); then
+        encoded="${encoded:0:60000}"
+        case "$encoded" in
+            *%) encoded="${encoded%?}" ;;
+            *%?) encoded="${encoded%??}" ;;
+        esac
+        while [[ "$encoded" == *%[89AB]? ]]; do encoded="${encoded%???}"; done
+        [[ "$encoded" == *%[C-F]? ]] && encoded="${encoded%???}"
+    fi
     printf '%s' "$encoded"
 }
 # Commands that aren't files on PATH (aliases, functions, builtins, keywords)
@@ -78,7 +96,7 @@ __impulse_prompt_command() {
         printf '\e]133;D;%d;Nonce=%s\a' "$exit_code" "$__impulse_nonce"
         __impulse_command_started=""
     fi
-    printf '\e]7;file://%s%s;Nonce=%s\a' "$HOSTNAME" "$(__impulse_urlencode "$PWD")" "$__impulse_nonce"
+    printf '\e]7;file://localhost%s;Nonce=%s\a' "$(__impulse_urlencode "$PWD")" "$__impulse_nonce"
     __impulse_report_names
     __impulse_history_mark=$(HISTTIMEFORMAT= builtin history 1 2>/dev/null)
     printf '\e]133;A;Nonce=%s\a' "$__impulse_nonce"
