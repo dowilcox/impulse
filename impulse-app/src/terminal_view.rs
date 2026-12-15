@@ -536,6 +536,51 @@ struct Tuck {
     floor: Option<usize>,
 }
 
+/// Between two drains of a terminal on screen. Each one takes the grid's
+/// lock from the thread reading the program's output, so a flood of it read
+/// wake by wake is slowed by the very drains, while a frame shows at most
+/// one of them.
+const DRAIN_GAP: Duration = Duration::from_millis(4);
+/// Between two drains of a terminal nobody sees.
+const HIDDEN_DRAIN_GAP: Duration = Duration::from_millis(40);
+/// A change not drawn for this long is in a terminal nobody sees: in
+/// another tab or workspace, or a window that's covered.
+const HIDDEN_AFTER: Duration = Duration::from_millis(50);
+
+/// How soon after the last drain the next may come.
+#[derive(Default)]
+struct DrainPace {
+    last: Option<Instant>,
+    /// Since when a change has waited for a frame.
+    undrawn: Option<Instant>,
+}
+
+impl DrainPace {
+    /// How long the next drain waits, and how much longer one that isn't
+    /// urgent does. Nothing after a quiet spell.
+    fn wait(&self, now: Instant) -> (Duration, Duration) {
+        let Some(last) = self.last else {
+            return Default::default();
+        };
+        let left = |gap| (last + gap).saturating_duration_since(now);
+        let hidden = self.undrawn.is_some_and(|at| now >= at + HIDDEN_AFTER);
+        let soon = left(DRAIN_GAP);
+        let later = if hidden { left(HIDDEN_DRAIN_GAP) } else { soon };
+        (soon, later - soon)
+    }
+
+    fn drained(&mut self, now: Instant, changed: bool) {
+        self.last = Some(now);
+        if changed {
+            self.undrawn.get_or_insert(now);
+        }
+    }
+
+    fn drawn(&mut self) {
+        self.undrawn = None;
+    }
+}
+
 pub struct TerminalView {
     pub(crate) backend: TerminalBackend,
     /// The grid's keyboard focus.
@@ -559,6 +604,7 @@ pub struct TerminalView {
     textures: Textures,
     /// Damage a snapshot took before the wake handler saw it.
     damage_seen: bool,
+    pace: DrainPace,
     /// The block overlay by `block_overlay_key`.
     overlay_cache: RefCell<Option<(u64, BlockOverlay)>>,
     pub title: String,
@@ -812,13 +858,32 @@ impl TerminalView {
         }
 
         // Sleep until the backend says there's output (the Swift renderer's
-        // wake callback), then take events and damage on the main thread.
+        // wake callback), then take events and damage on the main thread:
+        // at once after a quiet spell, paced while output keeps coming
+        // (`DrainPace`). Whatever arrives during a wait is in its drain.
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-        backend.set_wakeup_callback(Some(Box::new(move || {
+        let (urgent_tx, urgent_rx) = async_channel::bounded::<()>(1);
+        backend.set_wakeup_callback(Some(Box::new(move |urgent| {
+            if urgent {
+                let _ = urgent_tx.try_send(());
+            }
             let _ = wake_tx.try_send(());
         })));
         let wake = cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
+                let Ok((soon, later)) = this.update(cx, |view, _| view.pace.wait(Instant::now()))
+                else {
+                    break;
+                };
+                if !soon.is_zero() {
+                    cx.background_executor().timer(soon).await;
+                }
+                if !later.is_zero() {
+                    let timer = std::pin::pin!(cx.background_executor().timer(later));
+                    let urgent = std::pin::pin!(urgent_rx.recv());
+                    futures::future::select(timer, urgent).await;
+                }
+                let _ = urgent_rx.try_recv();
                 if this.update(cx, |view, cx| view.drain(cx)).is_err() {
                     break;
                 }
@@ -909,6 +974,7 @@ impl TerminalView {
             grid_dirty: true,
             textures: Textures::default(),
             damage_seen: false,
+            pace: DrainPace::default(),
             overlay_cache: RefCell::default(),
             title: String::new(),
             temp_paths: launch.temp_paths,
@@ -1145,7 +1211,8 @@ impl TerminalView {
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for event in self.backend.poll_events() {
-            changed = true;
+            // Output alone is damage below, or a frame has drawn it.
+            changed |= !matches!(event, TerminalEvent::Wakeup);
             self.agent_observe(&event, cx);
             match event {
                 TerminalEvent::CwdChanged(path) => {
@@ -1268,9 +1335,11 @@ impl TerminalView {
             }
         }
         let damaged = !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty());
-        if damaged || std::mem::take(&mut self.damage_seen) {
+        if damaged {
             self.grid_dirty = true;
             changed = true;
+        }
+        if std::mem::take(&mut self.damage_seen) || damaged {
             self.agent_output(cx);
             // Output brings the view to the bottom unless the user is
             // reading back past where the prompt was tucked away.
@@ -1280,8 +1349,10 @@ impl TerminalView {
                 && SettingsStore::get(cx).terminal_scroll_on_output
             {
                 self.backend.scroll_to_bottom();
+                changed = true;
             }
         }
+        self.pace.drained(Instant::now(), changed);
         if changed {
             cx.notify();
         }
@@ -3840,6 +3911,7 @@ impl Render for TerminalView {
         // The window it's in now (the Quick Terminal's comes back in a new
         // one; a tab can move): blinking and attention follow it.
         self.window_handle = window.window_handle();
+        self.pace.drawn();
         let view = cx.entity();
         let focused = self.focus.is_focused(window);
         self.shown_focused = focused;
@@ -4205,6 +4277,51 @@ mod session_status_tests {
         assert_eq!(status.summary().as_deref(), Some("Building: step 2"));
         status.apply(&fields(&[("status-color", "rgb:zz/00/00")]));
         assert_eq!(status.dot_color(), None);
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    const NONE: Duration = Duration::ZERO;
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn a_wake_after_quiet_drains_at_once() {
+        let start = Instant::now();
+        let mut pace = DrainPace::default();
+        assert_eq!(pace.wait(start), (NONE, NONE));
+        pace.drained(start, true);
+        pace.drawn();
+        assert_eq!(pace.wait(start + MS(1)), (MS(3), NONE));
+        assert_eq!(pace.wait(start + MS(4)), (NONE, NONE));
+        assert_eq!(pace.wait(start + MS(900)), (NONE, NONE));
+    }
+
+    #[test]
+    fn a_terminal_nobody_sees_drains_less_often() {
+        let start = Instant::now();
+        let mut pace = DrainPace::default();
+        pace.drained(start, true);
+        // A frame is still to come.
+        pace.drained(start + MS(20), true);
+        assert_eq!(pace.wait(start + MS(21)), (MS(3), NONE));
+        // None came: what's urgent waits as on screen, the rest longer.
+        pace.drained(start + MS(60), true);
+        assert_eq!(pace.wait(start + MS(61)), (MS(3), MS(36)));
+        assert_eq!(pace.wait(start + MS(70)), (NONE, MS(30)));
+        assert_eq!(pace.wait(start + MS(100)), (NONE, NONE));
+        // Shown again.
+        pace.drawn();
+        pace.drained(start + MS(120), true);
+        assert_eq!(pace.wait(start + MS(120)), (MS(4), NONE));
+        // Nothing to draw isn't a frame that never came.
+        pace.drawn();
+        pace.drained(start + MS(130), false);
+        assert_eq!(pace.wait(start + MS(131)), (MS(3), NONE));
+        pace.drained(start + MS(400), false);
+        assert_eq!(pace.wait(start + MS(401)), (MS(3), NONE));
     }
 }
 

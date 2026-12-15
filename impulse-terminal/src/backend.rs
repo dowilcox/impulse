@@ -44,26 +44,49 @@ use crate::search::{SearchResult, SearchStats, TerminalSearch};
 
 /// Wakes the frontend when events are waiting, at most once per poll: the
 /// frontend's `poll_events` re-arms it before draining, so an event that
-/// arrives mid-drain still triggers one more (possibly empty) poll.
+/// arrives mid-drain still triggers one more (possibly empty) poll. Once
+/// more in between for an event that can't wait (`is_urgent`), as a
+/// frontend may put off its poll while output floods in.
 pub(crate) struct WakeNotifier {
     armed: AtomicBool,
-    #[allow(clippy::type_complexity)]
-    callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    urgent_armed: AtomicBool,
+    callback: Mutex<Option<WakeCallback>>,
+}
+
+/// Called with whether something urgent is waiting.
+type WakeCallback = Box<dyn Fn(bool) + Send + Sync>;
+
+/// What the user watches for rather than reads: the shell's prompt, a
+/// command's end, the program asking for a password, the shell exiting.
+fn is_urgent(event: &TerminalEvent) -> bool {
+    use TerminalEvent as E;
+    matches!(
+        event,
+        E::PromptStart
+            | E::CommandEnd(_)
+            | E::CommandBlockEnded(_)
+            | E::PasswordInputChanged(_)
+            | E::ChildExited(_)
+            | E::Exit
+    )
 }
 
 impl WakeNotifier {
     fn new() -> Self {
         Self {
             armed: AtomicBool::new(true),
+            urgent_armed: AtomicBool::new(true),
             callback: Mutex::new(None),
         }
     }
 
-    fn notify(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
+    fn notify(&self, urgent: bool) {
+        let first = self.armed.swap(false, Ordering::AcqRel);
+        let urgent = urgent && self.urgent_armed.swap(false, Ordering::AcqRel);
+        if first || urgent {
             if let Ok(callback) = self.callback.lock() {
                 if let Some(callback) = callback.as_ref() {
-                    callback();
+                    callback(urgent);
                 }
             }
         }
@@ -71,6 +94,7 @@ impl WakeNotifier {
 
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+        self.urgent_armed.store(true, Ordering::Release);
     }
 }
 
@@ -84,8 +108,9 @@ struct EventSink {
 impl EventSink {
     /// Queue an event and wake the frontend. False if the frontend is gone.
     fn send(&self, event: TerminalEvent) -> bool {
+        let urgent = is_urgent(&event);
         let sent = self.tx.send(event).is_ok();
-        self.notifier.notify();
+        self.notifier.notify(urgent);
         sent
     }
 }
@@ -1866,17 +1891,19 @@ impl TerminalBackend {
         let _ = self.poller.notify();
     }
 
-    /// Poll for terminal events (non-blocking).
     /// Call `callback` (from the PTY reader thread) when events are waiting
-    /// to be polled — at most once between polls. Lets the frontend sleep
+    /// to be polled — at most once between polls, and once more, with
+    /// `true`, when one of them shouldn't wait: a prompt, a command's end, a
+    /// password being read, the shell's exit. Lets the frontend sleep
     /// instead of polling on a timer. `None` removes it; once this returns,
     /// the previous callback is no longer running.
-    pub fn set_wakeup_callback(&self, callback: Option<Box<dyn Fn() + Send + Sync>>) {
+    pub fn set_wakeup_callback(&self, callback: Option<Box<dyn Fn(bool) + Send + Sync>>) {
         if let Ok(mut slot) = self.notifier.callback.lock() {
             *slot = callback;
         }
     }
 
+    /// Poll for terminal events (non-blocking).
     pub fn poll_events(&self) -> Vec<TerminalEvent> {
         // Re-arm before draining (see `WakeNotifier`).
         self.notifier.arm();
@@ -3048,7 +3075,7 @@ mod tests {
         let (sink, _rx) = test_sink();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        *sink.notifier.callback.lock().unwrap() = Some(Box::new(move || {
+        *sink.notifier.callback.lock().unwrap() = Some(Box::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
 
@@ -3065,6 +3092,27 @@ mod tests {
         sink.notifier.arm();
         sink.send(TerminalEvent::Bell);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_urgent_event_wakes_once_more_before_the_poll() {
+        let (sink, _rx) = test_sink();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        *sink.notifier.callback.lock().unwrap() =
+            Some(Box::new(move |urgent| seen.lock().unwrap().push(urgent)));
+
+        sink.send(TerminalEvent::Wakeup);
+        sink.send(TerminalEvent::PromptStart);
+        sink.send(TerminalEvent::CommandEnd(0));
+        sink.send(TerminalEvent::Wakeup);
+        assert_eq!(*calls.lock().unwrap(), [false, true]);
+
+        // Urgent from the start, it's one wake.
+        sink.notifier.arm();
+        sink.send(TerminalEvent::Exit);
+        sink.send(TerminalEvent::Wakeup);
+        assert_eq!(*calls.lock().unwrap(), [false, true, true]);
     }
 
     #[test]
