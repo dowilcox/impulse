@@ -62,7 +62,4 @@ pub enum TerminalEvent {
     /// An image was placed, removed or finished decoding: redraw (fetch
     /// `TerminalBackend::image_layer` again).
     ImagesChanged,
-    /// Internal: Term sends PtyWrite for device query responses (e.g., DA1).
-    /// Filtered out in poll_events() and forwarded back to the PTY as input.
-    PtyWrite(String),
 }

@@ -90,9 +90,23 @@ impl EventSink {
     }
 }
 
+/// Answers to programs' queries, on their way to the reader thread. They
+/// are made there too, as the query is parsed, so it sends them before it
+/// waits for more output: a program waiting for one (a shell's prompt, an
+/// editor starting) never waits for the main thread's frame.
+#[derive(Clone)]
+struct Replies(Sender<BackendMsg>);
+
+impl Replies {
+    fn send(&self, text: String) {
+        let _ = self.0.send(BackendMsg::Reply(text.into_bytes()));
+    }
+}
+
 #[derive(Clone)]
 struct EventProxy {
     event_tx: EventSink,
+    replies: Replies,
     wakeup_pending: Arc<AtomicBool>,
     /// Snapshot of the configured palette for answering OSC 4/10/11/12 color
     /// queries (TUI apps use these to detect light vs dark backgrounds).
@@ -106,7 +120,7 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: AlacEvent) {
         match event {
             AlacEvent::PtyWrite(text) => {
-                let _ = self.event_tx.send(TerminalEvent::PtyWrite(text));
+                self.replies.send(text);
             }
             AlacEvent::Wakeup => {
                 send_wakeup(&self.event_tx, &self.wakeup_pending);
@@ -152,7 +166,7 @@ impl EventListener for EventProxy {
                     g: color.g,
                     b: color.b,
                 });
-                let _ = self.event_tx.send(TerminalEvent::PtyWrite(response));
+                self.replies.send(response);
             }
             AlacEvent::TextAreaSizeRequest(_) | AlacEvent::MouseCursorDirty => {}
         }
@@ -300,11 +314,13 @@ struct OutputPipeline {
     images_enabled: Arc<AtomicBool>,
     /// A cell's size in device pixels (`pack_cell`).
     cell_pixels: Arc<AtomicU32>,
+    replies: Replies,
 }
 
 impl OutputPipeline {
-    fn new(nonce: Option<String>, max_scrollback: usize) -> Self {
+    fn new(nonce: Option<String>, max_scrollback: usize, replies: Replies) -> Self {
         Self {
+            replies,
             scanner: OscScanner::with_nonce(nonce),
             processor: Processor::new(),
             max_scrollback,
@@ -350,7 +366,7 @@ impl OutputPipeline {
                 if let Some(reply) =
                     graphics::reply(&cmd, cmd.id, Err("EINVAL:images are turned off"))
                 {
-                    let _ = event_tx.send(TerminalEvent::PtyWrite(reply));
+                    self.replies.send(reply);
                 }
             }
             return;
@@ -367,7 +383,7 @@ impl OutputPipeline {
             images.handle(cmd, payload, &at)
         };
         if let Some(reply) = outcome.reply {
-            let _ = event_tx.send(TerminalEvent::PtyWrite(reply));
+            self.replies.send(reply);
         }
         if let Some((down, col)) = outcome.cursor_move {
             let history_before = term.grid().history_size();
@@ -520,12 +536,11 @@ impl OutputPipeline {
                     }
                 }
                 OscEvent::DeviceAttributes => {
-                    let _ = event_tx.send(TerminalEvent::PtyWrite(DEVICE_ATTRIBUTES.into()));
+                    self.replies.send(DEVICE_ATTRIBUTES.into());
                 }
                 OscEvent::CellSizeRequest => {
                     let (width, height) = self.cell_size();
-                    let _ =
-                        event_tx.send(TerminalEvent::PtyWrite(format!("\x1b[6;{height};{width}t")));
+                    self.replies.send(format!("\x1b[6;{height};{width}t"));
                 }
             }
 
@@ -1408,8 +1423,10 @@ impl TerminalBackend {
 
         let colors = ConfiguredColors::from_config(&config);
         let query_colors = Arc::new(RwLock::new(colors.palette));
+        let replies = Replies(cmd_tx.clone());
         let proxy = EventProxy {
             event_tx: event_tx.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::clone(&wakeup_pending),
             query_colors: Arc::clone(&query_colors),
         };
@@ -1510,6 +1527,7 @@ impl TerminalBackend {
                     max_scrollback,
                     shell_nonce,
                     (images_clone, images_enabled_clone, cell_pixels_clone),
+                    replies,
                 );
             })
             .map_err(|e| format!("Failed to spawn read thread: {e}"))?;
@@ -1567,6 +1585,7 @@ impl TerminalBackend {
             Arc<AtomicBool>,
             Arc<AtomicU32>,
         ),
+        replies: Replies,
     ) {
         // Invalidate the shared master fd before `pty` (a parameter, dropped
         // after every local) closes it, so it's never queried once reused.
@@ -1590,11 +1609,8 @@ impl TerminalBackend {
         };
 
         let mut buf = [0u8; 0x10000]; // 64KB read buffer
-        let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback).with_images(
-            Arc::clone(&images),
-            images_enabled,
-            cell_pixels,
-        );
+        let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback, replies)
+            .with_images(Arc::clone(&images), images_enabled, cell_pixels);
 
         #[cfg(unix)]
         let master_fd = {
@@ -1653,7 +1669,8 @@ impl TerminalBackend {
         let mut writable_registered = false;
 
         'event_loop: loop {
-            // Drain all pending commands first (non-blocking).
+            // Drain all pending commands first (non-blocking), among them
+            // the answers to queries in the output just read.
             while let Ok(msg) = cmd_rx.try_recv() {
                 if !handle_cmd(msg, &mut pty, &mut pending_input) {
                     break 'event_loop;
@@ -1867,13 +1884,6 @@ impl TerminalBackend {
         let mut emitted_wakeup = false;
         while let Ok(ev) = self.event_rx.try_recv() {
             match &ev {
-                TerminalEvent::PtyWrite(text) => {
-                    // PtyWrite responses need to go back to the PTY.
-                    let _ = self
-                        .cmd_tx
-                        .send(BackendMsg::Reply(text.as_bytes().to_vec()));
-                    let _ = self.poller.notify();
-                }
                 TerminalEvent::Wakeup => {
                     self.wakeup_pending.store(false, Ordering::Release);
                     if !emitted_wakeup {
@@ -2905,8 +2915,8 @@ fn convert_flags(flags: AlacFlags) -> CellFlags {
 mod tests {
     use super::{
         apply_minimum_contrast, collect_term_damage, contrast_ratio, flush_pending_input,
-        queue_input, send_wakeup, ConfiguredColors, EventProxy, EventSink, TermSize, WakeNotifier,
-        MAX_PENDING_REPLIES,
+        queue_input, send_wakeup, BackendMsg, ConfiguredColors, EventProxy, EventSink, Replies,
+        TermSize, WakeNotifier, MAX_PENDING_REPLIES,
     };
     use crate::config::{TerminalColors, TerminalConfig};
     use crate::event::TerminalEvent;
@@ -3009,6 +3019,20 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 
+    /// Where a program's answers go, and what was sent there.
+    fn test_replies() -> (Replies, impl Fn() -> Vec<String>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sent = move || {
+            rx.try_iter()
+                .filter_map(|msg| match msg {
+                    BackendMsg::Reply(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                    _ => None,
+                })
+                .collect()
+        };
+        (Replies(tx), sent)
+    }
+
     fn test_sink() -> (EventSink, crossbeam_channel::Receiver<TerminalEvent>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let sink = EventSink {
@@ -3095,9 +3119,11 @@ mod tests {
     fn color_request_replies_with_configured_palette() {
         let config = TerminalConfig::default();
         let colors = ConfiguredColors::from_config(&config);
-        let (tx, rx) = test_sink();
+        let (tx, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: tx,
+            replies,
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new(colors.palette)),
         };
@@ -3110,12 +3136,10 @@ mod tests {
         ));
 
         let bg = config.colors.background;
-        match rx.try_recv() {
-            Ok(TerminalEvent::PtyWrite(s)) => {
-                assert_eq!(s, format!("11;rgb:{:02x}/{:02x}/{:02x}", bg.r, bg.g, bg.b));
-            }
-            other => panic!("expected PtyWrite, got {other:?}"),
-        }
+        assert_eq!(
+            replied(),
+            [format!("11;rgb:{:02x}/{:02x}/{:02x}", bg.r, bg.g, bg.b)]
+        );
     }
 
     #[test]
@@ -3310,9 +3334,11 @@ mod tests {
         use base64::Engine as _;
         use std::sync::Mutex;
 
-        let (sink, rx) = test_sink();
+        let (sink, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3320,7 +3346,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         pipeline
             .cell_pixels
             .store(super::pack_cell(10, 20), Ordering::Relaxed);
@@ -3329,21 +3355,12 @@ mod tests {
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
         };
-        let replies = || -> Vec<String> {
-            rx.try_iter()
-                .filter_map(|event| match event {
-                    TerminalEvent::PtyWrite(text) => Some(text),
-                    _ => None,
-                })
-                .collect()
-        };
-
         // 25×30 pixels in 10×20 cells: 3 columns, 2 rows, placed after
         // "ab"; the cursor goes to the right of its last row.
         let data = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 25 * 30 * 3]);
         let command = format!("ab\x1b_Ga=T,f=24,s=25,v=30,i=1;{data}\x1b\\cd");
         process(&mut term, command.as_bytes());
-        assert_eq!(replies(), ["\x1b_Gi=1;OK\x1b\\"]);
+        assert_eq!(replied(), ["\x1b_Gi=1;OK\x1b\\"]);
         assert_eq!(row_text(&term, 1), "     cd");
         let layer = |term: &alacritty_terminal::term::Term<_>| {
             let images = images.lock().unwrap();
@@ -3359,7 +3376,7 @@ mod tests {
 
         // The cell size, for programs that ask.
         process(&mut term, b"\x1b[16t");
-        assert_eq!(replies(), ["\x1b[6;20;10t"]);
+        assert_eq!(replied(), ["\x1b[6;20;10t"]);
 
         // Erasing the screen takes the image with it.
         process(&mut term, b"\x1b[2J");
@@ -3369,7 +3386,7 @@ mod tests {
         enabled.store(false, Ordering::Relaxed);
         process(&mut term, b"\x1b_Ga=q,i=5,s=1,v=1,f=24;AAAA\x1b\\");
         process(&mut term, b"\x1b_Ga=T,i=6,s=1,v=1,f=24;AAAA\x1b\\");
-        assert_eq!(replies(), ["\x1b_Gi=5;EINVAL:images are turned off\x1b\\"]);
+        assert_eq!(replied(), ["\x1b_Gi=5;EINVAL:images are turned off\x1b\\"]);
         assert!(images.lock().unwrap().image(6).is_none());
     }
 
@@ -3380,9 +3397,11 @@ mod tests {
         use crate::history::{CommandHistoryContext, CommandHistoryStore};
         use std::sync::Mutex;
 
-        let (sink, rx) = test_sink();
+        let (sink, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3390,7 +3409,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         pipeline.process(
             &mut term,
             b"x\x1b[cy\x1b[>c",
@@ -3399,13 +3418,7 @@ mod tests {
             &context,
             &sink,
         );
-        let replies: Vec<String> = rx
-            .try_iter()
-            .filter_map(|event| match event {
-                TerminalEvent::PtyWrite(text) => Some(text),
-                _ => None,
-            })
-            .collect();
+        let replies = replied();
         // Impulse's answer to the primary request; alacritty's own to the
         // secondary one.
         assert_eq!(replies.len(), 2, "{replies:?}");
@@ -3422,8 +3435,10 @@ mod tests {
         use std::sync::Mutex;
 
         let (sink, _rx) = test_sink();
+        let (replies, _replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3431,7 +3446,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         let images = Arc::clone(&pipeline.images);
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
@@ -3485,7 +3500,7 @@ mod tests {
             let history = Mutex::new(CommandHistoryStore::new());
             let context = CommandHistoryContext::default();
             let (sink, _rx) = test_sink();
-            let mut pipeline = OutputPipeline::new(None, max);
+            let mut pipeline = OutputPipeline::new(None, max, test_replies().0);
             for read in session.chunks(read_size) {
                 pipeline.process(&mut term, read, &blocks, &history, &context, &sink);
             }
@@ -3516,8 +3531,10 @@ mod tests {
         use std::sync::Mutex;
 
         let (sink, rx) = test_sink();
+        let (replies, _replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3525,7 +3542,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
         };
