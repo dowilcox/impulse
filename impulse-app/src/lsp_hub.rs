@@ -4,11 +4,11 @@
 //! is `impulse-lsp`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::future::{FutureExt, Shared};
 use gpui_kit::component::input::{
@@ -288,32 +288,44 @@ fn config_in(folder: &Path, ceiling: Option<&str>) -> LspConfig {
     )
 }
 
-/// The lsp.json files that can apply to files in `folders`, with their
-/// modification times, to notice when one changes.
-pub fn config_stamp(folders: &[PathBuf]) -> String {
-    let mut paths: Vec<PathBuf> = global_config_path().into_iter().collect();
+/// Each folder's lsp.json files with their modification times; under the
+/// empty path, the global one's.
+pub type ConfigStamp = BTreeMap<PathBuf, Vec<(PathBuf, Option<SystemTime>)>>;
+
+/// The lsp.json files that apply to files in `folders`, to notice when one
+/// changes. Reads the disk: off the main thread.
+pub fn config_stamp(folders: Vec<PathBuf>) -> ConfigStamp {
+    let stamped = |paths: Vec<PathBuf>| {
+        paths
+            .into_iter()
+            .map(|path| {
+                let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                (path, modified)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut stamp = ConfigStamp::new();
+    stamp.insert(
+        PathBuf::new(),
+        stamped(global_config_path().into_iter().collect()),
+    );
     for folder in folders {
         let ceiling = crate::workbench_trust::shared_trust()
             .and_then(|trust| trust.trusting_folder(&folder.to_string_lossy()));
-        if let Some(project) = project_config_folder(folder, ceiling.as_deref()) {
-            paths.extend(impulse_lsp::config::project_config_paths(&project));
-        }
+        let files = project_config_folder(&folder, ceiling.as_deref())
+            .map(|project| impulse_lsp::config::project_config_paths(&project).to_vec())
+            .unwrap_or_default();
+        stamp.insert(folder, stamped(files));
     }
-    paths.sort();
-    paths.dedup();
-    paths
+    stamp
+}
+
+/// An lsp.json was written, made or removed between the two. A folder only
+/// in `now` has a file just opened, which had its lsp.json read for it.
+pub fn config_changed(before: &ConfigStamp, now: &ConfigStamp) -> bool {
+    before
         .iter()
-        .map(|path| {
-            let modified = std::fs::metadata(path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or_default();
-            format!("{}:{modified}", path.display())
-        })
-        .collect::<Vec<_>>()
-        .join("|")
+        .any(|(folder, files)| now.get(folder).is_some_and(|now| now != files))
 }
 
 impl LspHub {
@@ -1225,4 +1237,40 @@ pub struct InlayHintAt {
     pub label: String,
     pub padding_left: bool,
     pub padding_right: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folders_lsp_json_made_written_or_removed_is_a_change() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("impulse-lsp-stamp-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        for folder in [&a, &b] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(b.join(".impulse-lsp.json"), "{}").unwrap();
+        let none = config_stamp(vec![a.clone()]);
+        // A file opened in another folder changes nothing.
+        let both = config_stamp(vec![a.clone(), b.clone()]);
+        assert!(!config_changed(&ConfigStamp::new(), &none));
+        assert!(!config_changed(&none, &both) && !config_changed(&both, &none));
+        std::fs::write(a.join(".impulse-lsp.json"), "{}").unwrap();
+        let made = config_stamp(vec![a.clone(), b.clone()]);
+        assert!(config_changed(&both, &made));
+        let file = std::fs::File::options()
+            .write(true)
+            .open(a.join(".impulse-lsp.json"))
+            .unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let written = config_stamp(vec![a.clone()]);
+        assert!(config_changed(&made, &written));
+        std::fs::remove_file(a.join(".impulse-lsp.json")).unwrap();
+        assert!(config_changed(&written, &config_stamp(vec![a])));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

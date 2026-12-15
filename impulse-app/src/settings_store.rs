@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use gpui_kit::{App, Global};
-use impulse_kit::settings::{LoadWarning, SaveOutcome, Settings, SettingsFile};
+use gpui_kit::{App, AppContext as _, Global};
+use impulse_kit::settings::{file_stamp, LoadWarning, SaveOutcome, Settings, SettingsFile};
 
 pub struct SettingsStore {
     pub settings: Settings,
@@ -24,8 +24,10 @@ impl Global for SettingsStore {}
 impl SettingsStore {
     /// Load settings.json (`impulse-dev` for debug builds) and watch it.
     pub fn init(cx: &mut App) {
-        let mut file =
-            SettingsFile::new(impulse_kit::settings::settings_path(cfg!(debug_assertions)));
+        let path = impulse_kit::settings::settings_path(cfg!(debug_assertions));
+        // As it is before it's read.
+        let mut seen = file_stamp(&path);
+        let mut file = SettingsFile::new(path.clone());
         if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
             file.persistence = false;
         }
@@ -43,13 +45,30 @@ impl SettingsStore {
             file,
             warning_serial,
         });
-        cx.spawn(async move |cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            cx.update(|cx| {
-                if cx.global::<SettingsStore>().file.changed_on_disk() {
-                    Self::reload(cx);
+        // Looked at once a second off the main thread, which only hears of a
+        // file that was written (by Impulse too: `changed_on_disk` tells).
+        let (written, writes) = async_channel::bounded::<()>(1);
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            while !written.is_closed() {
+                executor.timer(Duration::from_secs(1)).await;
+                let now = file_stamp(&path);
+                if now != seen {
+                    seen = now;
+                    // Full: it's about to look anyway.
+                    let _ = written.try_send(());
                 }
-            });
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while writes.recv().await.is_ok() {
+                cx.update(|cx| {
+                    if cx.global::<SettingsStore>().file.changed_on_disk() {
+                        Self::reload(cx);
+                    }
+                });
+            }
         })
         .detach();
     }

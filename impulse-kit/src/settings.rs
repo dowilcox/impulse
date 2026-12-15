@@ -472,9 +472,10 @@ pub struct SettingsFile {
     pub warning: Option<LoadWarning>,
 }
 
-type FileStamp = (u64, std::time::SystemTime, u64);
+/// A file's size, modification time and inode: different once it's written.
+pub type FileStamp = (u64, std::time::SystemTime, u64);
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     let inode = std::os::unix::fs::MetadataExt::ino(&meta);

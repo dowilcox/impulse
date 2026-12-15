@@ -109,7 +109,7 @@ pub struct Workbench {
     pub(crate) tree_focus: gpui_kit::FocusHandle,
     pub(crate) tree_selection: Option<std::path::PathBuf>,
     /// The lsp.json files' stamp last seen (`start_lsp_config_watch`).
-    pub(crate) lsp_config_stamp: Option<String>,
+    pub(crate) lsp_config_stamp: crate::lsp_hub::ConfigStamp,
     /// The last close and when, for ⌘Z (`UndoClose`) within
     /// `UNDO_CLOSE_FOR`.
     undo_close: Option<(u64, std::time::Instant)>,
@@ -325,7 +325,7 @@ impl Workbench {
             tab_scrolled_to: Default::default(),
             dismissed_settings_warning: None,
             undo_close: None,
-            lsp_config_stamp: None,
+            lsp_config_stamp: Default::default(),
             closed: Vec::new(),
             last_closed: None,
             lsp_progress: Vec::new(),

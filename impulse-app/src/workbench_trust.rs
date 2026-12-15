@@ -573,33 +573,36 @@ impl Workbench {
     }
 
     /// Notice lsp.json edits (the global file and the projects' of open
-    /// files), checked every two seconds, as the Swift registry re-reads
-    /// it when its stamp changes.
+    /// files), checked every two seconds in the background, as the Swift
+    /// registry re-reads it when its stamp changes.
     pub(crate) fn start_lsp_config_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |workbench, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
-            let alive = workbench.update_in(cx, |w, window, cx| {
-                let folders: Vec<PathBuf> = w
-                    .workspaces
+            let folders = workbench.update(cx, |w, cx| {
+                w.workspaces
                     .iter()
                     .flat_map(|ws| ws.all_surfaces())
                     .filter_map(Surface::editor)
                     .filter_map(|e| e.read(cx).path.parent().map(Path::to_path_buf))
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
-                    .collect();
-                let stamp = crate::lsp_hub::config_stamp(&folders);
-                // The first look only records where things stand.
-                if w.lsp_config_stamp.as_ref().is_some_and(|s| *s != stamp) {
+                    .collect::<Vec<PathBuf>>()
+            });
+            let Ok(folders) = folders else {
+                break;
+            };
+            let stamp = cx
+                .background_spawn(async move { crate::lsp_hub::config_stamp(folders) })
+                .await;
+            // The first look only records where things stand.
+            let _ = workbench.update_in(cx, |w, window, cx| {
+                if crate::lsp_hub::config_changed(&w.lsp_config_stamp, &stamp) {
                     w.lsp_config_changed(window, cx);
                 }
-                w.lsp_config_stamp = Some(stamp);
+                w.lsp_config_stamp = stamp;
             });
-            if alive.is_err() {
-                break;
-            }
         })
         .detach();
     }

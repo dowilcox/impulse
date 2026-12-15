@@ -9,9 +9,9 @@
 //!
 //! Windows observe the `IncreaseContrast` global to rebuild their palette.
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+#[cfg(not(target_os = "macos"))]
+use std::sync::{atomic::AtomicU8, Arc};
 
 use gpui_kit::{App, Global};
 
@@ -39,6 +39,7 @@ struct Options {
     reduce_motion: bool,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Options {
     fn bits(self) -> u8 {
         u8::from(self.increase_contrast) | (u8::from(self.reduce_motion) << 1)
@@ -59,13 +60,13 @@ pub fn init(cx: &mut App) {
         return;
     };
     apply(options, cx);
-    // Followed off the main thread, checked here once a second.
-    let shared = Arc::new(AtomicU8::new(options.bits()));
-    follow(shared.clone());
-    cx.spawn(async move |cx| loop {
-        cx.background_executor().timer(Duration::from_secs(1)).await;
-        let options = Options::from_bits(shared.load(Ordering::Relaxed));
-        cx.update(|cx| apply(options, cx));
+    // Followed off the main thread, which only hears of changes.
+    let (changed, changes) = async_channel::unbounded();
+    follow(options, changed);
+    cx.spawn(async move |cx| {
+        while let Ok(options) = changes.recv().await {
+            cx.update(|cx| apply(options, cx));
+        }
     })
     .detach();
 }
@@ -81,13 +82,17 @@ fn apply(options: Options, cx: &mut App) {
     }
 }
 
-/// Poll AppKit's flags (cheap property reads).
+/// Poll AppKit's flags (cheap property reads) and send what changes.
 #[cfg(target_os = "macos")]
-fn follow(shared: Arc<AtomicU8>) {
+fn follow(mut seen: Options, changed: async_channel::Sender<Options>) {
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        if let Some(options) = read() {
-            shared.store(options.bits(), Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let Some(options) = read().filter(|options| *options != seen) else {
+            continue;
+        };
+        seen = options;
+        if changed.send_blocking(options).is_err() {
+            return;
         }
     });
 }
@@ -96,9 +101,10 @@ fn follow(shared: Arc<AtomicU8>) {
 /// changes (rather than starting two processes every few seconds). They
 /// end with the app.
 #[cfg(not(target_os = "macos"))]
-fn follow(shared: Arc<AtomicU8>) {
+fn follow(seen: Options, changed: async_channel::Sender<Options>) {
     use std::io::BufRead as _;
     use std::os::unix::process::CommandExt as _;
+    let shared = Arc::new(AtomicU8::new(seen.bits()));
     let keys = [
         (
             "org.gnome.desktop.a11y.interface",
@@ -114,7 +120,7 @@ fn follow(shared: Arc<AtomicU8>) {
         ),
     ];
     for (schema, key, bit, inverted) in keys {
-        let shared = shared.clone();
+        let (shared, changed) = (shared.clone(), changed.clone());
         std::thread::spawn(move || {
             let mut command = std::process::Command::new("gsettings");
             command
@@ -144,9 +150,15 @@ fn follow(shared: Arc<AtomicU8>) {
             {
                 let on = line.rsplit(':').next().map(str::trim) == Some("true");
                 let set = on != inverted;
-                let _ = shared.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
-                    Some(if set { bits | bit } else { bits & !bit })
-                });
+                let before = if set {
+                    shared.fetch_or(bit, Ordering::Relaxed)
+                } else {
+                    shared.fetch_and(!bit, Ordering::Relaxed)
+                };
+                let now = if set { before | bit } else { before & !bit };
+                if now != before && changed.send_blocking(Options::from_bits(now)).is_err() {
+                    break;
+                }
             }
             let _ = child.wait();
         });
