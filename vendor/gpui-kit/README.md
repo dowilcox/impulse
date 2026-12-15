@@ -92,20 +92,6 @@ because gpui-component builds that struct as a full literal.
 - **Placeholder color** (`input/base/state.rs`, `input/base/element.rs`):
   `InputState::placeholder_color`, for a field whose placeholder isn't
   `muted_foreground` (Impulse's search fields, as NSSearchField draws them).
-- **Selectable text for a document** (`selectable_text.rs`, its export in
-  `lib.rs`), for the Markdown preview: `SelectableText::runs` lays the text
-  out in styled runs; `on_click(ranges, f)` makes links, with a pointing
-  hand, that a press and release on the same link without dragging follows
-  (a drag from one selects); `group(&SelectableTextGroup)` makes separate
-  elements (a paragraph wrapped word by word) one participant, selected,
-  double-clicked and copied as one text; `document(&SelectableTextDocument)`
-  and `SelectableTextDocument::select_all` select a document's runs whole
-  until the next press, as ⌘A. Each is off unless used. Two fixes that
-  aren't options: a selection change notifies the view the text is in, so
-  one under a cached view (`Entity::cached`) repaints its selection rather
-  than replaying the frame before; and a run outside the selection no
-  longer asks for the window's selected text twice a frame (a walk over
-  every participant), which can't change unless the run is selected.
 - **Words and lines of text** (`text_boundary.rs`, its export in
   `lib.rs`): `word_range_at` and `line_range_at` are public, for text an app
   selects itself (the Markdown preview's double and triple clicks).
