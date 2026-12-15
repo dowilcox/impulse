@@ -237,6 +237,9 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
+///     terminal        the terminal in front redrawn, its output unchanged
+///     caret           its input bar's caret redrawn, as a blink does
+///     typing          a letter typed in its input bar
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
@@ -314,6 +317,17 @@ fn time_frames(spec: &str, cx: &mut App) {
             ),
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
+            (_, "terminal" | "caret" | "typing") => {
+                let Some(terminal) = workbench.read(cx).active_terminal().cloned() else {
+                    return fail(format!("frames={spec}: no terminal"));
+                };
+                let editor = terminal.read(cx).editor.clone();
+                match kind {
+                    "terminal" => terminal.update(cx, |_, cx| cx.notify()),
+                    "caret" => editor.update(cx, |_, cx| cx.notify()),
+                    _ => editor.update(cx, |editor, cx| editor.insert_text("x", cx)),
+                }
+            }
             _ => return fail(format!("frames={spec}: unknown kind")),
         }
         draw(cx);
