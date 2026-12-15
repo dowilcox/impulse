@@ -262,6 +262,12 @@ because gpui-component builds that struct as a full literal.
   a code fence and its info string are `@string`, the table header and
   delimiter rows and the other rows' pipes `@keyword`, as Monaco's Markdown
   tokenizer colors them.
+- **Queries compiled once per language** (`highlighter/highlighter.rs`,
+  `COMPILED_QUERIES`, `INJECTED_HIGHLIGHTS`): a grammar's queries take 10 to
+  30 ms to compile, and each `SyntaxHighlighter` (an editor, a Markdown code
+  block, each side of a diff) and each injected language compiled its own.
+  They're kept for the process and compiled again when a language is
+  registered.
 - **View zone exports** (`input/mod.rs`): `ViewZone`, `ViewZoneContext`,
   `ViewZoneId` and `ViewZoneRenderer` from gpui-base's input.
 - **Scrollbar gutter** (`input/editor.rs`, `input/input.rs`):

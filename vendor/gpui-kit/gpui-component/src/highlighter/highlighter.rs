@@ -1,12 +1,12 @@
 #[cfg(test)]
 use crate::highlighter::HighlightTheme;
-use crate::highlighter::LanguageRegistry;
+use crate::highlighter::{GrammarConfig, LanguageRegistry};
 
 use anyhow::{Context, Result, anyhow};
 use gpui::{HighlightStyle, SharedString};
 use gpui_base::input::RopeExt as _;
 use ropey::{ChunkCursor, Rope};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -30,7 +30,7 @@ const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
 #[allow(unused)]
 pub struct SyntaxHighlighter {
     language: SharedString,
-    query: Option<Query>,
+    query: Option<Arc<Query>>,
     /// The full injections query. This is used to build injection layers during parsing.
     injections_query: Option<Arc<Query>>,
 
@@ -55,6 +55,59 @@ pub struct SyntaxHighlighter {
     /// These are built once in update() and queried multiple times in match_styles().
     injection_layers: Vec<InjectionLayer>,
 }
+
+/// Impulse: a language's compiled queries and what's looked up in them, the
+/// parts of a highlighter that don't depend on its text.
+struct CompiledQueries {
+    query: Arc<Query>,
+    injections_query: Option<Arc<Query>>,
+    locals_pattern_index: usize,
+    highlights_pattern_index: usize,
+    non_local_variable_patterns: Vec<bool>,
+    injection_content_capture_index: Option<u32>,
+    injection_language_capture_index: Option<u32>,
+    local_scope_capture_index: Option<u32>,
+    local_def_capture_index: Option<u32>,
+    local_def_value_capture_index: Option<u32>,
+    local_ref_capture_index: Option<u32>,
+}
+
+/// Impulse: something compiled per language, kept for the process: compiling
+/// a grammar's queries takes 10 to 30 ms, and every editor, code block and
+/// diff made a highlighter of its own. Compiled again once a language is
+/// registered (the registry's generation, kept beside each).
+struct PerLanguage<T>(Mutex<HashMap<SharedString, (u64, Arc<T>)>>);
+
+impl<T> PerLanguage<T> {
+    fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    /// `language`'s, made by `make` the first time. It runs unlocked, so two
+    /// threads may both make one; either is right.
+    fn get_or_try_make(
+        &self,
+        language: &SharedString,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        let generation = LanguageRegistry::singleton().generation();
+        if let Some((made_at, kept)) = self.0.lock().unwrap().get(language)
+            && *made_at == generation
+        {
+            return Ok(kept.clone());
+        }
+        let made = Arc::new(make()?);
+        self.0
+            .lock()
+            .unwrap()
+            .insert(language.clone(), (generation, made.clone()));
+        Ok(made)
+    }
+}
+
+static COMPILED_QUERIES: LazyLock<PerLanguage<CompiledQueries>> = LazyLock::new(PerLanguage::new);
+/// The highlights query alone, for a language injected in another.
+static INJECTED_HIGHLIGHTS: LazyLock<PerLanguage<Query>> = LazyLock::new(PerLanguage::new);
 
 /// A parsed injection layer.
 /// Stores the parsed tree and the ranges it covers.
@@ -552,6 +605,36 @@ impl SyntaxHighlighter {
             .set_language(&grammar)
             .context("parse set_language")?;
 
+        // Impulse: compiled once per language (`COMPILED_QUERIES`).
+        let compiled = COMPILED_QUERIES.get_or_try_make(&config.name, || {
+            Self::compile_queries(&config, &grammar)
+        })?;
+
+        Ok(Self {
+            language: config.name.clone(),
+            query: Some(compiled.query.clone()),
+            injections_query: compiled.injections_query.clone(),
+
+            locals_pattern_index: compiled.locals_pattern_index,
+            highlights_pattern_index: compiled.highlights_pattern_index,
+            non_local_variable_patterns: compiled.non_local_variable_patterns.clone(),
+            injection_content_capture_index: compiled.injection_content_capture_index,
+            injection_language_capture_index: compiled.injection_language_capture_index,
+            local_scope_capture_index: compiled.local_scope_capture_index,
+            local_def_capture_index: compiled.local_def_capture_index,
+            local_def_value_capture_index: compiled.local_def_value_capture_index,
+            local_ref_capture_index: compiled.local_ref_capture_index,
+            text: Rope::new(),
+            parser,
+            tree: None,
+            injection_layers: Vec::new(),
+        })
+    }
+
+    fn compile_queries(
+        config: &GrammarConfig,
+        grammar: &tree_sitter::Language,
+    ) -> Result<CompiledQueries> {
         // Concatenate the query strings, keeping track of the start offset of each section.
         let mut query_source = String::new();
         query_source.push_str(&config.injections);
@@ -562,7 +645,7 @@ impl SyntaxHighlighter {
 
         // Construct a single query by concatenating the three query strings, but record the
         // range of pattern indices that belong to each individual string.
-        let mut query = Query::new(&grammar, &query_source).context("new query")?;
+        let mut query = Query::new(grammar, &query_source).context("new query")?;
 
         let mut locals_pattern_index = 0;
         let mut highlights_pattern_index = 0;
@@ -579,7 +662,7 @@ impl SyntaxHighlighter {
         }
 
         let injections_query = if !config.injections.is_empty() {
-            Query::new(&grammar, &config.injections).ok().map(Arc::new)
+            Query::new(grammar, &config.injections).ok().map(Arc::new)
         } else {
             None
         };
@@ -631,9 +714,8 @@ impl SyntaxHighlighter {
 
         // let highlight_indices = vec![None; query.capture_names().len()];
 
-        Ok(Self {
-            language: config.name.clone(),
-            query: Some(query),
+        Ok(CompiledQueries {
+            query: Arc::new(query),
             injections_query,
 
             locals_pattern_index,
@@ -645,10 +727,6 @@ impl SyntaxHighlighter {
             local_def_capture_index,
             local_def_value_capture_index,
             local_ref_capture_index,
-            text: Rope::new(),
-            parser,
-            tree: None,
-            injection_layers: Vec::new(),
         })
     }
 
@@ -881,9 +959,12 @@ impl SyntaxHighlighter {
                 return Some((config.name, query.clone()));
             }
 
-            let grammar = LanguageRegistry::singleton().grammar(language_name).ok()?;
-            let query = match Query::new(&grammar, &config.highlights) {
-                Ok(query) => Arc::new(query),
+            // Impulse: compiled once per language (`INJECTED_HIGHLIGHTS`).
+            let query = match INJECTED_HIGHLIGHTS.get_or_try_make(&config.name, || {
+                let grammar = LanguageRegistry::singleton().grammar(language_name)?;
+                Ok(Query::new(&grammar, &config.highlights)?)
+            }) {
+                Ok(query) => query,
                 Err(error) => {
                     tracing::error!(
                         "failed to build injection query for {:?}: {:?}",

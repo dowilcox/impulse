@@ -371,6 +371,34 @@ mod tests {
         assert_eq!(names("monaco-bash", &code[start..], &["git"]), ["type"]);
     }
 
+    /// GPUI Kit keeps each language's compiled queries (an Impulse patch):
+    /// the next highlighter colors the same, and a language registered
+    /// again with other rules gets them.
+    #[test]
+    fn a_language_registered_again_is_compiled_again() {
+        use gpui_kit::component::highlighter::{GrammarConfig, LanguageRegistry};
+        let register = |rules: &str| {
+            LanguageRegistry::singleton().register(
+                "impulse-test-json",
+                &GrammarConfig::new(
+                    "impulse-test-json",
+                    tree_sitter_json::LANGUAGE.into(),
+                    Vec::new(),
+                    rules,
+                    "",
+                    "",
+                ),
+            )
+        };
+        super::register();
+        register("(number) @number");
+        for _ in 0..2 {
+            assert_eq!(names("impulse-test-json", "[12]", &["12"]), ["number"]);
+        }
+        register("(number) @constant");
+        assert_eq!(names("impulse-test-json", "[12]", &["12"]), ["constant"]);
+    }
+
     #[test]
     fn sh_fences_in_the_editors_markdown_use_monacos_shell() {
         let code =
