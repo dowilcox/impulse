@@ -1,9 +1,9 @@
 //! The user's login shell and the PATH it sees (the Swift `LoginShell`).
 //!
-//! The login shell comes from the user database: Open Directory (`dscl`) on
-//! macOS, where `/etc/passwd` only holds system accounts, and `getent
-//! passwd` on Linux (which also asks LDAP, SSSD and the like). Both lookups
-//! run once per process and are cached; `dscl` can take seconds on
+//! The login shell comes from the user database, by `getpwnam_r` (Open
+//! Directory on macOS, NSS on Linux), which starts no process; when that
+//! doesn't know the user, from `dscl` or `getent passwd`. Looked up once per
+//! process: the first terminal waits for it, and `dscl` can take seconds on
 //! directory-bound Macs.
 //!
 //! The PATH is a login shell's, not the app's: started from the Dock or a
@@ -44,8 +44,46 @@ fn look_up_user_login_shell() -> Option<String> {
         log::warn!("Refusing $USER with unexpected characters: {username}");
         return None;
     }
-    let shell = query_user_database(&username)?;
+    let shell = passwd_database_shell(&username).or_else(|| query_user_database(&username))?;
     (!shell.is_empty() && Path::new(&shell).exists()).then_some(shell)
+}
+
+/// The shell the system's user database has for `username`.
+#[cfg(unix)]
+fn passwd_database_shell(username: &str) -> Option<String> {
+    let name = std::ffi::CString::new(username).ok()?;
+    let mut buffer = vec![0 as libc::c_char; 4096];
+    loop {
+        // SAFETY: an all-zero passwd is valid (null pointers); the call fills
+        // it with pointers into `buffer`, which outlives their use below.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 4, 0);
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_shell.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string inside `buffer`.
+        let shell = unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) };
+        let shell = shell.to_str().ok()?.trim();
+        return (!shell.is_empty()).then(|| shell.to_string());
+    }
+}
+
+#[cfg(not(unix))]
+fn passwd_database_shell(_username: &str) -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -292,6 +330,21 @@ mod tests {
             "/a:/b:/c:/d"
         );
         assert_eq!(merge_paths(&[]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_database_knows_root_and_nobody_made_up() {
+        assert!(passwd_database_shell("root").is_some_and(|shell| shell.starts_with('/')));
+        assert_eq!(passwd_database_shell("impulse-no-such-user"), None);
+        // The same answer as the command it stands in for.
+        if let Some(shell) = std::env::var("USER")
+            .ok()
+            .and_then(|user| query_user_database(&user))
+        {
+            let user = std::env::var("USER").unwrap();
+            assert_eq!(passwd_database_shell(&user), Some(shell));
+        }
     }
 
     #[test]

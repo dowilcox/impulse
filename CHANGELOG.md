@@ -2,6 +2,28 @@
 
 All notable changes to Impulse are documented in this file.
 
+## Unreleased
+
+This release is about speed.
+
+### Improvements
+
+- Agents' hooks, MCP calls and `impulse` commands no longer wait up to a quarter of a second for an answer that was ready: each one answers as soon as it can.
+- The window opens sooner. It no longer waits for git, `dscl` or a second login shell, and the installed fonts are listed only when a font setting names several.
+- Project search reads files on several threads and shows results as it finds them. In a project of 50,000 files a search takes 0.6 seconds instead of 3, and one you type past is stopped. Long lists of results, in the panel and in the palette's `%`, build only the rows you see.
+- Quick open always has a list to search: git's own at once, then the full one, which is kept while it's read again.
+- Typing in files with many macros, code blocks or scripts no longer colors each of them again at every key: up to seven times faster in large Rust files, and long Markdown files color in the background.
+- Opening a file, a Review or a Markdown preview no longer compiles its language's highlighting rules each time.
+- Minified files and other very long lines can be typed in: a key in a 100 KB line takes 14 ms instead of 130. Turning on word wrap, or resizing with it on, is 15 to 50 times faster in long files.
+- A language server is told to stop working on completions, hovers and highlights you've typed past, instead of finishing each one first.
+- An agent's checkpoints no longer make every checkout of the repository refresh.
+- Saving the session in the background no longer reads every terminal's scrollback in one go.
+
+### Fixes
+
+- A workspace opened while hidden files are shown lists them at once.
+- A checkout on no branch shows its commit in the sidebar instead of "HEAD".
+
 ## 1.4.3
 
 ### Improvements

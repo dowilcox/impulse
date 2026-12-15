@@ -165,19 +165,77 @@ fn autosave(cx: &mut App) {
         return;
     }
     cx.global_mut::<Sessions>().autosaved = key;
-    if let Some(state) = current(cx) {
+    let Some(mut state) = current(cx, false) else {
+        return;
+    };
+    let order = next_order();
+    let terminals = match SettingsStore::get(cx).restore_scrollback {
+        true => open_terminals(cx),
+        false => Vec::new(),
+    };
+    cx.spawn(async move |cx| {
+        // Reading a long scrollback takes a couple of milliseconds: one
+        // terminal at a time, with the window's own work in between.
+        let mut transcripts = Vec::with_capacity(terminals.len());
+        for terminal in terminals {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            transcripts.push(
+                terminal
+                    .read_with(cx, |terminal, _| terminal.transcript(SCROLLBACK_ROWS))
+                    .ok(),
+            );
+        }
         // The files are written off the main thread, one save at a time.
-        let order = next_order();
-        cx.background_spawn(async move { write(&state, order) })
-            .detach();
-    }
+        cx.background_spawn(async move {
+            for (surface, transcript) in terminal_surfaces(&mut state).zip(transcripts) {
+                surface.transcript = transcript;
+            }
+            write(&state, order)
+        })
+        .detach();
+    })
+    .detach();
+}
+
+/// The terminals in every window, in the order `terminal_surfaces` lists
+/// them in the session made from those windows.
+fn open_terminals(cx: &App) -> Vec<WeakEntity<crate::terminal_view::TerminalView>> {
+    workbenches(cx)
+        .iter()
+        .flat_map(|(workbench, _)| {
+            workbench
+                .read(cx)
+                .saved_workspaces()
+                .flat_map(|workspace| &workspace.tabs)
+                .flat_map(|tab| {
+                    let order = tab.layout.leaves();
+                    order.into_iter().filter_map(|id| tab.panes.get(&id))
+                })
+                .filter_map(|surface| surface.terminal().map(|t| t.downgrade()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The terminals a session holds.
+fn terminal_surfaces(state: &mut SessionState) -> impl Iterator<Item = &mut SessionSurface> {
+    state
+        .windows
+        .iter_mut()
+        .flat_map(|window| window.workspaces.iter_mut().flatten())
+        .flat_map(|workspace| &mut workspace.tabs)
+        .flat_map(|tab| &mut tab.panes)
+        .filter(|surface| surface.kind == "terminal")
 }
 
 /// Write the session now (at quit, and as the last window closes), and
 /// keep the front window's size for new windows (Swift's
 /// `window_width`/`window_height`).
 pub fn save(cx: &mut App) {
-    if let Some(state) = current(cx) {
+    let with_scrollback = SettingsStore::get(cx).restore_scrollback;
+    if let Some(state) = current(cx, with_scrollback) {
         write(&state, next_order());
     }
     let front = cx.active_window();
@@ -244,13 +302,12 @@ fn write(state: &SessionState, order: u64) {
     );
 }
 
-/// The session as it stands, scrollback included when it's kept.
-fn current(cx: &mut App) -> Option<SessionState> {
+/// The session as it stands.
+fn current(cx: &mut App, with_scrollback: bool) -> Option<SessionState> {
     if !persistence() || !cx.has_global::<Sessions>() {
         return None;
     }
     note_open_files(cx);
-    let with_scrollback = SettingsStore::get(cx).restore_scrollback;
     let windows = open_windows(cx, with_scrollback);
     if windows.is_empty() {
         return None;
@@ -378,22 +435,29 @@ pub(crate) fn session_workspace(
     }
 }
 
+/// Whether the session keeps this workspace: a subagent's worktree listed
+/// but never shown is the subagent's while it runs, not one to come back as
+/// a workspace of its own.
+fn is_saved(workspace: &Workspace) -> bool {
+    workspace.subagent.is_none() || !workspace.tabs.is_empty()
+}
+
 impl Workbench {
+    fn saved_workspaces(&self) -> impl Iterator<Item = &Workspace> {
+        self.workspaces
+            .iter()
+            .filter(|workspace| is_saved(workspace))
+    }
+
     /// This window as the session file holds it.
     pub(crate) fn session_window(&self, with_scrollback: bool, cx: &App) -> SessionWindow {
-        // A subagent's worktree listed but never shown is the subagent's
-        // while it runs, not one to come back as a workspace of its own.
-        let kept =
-            |workspace: &Workspace| workspace.subagent.is_none() || !workspace.tabs.is_empty();
         let workspaces = self
-            .workspaces
-            .iter()
-            .filter(|workspace| kept(workspace))
+            .saved_workspaces()
             .map(|workspace| session_workspace(workspace, with_scrollback, cx))
             .collect();
         let active = self.workspaces[..self.active.min(self.workspaces.len())]
             .iter()
-            .filter(|workspace| kept(workspace))
+            .filter(|workspace| is_saved(workspace))
             .count();
         // Only repositories still open here, in a fixed order.
         let mut collapsed: Vec<String> = self
@@ -501,8 +565,7 @@ impl Workbench {
         if kind == Kind::Folder && !root.is_dir() {
             return None;
         }
-        let id = self.next_id();
-        let mut workspace = Workspace::new(id, kind, root);
+        let mut workspace = self.new_workspace(kind, root, cx);
         workspace.custom_name = saved.name.clone();
         workspace.expanded = saved.expanded.unwrap_or(false);
         let mut restored_active = 0;

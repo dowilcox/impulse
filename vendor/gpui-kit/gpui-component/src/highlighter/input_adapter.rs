@@ -45,8 +45,12 @@ struct TreeSitterInputHighlighter {
 
 impl TreeSitterInputHighlighter {
     fn new(language: &str) -> Self {
+        // Impulse: long injection passes run in the background
+        // (`finish_injections`).
+        let mut highlighter = SyntaxHighlighter::new(language);
+        highlighter.defer_injections();
         Self {
-            inner: Rc::new(RefCell::new(SyntaxHighlighter::new(language))),
+            inner: Rc::new(RefCell::new(highlighter)),
             parse_task: Rc::new(RefCell::new(None)),
         }
     }
@@ -67,6 +71,7 @@ impl TreeSitterInputHighlighter {
     ) {
         if completed {
             self.parse_task.borrow_mut().take();
+            self.finish_injections(text, window, cx);
             return;
         }
 
@@ -140,6 +145,42 @@ impl TreeSitterInputHighlighter {
             }
         });
         parse_task.borrow_mut().replace(task);
+    }
+
+    /// Impulse: run the injection pass an update left out because the last
+    /// one took long, in the background and at once: the colors inside the
+    /// edited code block or macro follow the key by a frame or two, instead
+    /// of the key waiting for every block and macro in the file. The next
+    /// edit drops it.
+    fn finish_injections(
+        &mut self,
+        text: &Rope,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<EditorState>,
+    ) {
+        let Some((data, tree)) = self.inner.borrow().injections_due() else {
+            return;
+        };
+        let highlighter = self.inner.clone();
+        let text = text.clone();
+        let task = cx.spawn_in(window, async move |entity, cx| {
+            let pass = {
+                let text = text.clone();
+                cx.background_executor().spawn(async move {
+                    let start = std::time::Instant::now();
+                    let layers = SyntaxHighlighter::compute_injection_layers(data, &tree, &text);
+                    (layers, start.elapsed())
+                })
+            };
+            let (layers, cost) = pass.await;
+            if highlighter
+                .borrow_mut()
+                .apply_background_injections(layers, cost, &text)
+            {
+                let _ = entity.update(cx, |_, cx| cx.notify());
+            }
+        });
+        self.parse_task.borrow_mut().replace(task);
     }
 }
 

@@ -237,9 +237,11 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
-///     type            a letter typed at the active editor's cursor
 ///     caret           the active editor's caret moved, as each blink
 ///                     redraws it
+///     edit            a letter typed in the editor in front, with what
+///                     follows from it (`time_edits`)
+///     wrap            its word wrap turned on, then off, and so on
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
@@ -307,6 +309,20 @@ fn time_frames(spec: &str, cx: &mut App) {
                 });
             }
             (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
+            // On the editor itself: a changed setting reaches it only after
+            // all the frames are timed.
+            (_, "wrap") => {
+                let wrapped = with_workbench(cx, |workbench, window, cx| {
+                    let editor = workbench.active_editor()?.read(cx).state.clone();
+                    editor.update(cx, |state, cx| {
+                        state.set_soft_wrap(step % 2 == 0, window, cx)
+                    });
+                    Some(())
+                });
+                if wrapped.flatten().is_none() {
+                    return fail(format!("frames={spec}: no editor in front"));
+                }
+            }
             (_, "scroll") => send(
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position: middle,
@@ -317,18 +333,13 @@ fn time_frames(spec: &str, cx: &mut App) {
             ),
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
-            (_, "type" | "caret") => {
-                with_workbench(cx, |workbench, window, cx| {
+            (_, "caret") => {
+                with_workbench(cx, |workbench, _, cx| {
                     let Some(editor) = workbench.active_editor().cloned() else {
                         return fail(format!("frames={spec}: no editor is selected"));
                     };
-                    editor.update(cx, |editor, cx| {
-                        if kind == "type" {
-                            editor.debug_edit("type a", window, cx);
-                        } else {
-                            editor.state.update(cx, |_, cx| cx.notify());
-                        }
-                    });
+                    let state = editor.read(cx).state.clone();
+                    state.update(cx, |_, cx| cx.notify());
                 });
             }
             _ => return fail(format!("frames={spec}: unknown kind")),
@@ -347,13 +358,40 @@ fn time_frames(spec: &str, cx: &mut App) {
             cx,
         );
     }
+    report_times(&label, times);
+}
+
+/// `frames=<label>:edit`: each key in an update of its own, so what the app
+/// does about a change (effects run when the update ends) is timed too.
+fn time_edits(label: &str, count: usize, cx: &mut AsyncApp) {
+    let mut times = Vec::with_capacity(count.max(1));
+    for _ in 0..count.max(1) {
+        let started = Instant::now();
+        let typed = cx.update(|cx| {
+            with_workbench(cx, |workbench, window, cx| {
+                let editor = workbench.active_editor()?.read(cx).state.clone();
+                editor.update(cx, |state, cx| state.replace("x", window, cx));
+                Some(())
+            })
+        });
+        if typed.flatten().is_none() {
+            return cx.update(|_| fail(format!("frames={label}:edit: no editor in front")));
+        }
+        cx.update(|cx| {
+            with_workbench(cx, |_, window, _| window.window_handle())
+                .map(|window| window.update(cx, |_, window, cx| window.draw(cx).clear(cx)))
+        });
+        times.push(started.elapsed().as_secs_f64() * 1000.);
+    }
+    report_times(label, times);
+}
+
+fn report_times(label: &str, mut times: Vec<f64>) {
+    let count = times.len();
     times.sort_by(f64::total_cmp);
     let (median, max) = (times[times.len() / 2], times[times.len() - 1]);
     println!("frames {label}: median {median:.2} ms, max {max:.2} ms ({count})");
-    report(
-        &label,
-        json!({"median": median, "max": max, "count": count}),
-    );
+    report(label, json!({"median": median, "max": max, "count": count}));
 }
 
 fn fail(message: String) {
@@ -453,6 +491,11 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
         }
     }
     if let Some(spec) = action.strip_prefix("frames=") {
+        let mut parts = spec.split(':');
+        if let (Some(label), Some("edit")) = (parts.next(), parts.next()) {
+            let count = parts.next().and_then(|n| n.parse().ok()).unwrap_or(20);
+            return time_edits(label, count, cx);
+        }
         cx.update(|cx| time_frames(spec, cx));
         return;
     }

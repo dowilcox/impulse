@@ -132,8 +132,10 @@ impl CommandHistory {
         let command = command.to_string();
         cx.background_spawn(async move {
             let Some(database) = database() else { return };
-            let repo = cwd.as_deref().and_then(git_root);
-            let branch = repo.as_deref().and_then(git_branch);
+            let repo = cwd.as_deref().and_then(impulse_git::branches::repo_root);
+            let branch = repo
+                .as_deref()
+                .and_then(impulse_git::branches::checked_out_branch);
             database.insert(&[HistoryEntry {
                 command,
                 cwd,
@@ -167,7 +169,7 @@ impl CommandHistory {
             };
             if let Some(dir) = repo_of {
                 // No repository: nothing can match.
-                filter.repo = Some(git_root(&dir).unwrap_or_default());
+                filter.repo = Some(impulse_git::branches::repo_root(&dir).unwrap_or_default());
             }
             let limit = if text.is_empty() { LIMIT } else { 5000 };
             let candidates = database.recent(None, &filter, limit);
@@ -265,28 +267,6 @@ impl CommandHistory {
         self.cache.truncate(CACHE_SIZE);
         self.revision += 1;
     }
-}
-
-fn git(dir: &str, args: &[&str]) -> Option<String> {
-    let output = impulse_git::cli::run(
-        args,
-        dir,
-        impulse_git::cli::RunOptions {
-            timeout: Some(std::time::Duration::from_secs(5)),
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    let text = output.stdout.trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
-fn git_root(dir: &str) -> Option<String> {
-    git(dir, &["rev-parse", "--show-toplevel"])
-}
-
-fn git_branch(root: &str) -> Option<String> {
-    git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).filter(|b| b != "HEAD")
 }
 
 impl crate::workbench::Workbench {

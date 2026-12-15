@@ -228,10 +228,6 @@ impl Workbench {
         workbench.start_editor_watch(window, cx);
         workbench.start_tree_watch(window, cx);
         workbench.start_lsp_config_watch(window, cx);
-        // Workspaces list their folders before settings are at hand.
-        if SettingsStore::get(cx).sidebar_show_hidden {
-            workbench.reload_tree(cx);
-        }
         workbench.guard_window_close(window, cx);
         workbench
     }
@@ -359,13 +355,11 @@ impl Workbench {
                 &crate::workbench_workspaces::recents_file(),
                 &cwd.to_string_lossy(),
             );
-            let id = self.next_id();
-            self.workspaces
-                .push(Workspace::new(id, Kind::Folder, cwd.clone()));
+            let workspace = self.new_workspace(Kind::Folder, cwd.clone(), cx);
+            self.workspaces.push(workspace);
         }
-        let id = self.next_id();
-        self.workspaces
-            .push(Workspace::new(id, Kind::Scratch, home));
+        let scratch = self.new_workspace(Kind::Scratch, home, cx);
+        self.workspaces.push(scratch);
         let dir = self.workspaces[0].default_directory();
         let terminal = self.new_terminal(dir, args.commands.clone(), window, cx);
         self.add_tab(0, terminal, window, cx);
@@ -411,6 +405,12 @@ impl Workbench {
     pub(crate) fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// A workspace without tabs, not yet in the window.
+    pub(crate) fn new_workspace(&mut self, kind: Kind, root: PathBuf, cx: &App) -> Workspace {
+        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
+        Workspace::new(self.next_id(), kind, root, show_hidden)
     }
 
     pub(crate) fn workspace(&self) -> &Workspace {
@@ -1765,13 +1765,13 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (index, _) = self.add_workspace(folder);
+        let (index, _) = self.add_workspace(folder, cx);
         self.activate_workspace(index, window, cx);
     }
 
     /// The workspace for `folder`, added (not shown) if there's none: its
     /// index, and whether it was added.
-    pub(crate) fn add_workspace(&mut self, folder: &Path) -> (usize, bool) {
+    pub(crate) fn add_workspace(&mut self, folder: &Path, cx: &App) -> (usize, bool) {
         let folder = crate::workspace::normalize(folder);
         let existing = self
             .workspaces
@@ -1780,7 +1780,6 @@ impl Workbench {
         match existing {
             Some(index) => (index, false),
             None => {
-                let id = self.next_id();
                 // Before Scratch, which stays last.
                 let at = self
                     .workspaces
@@ -1791,8 +1790,8 @@ impl Workbench {
                     &crate::workbench_workspaces::recents_file(),
                     &folder.to_string_lossy(),
                 );
-                self.workspaces
-                    .insert(at, Workspace::new(id, Kind::Folder, folder));
+                let workspace = self.new_workspace(Kind::Folder, folder, cx);
+                self.workspaces.insert(at, workspace);
                 // Inserted before the one shown: it stays shown.
                 if self.active >= at && self.workspaces.len() > 1 {
                     self.active += 1;
@@ -1847,9 +1846,8 @@ impl Workbench {
             return;
         }
         if self.workspaces.len() == 1 {
-            let id = self.next_id();
-            self.workspaces
-                .push(Workspace::new(id, Kind::Scratch, crate::workspace::home()));
+            let scratch = self.new_workspace(Kind::Scratch, crate::workspace::home(), cx);
+            self.workspaces.push(scratch);
         }
         let removed = self.workspaces.remove(index);
         for surface in removed.all_surfaces() {

@@ -2408,6 +2408,16 @@ impl<M: InputModeKind> TextElement<M> {
         // This is separate from the visible_text offset because runs from highlight_lines
         // only cover visible (non-folded) lines.
         let mut run_offset = 0;
+        // Impulse: where each run starts, to find a row's without walking
+        // all of them (a long line wraps into thousands of rows).
+        let run_starts: Vec<usize> = runs
+            .iter()
+            .scan(0, |end, run| {
+                let start = *end;
+                *end += run.len;
+                Some(start)
+            })
+            .collect();
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
@@ -2460,11 +2470,15 @@ impl<M: InputModeKind> TextElement<M> {
                 continue;
             }
 
-            let mut wrapped_lines: SmallVec<[ShapedLine; 1]> = SmallVec::with_capacity(1);
+            let mut wrapped_lines: SmallVec<[crate::input::display_map::InputLine; 1]> =
+                SmallVec::with_capacity(1);
             let mut line_has_background = false;
 
             for range in &line_item.wrapped_lines {
-                let line_runs = runs_for_range(runs, run_offset, &range);
+                let (start, end) = (run_offset + range.start, run_offset + range.end);
+                let first = run_starts.partition_point(|&s| s <= start).saturating_sub(1);
+                let before = run_starts.get(first).copied().unwrap_or(0);
+                let line_runs = runs_for_range(&runs[first..], 0, &(start - before..end - before));
                 let line_runs = if bg_segments.is_empty() {
                     line_runs
                 } else {
@@ -2478,12 +2492,8 @@ impl<M: InputModeKind> TextElement<M> {
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
-                let shaped_line = window
-                    .text_system()
-                    .shape_line(sub_line, font_size, &line_runs, None);
-
                 line_has_background |= has_background(&line_runs);
-                wrapped_lines.push(shaped_line);
+                wrapped_lines.push(shape_row(sub_line, font_size, &line_runs, window));
             }
 
             // Use the first visual line's indentation width for continuation lines.
@@ -2499,7 +2509,7 @@ impl<M: InputModeKind> TextElement<M> {
             };
 
             let line_layout = LineLayout::new()
-                .lines(wrapped_lines)
+                .inline_lines(wrapped_lines)
                 .wrap_indent(wrap_indent)
                 .with_background(line_has_background)
                 .with_whitespaces(
@@ -3205,22 +3215,22 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 Some((_, width)) => width,
                 None => {
                     let longest_line: SharedString = longest_line.to_string().into();
-                    window
-                        .text_system()
-                        .shape_line(
-                            longest_line.clone(),
-                            text_size,
-                            &[TextRun {
-                                len: longest_line.len(),
-                                font: key.font.clone(),
-                                color: gpui::black(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            wrap_width,
-                        )
-                        .width
+                    let run = TextRun {
+                        len: longest_line.len(),
+                        font: key.font.clone(),
+                        color: gpui::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    if wrap_width.is_none() {
+                        shape_row(longest_line, text_size, &[run], window).width
+                    } else {
+                        window
+                            .text_system()
+                            .shape_line(longest_line, text_size, &[run], wrap_width)
+                            .width
+                    }
                 }
             };
             state
@@ -4018,6 +4028,62 @@ fn placeholder_line_runs<'a>(
 /// Get the runs for the given range.
 ///
 /// The range is the byte range of the wrapped line.
+/// Impulse: a row's text shaped, a long one in pieces
+/// ([`crate::input::display_map::row_pieces`]).
+fn shape_row(
+    text: SharedString,
+    font_size: Pixels,
+    runs: &[TextRun],
+    window: &mut Window,
+) -> crate::input::display_map::InputLine {
+    use crate::input::display_map::{InlineFragment, InputLine, row_pieces};
+    let Some(pieces) = row_pieces(&text) else {
+        return window
+            .text_system()
+            .shape_line(text, font_size, runs, None)
+            .into();
+    };
+    let mut fragments = Vec::with_capacity(pieces.len());
+    let mut x = px(0.);
+    // The first run not used up, and how much of it is.
+    let (mut run, mut used) = (0, 0);
+    let mut piece_runs = Vec::new();
+    for range in pieces {
+        piece_runs.clear();
+        let mut left = range.len();
+        while left > 0 && run < runs.len() {
+            let len = (runs[run].len - used).min(left);
+            if len > 0 {
+                piece_runs.push(TextRun {
+                    len,
+                    ..runs[run].clone()
+                });
+            }
+            left -= len;
+            used += len;
+            if used == runs[run].len {
+                (run, used) = (run + 1, 0);
+            }
+        }
+        let shaped = window.text_system().shape_line(
+            text[range.clone()].to_string().into(),
+            font_size,
+            &piece_runs,
+            None,
+        );
+        let width = shaped.width;
+        fragments.push(InlineFragment {
+            range,
+            x,
+            width,
+            text: Some(shaped),
+            inlay: None,
+        });
+        x += width;
+    }
+    InputLine::inline(text, fragments)
+}
+
 pub(super) fn runs_for_range(
     runs: &[TextRun],
     line_offset: usize,
