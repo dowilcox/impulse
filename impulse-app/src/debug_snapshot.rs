@@ -240,6 +240,7 @@ pub(crate) fn note_result(label: &str, value: String) {
 /// also printed), layout and paint but not presenting them. Kinds:
 ///
 ///     chrome          the window's own views, the panes unchanged
+///     spinner         the working rings turned a step
 ///     pane            the focused terminal or editor alone, as its output
 ///                     or caret draws it
 ///     scroll          a 40 pt wheel step over the middle of the window
@@ -318,6 +319,7 @@ async fn time_frames(spec: &str, cx: &mut AsyncApp) {
                 });
             }
             (_, "chrome") => cx.update(|cx| workbench.update(cx, |_, cx| cx.notify())),
+            (_, "spinner") => cx.update(|cx| workbench.update(cx, |w, cx| w.turn_rings(cx))),
             (_, "pane") => {
                 let shown = cx.update(|cx| {
                     let surface = workbench.read(cx).focused_surface();

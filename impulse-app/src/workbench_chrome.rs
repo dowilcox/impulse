@@ -143,44 +143,54 @@ pub(crate) fn progress_ring(
     line_width: f32,
     turn: f32,
 ) -> impl IntoElement {
-    use std::f32::consts::PI;
     gpui_kit::canvas(
         |_, _, _| {},
-        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _, window, _| {
-            let width = px(line_width);
-            // On the frame's edge, half the line outside it, as SwiftUI
-            // strokes a circle (Swift's ProgressRing).
-            let radius = bounds.size.width / 2.;
-            let center = bounds.center();
-            let arc = |from: f32, to: f32| {
-                let mut path = gpui_kit::PathBuilder::stroke(width);
-                let steps = 32;
-                for step in 0..=steps {
-                    let angle = from + (to - from) * step as f32 / steps as f32;
-                    let at = gpui_kit::point(
-                        center.x + radius * angle.cos(),
-                        center.y + radius * angle.sin(),
-                    );
-                    if step == 0 {
-                        path.move_to(at);
-                    } else {
-                        path.line_to(at);
-                    }
-                }
-                path.build().ok()
-            };
-            if let Some(path) = arc(0., 2. * PI) {
-                window.paint_path(path, hsla(color.opacity(0.25)));
-            }
-            let start = -PI / 2. + turn * 2. * PI;
-            let sweep = progress.unwrap_or(0.28).clamp(0.02, 1.) * 2. * PI;
-            if let Some(path) = arc(start, start + sweep) {
-                window.paint_path(path, hsla(color));
-            }
-        },
+        move |bounds, _, window, _| paint_ring(bounds, progress, color, line_width, turn, window),
     )
     .size(px(size))
     .flex_none()
+}
+
+/// `progress_ring` painted in `bounds`.
+pub(crate) fn paint_ring(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    progress: Option<f32>,
+    color: KitRgba,
+    line_width: f32,
+    turn: f32,
+    window: &mut Window,
+) {
+    use std::f32::consts::PI;
+    let width = px(line_width);
+    // On the frame's edge, half the line outside it, as SwiftUI strokes a
+    // circle (Swift's ProgressRing).
+    let radius = bounds.size.width / 2.;
+    let center = bounds.center();
+    let arc = |from: f32, to: f32| {
+        let mut path = gpui_kit::PathBuilder::stroke(width);
+        let steps = 32;
+        for step in 0..=steps {
+            let angle = from + (to - from) * step as f32 / steps as f32;
+            let at = gpui_kit::point(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            );
+            if step == 0 {
+                path.move_to(at);
+            } else {
+                path.line_to(at);
+            }
+        }
+        path.build().ok()
+    };
+    if let Some(path) = arc(0., 2. * PI) {
+        window.paint_path(path, hsla(color.opacity(0.25)));
+    }
+    let start = -PI / 2. + turn * 2. * PI;
+    let sweep = progress.unwrap_or(0.28).clamp(0.02, 1.) * 2. * PI;
+    if let Some(path) = arc(start, start + sweep) {
+        window.paint_path(path, hsla(color));
+    }
 }
 
 /// Swift's `ChromeSegmented`: the frame holding its segments.

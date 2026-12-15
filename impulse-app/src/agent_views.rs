@@ -66,11 +66,11 @@ fn ago(since: Instant) -> String {
 }
 
 /// How far round the working ring is: one turn every 900 ms, in twelve
-/// steps (the workbench redraws twelve times a second while an agent works,
-/// `Workbench::start_spinner`, rather than every frame).
+/// steps (`Workbench::start_spinner` draws what shows one again for each, rather
+/// than every frame).
 pub(crate) const SPINNER_STEP: std::time::Duration = std::time::Duration::from_millis(75);
 
-pub(crate) fn spinner_turn() -> f32 {
+fn spinner_turn() -> f32 {
     #[cfg(debug_assertions)]
     if crate::debug_snapshot::checks_kept() {
         return 0.;
@@ -85,12 +85,17 @@ pub(crate) fn spinner_turn() -> f32 {
 
 /// Swift's `ProgressRing(progress: nil, color: chrome.working)`.
 pub(crate) fn working_ring(size: f32, line_width: f32, p: &ChromePalette) -> AnyElement {
-    let turn = if crate::display_options::reduce_motion() {
+    crate::workbench_chrome::parts::ring_place(size, line_width, p.working)
+        .unwrap_or_else(|| swift_ring(None, p.working, size, line_width, ring_turn()))
+}
+
+/// How far round a working ring is drawn now.
+pub(crate) fn ring_turn() -> f32 {
+    if crate::display_options::reduce_motion() {
         0.
     } else {
         spinner_turn()
-    };
-    swift_ring(None, p.working, size, line_width, turn)
+    }
 }
 
 /// Swift's `ProgressRing` at `size` with `line_width`.
@@ -687,6 +692,8 @@ impl Workbench {
     /// The titlebar's way into the inbox: how many agents want the user
     /// and how many are working. Nothing while there are no agents.
     pub(crate) fn agent_inbox_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Until its content is drawn again.
+        self.inbox_shown.set(false);
         let agents = self.agent_summaries(cx);
         if agents.is_empty() {
             return None;
@@ -697,6 +704,7 @@ impl Workbench {
             .iter()
             .filter(|a| a.state == AgentState::Working)
             .count();
+        let shown = self.inbox_shown.clone();
         let trigger = InboxTrigger(
             div()
                 .id("agent-inbox")
@@ -754,6 +762,7 @@ impl Workbench {
                 .appearance(false)
                 .trigger(trigger)
                 .content(move |_, window, cx| {
+                    shown.set(true);
                     inbox(&agents, &p, &hint, workbench.clone(), window, cx)
                 })
                 .into_any_element(),
@@ -1043,40 +1052,44 @@ mod tests {
 }
 
 impl crate::workbench::Workbench {
-    /// Redraw twelve times a second while an agent in this window works,
-    /// for its turning ring; four times a second just to look otherwise.
+    /// Turn the working rings while an agent in this window works and the
+    /// window is in front. Looked at as each frame is drawn: an agent
+    /// starting to work, the window coming to the front and Reduce Motion
+    /// going off each draw one.
     pub(crate) fn start_spinner(
         &mut self,
         window: &mut gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
     ) {
-        cx.spawn_in(window, async move |workbench, cx| loop {
-            let working = workbench.update(cx, |workbench, cx| {
-                let working = workbench
-                    .workspaces
-                    .iter()
-                    .flat_map(|w| w.all_surfaces())
-                    .any(|s| match s {
-                        crate::workspace::Surface::Terminal(t) => {
-                            t.read(cx).agent.machine.state() == AgentState::Working
-                        }
-                        _ => false,
-                    });
-                if working && !crate::display_options::reduce_motion() {
-                    cx.notify();
+        if self.spinner.is_some() || !self.rings_turn(window, cx) {
+            return;
+        }
+        self.spinner = Some(cx.spawn_in(window, async move |workbench, cx| loop {
+            cx.background_executor().timer(SPINNER_STEP).await;
+            let turning = workbench.update_in(cx, |workbench, window, cx| {
+                let turning = workbench.rings_turn(window, cx);
+                if turning {
+                    workbench.turn_rings(cx);
+                } else {
+                    workbench.spinner = None;
                 }
-                working
+                turning
             });
-            let Ok(working) = working else {
+            if !matches!(turning, Ok(true)) {
                 break;
-            };
-            let wait = if working {
-                SPINNER_STEP
-            } else {
-                std::time::Duration::from_millis(250)
-            };
-            cx.background_executor().timer(wait).await;
-        })
-        .detach();
+            }
+        }));
+    }
+
+    fn rings_turn(&self, window: &gpui_kit::Window, cx: &App) -> bool {
+        window.is_window_active()
+            && !crate::display_options::reduce_motion()
+            && self.workspaces.iter().any(|workspace| {
+                workspace.subagent(cx).is_some_and(|s| s.is_running())
+                    || workspace
+                        .all_surfaces()
+                        .filter_map(Surface::terminal)
+                        .any(|t| t.read(cx).agent.machine.state() == AgentState::Working)
+            })
     }
 }

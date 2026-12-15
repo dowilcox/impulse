@@ -204,6 +204,10 @@ pub struct Workbench {
     pub(crate) file_tree: crate::tree_watch::file_tree::FileTree,
     /// The titlebar, the sidebar's sections and the status bar.
     pub(crate) parts: crate::workbench_chrome::parts::ChromeParts,
+    /// Turning the working rings (`start_spinner`).
+    pub(crate) spinner: Option<gpui_kit::Task<()>>,
+    /// The titlebar's agents inbox is open, as last drawn.
+    pub(crate) inbox_shown: std::rc::Rc<std::cell::Cell<bool>>,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -233,7 +237,6 @@ impl Workbench {
         });
         workbench.start_task_monitor(window, cx);
         workbench.start_port_scan(window, cx);
-        workbench.start_spinner(window, cx);
         workbench.start_editor_watch(window, cx);
         workbench.start_tree_watch(window, cx);
         workbench.start_lsp_config_watch(window, cx);
@@ -357,6 +360,8 @@ impl Workbench {
             tree_watch: crate::tree_watch::TreeWatch::new(),
             file_tree: Default::default(),
             parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
+            spinner: None,
+            inbox_shown: Default::default(),
             known_overlaps: Default::default(),
         }
     }
@@ -1932,7 +1937,7 @@ impl Render for Workbench {
         self.sync_tree_watch(cx);
         self.follow_active_repository();
         self.note_viewed_editor();
-        self.sync_chrome(cx);
+        self.sync_chrome(window, cx);
         let sidebar = self.sidebar_shown;
         let root = self.menu_actions(div().id("workbench"), cx);
         let p = &self.palette;
@@ -1970,6 +1975,7 @@ impl Render for Workbench {
                     .child(self.content(window, cx)),
             )
             .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window))
+            .child(self.ring_layer(cx))
             .child(gpui_kit::deferred(self.command_palette.clone()).with_priority(1))
             .children(crate::toasts::layer(&self.palette, window, cx))
             .children(crate::window_frame::resize_edges(window))
