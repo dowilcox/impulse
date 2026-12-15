@@ -2563,14 +2563,9 @@ impl Workbench {
         use gpui_kit::component::button::ButtonVariants as _;
         use gpui_kit::component::Sizable as _;
         let workspace = &self.workspaces[index];
-        let repository = workspace.task.common_dir.is_some().then(|| {
-            let main = crate::tasks::main_checkout_root(&workspace.root.to_string_lossy());
-            Path::new(&main)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| workspace.name())
-        });
         let (id, workbench) = (workspace.id, cx.entity().downgrade());
+        let in_repository = workspace.task.common_dir.is_some();
+        let (root, name) = (workspace.root.clone(), workspace.name());
         div()
             .flex_none()
             .invisible()
@@ -2582,7 +2577,14 @@ impl Workbench {
                     .icon(gpui_kit::component::Icon::empty().path("icons/plus.svg"))
                     .dropdown(move |_, _| {
                         let mut menu = MenuSpec::new();
-                        if let Some(repository) = &repository {
+                        if in_repository {
+                            // Looked up as the menu opens: it opens the
+                            // repository, too slow for every row drawn.
+                            let main = crate::tasks::main_checkout_root(&root.to_string_lossy());
+                            let repository = Path::new(&main)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| name.clone());
                             let workbench = workbench.clone();
                             menu = menu.item(
                                 format!("New Task from {repository}…"),
