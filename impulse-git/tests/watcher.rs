@@ -20,6 +20,19 @@ fn classifies_git_directory_paths() {
     assert_eq!(classify("refs/tags/v1.0"), Change::REFS);
     assert_eq!(classify("packed-refs"), Change::REFS);
     assert_eq!(classify("refs/stash"), Change::REFS);
+    // Impulse's own refs change nothing shown, but for Mark as Reviewed's.
+    assert_eq!(
+        classify("refs/impulse/checkpoints/T1/1767225600123-turn-start"),
+        Change::NONE
+    );
+    assert_eq!(
+        classify("refs/impulse/oplog/1767225600123-discard"),
+        Change::NONE
+    );
+    assert_eq!(
+        classify("refs/impulse/reviews/1767225600123-reviewed"),
+        Change::REFS
+    );
     assert_eq!(classify("MERGE_HEAD"), Change::OPERATION);
     assert_eq!(classify("rebase-merge/msgnum"), Change::OPERATION);
     assert_eq!(classify("objects/ab/cdef"), Change::NONE);
@@ -50,6 +63,10 @@ fn a_linked_worktree_only_shares_the_refs() {
         Change::OPERATION
     );
     assert_eq!(classify("/r/.git/refs/heads/main"), Change::REFS);
+    assert_eq!(
+        classify("/r/.git/refs/impulse/checkpoints/T1/1-turn-end"),
+        Change::NONE
+    );
     assert_eq!(classify("/r/.git/refs/remotes/origin/main"), Change::REFS);
     assert_eq!(classify("/r/.git/packed-refs"), Change::REFS);
     assert_eq!(classify("/r/.git/info/exclude"), Change::WORKING_TREE);

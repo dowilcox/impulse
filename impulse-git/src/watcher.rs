@@ -229,6 +229,7 @@ impl RepoWatcher {
             || relative.ends_with(".lock")
             || relative.starts_with("logs/")
             || relative.contains("impulse-snapshot-")
+            || is_own_ref(relative)
         {
             return Change::NONE;
         }
@@ -268,7 +269,7 @@ impl RepoWatcher {
     /// checkout: only the refs (and the ignore rules) are shared. The index,
     /// HEAD and operation files there are the main checkout's.
     pub fn classify_shared_git_path(relative: &str) -> Change {
-        if relative.ends_with(".lock") {
+        if relative.ends_with(".lock") || is_own_ref(relative) {
             return Change::NONE;
         }
         if relative == "packed-refs" || relative.starts_with("refs/") {
@@ -279,6 +280,16 @@ impl RepoWatcher {
         }
         Change::NONE
     }
+}
+
+/// Whether a path in the git folder is one of Impulse's own refs (a turn's
+/// checkpoint, an undo snapshot), which change nothing anyone is shown: each
+/// agent turn would otherwise refresh every checkout of the repository
+/// twice. Marking a repository reviewed is the exception, as Review's "Since
+/// my last review" starts there.
+fn is_own_ref(relative: &str) -> bool {
+    relative == "refs/impulse"
+        || (relative.starts_with("refs/impulse/") && !relative.starts_with("refs/impulse/reviews"))
 }
 
 impl Drop for RepoWatcher {
