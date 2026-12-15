@@ -2792,10 +2792,19 @@ impl Frame {
         );
     }
 
+    /// Painted in layers, one over the other: backgrounds, images under the
+    /// text, matches and the selection, the text, its underlines, images
+    /// over it, then the cursor, chips, the sticky header and hints. Outside
+    /// a layer GPUI looks up what each glyph overlaps on its own, which
+    /// costs a full grid several milliseconds. In one it draws quads, then
+    /// paths, then glyphs, then images, whatever order they were painted
+    /// in, so what must cover text needs a layer after the text's.
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let bg = rgb_color(&self.theme.terminal_bg);
-        window.paint_quad(fill(bounds, cell_hsla(bg)));
-        let Some(grid) = &self.grid else { return };
+        let Some(grid) = &self.grid else {
+            window.paint_quad(fill(bounds, cell_hsla(bg)));
+            return;
+        };
         let rows = self.draw_rows.min(grid.rows);
         let m = self.metrics;
         let origin = bounds.origin + point(px(PADDING), px(PADDING) + self.y_offset);
@@ -2822,75 +2831,79 @@ impl Frame {
             (start < rows).then_some(start..=end)
         };
 
-        // Block washes under everything: the hovered block, the one moved
-        // to or selected, failed ones.
-        if decorate {
-            for block in &self.overlay.blocks {
-                let emphasized = self.emphasized.contains(&block.id);
-                let color = if emphasized {
-                    self.accent.opacity(0.09)
-                } else if block.failed {
-                    red.opacity(0.07)
-                } else if self.hovered == Some(block.id) {
-                    fg.opacity(0.05)
-                } else {
-                    continue;
-                };
-                if let Some(range) = block_rows(block.start_row, block.end_row) {
-                    let (start, end) = (*range.start(), *range.end());
+        window.paint_layer(bounds, |window| {
+            window.paint_quad(fill(bounds, cell_hsla(bg)));
+
+            // Block washes under everything: the hovered block, the one moved
+            // to or selected, failed ones.
+            if decorate {
+                for block in &self.overlay.blocks {
+                    let emphasized = self.emphasized.contains(&block.id);
+                    let color = if emphasized {
+                        self.accent.opacity(0.09)
+                    } else if block.failed {
+                        red.opacity(0.07)
+                    } else if self.hovered == Some(block.id) {
+                        fg.opacity(0.05)
+                    } else {
+                        continue;
+                    };
+                    if let Some(range) = block_rows(block.start_row, block.end_row) {
+                        let (start, end) = (*range.start(), *range.end());
+                        window.paint_quad(fill(
+                            block_bounds(
+                                layout.first_shown(start, end),
+                                layout.last_shown(start, end),
+                            ),
+                            rgba(color),
+                        ));
+                    }
+                }
+            }
+
+            // Cell backgrounds, in runs.
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                let mut col = 0;
+                while col < grid.cols {
+                    let cell = grid.cell(row, col);
+                    let span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    };
+                    let cell_bg = if cell.flags.contains(CellFlags::INVERSE) {
+                        cell.fg
+                    } else {
+                        cell.bg
+                    };
+                    if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) || cell_bg == bg {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    col += span;
+                    while col < grid.cols {
+                        let next = grid.cell(row, col);
+                        let next_bg = if next.flags.contains(CellFlags::INVERSE) {
+                            next.fg
+                        } else {
+                            next.bg
+                        };
+                        if next_bg != cell_bg {
+                            break;
+                        }
+                        col += 1;
+                    }
                     window.paint_quad(fill(
-                        block_bounds(
-                            layout.first_shown(start, end),
-                            layout.last_shown(start, end),
+                        Bounds::new(
+                            cell_origin(row, start),
+                            size(m.width * (col - start) as f32, m.height),
                         ),
-                        rgba(color),
+                        cell_hsla(cell_bg),
                     ));
                 }
             }
-        }
-
-        // Cell backgrounds, in runs.
-        for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-            let mut col = 0;
-            while col < grid.cols {
-                let cell = grid.cell(row, col);
-                let span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-                let cell_bg = if cell.flags.contains(CellFlags::INVERSE) {
-                    cell.fg
-                } else {
-                    cell.bg
-                };
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) || cell_bg == bg {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                col += span;
-                while col < grid.cols {
-                    let next = grid.cell(row, col);
-                    let next_bg = if next.flags.contains(CellFlags::INVERSE) {
-                        next.fg
-                    } else {
-                        next.bg
-                    };
-                    if next_bg != cell_bg {
-                        break;
-                    }
-                    col += 1;
-                }
-                window.paint_quad(fill(
-                    Bounds::new(
-                        cell_origin(row, start),
-                        size(m.width * (col - start) as f32, m.height),
-                    ),
-                    cell_hsla(cell_bg),
-                ));
-            }
-        }
+        });
 
         // Images under the text (a negative z-index).
         let cell = (f32::from(m.width), f32::from(m.height));
@@ -2920,7 +2933,11 @@ impl Frame {
                 .filter(|p| (p.z < 0) == under)
             {
                 let at = point(origin.x + m.width * p.col as f32, row_top(p.row));
-                terminal_images::paint_placement(p, images, at, cell, image_clip, window);
+                // A layer each: in one, overlapping images are drawn in
+                // the order of their textures, not their z-index.
+                window.paint_layer(bounds, |window| {
+                    terminal_images::paint_placement(p, images, at, cell, image_clip, window)
+                });
             }
         };
         paint_placements(true, window);
@@ -2945,171 +2962,183 @@ impl Frame {
             }
         };
         let yellow = KitRgba::from_hex(&self.theme.yellow);
-        paint_spans(&grid.matches, rgba(yellow.opacity(0.35)).into(), window);
-        paint_spans(&grid.selection, rgba(self.selection).into(), window);
+        window.paint_layer(bounds, |window| {
+            paint_spans(&grid.matches, rgba(yellow.opacity(0.35)).into(), window);
+            paint_spans(&grid.selection, rgba(self.selection).into(), window);
 
-        // Block separators, stripes and bookmark ribbons.
-        if decorate {
-            for block in &self.overlay.blocks {
-                if let Some(range) =
-                    block_rows(block.start_row, block.end_row).filter(|_| block.start_row > 0)
-                {
-                    // A hairline just above the block's top edge.
-                    let row = layout.first_shown(*range.start(), *range.end());
-                    let y = px(f32::from(origin.y + layout.border(row)).round()) - px(1.);
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(1.))),
-                        rgba(muted.opacity(0.28)),
-                    ));
-                }
-                let emphasized = self.emphasized.contains(&block.id);
-                if block.failed || block.is_running || emphasized {
-                    let color = if block.failed { red } else { self.accent };
-                    if let Some(range) = block_rows(block.start_row, block.end_row) {
-                        let (start, end) = (
-                            layout.first_shown(*range.start(), *range.end()),
-                            layout.last_shown(*range.start(), *range.end()),
-                        );
+            // Block separators, stripes and bookmark ribbons.
+            if decorate {
+                for block in &self.overlay.blocks {
+                    if let Some(range) =
+                        block_rows(block.start_row, block.end_row).filter(|_| block.start_row > 0)
+                    {
+                        // A hairline just above the block's top edge.
+                        let row = layout.first_shown(*range.start(), *range.end());
+                        let y = px(f32::from(origin.y + layout.border(row)).round()) - px(1.);
                         window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(3.), origin.y + layout.top(start)),
-                                size(px(3.), layout.top(end) + m.height - layout.top(start)),
-                            ),
-                            rgba(color),
+                            Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(1.))),
+                            rgba(muted.opacity(0.28)),
                         ));
                     }
-                }
-                if self.bookmarks.contains(&block.id)
-                    && block.start_row >= 0
-                    && (block.start_row as usize) < rows
-                {
-                    // A ribbon hanging from the block's top edge in the
-                    // right margin.
-                    let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
-                    let row = layout.first_shown(block.start_row as usize, end);
-                    let top = origin.y + layout.border(row);
-                    let width = px(7.0f32.min((PADDING - 2.).max(4.)));
-                    let left = bounds.origin.x + bounds.size.width - (px(PADDING) + width) / 2.;
-                    let mut ribbon = gpui_kit::PathBuilder::fill();
-                    ribbon.move_to(point(left, top));
-                    ribbon.line_to(point(left + width, top));
-                    ribbon.line_to(point(left + width, top + m.height));
-                    ribbon.line_to(point(left + width / 2., top + m.height - px(4.)));
-                    ribbon.line_to(point(left, top + m.height));
-                    ribbon.close();
-                    if let Ok(path) = ribbon.build() {
-                        window.paint_path(path, rgba(self.accent));
+                    let emphasized = self.emphasized.contains(&block.id);
+                    if block.failed || block.is_running || emphasized {
+                        let color = if block.failed { red } else { self.accent };
+                        if let Some(range) = block_rows(block.start_row, block.end_row) {
+                            let (start, end) = (
+                                layout.first_shown(*range.start(), *range.end()),
+                                layout.last_shown(*range.start(), *range.end()),
+                            );
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(3.), origin.y + layout.top(start)),
+                                    size(px(3.), layout.top(end) + m.height - layout.top(start)),
+                                ),
+                                rgba(color),
+                            ));
+                        }
+                    }
+                    if self.bookmarks.contains(&block.id)
+                        && block.start_row >= 0
+                        && (block.start_row as usize) < rows
+                    {
+                        // A ribbon hanging from the block's top edge in the
+                        // right margin.
+                        let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
+                        let row = layout.first_shown(block.start_row as usize, end);
+                        let top = origin.y + layout.border(row);
+                        let width = px(7.0f32.min((PADDING - 2.).max(4.)));
+                        let left = bounds.origin.x + bounds.size.width - (px(PADDING) + width) / 2.;
+                        let mut ribbon = gpui_kit::PathBuilder::fill();
+                        ribbon.move_to(point(left, top));
+                        ribbon.line_to(point(left + width, top));
+                        ribbon.line_to(point(left + width, top + m.height));
+                        ribbon.line_to(point(left + width / 2., top + m.height - px(4.)));
+                        ribbon.line_to(point(left, top + m.height));
+                        ribbon.close();
+                        if let Ok(path) = ribbon.build() {
+                            window.paint_path(path, rgba(self.accent));
+                        }
                     }
                 }
             }
-        }
+        });
 
         // Text: each row shaped once, each glyph painted at its own cell
         // on the row's baseline (Swift's `drawTextRun`), whatever the
         // font's advances; then underlines and strikethroughs, cell by
         // cell. Lines and blocks are drawn, so neighbouring cells meet.
-        let mut shaped = ShapedRow::default();
-        for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-            for col in 0..grid.cols {
-                let cell = grid.cell(row, col);
-                if crate::terminal_glyphs::is_geometric(cell.ch) {
-                    crate::terminal_glyphs::paint(
-                        cell.ch,
-                        Bounds::new(cell_origin(row, col), size(m.width, m.height)),
-                        cell_color(cell, self.bright_bold.as_ref()),
-                        window,
-                    );
+        window.paint_layer(bounds, |window| {
+            let mut shaped = ShapedRow::default();
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                for col in 0..grid.cols {
+                    let cell = grid.cell(row, col);
+                    if crate::terminal_glyphs::is_geometric(cell.ch) {
+                        crate::terminal_glyphs::paint(
+                            cell.ch,
+                            Bounds::new(cell_origin(row, col), size(m.width, m.height)),
+                            cell_color(cell, self.bright_bold.as_ref()),
+                            window,
+                        );
+                    }
                 }
+                self.paint_text(&mut shaped, grid, row, 0..grid.cols, None, origin, window);
             }
-            self.paint_text(&mut shaped, grid, row, 0..grid.cols, None, origin, window);
-            self.paint_decorations(grid, row, origin, bounds, window);
-        }
+        });
+        window.paint_layer(bounds, |window| {
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                self.paint_decorations(grid, row, origin, bounds, window);
+            }
+        });
 
         // Images over the text: placeholder cells' parts of them, then the
         // direct placements.
         if let Some(images) = self.images.as_ref().filter(|_| !grid.images.is_empty()) {
-            let mut cells = Vec::with_capacity(grid.cols);
-            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-                cells.clear();
-                cells.extend((0..grid.cols).map(|col| grid.image_cell(row, col)));
-                for (col, len, first) in terminal_images::placeholder_runs(&cells) {
-                    let at = cell_origin(row, col);
-                    terminal_images::paint_placeholders(
-                        &first, len, images, at, cell, image_clip, window,
-                    );
+            window.paint_layer(bounds, |window| {
+                let mut cells = Vec::with_capacity(grid.cols);
+                for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                    cells.clear();
+                    cells.extend((0..grid.cols).map(|col| grid.image_cell(row, col)));
+                    for (col, len, first) in terminal_images::placeholder_runs(&cells) {
+                        let at = cell_origin(row, col);
+                        terminal_images::paint_placeholders(
+                            &first, len, images, at, cell, image_clip, window,
+                        );
+                    }
                 }
-            }
+            });
         }
         paint_placements(false, window);
 
-        // The link under the pointer, underlined in the cursor color.
-        if let Some(link) = self.hover_link.as_ref().filter(|l| l.row < rows) {
-            let at = cell_origin(link.row, link.start_col) + point(px(0.), m.height - px(1.));
-            window.paint_quad(fill(
-                Bounds::new(
-                    at,
-                    size(m.width * (link.end_col - link.start_col) as f32, px(1.)),
-                ),
-                cell_hsla(rgb_color(&self.theme.cursor)),
-            ));
-        }
+        window.paint_layer(bounds, |window| {
+            // The link under the pointer, underlined in the cursor color.
+            if let Some(link) = self.hover_link.as_ref().filter(|l| l.row < rows) {
+                let at = cell_origin(link.row, link.start_col) + point(px(0.), m.height - px(1.));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        at,
+                        size(m.width * (link.end_col - link.start_col) as f32, px(1.)),
+                    ),
+                    cell_hsla(rgb_color(&self.theme.cursor)),
+                ));
+            }
 
-        // The cursor: a block behind its character (drawn above as the
-        // background color), a beam or underline, as the settings say,
-        // focused or not (Swift's renderer has no hollow cursor); it blinks
-        // only where typing goes. None while the input bar stands in for
-        // the prompt.
-        if let Some((row, col, _)) = grid
-            .cursor
-            .filter(|(r, c, _)| !self.hide_cursor && *r < rows && *c < grid.cols)
-        {
-            let cursor = cell_hsla(rgb_color(&self.theme.cursor));
-            let at = cell_origin(row, col);
-            let wide = grid.cell(row, col).flags.contains(CellFlags::WIDE_CHAR);
-            let width = if wide { m.width * 2. } else { m.width };
-            if self.blink_on || !self.focused {
-                match self.cursor_shape.as_str() {
-                    "beam" => {
-                        window.paint_quad(fill(Bounds::new(at, size(px(2.), m.height)), cursor))
-                    }
-                    "underline" => window.paint_quad(fill(
-                        Bounds::new(at + point(px(0.), m.height - px(2.)), size(width, px(2.))),
-                        cursor,
-                    )),
-                    _ => {
-                        window.paint_quad(fill(Bounds::new(at, size(width, m.height)), cursor));
-                        // The character under it in its own weight and
-                        // slant, in its cell's background color (the
-                        // foreground when it's inverse).
-                        let cell = grid.cell(row, col);
-                        let color = cell_hsla(if cell.flags.contains(CellFlags::INVERSE) {
-                            cell.fg
-                        } else {
-                            cell.bg
-                        });
-                        if crate::terminal_glyphs::is_geometric(cell.ch) {
-                            crate::terminal_glyphs::paint(
-                                cell.ch,
-                                Bounds::new(at, size(m.width, m.height)),
-                                color,
-                                window,
-                            );
-                        } else {
-                            let mut shaped = ShapedRow::default();
-                            self.paint_text(
-                                &mut shaped,
-                                grid,
-                                row,
-                                col..col + 1,
-                                Some(color),
-                                origin,
-                                window,
-                            );
+            // The cursor: a block behind its character (drawn above as the
+            // background color), a beam or underline, as the settings say,
+            // focused or not (Swift's renderer has no hollow cursor); it blinks
+            // only where typing goes. None while the input bar stands in for
+            // the prompt.
+            if let Some((row, col, _)) = grid
+                .cursor
+                .filter(|(r, c, _)| !self.hide_cursor && *r < rows && *c < grid.cols)
+            {
+                let cursor = cell_hsla(rgb_color(&self.theme.cursor));
+                let at = cell_origin(row, col);
+                let wide = grid.cell(row, col).flags.contains(CellFlags::WIDE_CHAR);
+                let width = if wide { m.width * 2. } else { m.width };
+                if self.blink_on || !self.focused {
+                    match self.cursor_shape.as_str() {
+                        "beam" => {
+                            window.paint_quad(fill(Bounds::new(at, size(px(2.), m.height)), cursor))
+                        }
+                        "underline" => window.paint_quad(fill(
+                            Bounds::new(at + point(px(0.), m.height - px(2.)), size(width, px(2.))),
+                            cursor,
+                        )),
+                        _ => {
+                            window.paint_quad(fill(Bounds::new(at, size(width, m.height)), cursor));
+                            // The character under it in its own weight and
+                            // slant, in its cell's background color (the
+                            // foreground when it's inverse).
+                            let cell = grid.cell(row, col);
+                            let color = cell_hsla(if cell.flags.contains(CellFlags::INVERSE) {
+                                cell.fg
+                            } else {
+                                cell.bg
+                            });
+                            if crate::terminal_glyphs::is_geometric(cell.ch) {
+                                crate::terminal_glyphs::paint(
+                                    cell.ch,
+                                    Bounds::new(at, size(m.width, m.height)),
+                                    color,
+                                    window,
+                                );
+                            } else {
+                                let mut shaped = ShapedRow::default();
+                                self.paint_text(
+                                    &mut shaped,
+                                    grid,
+                                    row,
+                                    col..col + 1,
+                                    Some(color),
+                                    origin,
+                                    window,
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
+        });
 
         // Text an input method is composing, underlined at the cursor, even
         // where the program hides it (TUIs such as Claude Code do).
@@ -3137,58 +3166,62 @@ impl Frame {
             let line = window
                 .text_system()
                 .shape_line(text, m.font_size, &[run], None);
-            let _ = line.paint(at, m.height, TextAlign::Left, None, window, cx);
+            window.paint_layer(bounds, |window| {
+                let _ = line.paint(at, m.height, TextAlign::Left, None, window, cx);
+            });
         }
 
         // Exit status and duration at the right of each block's first row
         // (the hovered block shows its toolbar there instead), unless
         // glyphs are already there.
         if decorate {
-            for block in &self.overlay.blocks {
-                if block.start_row < 0
-                    || block.start_row as usize >= rows
-                    || self.hovered == Some(block.id)
-                {
-                    continue;
+            window.paint_layer(bounds, |window| {
+                for block in &self.overlay.blocks {
+                    if block.start_row < 0
+                        || block.start_row as usize >= rows
+                        || self.hovered == Some(block.id)
+                    {
+                        continue;
+                    }
+                    let Some(chip) = block_chip_text(block.exit_code, block.duration_ms) else {
+                        continue;
+                    };
+                    let color: Hsla = if block.failed {
+                        rgba(red).into()
+                    } else {
+                        rgba(muted.opacity(0.75)).into()
+                    };
+                    let text: SharedString = chip.into();
+                    let run = TextRun {
+                        len: text.len(),
+                        font: self.font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        text,
+                        chip_font_size(m.font_size),
+                        &[run],
+                        None,
+                    );
+                    let span = (f32::from(line.width) / f32::from(m.width)).ceil() as usize + 2;
+                    let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
+                    let row = layout.first_shown(block.start_row as usize, end);
+                    if span >= grid.cols / 2
+                        || (grid.cols - span..grid.cols).any(|col| {
+                            let ch = grid.cell(row, col).ch;
+                            ch != ' ' && ch != '\0'
+                        })
+                    {
+                        continue;
+                    }
+                    let x = bounds.origin.x + bounds.size.width - px(PADDING) - line.width;
+                    let baseline = origin.y + layout.top(row) + m.ascent;
+                    paint_on_baseline(&line, point(x, baseline), window, cx);
                 }
-                let Some(chip) = block_chip_text(block.exit_code, block.duration_ms) else {
-                    continue;
-                };
-                let color: Hsla = if block.failed {
-                    rgba(red).into()
-                } else {
-                    rgba(muted.opacity(0.75)).into()
-                };
-                let text: SharedString = chip.into();
-                let run = TextRun {
-                    len: text.len(),
-                    font: self.font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(
-                    text,
-                    chip_font_size(m.font_size),
-                    &[run],
-                    None,
-                );
-                let span = (f32::from(line.width) / f32::from(m.width)).ceil() as usize + 2;
-                let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
-                let row = layout.first_shown(block.start_row as usize, end);
-                if span >= grid.cols / 2
-                    || (grid.cols - span..grid.cols).any(|col| {
-                        let ch = grid.cell(row, col).ch;
-                        ch != ' ' && ch != '\0'
-                    })
-                {
-                    continue;
-                }
-                let x = bounds.origin.x + bounds.size.width - px(PADDING) - line.width;
-                let baseline = origin.y + layout.top(row) + m.ascent;
-                paint_on_baseline(&line, point(x, baseline), window, cx);
-            }
+            });
         }
 
         // Warp-style sticky header: when a block starts above the viewport,
@@ -3204,55 +3237,60 @@ impl Frame {
                 let command = b.command.as_deref().filter(|c| !c.is_empty())?;
                 Some((b, command))
             }) {
-                self.paint_sticky_header(block, command, bounds, (muted, red), window, cx);
+                window.paint_layer(bounds, |window| {
+                    self.paint_sticky_header(block, command, bounds, (muted, red), window, cx)
+                });
             }
         }
 
-        // Hints: each target underlined, its label in a pill over its start.
+        // Hints: each target underlined, its label in a pill over its start
+        // and over the hint before it, so a layer each.
         for (row, start, end, label, fits) in &self.hints {
             if *row >= rows {
                 continue;
             }
-            let top = origin.y + layout.top(*row);
-            let x = origin.x + m.width * *start as f32;
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(x, top + m.height - px(1.5)),
-                    size(m.width * (end - start) as f32, px(1.5)),
-                ),
-                rgba(self.accent.opacity(if *fits { 0.9 } else { 0.25 })),
-            ));
-            if !fits {
-                continue;
-            }
-            let text: SharedString = label.to_uppercase().into();
-            let run = TextRun {
-                len: text.len(),
-                font: Font {
-                    weight: FontWeight::BOLD,
-                    ..self.font.clone()
-                },
-                color: cell_hsla(bg),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(text, m.font_size * 0.85, &[run], None);
-            let pill = Bounds::new(
-                point(x - px(1.), top + px(1.)),
-                size(line.width + px(8.), m.height - px(2.)),
-            );
-            window.paint_quad(fill(pill, rgba(self.accent)).corner_radii(px(3.)));
-            let _ = line.paint(
-                point(pill.origin.x + px(4.), top),
-                m.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            window.paint_layer(bounds, |window| {
+                let top = origin.y + layout.top(*row);
+                let x = origin.x + m.width * *start as f32;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, top + m.height - px(1.5)),
+                        size(m.width * (end - start) as f32, px(1.5)),
+                    ),
+                    rgba(self.accent.opacity(if *fits { 0.9 } else { 0.25 })),
+                ));
+                if !fits {
+                    return;
+                }
+                let text: SharedString = label.to_uppercase().into();
+                let run = TextRun {
+                    len: text.len(),
+                    font: Font {
+                        weight: FontWeight::BOLD,
+                        ..self.font.clone()
+                    },
+                    color: cell_hsla(bg),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(text, m.font_size * 0.85, &[run], None);
+                let pill = Bounds::new(
+                    point(x - px(1.), top + px(1.)),
+                    size(line.width + px(8.), m.height - px(2.)),
+                );
+                window.paint_quad(fill(pill, rgba(self.accent)).corner_radii(px(3.)));
+                let _ = line.paint(
+                    point(pill.origin.x + px(4.), top),
+                    m.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            });
         }
     }
 }
