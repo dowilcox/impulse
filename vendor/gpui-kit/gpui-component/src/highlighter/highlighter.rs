@@ -24,6 +24,10 @@ const MAX_INJECTION_LANGUAGE_BYTES: usize = 64;
 /// Matches past it keep host highlighting but get no injected tokens.
 const MAX_NON_COMBINED_INJECTION_PARSES: usize = 512;
 const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
+/// Impulse: an injection pass that took longer than this runs in the
+/// background from then on, where the host asks for it
+/// (`SyntaxHighlighter::defer_injections`).
+const INJECTION_SYNC_BUDGET: Duration = Duration::from_millis(2);
 
 /// A syntax highlighter that supports incremental parsing, multiline text,
 /// and caching of highlight results.
@@ -54,6 +58,15 @@ pub struct SyntaxHighlighter {
     /// Parsed injection trees.
     /// These are built once in update() and queried multiple times in match_styles().
     injection_layers: Vec<InjectionLayer>,
+
+    /// Impulse: leave an injection pass that takes long to the host, which
+    /// runs it in the background (`injections_due`). The layers from before
+    /// the edit, moved with the text, color it until then.
+    defer_injections: bool,
+    /// Impulse: how long the last injection pass took.
+    injection_cost: Duration,
+    /// Impulse: the tree is newer than the injection layers.
+    injections_due: bool,
 }
 
 /// Impulse: a language's compiled queries and what's looked up in them, the
@@ -119,6 +132,9 @@ pub(crate) struct InjectionLayer {
     pub(crate) tree: Tree,
     /// Whether this layer parses the ranges of every match combined.
     pub(crate) combined: bool,
+    /// Impulse: an edit reached its text since it was parsed (or moved its
+    /// first line sideways, which a scanner that looks at columns can see).
+    touched: bool,
 }
 
 /// Data needed to compute injection layers on a background thread.
@@ -137,6 +153,7 @@ pub(crate) struct ReusableInjectionLayer {
     pub(crate) ranges: Vec<tree_sitter::Range>,
     pub(crate) tree: Tree,
     pub(crate) combined: bool,
+    touched: bool,
 }
 
 impl From<InjectionLayer> for ReusableInjectionLayer {
@@ -147,6 +164,7 @@ impl From<InjectionLayer> for ReusableInjectionLayer {
             ranges: layer.ranges,
             tree: layer.tree,
             combined: layer.combined,
+            touched: layer.touched,
         }
     }
 }
@@ -579,6 +597,9 @@ impl SyntaxHighlighter {
             parser: Parser::new(),
             tree: None,
             injection_layers: Vec::new(),
+            defer_injections: false,
+            injection_cost: Duration::ZERO,
+            injections_due: false,
         }
     }
 
@@ -628,6 +649,9 @@ impl SyntaxHighlighter {
             parser,
             tree: None,
             injection_layers: Vec::new(),
+            defer_injections: false,
+            injection_cost: Duration::ZERO,
+            injections_due: false,
         })
     }
 
@@ -760,6 +784,9 @@ impl SyntaxHighlighter {
         };
 
         for layer in &mut self.injection_layers {
+            let column = layer.ranges.first().map(|range| range.start_point.column);
+            layer.touched |= edit.start_byte <= layer.byte_range.end
+                && edit.old_end_byte >= layer.byte_range.start;
             layer.tree.edit(edit);
             for range in &mut layer.ranges {
                 edit.edit_range(range);
@@ -767,6 +794,8 @@ impl SyntaxHighlighter {
             if let Some(byte_range) = bounding_byte_range(&layer.ranges) {
                 layer.byte_range = byte_range;
             }
+            layer.touched |=
+                column != layer.ranges.first().map(|range| range.start_point.column);
         }
     }
 
@@ -879,7 +908,13 @@ impl SyntaxHighlighter {
         let new_tree = new_tree.unwrap();
         self.tree = Some(new_tree.clone());
         self.text = text.clone();
-        self.parse_injection_layers(&new_tree);
+        // Impulse: a long pass is the host's to run.
+        self.injections_due = self.defer_injections
+            && timeout.is_some()
+            && self.injection_cost > INJECTION_SYNC_BUDGET;
+        if !self.injections_due {
+            self.parse_injection_layers(&new_tree);
+        }
         true
     }
 
@@ -900,6 +935,7 @@ impl SyntaxHighlighter {
                     ranges: layer.ranges.clone(),
                     tree: layer.tree.clone(),
                     combined: layer.combined,
+                    touched: layer.touched,
                 })
                 .collect(),
         })
@@ -992,7 +1028,7 @@ impl SyntaxHighlighter {
             .map(|layer| {
                 (
                     (layer.language_name.clone(), ranges_cache_key(&layer.ranges)),
-                    &layer.tree,
+                    layer,
                 )
             })
             .collect();
@@ -1095,9 +1131,29 @@ impl SyntaxHighlighter {
                 }
 
                 non_combined_parses += 1;
-                let old_tree = old_layer_trees
+                let old_layer = old_layer_trees
                     .get(&(language_name.clone(), ranges_cache_key(&ranges)))
                     .copied();
+                // Impulse: the same text in the same place has the same tree.
+                // A file full of Rust macros parsed each of them again at
+                // every key (13 ms with a hundred). In broken code the parser
+                // may recover differently at another offset; there the colors
+                // stay as they were, too.
+                if let Some(old) = old_layer.filter(|old| !old.touched)
+                    && let Some(byte_range) = bounding_byte_range(&ranges)
+                {
+                    new_layers.push(InjectionLayer {
+                        language_name,
+                        highlight_query,
+                        ranges,
+                        byte_range,
+                        tree: old.tree.clone(),
+                        combined: false,
+                        touched: false,
+                    });
+                    continue;
+                }
+                let old_tree = old_layer.map(|old| &old.tree);
                 if let Some(layer) = Self::parse_injection_layer(
                     &language_name,
                     highlight_query,
@@ -1182,6 +1238,7 @@ impl SyntaxHighlighter {
             byte_range,
             tree: new_tree,
             combined,
+            touched: false,
         })
     }
 
@@ -1202,6 +1259,39 @@ impl SyntaxHighlighter {
 
         self.tree = Some(tree);
         self.injection_layers = injection_layers;
+        self.injections_due = false;
+    }
+
+    /// Impulse: have passes over the injected languages that take long left
+    /// to the caller, who finds one `injections_due` after an update.
+    pub(crate) fn defer_injections(&mut self) {
+        self.defer_injections = true;
+    }
+
+    /// Impulse: what the background needs for the injection pass the last
+    /// update left out, with the tree to run it on.
+    pub(crate) fn injections_due(&self) -> Option<(InjectionParseData, Tree)> {
+        if !self.injections_due {
+            return None;
+        }
+        Some((self.injection_parse_data()?, self.tree.clone()?))
+    }
+
+    /// Impulse: take the layers of a pass that ran in the background over
+    /// `text`, and note how long it took. Returns whether they still fit.
+    pub(crate) fn apply_background_injections(
+        &mut self,
+        layers: Vec<InjectionLayer>,
+        cost: Duration,
+        text: &Rope,
+    ) -> bool {
+        self.injection_cost = cost;
+        if !self.injections_due || !self.text.eq(text) {
+            return false;
+        }
+        self.injection_layers = layers;
+        self.injections_due = false;
+        true
     }
 
     /// Parse injection layers after the main tree is updated.
@@ -1221,7 +1311,9 @@ impl SyntaxHighlighter {
                 .map(ReusableInjectionLayer::from)
                 .collect(),
         };
+        let start = Instant::now();
         self.injection_layers = Self::compute_injection_layers(data, tree, &self.text);
+        self.injection_cost = start.elapsed();
     }
 
     /// Match the visible ranges of nodes in the Tree for highlighting.

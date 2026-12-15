@@ -7,6 +7,7 @@ mod common;
 use std::collections::HashMap;
 
 use common::{setup, RemoveOnDrop, TempRepo};
+use impulse_git::branches::{branch_for_path, checked_out_branch};
 use impulse_git::operations::{
     self, CommitOptions, OperationError, PatchTarget, TRUNCATED_DIFF_MESSAGE,
 };
@@ -119,6 +120,26 @@ fn snapshot_reports_ahead_behind_and_unborn() {
     assert!(unborn.is_unborn);
     assert_eq!(unborn.branch.as_deref(), Some("trunk"));
     assert_eq!(unborn.head_oid, None);
+}
+
+#[test]
+fn the_branch_shown_is_the_commit_when_head_is_detached() {
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "1\n")], "first");
+    let head = repo.git(&["rev-parse", "HEAD"]).unwrap();
+    repo.git(&["switch", "-q", "-c", "feature/x"]).unwrap();
+    let named = repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+    assert_eq!(branch_for_path(&repo.root).as_deref(), Some(named.trim()));
+    assert_eq!(checked_out_branch(&repo.root).as_deref(), Some("feature/x"));
+
+    repo.git(&["checkout", "-q", "--detach"]).unwrap();
+    assert_eq!(branch_for_path(&repo.root).as_deref(), Some(&head[..7]));
+    assert_eq!(checked_out_branch(&repo.root), None);
+
+    // No commit yet, and no repository at all.
+    let fresh = TempRepo::create();
+    assert_eq!(branch_for_path(&fresh.root), None);
+    assert_eq!(checked_out_branch("/"), None);
 }
 
 #[test]

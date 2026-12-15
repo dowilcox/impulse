@@ -1041,10 +1041,10 @@ impl TerminalView {
             return;
         }
         let dir = self.cwd.clone();
-        let task = cx.background_spawn(async move {
-            let branch = crate::workspace::git_branch(std::path::Path::new(&dir));
-            (!branch.is_empty()).then_some(branch)
-        });
+        let task =
+            cx.background_spawn(
+                async move { crate::workspace::git_branch(std::path::Path::new(&dir)) },
+            );
         cx.spawn(async move |this, cx| {
             let branch = task.await;
             let _ = this.update(cx, |view, cx| {

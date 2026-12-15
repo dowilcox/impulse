@@ -278,7 +278,7 @@ impl Workbench {
         let open = move |workbench: &mut Workbench,
                          window: &mut Window,
                          cx: &mut Context<Workbench>| {
-            let (index, _) = workbench.add_workspace(&folder);
+            let (index, _) = workbench.add_workspace(&folder, cx);
             workbench.workspaces[index].opened_by_agent = Some(caller_id.clone());
             if focus {
                 workbench.activate_workspace(index, window, cx);

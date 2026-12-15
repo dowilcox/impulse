@@ -3,15 +3,27 @@
 //! installed is used, else the first named.
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use gpui_kit::{App, SharedString};
+use gpui_kit::{App, SharedString, TextSystem};
 
-static INSTALLED: OnceLock<HashSet<String>> = OnceLock::new();
+static TEXT_SYSTEM: OnceLock<Arc<TextSystem>> = OnceLock::new();
 
-/// Note the installed families (after the bundled fonts are added).
+/// Keep what lists the installed fonts (after the bundled ones are added).
 pub fn init(cx: &App) {
-    let _ = INSTALLED.set(cx.text_system().all_font_names().into_iter().collect());
+    let _ = TEXT_SYSTEM.set(cx.text_system().clone());
+}
+
+/// The installed families, listed the first time a setting needs them:
+/// hundreds of fonts take 10 to 20 ms, and most settings name one family.
+fn installed() -> &'static HashSet<String> {
+    static INSTALLED: OnceLock<HashSet<String>> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        TEXT_SYSTEM
+            .get()
+            .map(|fonts| fonts.all_font_names().into_iter().collect())
+            .unwrap_or_default()
+    })
 }
 
 /// The family to draw with for a font setting.
@@ -24,10 +36,9 @@ pub fn family(setting: &str) -> SharedString {
         .map(|name| name.trim().trim_matches(['"', '\'']))
         .filter(|name| !name.is_empty())
         .collect();
-    let installed = INSTALLED.get();
     names
         .iter()
-        .find(|name| installed.is_some_and(|fonts| fonts.contains(**name)))
+        .find(|name| installed().contains(**name))
         .or(names.first())
         .map(|name| SharedString::from(name.to_string()))
         .unwrap_or_default()

@@ -77,6 +77,30 @@ pub fn read_directory_entries(path: &str, show_hidden: bool) -> Result<Vec<FileE
     Ok(entries)
 }
 
+/// A folder's names, each with whether it's a folder: what
+/// `read_directory_entries` lists, in its order, without looking at every
+/// entry on disk for its size and date.
+pub fn read_directory_names(path: &Path, show_hidden: bool) -> Result<Vec<(String, bool)>, String> {
+    if !path.is_dir() {
+        return Err(format!("Not a directory: {}", path.display()));
+    }
+    let reader = fs::read_dir(path).map_err(|e| format!("Failed to read directory: {e}"))?;
+    let mut entries: Vec<(String, bool)> = reader
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if (!show_hidden && name.starts_with('.')) || ALWAYS_HIDDEN.contains(&name.as_str()) {
+                return None;
+            }
+            // Of the entry itself: a symlink to a folder isn't one here.
+            let is_dir = entry.file_type().ok()?.is_dir();
+            Some((name, is_dir))
+        })
+        .collect();
+    entries.sort_by_cached_key(|(name, is_dir)| (!is_dir, name.to_lowercase()));
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +132,17 @@ mod tests {
         assert_eq!(entries[1].size, 1);
         assert_eq!(entries[1].path, format!("{root_str}/alpha.txt"));
         assert!(read_directory_entries(&format!("{root_str}/alpha.txt"), false).is_err());
+
+        // The names alone: the same ones, in the same order.
+        for show_hidden in [false, true] {
+            let full: Vec<(String, bool)> = read_directory_entries(root_str, show_hidden)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.name, e.is_dir))
+                .collect();
+            assert_eq!(read_directory_names(root, show_hidden).unwrap(), full);
+        }
+        assert!(read_directory_names(&root.join("alpha.txt"), false).is_err());
     }
 
     #[cfg(unix)]
@@ -121,5 +156,8 @@ mod tests {
         let link = entries.iter().find(|e| e.name == "link").unwrap();
         assert!(link.is_symlink);
         assert!(!link.is_dir);
+        let names = read_directory_names(root, false).unwrap();
+        assert!(names.contains(&("link".to_string(), false)));
+        assert!(names.contains(&("real".to_string(), true)));
     }
 }

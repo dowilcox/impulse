@@ -1546,7 +1546,6 @@ impl Workbench {
             self.activate_workspace(index, window, cx);
             return index;
         }
-        let id = self.next_id();
         // Before Scratch, which stays last; the sidebar groups it with its
         // repository.
         let at = self
@@ -1554,8 +1553,8 @@ impl Workbench {
             .iter()
             .position(|w| w.kind == Kind::Scratch)
             .unwrap_or(self.workspaces.len());
-        self.workspaces
-            .insert(at, Workspace::new(id, Kind::Folder, folder.clone()));
+        let workspace = self.new_workspace(Kind::Folder, folder.clone(), cx);
+        self.workspaces.insert(at, workspace);
         let terminal = self.new_terminal(folder, command.into_iter().collect(), window, cx);
         self.add_tab(at, terminal, window, cx);
         self.activate_workspace(at, window, cx);
@@ -1600,7 +1599,7 @@ impl Workbench {
             if !worktree.is_dir() || !self.subagent_worktrees.insert(worktree.clone()) {
                 continue;
             }
-            let mut workspace = Workspace::new(self.next_id(), Kind::Folder, worktree);
+            let mut workspace = self.new_workspace(Kind::Folder, worktree, cx);
             workspace.custom_name = Some(label);
             workspace.subagent = Some(SubagentLink {
                 terminal: terminal.downgrade(),
