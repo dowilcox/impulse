@@ -171,8 +171,7 @@ pub use scrollbar::{
     ScrollbarStyles, ScrollbarThumbStyle, ScrollbarTrackStyle,
 };
 pub use select::Select;
-// Impulse: a text in pieces, and select-all over a document.
-pub use selectable_text::{SelectableText, SelectableTextDocument, SelectableTextGroup};
+pub use selectable_text::SelectableText;
 pub use sheet::Sheet;
 pub use slider::{Slider, SliderIndicator, SliderThumb, SliderTrack};
 pub use state_style::StateStyle;
@@ -190,6 +189,8 @@ pub use text::{
     Text, TextView, TextViewDefaults, TextViewMotion, TextViewPlugin, TextViewState, TextViewStyle,
     html, markdown, markdown_ast,
 };
+// Impulse: for text an app selects itself.
+pub use text_boundary::{line_range_at, word_range_at};
 pub use text_selection::{
     TextSelection, TextSelectionContentKey, TextSelectionCoverage, TextSelectionEndpoint,
     TextSelectionEvent, TextSelectionHandle, TextSelectionLayer, TextSelectionProjection,

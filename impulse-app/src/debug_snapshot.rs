@@ -237,6 +237,8 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
+///     caret           the active editor's caret moved, as each blink
+///                     redraws it
 ///     edit            a letter typed in the editor in front, with what
 ///                     follows from it (`time_edits`)
 ///     wrap            its word wrap turned on, then off, and so on
@@ -331,6 +333,15 @@ fn time_frames(spec: &str, cx: &mut App) {
             ),
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
+            (_, "caret") => {
+                with_workbench(cx, |workbench, _, cx| {
+                    let Some(editor) = workbench.active_editor().cloned() else {
+                        return fail(format!("frames={spec}: no editor is selected"));
+                    };
+                    let state = editor.read(cx).state.clone();
+                    state.update(cx, |_, cx| cx.notify());
+                });
+            }
             _ => return fail(format!("frames={spec}: unknown kind")),
         }
         draw(cx);
@@ -453,6 +464,9 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 ///     sleep=<seconds>
 ///     until=[<seconds>:]<condition>   wait until it holds (30 s by default)
 ///     frames=<label>:<kind>[:<count>] frames timed (`time_frames`)
+///     typing=<label>:<seconds>        a letter typed every 30 ms, as a key
+///                                     held down, then what the preview
+///                                     shows before any pause
 ///     task=<title>                    New Task with that title, created
 ///     agent-sheet-apply               Agent Integration's Install/Remove
 async fn perform(action: &str, cx: &mut AsyncApp) {
@@ -484,6 +498,22 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
         }
         cx.update(|cx| time_frames(spec, cx));
         return;
+    }
+    if let Some(spec) = action.strip_prefix("typing=") {
+        let (label, seconds) = spec.split_once(':').unwrap_or((spec, "1"));
+        let until = Instant::now() + Duration::from_secs_f64(seconds.parse().unwrap_or(1.));
+        while Instant::now() < until {
+            cx.update(|cx| {
+                with_workbench(cx, |workbench, window, cx| {
+                    if let Some(editor) = workbench.active_editor().cloned() {
+                        editor.update(cx, |e, cx| e.debug_edit("type a", window, cx));
+                    }
+                });
+            });
+            sleep(cx, 0.03).await;
+        }
+        let report = format!("preview-do={label}:");
+        return cx.update(|cx| perform_now(&report, cx));
     }
     // `lsp=label:kind:line:character[:new name]` asks the selected editor's
     // server (EditorTab::debug_lsp) and reports the answer; `lsp-wait=` asks
@@ -700,6 +730,33 @@ fn perform_now(action: &str, cx: &mut App) {
         };
         if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
             let _ = handle.update(cx, |_, window, cx| click(window, x, y, cx));
+        }
+        return;
+    }
+    // `preview-do=label:script`, commands to the selected editor's preview
+    // (`markdown_view::debug_preview`), one a line; what it then shows is
+    // reported. They're mouse events too.
+    if let ("preview-do", Some(spec)) = (name, argument) {
+        let (label, script) = spec.split_once(':').unwrap_or((spec, ""));
+        let preview = with_workbench(cx, |workbench, _, cx| {
+            let editor = workbench.active_editor()?.read(cx);
+            Some(editor.shown_preview()?.0)
+        });
+        let Some(preview) = preview.flatten() else {
+            return fail(format!("preview-do={label}: no preview is open"));
+        };
+        if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
+            let _ = handle.update(cx, |_, window, cx| {
+                for command in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Err(error) =
+                        crate::markdown_view::debug_preview(&preview, command, window, cx)
+                    {
+                        fail(error);
+                    }
+                }
+                let shown = crate::markdown_view::debug_shown(&preview, window, cx);
+                report(label, shown);
+            });
         }
         return;
     }

@@ -52,7 +52,9 @@ pub(crate) fn word_range_from_chars(
     start..end
 }
 
-pub(crate) fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
+/// Impulse: public, with [`line_range_at`], for text an app selects itself:
+/// the word, or run of whitespace, at `offset`.
+pub fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
     let offset = clip_offset_left(text, offset);
     let character = text[offset..].chars().next()?;
     let end = offset + character.len_utf8();
@@ -64,7 +66,8 @@ pub(crate) fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
     ))
 }
 
-pub(crate) fn line_range_at(text: &str, offset: usize) -> Range<usize> {
+/// Impulse: public: the line at `offset`, without its newline.
+pub fn line_range_at(text: &str, offset: usize) -> Range<usize> {
     let offset = clip_offset_left(text, offset);
     let start = text[..offset].rfind('\n').map_or(0, |newline| newline + 1);
     let end = text[offset..]

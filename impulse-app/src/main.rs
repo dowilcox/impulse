@@ -65,6 +65,7 @@ mod keybindings_view;
 mod kit_theme;
 mod links;
 mod lsp_hub;
+mod markdown_text;
 mod markdown_view;
 mod menus;
 mod notification_sound;
