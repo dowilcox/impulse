@@ -22,7 +22,7 @@ pub struct Span {
 /// A paragraph's (or heading's, or cell's) text.
 pub type Inlines = Vec<Span>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Align {
     None,
     Left,

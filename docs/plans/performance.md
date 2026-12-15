@@ -1,6 +1,6 @@
 # Performance review
 
-Review of 1.4.3 (`0484ab58`), 15 Dec 2026. Nothing here is built yet. Not user documentation: this folder isn't published to the website (`scripts/build-site.py` only builds `docs/*.md`).
+Review of 1.4.3 (`0484ab58`), 15 Dec 2026. The Markdown preview's part is built; its section says what it came to. Not user documentation: this folder isn't published to the website (`scripts/build-site.py` only builds `docs/*.md`).
 
 ## How it was measured
 
@@ -24,6 +24,16 @@ A frame has 8.3 ms at 120 Hz and 16.7 ms at 60 Hz.
 | 270 one-line TypeScript blocks          | 7,812 ms | 7,582 ms            | not measured                         | not measured                    |
 
 The same files in the editor take about 2 ms a frame.
+
+**Built** (the fix's six steps), timed the same way with `scripts/frames.sh`. Every cause below is gone from the preview:
+
+| Document                                | Opening | Each scrolled frame | Each typed character, preview beside | Each frame while drag-selecting |
+| --------------------------------------- | ------- | ------------------- | ------------------------------------ | ------------------------------- |
+| `README.md`, 10 KB                      | 11 ms   | 2.5 ms              | 6 ms                                 | 2 ms                            |
+| `docs/terminal.md`, 69 KB               | 10 ms   | 1.6 ms              | not measured                         | 1.5 ms                          |
+| `docs/agents.md`, 85 KB                 | 9 ms    | 2.3 ms              | 5 ms                                 | 1.3 ms                          |
+| `docs/agents.md` ten times over, 850 KB | 18 ms   | 1.3 ms              | 1.4 ms                               | 0.6 ms                          |
+| `AGENTS.md`, 79 KB                      | 11 ms   | 1.8 ms              | 5 ms                                 | 1.2 ms                          |
 
 ### Causes
 

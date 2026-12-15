@@ -21,6 +21,59 @@ pub(crate) struct InlayLabel {
     pub(crate) background: Option<Hsla>,
 }
 
+/// Impulse: a row longer than this is shaped in pieces ([`row_pieces`]).
+pub(crate) const LONG_ROW: usize = 1000;
+
+/// Impulse: where to cut a long row to shape it piece by piece, so that a
+/// key in a minified file shapes a few hundred characters again and not all
+/// of them. The text on either side decides a cut, not its place in the row:
+/// the pieces after an edit are the ones before it, and still cached. Cuts
+/// are between letters no font joins, or after a space. `None` for a row
+/// that has to be shaped whole: a short one, or one with right-to-left text,
+/// whose pieces would come in the wrong order.
+pub(crate) fn row_pieces(text: &str) -> Option<Vec<Range<usize>>> {
+    const MIN: usize = 128;
+    const FEW_CUTS: usize = 1024;
+    const MAX: usize = 4096;
+    let right_to_left = |c: char| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fefc}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}');
+    if text.len() <= LONG_ROW || (!text.is_ascii() && text.chars().any(right_to_left)) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let alone = |b: u8| {
+        b.is_ascii_alphabetic()
+            && !matches!(b.to_ascii_lowercase(), b'f' | b'i' | b'j' | b'l' | b'w' | b'x')
+    };
+    let mut pieces = Vec::with_capacity(bytes.len() / 256 + 1);
+    let mut start = 0;
+    let mut ix = MIN;
+    while ix < bytes.len() {
+        let (before, after) = (bytes[ix - 1], bytes[ix]);
+        let cut = if ix - start >= MAX {
+            unicode_segmentation::GraphemeCursor::new(ix, bytes.len(), true)
+                .is_boundary(text, 0)
+                .unwrap_or(true)
+        } else if ix - start >= FEW_CUTS && before == b' ' {
+            text.is_char_boundary(ix)
+        } else if alone(after) && (before == b' ' || alone(before)) {
+            let mut near = [0; 8];
+            near.copy_from_slice(&bytes[ix - 8..ix]);
+            u64::from_le_bytes(near).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58 == 0
+        } else {
+            false
+        };
+        if cut {
+            pieces.push(start..ix);
+            start = ix;
+            ix += MIN;
+        } else {
+            ix += 1;
+        }
+    }
+    pieces.push(start..bytes.len());
+    Some(pieces)
+}
+
 pub(crate) struct InputLine {
     pub(crate) len: usize,
     pub(crate) width: Pixels,
@@ -58,7 +111,9 @@ impl InputLine {
         match &self.content {
             Content::Text(line) => line.x_for_index(ix),
             Content::Inline(fragments) => {
-                for f in fragments {
+                // Impulse: a long row has thousands of pieces.
+                let first = fragments.partition_point(|f| f.range.end <= ix);
+                for f in &fragments[first..] {
                     if ix < f.range.end {
                         return f.x
                             + f.text.as_ref().map_or(
@@ -75,7 +130,8 @@ impl InputLine {
         match &self.content {
             Content::Text(line) => line.closest_index_for_x(x),
             Content::Inline(fragments) => {
-                for f in fragments {
+                let first = fragments.partition_point(|f| f.x + f.width < x);
+                for f in &fragments[first..] {
                     if x <= f.x + f.width {
                         return f.text.as_ref().map_or(
                             if x - f.x < f.width / 2. {
@@ -94,6 +150,12 @@ impl InputLine {
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {
         match &self.content {
             Content::Text(line) => line.index_for_x(x),
+            // Impulse: a long row's pieces answer as the whole row does.
+            Content::Inline(fragments) if fragments.iter().all(|f| f.text.is_some()) => {
+                let f = fragments.iter().find(|f| x < f.x + f.width)?;
+                let ix = f.text.as_ref()?.index_for_x(x - f.x)?;
+                Some(f.range.start + ix)
+            }
             Content::Inline(_) => {
                 (x >= px(0.) && x <= self.width).then(|| self.closest_index_for_x(x))
             }
@@ -134,6 +196,13 @@ impl InputLine {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Impulse: a long line wraps into thousands of rows, or is one of
+        // thousands of pieces; only those in sight are painted. A row's
+        // height to each side leaves room for a glyph that reaches out.
+        let sight = window.content_mask().bounds;
+        if pos.y > sight.bottom() + height || pos.y + height * 2. < sight.top() {
+            return;
+        }
         let paint = |line: &ShapedLine, pos, align, width, window: &mut Window, cx: &mut App| {
             if background {
                 let _ = line.paint_background(pos, height, align, width, window, cx);
@@ -151,6 +220,10 @@ impl InputLine {
                     _ => px(0.),
                 };
                 for f in fragments {
+                    let left = pos.x + offset + f.x;
+                    if left > sight.right() + height || left + f.width + height < sight.left() {
+                        continue;
+                    }
                     if let Some(line) = &f.text {
                         paint(
                             line,

@@ -7,7 +7,7 @@
 # The folder opens as the workspace; the actions are the snapshot mode's
 # (impulse-app/src/debug_snapshot.rs), `frames=<label>:<kind>[:<count>]`
 # among them (`time_frames`: chrome, scroll, drag, hover, terminal, caret,
-# typing, run <command>).
+# typing, edit, wrap, run <command>).
 # For example, a Markdown preview opened, scrolled and selected in:
 #
 #   scripts/frames.sh docs preview=agents.md sleep=1 \
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 if [ $# -lt 2 ]; then
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 fi
 repo=$(cd "$(dirname "$0")/.." && pwd)

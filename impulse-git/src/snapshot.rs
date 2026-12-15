@@ -12,7 +12,7 @@ use git2::{
     StatusShow,
 };
 
-use crate::raw::{git_dir, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
+use crate::raw::{git_dir, index_entry, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
 use crate::scoped_diff::{make_diff, DiffOptions};
 use crate::types::{ChangeStatus, DiffScope, FileChange, RepoOperation};
 use crate::MAX_DIFF_CONTENT_SIZE;
@@ -108,8 +108,16 @@ impl RepoSnapshot {
 /// added and removed counts, for callers that only need which files changed.
 pub fn snapshot(path: &str, line_counts: bool) -> Option<RepoSnapshot> {
     let mut repo = open_repo(path).ok()?;
-    let root = workdir(&repo).ok()?;
-    let git_dir = git_dir(&repo);
+    snapshot_of(&mut repo, |repo| read_status(repo, line_counts))
+}
+
+/// The snapshot of an open repository, its files from `sections`.
+pub(crate) fn snapshot_of(
+    repo: &mut Repository,
+    sections: impl FnOnce(&Repository) -> StatusSections,
+) -> Option<RepoSnapshot> {
+    let root = workdir(repo).ok()?;
+    let git_dir = git_dir(repo);
     let common_dir = trim_trailing_slash(&repo.commondir().to_string_lossy());
 
     let mut branch = None;
@@ -159,9 +167,9 @@ pub fn snapshot(path: &str, line_counts: bool) -> Option<RepoSnapshot> {
         }
     }
 
-    let operation = read_operation(&repo, &git_dir);
-    let sections = read_status(&repo, line_counts);
-    let stash_count = count_stashes(&mut repo);
+    let operation = read_operation(repo, &git_dir);
+    let sections = sections(repo);
+    let stash_count = count_stashes(repo);
 
     Some(RepoSnapshot {
         root,
@@ -225,7 +233,7 @@ fn read_operation(repo: &Repository, git_dir: &str) -> Option<RepoOperation> {
 // MARK: Status sections
 
 #[derive(Default)]
-struct StatusSections {
+pub(crate) struct StatusSections {
     staged: Vec<FileChange>,
     unstaged: Vec<FileChange>,
     untracked: Vec<FileChange>,
@@ -245,16 +253,27 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
         return StatusSections::default();
     };
 
-    let path_of = |delta: Option<&git2::DiffDelta>| -> Option<String> {
-        let delta = delta?;
-        delta
-            .new_file()
-            .path_bytes()
-            .or_else(|| delta.old_file().path_bytes())
-            .map(lossy)
-    };
     let mut sections = StatusSections::default();
     for entry in statuses.iter() {
+        sections.add(&entry);
+    }
+    if line_counts {
+        sections.count_lines(repo);
+    }
+    sections
+}
+
+impl StatusSections {
+    /// Adds `entry` to the sections it belongs in. An ignored one is in none.
+    pub(crate) fn add(&mut self, entry: &git2::StatusEntry) {
+        let path_of = |delta: Option<&git2::DiffDelta>| -> Option<String> {
+            let delta = delta?;
+            delta
+                .new_file()
+                .path_bytes()
+                .or_else(|| delta.old_file().path_bytes())
+                .map(lossy)
+        };
         let status = entry.status();
         if status.intersects(Status::CONFLICTED) {
             if let Some(path) = path_of(
@@ -263,11 +282,10 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
                     .or_else(|| entry.head_to_index())
                     .as_ref(),
             ) {
-                sections
-                    .conflicted
+                self.conflicted
                     .push(FileChange::new(path, ChangeStatus::Conflicted));
             }
-            continue;
+            return;
         }
 
         let index_bits = Status::INDEX_NEW
@@ -294,7 +312,7 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
                     } else {
                         None
                     };
-                    sections.staged.push(FileChange {
+                    self.staged.push(FileChange {
                         old_path,
                         ..FileChange::new(path, change_status)
                     });
@@ -303,14 +321,13 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
         }
 
         if status.intersects(Status::WT_NEW) {
-            if sections.untracked.len() >= MAX_UNTRACKED_ENTRIES {
-                sections.untracked_truncated = true;
+            if self.untracked.len() >= MAX_UNTRACKED_ENTRIES {
+                self.untracked_truncated = true;
             } else if let Some(path) = path_of(entry.index_to_workdir().as_ref()) {
-                sections
-                    .untracked
+                self.untracked
                     .push(FileChange::new(path, ChangeStatus::Untracked));
             }
-            continue;
+            return;
         }
 
         let worktree_bits =
@@ -324,37 +341,35 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
                 } else {
                     ChangeStatus::Modified
                 };
-                sections.unstaged.push(FileChange::new(path, change_status));
+                self.unstaged.push(FileChange::new(path, change_status));
             }
         }
     }
 
-    // Line counts per section, unless the section is huge.
-    if !line_counts {
-        return sections;
+    /// Untracked files found apart from the rest: sorted in with them, cut
+    /// off as `add` cuts them off.
+    pub(crate) fn add_untracked(&mut self, mut paths: Vec<Vec<u8>>) {
+        paths.sort();
+        self.untracked_truncated = paths.len() > MAX_UNTRACKED_ENTRIES;
+        self.untracked = paths
+            .iter()
+            .take(MAX_UNTRACKED_ENTRIES)
+            .map(|path| FileChange::new(lossy(path), ChangeStatus::Untracked))
+            .collect();
     }
-    if sections.staged.len() <= MAX_COUNTED_FILES {
-        sections.staged = with_line_counts(
-            std::mem::take(&mut sections.staged),
-            repo,
-            &DiffScope::Staged,
-        );
+
+    /// Line counts per section, unless the section is huge.
+    pub(crate) fn count_lines(&mut self, repo: &Repository) {
+        for (section, scope) in [
+            (&mut self.staged, DiffScope::Staged),
+            (&mut self.unstaged, DiffScope::Unstaged),
+            (&mut self.untracked, DiffScope::Unstaged),
+        ] {
+            if section.len() <= MAX_COUNTED_FILES {
+                *section = with_line_counts(std::mem::take(section), repo, &scope);
+            }
+        }
     }
-    if sections.unstaged.len() <= MAX_COUNTED_FILES {
-        sections.unstaged = with_line_counts(
-            std::mem::take(&mut sections.unstaged),
-            repo,
-            &DiffScope::Unstaged,
-        );
-    }
-    if sections.untracked.len() <= MAX_COUNTED_FILES {
-        sections.untracked = with_line_counts(
-            std::mem::take(&mut sections.untracked),
-            repo,
-            &DiffScope::Unstaged,
-        );
-    }
-    sections
 }
 
 /// Added and removed counts from the scope's diff (binary-aware). Counts for
@@ -436,8 +451,7 @@ fn line_count_signatures(
     }
     let workdir = workdir(repo).unwrap_or_default();
     for change in changes.iter().filter(|c| c.old_path.is_none()) {
-        let blob = index
-            .get_path(Path::new(&change.path), 0)
+        let blob = index_entry(&index, &change.path)
             .map(|entry| entry.id.to_string())
             .unwrap_or_else(|| "-".into());
         if *scope == DiffScope::Staged {

@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::{CliError, CliOutput};
 use crate::operations::{git, git_in, git_with, literal, Call, GitResult, OperationError};
-use crate::raw::unique_id;
+use crate::raw::{unique_id, with_repo};
 
 pub const OPLOG_PREFIX: &str = "refs/impulse/oplog/";
 pub const CHECKPOINT_PREFIX: &str = "refs/impulse/checkpoints/";
@@ -141,13 +141,26 @@ impl Drop for TempIndex {
     }
 }
 
+/// `root`'s git folder, by libgit2, or by git where libgit2 can't open the
+/// repository (a format it doesn't know).
 fn absolute_git_dir(root: &str) -> Option<String> {
+    if let Some(git_dir) = crate::branches::git_directory(root) {
+        return Some(git_dir);
+    }
     git(&["rev-parse", "--absolute-git-dir"], root)
         .ok()
         .map(|r| r.stdout.trim().to_string())
 }
 
+/// The commit HEAD is at, by libgit2, or by git where libgit2 finds none.
 fn head_commit(root: &str, env: &HashMap<String, String>) -> Option<String> {
+    let head = with_repo(root, |repo| {
+        let commit = repo.head().and_then(|head| head.peel_to_commit());
+        commit.map(|commit| commit.id().to_string()).ok()
+    });
+    if let Ok(Some(head)) = head {
+        return Some(head);
+    }
     let result = git_in(&["rev-parse", "--verify", "-q", "HEAD"], root, env, 60).ok()?;
     Some(result.stdout.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -379,6 +392,18 @@ pub fn prune(
     max_age: Duration,
     trusted: bool,
 ) -> Vec<String> {
+    prune_except(root, prefix, keep, max_age, trusted, |_| false)
+}
+
+/// `prune`, leaving alone the refs something still needs (`needed`).
+pub fn prune_except(
+    root: &str,
+    prefix: &str,
+    keep: usize,
+    max_age: Duration,
+    trusted: bool,
+    needed: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let Ok(result) = git_with(
         &["for-each-ref", "--format=%(refname)", prefix],
         root,
@@ -400,7 +425,7 @@ pub fn prune(
     let doomed: Vec<String> = refs
         .into_iter()
         .enumerate()
-        .filter(|(offset, (_, date))| *offset >= keep || *date < cutoff)
+        .filter(|(offset, (name, date))| (*offset >= keep || *date < cutoff) && !needed(name))
         .map(|(_, (r, _))| r)
         .collect();
     if doomed.is_empty() {

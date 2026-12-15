@@ -35,6 +35,7 @@ pub mod line_edits;
 pub mod linked_tags;
 pub mod listening_ports;
 pub mod markdown_blocks;
+pub mod markdown_page;
 pub mod markdown_preview;
 pub mod markdown_theme;
 pub mod menus;

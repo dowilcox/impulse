@@ -10,15 +10,16 @@
 //! Finish Task in `task_finish`, the sidebar's task rows in `task_sidebar`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{prelude::*, App, Context, Entity, Window};
-use impulse_git::{branches, operations, scoped_diff, snapshot};
+use impulse_git::{branches, operations, scoped_diff, snapshot, RepoSnapshot};
 use impulse_kit::child_process::ChildProcess;
 use impulse_kit::git::ended_tasks::{self, EndedTask};
 use impulse_kit::git::task_overlap::{self, Pair};
@@ -29,6 +30,7 @@ use impulse_kit::project::{compose_file, folder_clone, task_environment};
 use impulse_kit::safe_fs;
 use impulse_kit::trust::WorkspaceTrust;
 
+use crate::repository_state::held_snapshot;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::abbreviate_home;
@@ -446,7 +448,7 @@ fn cached<V: Clone>(
 }
 
 /// Every changed path of a snapshot: staged, unstaged, untracked, conflicted.
-pub(crate) fn uncommitted(snapshot: Option<&snapshot::RepoSnapshot>) -> BTreeSet<String> {
+pub(crate) fn uncommitted(snapshot: Option<&RepoSnapshot>) -> BTreeSet<String> {
     let Some(s) = snapshot else {
         return BTreeSet::new();
     };
@@ -469,30 +471,165 @@ fn repository_tasks(main: &str, common: &str) -> Vec<TaskRecord> {
     registry(main).map(|r| r.tasks).unwrap_or_default()
 }
 
-/// What each workspace of the repository changes: the main checkout's
-/// uncommitted files and commits not pushed, and each task's uncommitted
-/// files and commits since it left its base.
+/// Snapshots of some checkouts, by canonical path.
+pub(crate) type Snapshots = HashMap<String, Arc<RepoSnapshot>>;
+
+/// How many working trees are read at once.
+const PARALLEL_READS: usize = 4;
+
+/// The snapshot of each of `checkouts`: the one an open workspace holds
+/// (`held_snapshot`), and the others read a few at a time. `fresh` (a
+/// canonical path) is read whatever is held: the caller's own checkout,
+/// which it may have changed a moment ago. Off the main thread.
+pub(crate) fn snapshots<'a>(
+    checkouts: impl IntoIterator<Item = &'a str>,
+    fresh: Option<&str>,
+) -> Snapshots {
+    let mut found = Snapshots::new();
+    let mut unread: Vec<String> = Vec::new();
+    for path in checkouts {
+        let path = task_registry::canonical(path);
+        match held_snapshot(&path).filter(|_| fresh != Some(path.as_str())) {
+            Some(held) => _ = found.insert(path, held),
+            None if !unread.contains(&path) => unread.push(path),
+            None => {}
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let read = || {
+        let mut read = Vec::new();
+        while let Some(path) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Some(snapshot) = snapshot::snapshot(path, false) {
+                read.push((path.clone(), Arc::new(snapshot)));
+            }
+        }
+        read
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..unread.len().min(PARALLEL_READS))
+            .map(|_| scope.spawn(read))
+            .collect();
+        found.extend(read());
+        for other in others {
+            found.extend(other.join().unwrap_or_default());
+        }
+    });
+    found
+}
+
+/// The snapshots `changes` goes by: the main checkout's and each task's.
+pub(crate) fn repository_snapshots(
+    main: &str,
+    tasks: &[TaskRecord],
+    fresh: Option<&str>,
+) -> Snapshots {
+    let checkouts = std::iter::once(main).chain(tasks.iter().map(|t| t.path.as_str()));
+    snapshots(checkouts, fresh)
+}
+
+/// What each workspace of the repository changes, as `snapshots` has it: the
+/// main checkout's uncommitted files and commits not pushed, and each task's
+/// uncommitted files and commits since it left its base. `known_changes`
+/// answers from it until the next.
 pub(crate) fn changes(
     main: &str,
     tasks: &[TaskRecord],
+    snapshots: &Snapshots,
+    trusted: bool,
+) -> Vec<task_overlap::Changes> {
+    let changes = read_changes(main, tasks, snapshots, trusted);
+    KNOWN_CHANGES
+        .lock()
+        .unwrap()
+        .insert(main.to_string(), (Instant::now(), changes.clone()));
+    changes
+}
+
+/// Each repository's `changes` (by its main checkout) and when they were
+/// read.
+static KNOWN_CHANGES: Mutex<BTreeMap<String, (Instant, Vec<task_overlap::Changes>)>> =
+    Mutex::new(BTreeMap::new());
+
+/// The repositories `known_changes` is reading.
+static READING_CHANGES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// What's known of what each workspace of the repository changes, without
+/// waiting: an agent is held up until its edit is answered. Known from the
+/// task monitor or an earlier call, and read again for the next when that
+/// was a few seconds ago. Only with nothing known yet is the first read
+/// waited for, `FIRST_WAIT` at most. Off the main thread.
+pub(crate) fn known_changes(main: &str) -> Vec<task_overlap::Changes> {
+    const FRESH: Duration = Duration::from_secs(3);
+    const FIRST_WAIT: Duration = Duration::from_secs(1);
+    let known = || {
+        let (at, mut changes) = KNOWN_CHANGES.lock().unwrap().get(main).cloned()?;
+        // A task archived since changes nothing.
+        changes.retain(|c| Path::new(&c.path).exists());
+        Some((at, changes))
+    };
+    let found = known();
+    if let Some((at, changes)) = &found {
+        if at.elapsed() < FRESH {
+            return changes.clone();
+        }
+    }
+    let (done, read) = std::sync::mpsc::channel::<()>();
+    if READING_CHANGES.lock().unwrap().insert(main.to_string()) {
+        /// Lets the next read start, however this one ended.
+        struct Reading(String);
+        impl Drop for Reading {
+            fn drop(&mut self) {
+                READING_CHANGES.lock().unwrap().remove(&self.0);
+            }
+        }
+        let reading = Reading(main.to_string());
+        std::thread::spawn(move || {
+            let main = &reading.0;
+            let tasks = registry(main).map(|r| r.tasks).unwrap_or_default();
+            let snapshots = match tasks.is_empty() {
+                true => Snapshots::new(),
+                false => repository_snapshots(main, &tasks, None),
+            };
+            let trusted = crate::workbench_trust::is_trusted(main);
+            changes(main, &tasks, &snapshots, trusted);
+            drop(done);
+        });
+    } else {
+        drop(done);
+    }
+    match found {
+        Some((_, changes)) => changes,
+        None => {
+            // Ends as soon as the read does, by dropping `done`.
+            let _ = read.recv_timeout(FIRST_WAIT);
+            known().map(|(_, changes)| changes).unwrap_or_default()
+        }
+    }
+}
+
+fn read_changes(
+    main: &str,
+    tasks: &[TaskRecord],
+    snapshots: &Snapshots,
     trusted: bool,
 ) -> Vec<task_overlap::Changes> {
     if tasks.is_empty() {
         return Vec::new();
     }
-    let main_snapshot = snapshot::snapshot(main, false);
+    let snapshot_of = |path: &str| snapshots.get(&task_registry::canonical(path)).map(|s| &**s);
+    let main_snapshot = snapshot_of(main);
     let fallback = scoped_diff::default_base_branch(main);
     let mut revisions: Vec<String> = tasks
         .iter()
         .filter_map(|t| t.base_ref().or_else(|| fallback.clone()))
         .collect();
-    revisions.extend(main_snapshot.as_ref().and_then(|s| s.upstream.clone()));
+    revisions.extend(main_snapshot.and_then(|s| s.upstream.clone()));
     revisions.extend(tasks.iter().map(|t| format!("refs/heads/{}", t.branch)));
     let refs: Vec<&str> = revisions.iter().map(String::as_str).collect();
     let commits = scoped_diff::resolve_commits(main, &refs);
     let mut list = Vec::new();
-    let mut main_files = uncommitted(main_snapshot.as_ref());
-    if let Some(snapshot) = &main_snapshot {
+    let mut main_files = uncommitted(main_snapshot);
+    if let Some(snapshot) = main_snapshot {
         if let (Some(upstream), Some(head)) = (
             snapshot.upstream.as_ref().and_then(|u| commits.get(u)),
             snapshot.head_oid.as_ref(),
@@ -506,7 +643,7 @@ pub(crate) fn changes(
         main_files,
     ));
     for task in tasks {
-        let mut files = uncommitted(snapshot::snapshot(&task.path, false).as_ref());
+        let mut files = uncommitted(snapshot_of(&task.path));
         let base = task
             .base_ref()
             .or_else(|| fallback.clone())
@@ -586,7 +723,11 @@ pub(crate) fn conflicts(pair: &Pair) -> Option<Vec<String>> {
 fn compute_repository(main: &str, common: &str, trust: &WorkspaceTrust) -> RepositoryTasks {
     let tasks = repository_tasks(main, common);
     let trusted = trust.is_trusted(main);
-    let changes = changes(main, &tasks, trusted);
+    let snapshots = match tasks.is_empty() {
+        true => Snapshots::new(),
+        false => repository_snapshots(main, &tasks, None),
+    };
+    let changes = changes(main, &tasks, &snapshots, trusted);
     let mut pairs = Vec::new();
     if changes.len() >= 2 {
         // Each task's env file is its own by design: never an overlap.
@@ -1405,7 +1546,6 @@ impl Workbench {
             self.activate_workspace(index, window, cx);
             return index;
         }
-        let id = self.next_id();
         // Before Scratch, which stays last; the sidebar groups it with its
         // repository.
         let at = self
@@ -1413,8 +1553,8 @@ impl Workbench {
             .iter()
             .position(|w| w.kind == Kind::Scratch)
             .unwrap_or(self.workspaces.len());
-        self.workspaces
-            .insert(at, Workspace::new(id, Kind::Folder, folder.clone()));
+        let workspace = self.new_workspace(Kind::Folder, folder.clone(), cx);
+        self.workspaces.insert(at, workspace);
         let terminal = self.new_terminal(folder, command.into_iter().collect(), window, cx);
         self.add_tab(at, terminal, window, cx);
         self.activate_workspace(at, window, cx);
@@ -1459,7 +1599,7 @@ impl Workbench {
             if !worktree.is_dir() || !self.subagent_worktrees.insert(worktree.clone()) {
                 continue;
             }
-            let mut workspace = Workspace::new(self.next_id(), Kind::Folder, worktree);
+            let mut workspace = self.new_workspace(Kind::Folder, worktree, cx);
             workspace.custom_name = Some(label);
             workspace.subagent = Some(SubagentLink {
                 terminal: terminal.downgrade(),
@@ -1864,26 +2004,27 @@ pub(crate) fn confirm(
 }
 
 #[cfg(test)]
+fn git(dir: &Path, args: &[&str]) {
+    let ok = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+#[cfg(test)]
 mod trust_key_tests {
     use super::*;
-
-    fn git(dir: &Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "init.defaultBranch=main",
-            ])
-            .args(args)
-            .current_dir(dir)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    }
 
     #[test]
     fn repositories_side_by_side_are_trusted_apart() {
@@ -1961,5 +2102,64 @@ mod task_copies_tests {
         std::fs::write(&include, big).unwrap();
         assert!(!copies(&root).contains(&"notes.txt".to_string()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::*;
+
+    /// The tasks' changes are read together, and an agent's edit is answered
+    /// with what's known, which is read again for the next.
+    #[test]
+    fn what_is_known_answers_while_it_is_read_again() {
+        let base = std::env::temp_dir().join(format!("impulse-changes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let app = base.join("app");
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        std::fs::write(app.join("main.txt"), "x").unwrap();
+        // More than are read at once.
+        let names: Vec<String> = (0..6).map(|i| format!("task{i}")).collect();
+        for name in &names {
+            let folder = format!("../app.worktrees/{name}");
+            git(&app, &["worktree", "add", "-q", "-b", name, &folder]);
+            std::fs::write(app.join(&folder).join(format!("{name}.txt")), "x").unwrap();
+        }
+        let main = app.to_string_lossy().into_owned();
+        let files = |changes: &[task_overlap::Changes], name: &str| {
+            let found = changes.iter().find(|c| c.name == name);
+            found.map(|c| c.files.iter().cloned().collect::<Vec<_>>())
+        };
+
+        let first = known_changes(&main);
+        assert_eq!(files(&first[..1], "app").unwrap(), ["main.txt"]);
+        for name in &names {
+            assert_eq!(files(&first, name).unwrap(), [format!("{name}.txt")]);
+        }
+        let tasks = registry(&main).unwrap().tasks;
+        let read = repository_snapshots(&main, &tasks, None);
+        assert_eq!(read.len(), 7);
+        assert_eq!(changes(&main, &tasks, &read, true), first);
+
+        // Known for a while: answered as it was, then as it is.
+        let task = base.join("app.worktrees/task0");
+        std::fs::write(task.join("more.txt"), "x").unwrap();
+        KNOWN_CHANGES.lock().unwrap().get_mut(&main).unwrap().0 -= Duration::from_secs(60);
+        assert_eq!(known_changes(&main), first);
+        let started = Instant::now();
+        while files(&known_changes(&main), "task0").unwrap().len() < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "never read again"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A task that's gone is left out at once.
+        std::fs::remove_dir_all(&task).unwrap();
+        assert!(files(&known_changes(&main), "task0").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

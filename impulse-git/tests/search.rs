@@ -7,7 +7,9 @@ mod common;
 use std::collections::HashSet;
 
 use common::{environment, run_git, temp_dir, RemoveOnDrop};
-use impulse_git::search::{files_containing, search_contents, search_filenames};
+use impulse_git::search::{
+    files_containing, search_contents, search_contents_until, search_filenames, Stop,
+};
 
 /// A git repository with nested .gitignore files, a negation, and hidden and
 /// binary files.
@@ -133,6 +135,112 @@ fn files_containing_matches_the_content_search_without_a_limit() {
     assert_eq!(search_contents(&root, "needle", 1, false).len(), 1);
     assert_eq!(files_containing(&root, "needle", false).len(), 3);
     assert!(files_containing(&root, "", false).is_empty());
+}
+
+/// Several hundred files in nested folders, each saying its own number.
+fn make_wide_tree() -> (String, RemoveOnDrop) {
+    let root = temp_dir("impulse-search-wide");
+    let cleanup = RemoveOnDrop(root.clone());
+    for folder in 0..20 {
+        let dir = format!("{root}/d{folder:02}/inner");
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in 0..20 {
+            let text = format!("first\nTarget {folder}-{file}, target again\r\nlast target\n");
+            std::fs::write(format!("{dir}/f{file:02}.txt"), &text).unwrap();
+            std::fs::write(format!("{root}/d{folder:02}/a{file:02}.txt"), &text).unwrap();
+        }
+    }
+    (root, cleanup)
+}
+
+#[test]
+fn results_come_in_the_walks_order_whatever_the_threads_do() {
+    let (root, _cleanup) = make_wide_tree();
+    // The files in name order, folder by folder, each line by line.
+    let mut expected = Vec::new();
+    for folder in 0..20 {
+        for (dir, prefix) in [("", 'a'), ("inner/", 'f')] {
+            for file in 0..20 {
+                let path = format!("d{folder:02}/{dir}{prefix}{file:02}.txt");
+                let second = format!("Target {folder}-{file}, ").len() as u32;
+                expected.push((path.clone(), 2, 0));
+                expected.push((path.clone(), 2, second));
+                expected.push((path, 3, 5));
+            }
+        }
+    }
+    let found = |limit| -> Vec<(String, u32, u32)> {
+        search_contents(&root, "target", limit, false)
+            .into_iter()
+            .map(|r| {
+                let path = r.path.split("/d").last().unwrap();
+                (
+                    format!("d{path}"),
+                    r.line_number.unwrap(),
+                    r.column_start.unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(found(usize::MAX), expected);
+    for limit in [1, 2, 47, 500, 1000] {
+        assert_eq!(found(limit), expected[..limit], "the first {limit}");
+    }
+
+    // The same ones as they come.
+    let mut streamed = Vec::new();
+    let mut batches = 0;
+    search_contents_until(
+        &root,
+        "target",
+        1000,
+        false,
+        &Stop::default(),
+        &mut |mut r| {
+            assert!(!r.is_empty());
+            batches += 1;
+            streamed.append(&mut r);
+        },
+    );
+    assert_eq!(streamed, search_contents(&root, "target", 1000, false));
+    assert!(batches > 1);
+}
+
+#[test]
+fn a_stopped_search_finds_nothing_more() {
+    let (root, _cleanup) = make_wide_tree();
+    let stop = Stop::default();
+    let mut found = 0;
+    search_contents_until(&root, "target", usize::MAX, false, &stop, &mut |_| {
+        found += 1;
+        stop.stop();
+    });
+    assert_eq!(found, 1);
+    search_contents_until(&root, "target", usize::MAX, false, &stop, &mut |_| {
+        panic!("stopped before it began")
+    });
+}
+
+#[test]
+fn ignoring_case_follows_unicode() {
+    let root = temp_dir("impulse-search-case");
+    let _cleanup = RemoveOnDrop(root.clone());
+    // The Kelvin sign's lowercase is an ASCII k.
+    std::fs::write(format!("{root}/a.txt"), "300 \u{212a}elvin\n").unwrap();
+    std::fs::write(format!("{root}/b.txt"), "ÜBER Straße\n").unwrap();
+    // One line that isn't UTF-8 doesn't hide the others.
+    std::fs::write(format!("{root}/c.txt"), b"\xff kelvin\nKELVIN\n").unwrap();
+    let names = |query: &str, case_sensitive| -> Vec<(String, u32)> {
+        search_contents(&root, query, 100, case_sensitive)
+            .into_iter()
+            .map(|r| (r.name, r.line_number.unwrap()))
+            .collect()
+    };
+    let at = |name: &str, line| (name.to_string(), line);
+    assert_eq!(names("KELVIN", false), [at("a.txt", 1), at("c.txt", 2)]);
+    assert_eq!(names("Über", false), [at("b.txt", 1)]);
+    assert_eq!(names("Über", true), []);
+    assert_eq!(names("KELVIN", true), [at("c.txt", 2)]);
 }
 
 #[cfg(unix)]

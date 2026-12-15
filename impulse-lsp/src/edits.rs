@@ -83,20 +83,8 @@ pub fn apply_text_edits(text: &str, edits: &[TextEdit], utf32: bool) -> Option<S
 /// gives `new`: one edit, so the editor's undo takes all of it back and the
 /// cursor stays where it was when it's outside the change.
 pub fn changed_span<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a str) {
-    let prefix = old
-        .char_indices()
-        .zip(new.chars())
-        .find(|((_, a), b)| a != b)
-        .map_or(old.len().min(new.len()), |((i, _), _)| i);
-    let prefix = floor_boundary(new, prefix);
-    let max_suffix = (old.len() - prefix).min(new.len() - prefix);
-    let suffix = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take(max_suffix)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let prefix = floor_boundary(new, common_prefix(old.as_bytes(), new.as_bytes()));
+    let suffix = common_suffix(&old.as_bytes()[prefix..], &new.as_bytes()[prefix..]);
     let mut old_end = old.len() - suffix;
     let mut new_end = new.len() - suffix;
     // Keep both ends on character boundaries.
@@ -107,16 +95,86 @@ pub fn changed_span<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a
     (prefix..old_end, &new[prefix..new_end])
 }
 
+/// Compared at once while looking for where two texts part: a block's
+/// comparison is a `memcmp`, so a long file costs microseconds a key.
+const BLOCK: usize = 256;
+
+/// How many bytes `a` and `b` start with in common.
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let blocks = a
+        .chunks_exact(BLOCK)
+        .zip(b.chunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    blocks
+        + a[blocks..]
+            .iter()
+            .zip(&b[blocks..])
+            .take_while(|(a, b)| a == b)
+            .count()
+}
+
+/// How many bytes `a` and `b` end with in common.
+fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+    let blocks = a
+        .rchunks_exact(BLOCK)
+        .zip(b.rchunks_exact(BLOCK))
+        .take_while(|(a, b)| a == b)
+        .count()
+        * BLOCK;
+    blocks
+        + a[..a.len() - blocks]
+            .iter()
+            .rev()
+            .zip(b[..b.len() - blocks].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+}
+
 /// The LSP position of byte `offset` in `text` (`\n`, `\r\n` and `\r` end
 /// lines; columns in characters or UTF-16 code units).
 pub fn position_of(text: &str, offset: usize, utf32: bool) -> Position {
+    position_after(text, Position::new(0, 0), 0, offset, utf32)
+}
+
+/// The position of byte `offset`, counted on from byte `from` at `position`.
+fn position_after(
+    text: &str,
+    position: Position,
+    from: usize,
+    offset: usize,
+    utf32: bool,
+) -> Position {
     let bytes = text.as_bytes();
-    let (mut line, mut start, mut i) = (0u32, 0usize, 0usize);
+    let columns = |text: &str| -> u32 {
+        text.chars()
+            .map(|c| if utf32 { 1 } else { c.len_utf16() as u32 })
+            .sum()
+    };
+    // Counting one kind of byte is quick; `\r` needs a look at what follows.
+    let passed = &bytes[from..offset];
+    if !passed.contains(&b'\r') {
+        let lines = passed.iter().filter(|&&b| b == b'\n').count() as u32;
+        return match passed.iter().rposition(|&b| b == b'\n') {
+            Some(last) => Position::new(
+                position.line + lines,
+                columns(&text[from + last + 1..offset]),
+            ),
+            None => Position::new(
+                position.line,
+                position.character + columns(&text[from..offset]),
+            ),
+        };
+    }
+    let (mut line, mut start, mut i) = (position.line, from, from);
+    let mut before = position.character;
     while i < offset {
         match bytes[i] {
             b'\n' => {
                 line += 1;
                 start = i + 1;
+                before = 0;
             }
             b'\r' => {
                 if bytes.get(i + 1) == Some(&b'\n') && i + 1 < offset {
@@ -124,16 +182,13 @@ pub fn position_of(text: &str, offset: usize, utf32: bool) -> Position {
                 }
                 line += 1;
                 start = i + 1;
+                before = 0;
             }
             _ => {}
         }
         i += 1;
     }
-    let column = text[start..offset]
-        .chars()
-        .map(|c| if utf32 { 1 } else { c.len_utf16() as u32 })
-        .sum();
-    Position::new(line, column)
+    Position::new(line, before + columns(&text[start..offset]))
 }
 
 /// The change from `old` to `new` as one incremental `didChange` event:
@@ -149,10 +204,11 @@ pub fn content_change(old: &str, new: &str, utf32: bool) -> TextDocumentContentC
         old_end += 1;
     }
     let new_end = new.len() - (old.len() - old_end).min(suffix);
+    let from = position_of(old, start, utf32);
     TextDocumentContentChangeEvent {
         range: Some(lsp_types::Range::new(
-            position_of(old, start, utf32),
-            position_of(old, old_end, utf32),
+            from,
+            position_after(old, from, start, old_end, utf32),
         )),
         range_length: None,
         text: new[start..new_end].to_string(),
@@ -321,6 +377,28 @@ mod tests {
         }
         assert_eq!(position_of("a\r\nb😀c", 8, false), Position::new(1, 3));
         assert_eq!(position_of("a\r\nb😀c", 8, true), Position::new(1, 2));
+    }
+
+    /// Texts longer than the blocks compared at once.
+    #[test]
+    fn long_texts_give_the_same_changes() {
+        let line = "let é = \"😀\"; // some words\n";
+        let old = line.repeat(60);
+        for at in [0, 5, 255, 256, 257, 700, old.len() - 1, old.len()] {
+            let at = floor_boundary(&old, at);
+            for (insert, remove) in [("x", 0), ("", 300), ("é\r\n", 40), ("e", 1)] {
+                let end = floor_boundary(&old, (at + remove).min(old.len())).max(at);
+                let mut new = old.clone();
+                new.replace_range(at..end, insert);
+                check_change(&old, &new);
+                check_change(&new, &old);
+                let crlf = (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"));
+                check_change(&crlf.0, &crlf.1);
+                // No wider than it has to be.
+                let (range, text) = changed_span(&old, &new);
+                assert!(range.len() <= end - at && text.len() <= insert.len());
+            }
+        }
     }
 
     #[test]
