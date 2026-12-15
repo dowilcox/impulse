@@ -228,6 +228,117 @@ pub(crate) fn note_result(label: &str, value: String) {
     }
 }
 
+/// `frames=<label>:<kind>[:<count>]`: draws `count` frames (20 by default) in
+/// the first window, each after one `kind` of change, and reports how long
+/// they took on the main thread in ms (`{label: {median, max, count}}`,
+/// also printed), layout and paint but not presenting them. Kinds:
+///
+///     chrome          the window's own views, the panes unchanged
+///     scroll          a 40 pt wheel step over the middle of the window
+///     drag            a text selection dragged on from the middle
+///     hover           the pointer moved over the middle
+///     run <command>   the command run, then one frame (the count is 1)
+///
+/// Judge them in an optimized build (`--profile dev-app`).
+fn time_frames(spec: &str, cx: &mut App) {
+    use gpui_kit::{
+        point, px, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+        PlatformInput, Point, ScrollDelta, ScrollWheelEvent,
+    };
+    let mut parts = spec.splitn(3, ':');
+    let label = parts.next().unwrap_or_default().to_string();
+    let kind = parts.next().unwrap_or_default();
+    let command = kind.strip_prefix("run ");
+    let count = match command {
+        Some(_) => 1,
+        None => parts
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(20)
+            .max(1),
+    };
+    let Some((workbench, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+        return fail(format!("frames={spec}: no window"));
+    };
+    let draw = |cx: &mut App| {
+        let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
+    };
+    let send = |event: PlatformInput, cx: &mut App| {
+        let _ = handle.update(cx, |_, window, cx| window.dispatch_event(event, cx));
+    };
+    let Ok(size) = handle.update(cx, |_, window, _| window.viewport_size()) else {
+        return;
+    };
+    let middle = point(size.width * 0.6, size.height * 0.5);
+    let moved = |position: Point<Pixels>, pressed_button| {
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button,
+            modifiers: Modifiers::default(),
+        })
+    };
+    // Settled first, so only what each step changes is timed.
+    draw(cx);
+    draw(cx);
+    if kind == "drag" {
+        send(moved(middle, None), cx);
+        send(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: middle,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+    }
+    let mut times: Vec<f64> = Vec::with_capacity(count);
+    for step in 0..count {
+        let along = middle + point(px(step as f32 * 3.), px(step as f32 * 5.));
+        let started = Instant::now();
+        match (command, kind) {
+            (Some(id), _) => {
+                with_workbench(cx, |workbench, window, cx| {
+                    workbench.run_command(id, window, cx)
+                });
+            }
+            (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
+            (_, "scroll") => send(
+                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position: middle,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                    ..Default::default()
+                }),
+                cx,
+            ),
+            (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
+            (_, "hover") => send(moved(along, None), cx),
+            _ => return fail(format!("frames={spec}: unknown kind")),
+        }
+        draw(cx);
+        times.push(started.elapsed().as_secs_f64() * 1000.);
+    }
+    if kind == "drag" {
+        send(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: middle,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    }
+    times.sort_by(f64::total_cmp);
+    let (median, max) = (times[times.len() / 2], times[times.len() - 1]);
+    println!("frames {label}: median {median:.2} ms, max {max:.2} ms ({count})");
+    report(
+        &label,
+        json!({"median": median, "max": max, "count": count}),
+    );
+}
+
 fn fail(message: String) {
     with_state(|s| {
         log::warn!("snapshot, during “{}”: {message}", s.current);
@@ -297,6 +408,7 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 ///
 ///     sleep=<seconds>
 ///     until=[<seconds>:]<condition>   wait until it holds (30 s by default)
+///     frames=<label>:<kind>[:<count>] frames timed (`time_frames`)
 ///     task=<title>                    New Task with that title, created
 ///     agent-sheet-apply               Agent Integration's Install/Remove
 async fn perform(action: &str, cx: &mut AsyncApp) {
@@ -319,6 +431,10 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
             }
             sleep(cx, 0.25).await;
         }
+    }
+    if let Some(spec) = action.strip_prefix("frames=") {
+        cx.update(|cx| time_frames(spec, cx));
+        return;
     }
     // `lsp=label:kind:line:character[:new name]` asks the selected editor's
     // server (EditorTab::debug_lsp) and reports the answer; `lsp-wait=` asks
