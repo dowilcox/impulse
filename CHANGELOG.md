@@ -2,6 +2,13 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.4.3
+
+### Improvements
+
+- An agent hears when its task is archived. Click **Continue** (or **Clean Up**) in Finish, and once the task is landed and archived, the agent that started it or asked to finish it gets a note from Impulse: what it was merged into, as which commit, and whether its branch is kept. It gets one too when you archive the task yourself or bring it back with **Undo** or **Restore Task**, so an agent coordinating several tasks goes on by itself. The note arrives as another agent's message does, never over something you've typed, and Impulse doesn't ask first. An agent running in the task itself gets none, since its terminal closes with the task.
+- `get_task` (`impulse tasks show`) answers about an archived task: when it was archived, what it was merged into, and whether its branch is kept, instead of "no task named". The other task tools say the same when they're given one. Impulse keeps the last 100 in the repository's `.git/impulse/ended-tasks.json`.
+
 ## 1.4.2
 
 ### Improvements
