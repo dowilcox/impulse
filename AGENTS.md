@@ -282,8 +282,11 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           macOS's open-URLs), Use Impulse as $EDITOR (EDITOR/VISUAL set to
                           `impulse edit` by control_server::terminal_env),
                           the file tree following the disk (tree_watch.rs:
-                          every listed folder watched on its own, listed
-                          again when its entries change; a .git coming or
+                          every listed folder watched on its own, by the
+                          tree_watch::folder_watch::FolderWatch that
+                          editor_watch.rs uses too: one watcher, its set of
+                          folders changed in one go off the main thread;
+                          listed again when its entries change; a .git coming or
                           going makes RepositoryStore::forget_roots look for
                           each folder's repository again; the open folders
                           remembered per project, Workspace::save_expanded),

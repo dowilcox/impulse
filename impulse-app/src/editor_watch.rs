@@ -6,12 +6,12 @@
 //! renamed over the old) is seen too.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task, Window};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use crate::tree_watch::folder_watch::{paths_key, FolderWatch, Seen};
 use crate::workbench::Workbench;
 use crate::workspace::Surface;
 
@@ -20,64 +20,40 @@ use crate::workspace::Surface;
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
 pub(crate) struct EditorWatch {
-    watcher: Option<RecommendedWatcher>,
-    dirs: HashSet<PathBuf>,
-    /// `tree_watch::paths_key` of the open files' paths last seen.
-    key: (u64, usize),
-    failed: bool,
-    receiver: Option<async_channel::Receiver<PathBuf>>,
+    folders: FolderWatch,
     _task: Option<Task<()>>,
 }
 
 impl EditorWatch {
     pub(crate) fn new() -> Self {
-        let (sender, receiver) = async_channel::unbounded();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let Ok(event) = event else {
-                return;
-            };
-            if matches!(event.kind, notify::EventKind::Access(_)) {
-                return;
-            }
-            for path in event.paths {
-                let _ = sender.try_send(path);
-            }
-        })
-        .map_err(|error| log::warn!("couldn't watch open files: {error}"))
-        .ok();
         EditorWatch {
-            watcher,
-            dirs: HashSet::new(),
-            key: (0, 0),
-            failed: false,
-            receiver: Some(receiver),
+            folders: FolderWatch::new("open files", |kind| {
+                !matches!(kind, notify::EventKind::Access(_))
+            }),
             _task: None,
         }
-    }
-}
-
-impl EditorWatch {
-    /// Every wanted folder is watched (none waits to be tried again).
-    fn retry_done(&self) -> bool {
-        !self.failed
     }
 }
 
 impl Workbench {
     /// Start handing file changes to the editors that show them.
     pub(crate) fn start_editor_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(receiver) = self.editor_watch.receiver.take() else {
+        let Some(receiver) = self.editor_watch.folders.take_receiver() else {
             return;
         };
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = receiver.recv().await {
                 cx.background_executor().timer(DEBOUNCE).await;
-                let mut changed = HashSet::from([first]);
-                while let Ok(path) = receiver.try_recv() {
-                    changed.insert(path);
+                let mut seen = vec![first];
+                while let Ok(more) = receiver.try_recv() {
+                    seen.push(more);
                 }
-                let changed: HashSet<PathBuf> = changed
+                let changed: HashSet<PathBuf> = seen
                     .into_iter()
+                    .filter_map(|seen| match seen {
+                        Seen::Changed(path) => Some(path),
+                        Seen::Watching(_) => None,
+                    })
                     .flat_map(|p| {
                         let canonical = p.canonicalize().ok();
                         std::iter::once(p).chain(canonical)
@@ -120,47 +96,21 @@ impl Workbench {
     /// Watch exactly the folders of the files open in editors.
     pub(crate) fn sync_editor_watch(&mut self, cx: &Context<Self>) {
         // Every frame: compare the open files' key before building a set.
-        let paths: Vec<&PathBuf> = self
-            .workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .flat_map(|t| t.panes.values())
-            .filter_map(Surface::editor)
-            .map(|e| &e.read(cx).path)
-            .collect();
-        let key = crate::tree_watch::paths_key(paths.into_iter());
-        if key == self.editor_watch.key && self.editor_watch.retry_done() {
-            return;
-        }
-        self.editor_watch.key = key;
-        let wanted: HashSet<PathBuf> = self
-            .workspaces
-            .iter()
-            .flat_map(|w| w.tabs.iter())
-            .flat_map(|t| t.panes.values())
-            .filter_map(Surface::editor)
-            .filter_map(|e| e.read(cx).path.parent().map(|p| p.to_path_buf()))
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect();
-        let watch = &mut self.editor_watch;
-        if wanted == watch.dirs {
-            watch.failed = false;
-            return;
-        }
-        let Some(watcher) = watch.watcher.as_mut() else {
-            return;
+        let files = || {
+            self.workspaces
+                .iter()
+                .flat_map(|w| w.all_surfaces())
+                .filter_map(Surface::editor)
+                .map(|e| e.read(cx).path.as_path())
         };
-        for gone in watch.dirs.difference(&wanted) {
-            let _ = watcher.unwatch(gone);
+        let key = paths_key(files());
+        if self.editor_watch.folders.needs(key) {
+            let wanted = files()
+                .filter_map(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .collect();
+            self.editor_watch.folders.watch(wanted, cx);
         }
-        let mut watching = HashSet::new();
-        for dir in &wanted {
-            if watch.dirs.contains(dir) || watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
-                watching.insert(dir.clone());
-            }
-        }
-        // Folders that couldn't be watched are tried again next time.
-        watch.failed = watching.len() < wanted.len();
-        watch.dirs = watching;
     }
 }

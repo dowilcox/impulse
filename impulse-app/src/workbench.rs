@@ -1923,7 +1923,7 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_git(cx);
         self.sync_editor_watch(cx);
-        self.sync_tree_watch();
+        self.sync_tree_watch(cx);
         self.follow_active_repository();
         self.note_viewed_editor();
         let sidebar = self.sidebar_shown;
