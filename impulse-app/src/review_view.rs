@@ -35,6 +35,7 @@ use crate::context_menu::{DropdownMenuButton as _, MenuSpec, RightClickMenu as _
 use crate::workbench_chrome::{hsla, icon};
 use comments::{action_button, ButtonKind};
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 /// More context than any file shown has lines: the whole file.
@@ -94,12 +95,53 @@ struct ReviewFile {
     outdated: HashSet<String>,
     /// Lines picked in one of its hunks (`selection`).
     selection: Option<selection::LineSelection>,
-    /// Its lines' syntax colors, worked out when first shown (`syntax`).
-    syntax: Option<std::rc::Rc<syntax::FileSyntax>>,
+    /// Its lines' syntax colors (`syntax`), worked out in the background
+    /// when it's first drawn; its code is plain until they're there.
+    syntax: Option<Arc<syntax::FileSyntax>>,
+    /// The theme they're for, once they've been asked for.
+    syntax_theme: Option<Arc<HighlightTheme>>,
 }
 
-/// A file's diff as a read of the scope found it, and its identity.
-type LoadedDiff = Result<(Arc<FileDiff>, String), String>;
+/// A file's diff as a read of the scope found it.
+#[derive(Clone)]
+struct Loaded {
+    diff: Arc<FileDiff>,
+    hash: String,
+    /// Its colors, when the diff it replaces had them.
+    syntax: Option<Arc<syntax::FileSyntax>>,
+}
+
+type LoadedDiff = Result<Loaded, String>;
+
+/// What a read starts from: the diffs shown, by path, the files whose code
+/// is colored, and the theme for it.
+struct Shown {
+    diffs: HashMap<String, Loaded>,
+    colored: HashSet<String>,
+    theme: Arc<HighlightTheme>,
+}
+
+impl Shown {
+    /// `diff` as it's loaded: the one already shown when it's equal, so
+    /// telling what changed takes no comparing. A changed one of a file that
+    /// had colors brings its own, or an edit would show its code plain for a
+    /// moment.
+    fn load(&self, diff: FileDiff) -> Loaded {
+        if let Some(shown) = self.diffs.get(&diff.path) {
+            if *shown.diff == diff {
+                return shown.clone();
+            }
+        }
+        Loaded {
+            hash: content_hash(&diff),
+            syntax: self
+                .colored
+                .contains(&diff.path)
+                .then(|| Arc::new(syntax::highlight(&diff, &self.theme))),
+            diff: Arc::new(diff),
+        }
+    }
+}
 
 /// What a read of the scope found since its last part: the file list (once,
 /// with the first part), and the next files' diffs.
@@ -112,15 +154,14 @@ struct ScopePart {
 /// While nothing is on screen yet, what's read so far shows this often.
 const PART_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Every file and diff in `scope`, read until `ticket` is superseded. A diff
-/// equal to the one in `known` (by path) is that one, so telling what
-/// changed takes no comparing. With `parts`, what's been read goes there
-/// every `PART_INTERVAL`; the rest is returned. Blocking.
+/// Every file and diff in `scope`, read until `ticket` is superseded. With
+/// `parts`, what's been read goes there every `PART_INTERVAL`; the rest is
+/// returned. Blocking.
 fn read_scope(
     root: &str,
     scope: &DiffScope,
     options: &DiffOptions,
-    known: &HashMap<String, (Arc<FileDiff>, String)>,
+    shown: &Shown,
     ticket: &reads::Ticket,
     parts: Option<async_channel::Sender<ScopePart>>,
 ) -> Result<ScopePart, String> {
@@ -131,13 +172,7 @@ fn read_scope(
         match found {
             ScopeDiff::Files(files) => part.files = Some(files),
             ScopeDiff::Diff(diff) => part.diffs.push(match *diff {
-                Ok(diff) => Ok(match known.get(&diff.path) {
-                    Some(known) if *known.0 == diff => known.clone(),
-                    _ => {
-                        let hash = content_hash(&diff);
-                        (Arc::new(diff), hash)
-                    }
-                }),
+                Ok(diff) => Ok(shown.load(diff)),
                 Err(error) => Err(error.to_string()),
             }),
         }
@@ -285,6 +320,16 @@ fn content_hash(diff: &FileDiff) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Review's syntax colors in the current theme.
+fn highlight_theme(cx: &App) -> Arc<HighlightTheme> {
+    match cx.try_global::<crate::kit_theme::ReviewHighlight>() {
+        Some(review) => review.0.clone(),
+        None => gpui_kit::component::ActiveTheme::theme(cx)
+            .highlight_theme
+            .clone(),
+    }
 }
 
 /// A tooltip of `text` (Swift's `.help`).
@@ -624,20 +669,21 @@ impl ReviewView {
         self.stale = false;
         cx.notify();
         let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        let known = self.known_diffs();
+        let theme = highlight_theme(cx);
+        let shown = self.shown(theme.clone());
         let (parts, received) = async_channel::unbounded();
         let parts = (self.files.is_empty() || self.outgoing).then_some(parts);
         let task = {
             let ticket = ticket.clone();
             cx.background_spawn(async move {
-                read_scope(&root, &scope, &options, &known, &ticket, parts)
+                read_scope(&root, &scope, &options, &shown, &ticket, parts)
             })
         };
         cx.spawn(async move |this, cx| {
             while let Ok(part) = received.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     if !ticket.superseded() {
-                        view.show_part(part, cx);
+                        view.show_part(part, &theme, cx);
                         cx.notify();
                     }
                 });
@@ -650,7 +696,7 @@ impl ReviewView {
                 view.stale |= again;
                 view.loading = false;
                 match result {
-                    Ok(part) => view.show_part(part, cx),
+                    Ok(part) => view.show_part(part, &theme, cx),
                     Err(error) => {
                         view.files.clear();
                         view.outgoing = false;
@@ -669,12 +715,29 @@ impl ReviewView {
         self.read_reviewed(cx);
     }
 
-    /// The diffs shown, by path, for `read_scope`.
-    fn known_diffs(&self) -> HashMap<String, (Arc<FileDiff>, String)> {
-        self.files
-            .iter()
-            .filter_map(|f| Some((f.change.path.clone(), (f.diff.clone()?, f.hash.clone()?))))
-            .collect()
+    /// What's shown now, for `read_scope`.
+    fn shown(&self, theme: Arc<HighlightTheme>) -> Shown {
+        let loaded = |file: &ReviewFile| {
+            Some(Loaded {
+                diff: file.diff.clone()?,
+                hash: file.hash.clone()?,
+                syntax: None,
+            })
+        };
+        Shown {
+            diffs: self
+                .files
+                .iter()
+                .filter_map(|f| Some((f.change.path.clone(), loaded(f)?)))
+                .collect(),
+            colored: self
+                .files
+                .iter()
+                .filter(|f| f.syntax.is_some())
+                .map(|f| f.change.path.clone())
+                .collect(),
+            theme,
+        }
     }
 
     /// The latest "reviewed" snapshot, for the scope menu.
@@ -688,17 +751,17 @@ impl ReviewView {
         .detach();
     }
 
-    /// The next of what a read found.
-    fn show_part(&mut self, part: ScopePart, cx: &mut Context<Self>) {
+    /// The next of what a read found, its colors (if any) `theme`'s.
+    fn show_part(&mut self, part: ScopePart, theme: &Arc<HighlightTheme>, cx: &mut Context<Self>) {
         if let Some(files) = part.files {
             if std::mem::take(&mut self.outgoing) {
                 self.files.clear();
                 self.focused = None;
                 self.list.scroll_to(Default::default());
             }
-            self.merge(files, part.diffs);
+            self.merge(files, part.diffs, theme);
         } else {
-            self.fill(part.diffs);
+            self.fill(part.diffs, theme);
         }
         self.rebuild_rows();
         // The file waited for is there.
@@ -742,11 +805,12 @@ impl ReviewView {
             return;
         };
         let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        let known = self.known_diffs();
+        let theme = highlight_theme(cx);
+        let shown = self.shown(theme.clone());
         let task = {
             let ticket = ticket.clone();
             cx.background_spawn(async move {
-                read_scope(&root, &scope, &options, &known, &ticket, None)
+                read_scope(&root, &scope, &options, &shown, &ticket, None)
             })
         };
         cx.spawn(async move |this, cx| {
@@ -771,7 +835,7 @@ impl ReviewView {
                     view.files.len() == files.len()
                         && view.files.iter().zip(&diffs).all(|(file, diff)| {
                             match (&file.diff, diff) {
-                                (Some(shown), Ok((diff, _))) => Arc::ptr_eq(shown, diff),
+                                (Some(shown), Ok(loaded)) => Arc::ptr_eq(shown, &loaded.diff),
                                 _ => false,
                             }
                         });
@@ -781,7 +845,7 @@ impl ReviewView {
                 if view.is_composing() {
                     view.stale = true;
                 } else {
-                    view.merge(files, diffs);
+                    view.merge(files, diffs, &theme);
                     view.rebuild_rows();
                     cx.notify();
                 }
@@ -793,7 +857,12 @@ impl ReviewView {
 
     /// A new file list with the first files' diffs (the rest follow with
     /// `fill`), keeping each file's view state.
-    fn merge(&mut self, changes: Vec<FileChange>, diffs: Vec<LoadedDiff>) {
+    fn merge(
+        &mut self,
+        changes: Vec<FileChange>,
+        diffs: Vec<LoadedDiff>,
+        theme: &Arc<HighlightTheme>,
+    ) {
         let previous: HashMap<String, bool> = self
             .files
             .iter()
@@ -805,6 +874,15 @@ impl ReviewView {
             .iter()
             .filter(|f| f.busy)
             .map(|f| f.change.path.clone())
+            .collect();
+        // A file whose diff didn't change keeps its colors.
+        let mut colors: HashMap<String, _> = self
+            .files
+            .iter_mut()
+            .filter_map(|f| {
+                let colors = (f.diff.clone()?, f.syntax.take(), f.syntax_theme.take()?);
+                Some((f.change.path.clone(), colors))
+            })
             .collect();
         let viewed = load_viewed(&self.scope_key());
         self.files = changes
@@ -827,9 +905,19 @@ impl ReviewView {
                 outdated: HashSet::new(),
                 selection: None,
                 syntax: None,
+                syntax_theme: None,
             })
             .collect();
-        self.set_diffs(0, diffs, &viewed, &previous);
+        self.set_diffs(0, diffs, &viewed, &previous, theme);
+        for file in &mut self.files {
+            let Some((diff, syntax, theme)) = colors.remove(&file.change.path) else {
+                continue;
+            };
+            if file.diff.as_ref().is_some_and(|d| Arc::ptr_eq(d, &diff)) {
+                file.syntax = syntax;
+                file.syntax_theme = Some(theme);
+            }
+        }
         self.message = self.files.is_empty().then(|| empty_message(&self.scope));
         if let Some((file, hunk)) = self.focused {
             let valid = self
@@ -857,14 +945,14 @@ impl ReviewView {
     }
 
     /// The next files' diffs, after those of the parts before.
-    fn fill(&mut self, diffs: Vec<LoadedDiff>) {
+    fn fill(&mut self, diffs: Vec<LoadedDiff>, theme: &Arc<HighlightTheme>) {
         let start = self
             .files
             .iter()
             .position(|f| f.diff.is_none() && f.error.is_none())
             .unwrap_or(self.files.len());
         let viewed = load_viewed(&self.scope_key());
-        self.set_diffs(start, diffs, &viewed, &HashMap::new());
+        self.set_diffs(start, diffs, &viewed, &HashMap::new(), theme);
     }
 
     /// Gives the files from `start` their diffs. `viewed` is what's marked
@@ -876,17 +964,20 @@ impl ReviewView {
         diffs: Vec<LoadedDiff>,
         viewed: &HashMap<String, String>,
         expanded: &HashMap<String, bool>,
+        theme: &Arc<HighlightTheme>,
     ) {
         let count = diffs.len();
         for (file, diff) in self.files.iter_mut().skip(start).zip(diffs) {
             match diff {
-                Ok((diff, hash)) => {
+                Ok(Loaded { diff, hash, syntax }) => {
                     let counted = !diff.is_binary && !diff.too_large;
                     file.change.is_binary = diff.is_binary;
                     file.change.added = counted.then_some(diff.added);
                     file.change.removed = counted.then_some(diff.removed);
                     file.diff = Some(diff);
                     file.hash = Some(hash);
+                    file.syntax_theme = syntax.is_some().then(|| theme.clone());
+                    file.syntax = syntax;
                 }
                 Err(error) => file.error = Some(error),
             }
@@ -1821,10 +1912,14 @@ impl ReviewView {
             }
             Row::Line(f, h, l) => {
                 self.ensure_syntax(f, cx);
+                // The next file's too, so its colors are there when it's
+                // scrolled to.
+                self.ensure_syntax(f + 1, cx);
                 self.line_row(f, h, &[(Some(l), Side::Single)], cx)
             }
             Row::Split(f, h, old, new) => {
                 self.ensure_syntax(f, cx);
+                self.ensure_syntax(f + 1, cx);
                 self.line_row(f, h, &[(old, Side::Old), (new, Side::New)], cx)
             }
             Row::OutdatedTitle(_) => self.outdated_title_row(),
@@ -1833,24 +1928,42 @@ impl ReviewView {
         }
     }
 
-    /// File `f`'s syntax colors, worked out the first time it's drawn.
+    /// Has file `f`'s syntax colors worked out in the background, the first
+    /// time it's drawn and after the theme changed (the old ones stay until
+    /// the new are there).
     fn ensure_syntax(&mut self, f: usize, cx: &mut Context<Self>) {
+        let theme = highlight_theme(cx);
         let Some(file) = self.files.get_mut(f) else {
             return;
         };
-        if file.syntax.is_some() {
+        let asked = file.syntax_theme.as_ref();
+        if asked.is_some_and(|asked| Arc::ptr_eq(asked, &theme)) {
             return;
         }
-        let Some(diff) = &file.diff else {
+        let Some(diff) = file.diff.clone() else {
             return;
         };
-        let theme = match cx.try_global::<crate::kit_theme::ReviewHighlight>() {
-            Some(review) => review.0.clone(),
-            None => gpui_kit::component::ActiveTheme::theme(&**cx)
-                .highlight_theme
-                .clone(),
+        file.syntax_theme = Some(theme.clone());
+        let task = {
+            let (diff, theme) = (diff.clone(), theme.clone());
+            cx.background_spawn(async move { Arc::new(syntax::highlight(&diff, &theme)) })
         };
-        file.syntax = Some(std::rc::Rc::new(syntax::highlight(diff, &theme)));
+        cx.spawn(async move |this, cx| {
+            let colors = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let same =
+                    |a: &Option<Arc<FileDiff>>| a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &diff));
+                // The diff may have moved in the list, or changed since.
+                for file in view.files.iter_mut().filter(|f| same(&f.diff)) {
+                    let asked = file.syntax_theme.as_ref();
+                    if asked.is_some_and(|asked| Arc::ptr_eq(asked, &theme)) {
+                        file.syntax = Some(colors.clone());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn file_header(&self, f: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2726,5 +2839,70 @@ impl Render for ReviewView {
 impl gpui_kit::Focusable for ReviewView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impulse_git::hunks::DiffHunk;
+
+    fn diff(path: &str, line: &str) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            old_path: None,
+            status: ChangeStatus::Modified,
+            language: "rust".into(),
+            is_binary: false,
+            too_large: false,
+            truncated: false,
+            added: 1,
+            removed: 0,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 1,
+                header: String::new(),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_lineno: None,
+                    new_lineno: Some(1),
+                    content: line.into(),
+                    spans: Vec::new(),
+                }],
+            }],
+            hunk_ids: vec![String::new()],
+            old_missing_newline_at_end: false,
+            new_missing_newline_at_end: false,
+            content_id: String::new(),
+        }
+    }
+
+    /// An unchanged file's diff stays the one shown (and so keeps its
+    /// colors); a changed one brings its colors only when it had some.
+    #[test]
+    fn a_read_keeps_the_diffs_that_did_not_change() {
+        let nothing = Shown {
+            diffs: HashMap::new(),
+            colored: HashSet::new(),
+            theme: HighlightTheme::default_dark(),
+        };
+        let a = nothing.load(diff("a.rs", "let a = 1;"));
+        let b = nothing.load(diff("b.rs", "let b = 1;"));
+        assert!(a.syntax.is_none());
+        let shown = Shown {
+            diffs: [("a.rs".into(), a.clone()), ("b.rs".into(), b.clone())].into(),
+            colored: ["a.rs".to_string()].into(),
+            theme: HighlightTheme::default_dark(),
+        };
+        let same = shown.load(diff("a.rs", "let a = 1;"));
+        assert!(Arc::ptr_eq(&same.diff, &a.diff));
+        assert_eq!(same.hash, a.hash);
+        let changed = shown.load(diff("a.rs", "let a = 2;"));
+        assert!(!Arc::ptr_eq(&changed.diff, &a.diff));
+        assert_ne!(changed.hash, a.hash);
+        assert!(changed.syntax.is_some());
+        assert!(shown.load(diff("b.rs", "let b = 2;")).syntax.is_none());
     }
 }
