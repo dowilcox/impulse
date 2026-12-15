@@ -1,8 +1,8 @@
 //! TCP ports that processes under a workspace's terminals listen on (the
 //! Swift `PortScanner`, which asks libproc): shown on the workspace's
 //! sidebar row and in the status bar. Linux reads them from `/proc`
-//! (`/proc/<pid>/fd` socket inodes matched in `/proc/net/tcp{,6}`), macOS
-//! from `lsof`; this module parses both and merges what it finds.
+//! (`/proc/<pid>/fd` socket inodes matched in `/proc/net/tcp{,6}`), parsed
+//! here, and macOS from libproc; this module merges what either finds.
 
 use std::collections::BTreeMap;
 
@@ -44,40 +44,6 @@ pub fn socket_inode(link: &str) -> Option<u64> {
         .strip_suffix(']')?
         .parse()
         .ok()
-}
-
-/// `lsof -nP -a -iTCP -sTCP:LISTEN -F pcn -p …` output: `p<pid>`,
-/// `c<command>` and `n<address>` lines ("*:3000", "127.0.0.1:5173",
-/// "[::1]:8080").
-pub fn lsof_listeners(output: &str) -> Vec<ListeningPort> {
-    let mut found = Vec::new();
-    let (mut pid, mut process) = (0, String::new());
-    for line in output.lines() {
-        let Some(kind) = line.chars().next() else {
-            continue;
-        };
-        let value = &line[kind.len_utf8()..];
-        match kind {
-            'p' => {
-                pid = value.parse().unwrap_or(0);
-                process.clear();
-            }
-            'c' => process = value.to_string(),
-            'n' => {
-                if let Some(port) = value.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
-                    if port > 0 && pid > 0 {
-                        found.push(ListeningPort {
-                            port,
-                            pid,
-                            process: process.clone(),
-                        });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    merge(found)
 }
 
 /// One entry per port (the first process found for it), by port.
@@ -122,9 +88,17 @@ mod tests {
     }
 
     #[test]
-    fn reads_lsof_and_merges_by_port() {
-        let output = "p4242\ncnode\nn*:3000\nn[::1]:3000\np5151\ncpython3.12\nn127.0.0.1:8000\n";
-        let ports = lsof_listeners(output);
+    fn merges_by_port() {
+        let port = |port, pid, process: &str| ListeningPort {
+            port,
+            pid,
+            process: process.into(),
+        };
+        let ports = merge([
+            port(8000, 5151, "python3.12"),
+            port(3000, 4242, "node"),
+            port(3000, 4242, "node"),
+        ]);
         assert_eq!(
             ports,
             vec![

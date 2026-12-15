@@ -107,7 +107,7 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           SidebarDrag, the Workspaces section's handle:
                           Workbench::workspaces_handle), listening ports (port_scan.rs over
                           impulse_kit::listening_ports: /proc on Linux,
-                          lsof on macOS), the terminal (the login shell
+                          libproc on macOS), the terminal (the login shell
                           with integration, shell_launch.rs: its startup
                           files, and the fallback control socket, in a
                           fresh 0700 folder of the run's own),
