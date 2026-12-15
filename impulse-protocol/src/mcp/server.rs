@@ -335,7 +335,7 @@ impl Inner {
          unsaved edits, and the project's scripts. Check list_tasks before merging a branch or making sweeping \
          edits. send_to_task messages the agent in another task or the main checkout and get_task_reply reads \
          its reply. create_task, finish_task, archive_task and send_to_task ask the user in Impulse before \
-         anything happens."
+         anything happens. When a task you started or asked to finish is archived, a note from Impulse tells you."
     }
 
     /// The tools to offer: none outside Impulse; otherwise all but the ones

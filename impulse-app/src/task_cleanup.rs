@@ -17,6 +17,7 @@ use gpui_kit::{div, prelude::*, px, Context, FontWeight, Window};
 use impulse_git::safety::{self, SafetySnapshot};
 use impulse_git::{branches, ignored, landing, operations, snapshot};
 use impulse_kit::chrome::ChromePalette;
+use impulse_kit::git::ended_tasks::{self, EndedTask};
 use impulse_kit::git::task_registry::{self, TaskRecord};
 use impulse_kit::trust::WorkspaceTrust;
 
@@ -36,6 +37,31 @@ pub(crate) struct ArchivedTask {
     pub was_trusted: bool,
     /// Set when its branch was deleted too: the commit to recreate it at.
     pub deleted_branch_commit: Option<String>,
+    /// What became of it, once it's noted in the repository (`note_ended`).
+    pub ended: Option<EndedTask>,
+}
+
+impl ArchivedTask {
+    /// Note in the repository what became of the task, for agents that ask
+    /// about it later (off the main thread): `merged_into` the branch it
+    /// was merged into, as `commit` when Finish made the merge. Its branch
+    /// is deleted by now, if it's to be.
+    pub(crate) fn note_ended(&mut self, merged_into: Option<String>, commit: Option<String>) {
+        let ended = EndedTask {
+            path: task_registry::canonical(&self.root),
+            branch: self.branch.clone(),
+            archived: chrono::Utc::now(),
+            merged_into,
+            commit,
+            branch_deleted: self.deleted_branch_commit.is_some(),
+        };
+        if let Some(common) = branches::common_git_directory(&self.main_root) {
+            if let Err(error) = ended_tasks::add(&common, ended.clone()) {
+                log::warn!("Couldn't note that a task was archived: {error}");
+            }
+        }
+        self.ended = Some(ended);
+    }
 }
 
 /// What `remove_task` did.
@@ -144,6 +170,7 @@ pub(crate) fn remove_task(
             record,
             was_trusted,
             deleted_branch_commit: None,
+            ended: None,
         }),
         script_failed,
     }
@@ -217,6 +244,11 @@ pub(crate) fn restore_archived(task: &ArchivedTask) -> Result<(), (String, bool)
     .map_err(|e| (e.message(), false))?;
     if let Some(record) = &task.record {
         tasks::restore_record(record, &task.main_root);
+    }
+    if let Some(common) = branches::common_git_directory(&task.main_root) {
+        if let Err(error) = ended_tasks::remove(&common, &task.root) {
+            log::warn!("Couldn't note that a task was restored: {error}");
+        }
     }
     if let Some(snapshot) = &task.snapshot {
         if let Err(error) = safety::restore(snapshot, &[] as &[&str], &task.root) {
@@ -494,8 +526,13 @@ impl Workbench {
         let trust = self.trust.clone();
         let work = {
             let (root, branch) = (root.clone(), branch.clone());
-            cx.background_executor()
-                .spawn(async move { remove_task(&root, &branch, dirty, script.as_deref(), &trust) })
+            cx.background_executor().spawn(async move {
+                let mut removed = remove_task(&root, &branch, dirty, script.as_deref(), &trust);
+                if let Ok(task) = &mut removed.result {
+                    task.note_ended(None, None);
+                }
+                removed
+            })
         };
         cx.spawn_in(window, async move |workbench, cx| {
             let removed = work.await;
@@ -521,6 +558,7 @@ impl Workbench {
                     ),
                     Ok(archived) => {
                         workbench.refresh_task_states(cx);
+                        workbench.tell_task_ended(&archived, cx);
                         let undo = workbench.restore_action(vec![archived], cx);
                         toast(
                             window,
@@ -590,6 +628,7 @@ impl Workbench {
                         workbench.trust.restrict(&task.root);
                     }
                     workbench.open_task_workspace(Path::new(&task.root), None, window, cx);
+                    crate::agent_messages::tell_task_restored(&task.root, cx);
                 }
             });
         })
@@ -805,6 +844,7 @@ impl Workbench {
                             task.deleted_branch_commit = cleanup.deleted_commit;
                             failures.extend(cleanup.kept);
                         }
+                        task.note_ended(row.base.clone(), None);
                         archived.push(task);
                     }
                 }
@@ -821,6 +861,9 @@ impl Workbench {
                     return;
                 }
                 workbench.refresh_task_states(cx);
+                for task in &archived {
+                    workbench.tell_task_ended(task, cx);
+                }
                 let count = archived.len();
                 let deleted = archived
                     .iter()

@@ -251,11 +251,11 @@ impulse tasks finish <task>
 impulse tasks archive <task>
 ```
 
-`show` prints one workspace from `impulse tasks` in detail: the files its branch changes against its base, its uncommitted files, its commits ahead of the base (up to 50), whether it's merged into its base (squash merges included), its slot and port values, and the brief it was started with. Name the task by its folder or its branch; the main checkout's name works too.
+`show` prints one workspace from `impulse tasks` in detail: the files its branch changes against its base, its uncommitted files, its commits ahead of the base (up to 50), whether it's merged into its base (squash merges included), its slot and port values, and the brief it was started with. Name the task by its folder or its branch; the main checkout's name works too. For a task that's been archived, it says when, what it was merged into, and whether its branch is kept.
 
 `new` asks Impulse to start a task, which opens New Task filled in and waits until you create it or cancel; the output is the new task as `show` prints it. `--agent` starts an agent there (`claude`, `codex`, `gemini`, …: an agent Impulse knows, never a command line), on the brief from `--brief-file` or standard input (`--brief -`), at most 16 KB. `--from` is the base; `--move-changes` takes the main checkout's uncommitted files along. See [Tasks agents start](tasks.md#tasks-agents-start) for when Impulse skips the sheet.
 
-`finish` opens the task's Finish tab and runs it up to landing, which waits for you, then prints each step's outcome. `archive` runs Archive Task…, with its questions, and says whether the task was archived. Both wait for their answer; ⌃C stops waiting.
+`finish` opens the task's Finish tab and runs it up to landing, which waits for you, then prints each step's outcome. `archive` runs Archive Task…, with its questions, and says whether the task was archived. Both wait for their answer; ⌃C stops waiting. An agent that runs `new` or `finish` gets [a note](tasks.md#the-agent-hears-when-a-task-is-archived) once the task is archived.
 
 `new`, `finish` and `archive` only work from the pane's own shell or a program it started, like `split`.
 

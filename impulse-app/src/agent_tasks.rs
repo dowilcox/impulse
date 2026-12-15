@@ -21,6 +21,7 @@ use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EntityId, Window
 use impulse_kit::agents::known_agents::{self, AgentKind};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::task_requests::{self, Decision, Request, Setting};
+use impulse_kit::git::ended_tasks::EndedTask;
 use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_protocol::agent_tools::{
     AgentPane, Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
@@ -31,7 +32,8 @@ use serde::Serialize;
 
 use crate::agent_hooks::{build_listing_of, fill_agents};
 use crate::agent_messages::{
-    agent_panes, agents_at, folder_busy, resolve_anywhere, start_waiting, stop_waiting, Resolved,
+    agent_panes, agents_at, folder_busy, follow_task, resolve_anywhere, start_waiting,
+    stop_waiting, Answering, Resolved,
 };
 use crate::settings_store::SettingsStore;
 use crate::task_finish::{Status, TaskFinishView};
@@ -244,12 +246,17 @@ struct FinishAnswer {
     finished: bool,
 }
 
+/// What an agent whose Finish waits for the user hears about the rest.
+const TOLD_LATER: &str =
+    "Impulse sends you a note here once the task is archived, so there's no need to wait or check for it.";
+
 /// Where an agent's Finish stopped, step by step: whether that's an ok
 /// answer, its text, and the same as data.
 fn finish_answer(
     task: &str,
     already_merged: bool,
     resumes: bool,
+    told: bool,
     report: Vec<(String, Status, String)>,
 ) -> (bool, String, FinishAnswer) {
     let mut steps = Vec::new();
@@ -285,11 +292,16 @@ fn finish_answer(
     let mut text = lines.join("\n");
     if waiting {
         text = format!(
-            "{}\n\n{text}",
+            "{}{}\n\n{text}",
             if already_merged {
                 "Already merged; the user cleans it up from the Finish tab."
             } else {
                 "Ready to land; the user lands it from the Finish tab."
+            },
+            if told {
+                format!(" {TOLD_LATER}")
+            } else {
+                String::new()
             }
         );
     } else if let Some(step) = &stopped_at {
@@ -351,6 +363,23 @@ pub(crate) fn type_brief_when_agent_starts(
         }
     })
     .detach();
+}
+
+/// The agent in `terminal` hears when the task it just got is archived.
+fn follow_created(heard: &Option<Outcome>, terminal: Option<&Entity<TerminalView>>, cx: &App) {
+    if let (Some(Outcome::Created { path, .. }), Some(terminal)) = (heard, terminal) {
+        follow_task(path, terminal, cx);
+    }
+}
+
+/// An archived task, as get_task answers about it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndedAnswer {
+    name: String,
+    state: &'static str,
+    #[serde(flatten)]
+    task: EndedTask,
 }
 
 impl Workbench {
@@ -437,7 +466,7 @@ impl Workbench {
             return self.finish_task_from_agent(name, place, terminal, reply, window, cx);
         }
         if let Some(name) = args.get("archive").cloned() {
-            return self.archive_task_from_agent(name, place, reply, window, cx);
+            return self.archive_task_from_agent(name, place, terminal, reply, window, cx);
         }
         let json = args.contains_key("json");
         let missing = not_a_repository(&place);
@@ -497,9 +526,30 @@ impl Workbench {
     ) {
         let name = name.trim().trim_end_matches('/').to_string();
         let by_path = Path::new(&name).is_absolute();
+        // Where an archived task is looked for: its own folder is gone.
+        let asked_from = place.clone();
         let place = if by_path { name.clone() } else { place };
         let missing = not_a_repository(&place);
         let repository = place.clone();
+        // No such task: one that was archived is told of, else `message`.
+        let gone = {
+            let name = name.clone();
+            move |message: String, reply: Reply, cx: &mut Context<Workbench>| {
+                cx.background_spawn(async move {
+                    let Some(task) = tasks::ended_task(&asked_from, &name) else {
+                        return failure(&reply, message);
+                    };
+                    let text = tasks::describe_ended(&task);
+                    let answer = EndedAnswer {
+                        name: task.name().to_string(),
+                        state: "archived",
+                        task,
+                    };
+                    send(&reply, ControlResponse::answer(&answer, text, json));
+                })
+                .detach();
+            }
+        };
         self.task_listing(
             place,
             caller,
@@ -507,7 +557,7 @@ impl Workbench {
             cx,
             move |workbench, listing, _, cx| {
                 let Some(listing) = listing else {
-                    return failure(&reply, missing);
+                    return gone(missing, reply, cx);
                 };
                 let folder = by_path
                     .then(|| repo_root(&name).map(|root| task_registry::canonical(&root)))
@@ -516,14 +566,12 @@ impl Workbench {
                     Some(folder) => &w.path == folder,
                     None => w.name == name || w.branch.as_deref() == Some(name.as_str()),
                 }) else {
-                    return failure(
-                        &reply,
-                        if by_path {
-                            format!("{name} is neither a task nor a repository's main checkout.")
-                        } else {
-                            format!("impulse tasks: no task named {name}")
-                        },
-                    );
+                    let message = if by_path {
+                        format!("{name} is neither a task nor a repository's main checkout.")
+                    } else {
+                        format!("impulse tasks: no task named {name}")
+                    };
+                    return gone(message, reply, cx);
                 };
                 // Git reads in a folder that isn't trusted run no hooks or filters.
                 let trusted = workbench.trust.is_trusted(&workspace.path);
@@ -660,7 +708,12 @@ impl Workbench {
             };
             let stopped_lead = |busy: &[bool], at_start: bool| {
                 let first = busy.iter().position(|b| !b).unwrap_or(0);
-                if at_start {
+                if !Path::new(&folders[first]).exists() {
+                    format!(
+                        "{}: the task was archived; `impulse tasks show` (get_task) says what became of it.",
+                        labels[first]
+                    )
+                } else if at_start {
                     format!("{}: no agent is working.", labels[first])
                 } else {
                     format!("{}: its agent stopped working.", labels[first])
@@ -813,7 +866,6 @@ impl Workbench {
                 installed,
             })
         });
-        let terminal_for_attention = terminal.clone();
         cx.spawn_in(window, async move |workbench, cx| {
             let Some(looked) = work.await else {
                 return failure(&reply, missing);
@@ -890,7 +942,7 @@ impl Workbench {
                             );
                         }
                         // The question is in this window: make sure it's seen.
-                        if let Some(terminal) = &terminal_for_attention {
+                        if let Some(terminal) = &terminal {
                             terminal.update(cx, |t, cx| t.request_attention(cx));
                         }
                         if !crate::agent_notify::app_in_front(cx) {
@@ -904,6 +956,7 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             ASKING.with(|a| a.borrow_mut().remove(&me));
                             let answered = workbench.update_in(cx, |w, window, cx| {
+                                follow_created(&heard, terminal.as_ref(), cx);
                                 w.reply_with_outcome(heard, true, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
@@ -922,6 +975,7 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             Creations::finished(&repository);
                             let answered = workbench.update_in(cx, |w, window, cx| {
+                                follow_created(&heard, terminal.as_ref(), cx);
                                 w.reply_with_outcome(heard, false, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
@@ -1130,12 +1184,22 @@ impl Workbench {
         let work = {
             let (path, branch, root) = (path.to_string(), branch.to_string(), root.to_string());
             cx.background_spawn(async move {
-                let removed = crate::task_cleanup::remove_task(&path, &branch, true, None, &trust);
+                let mut removed =
+                    crate::task_cleanup::remove_task(&path, &branch, true, None, &trust);
                 // Only while it's still where it started: nothing was committed.
                 let deleted = removed.result.is_ok()
                     && start.is_some_and(|start| {
-                        impulse_git::operations::delete_branch_at(&branch, &start, &root).is_ok()
+                        let deleted =
+                            impulse_git::operations::delete_branch_at(&branch, &start, &root)
+                                .is_ok();
+                        if let (true, Ok(task)) = (deleted, &mut removed.result) {
+                            task.deleted_branch_commit = Some(start);
+                        }
+                        deleted
                     });
+                if let Ok(task) = &mut removed.result {
+                    task.note_ended(None, None);
+                }
                 (removed.result, deleted)
             })
         };
@@ -1144,6 +1208,9 @@ impl Workbench {
             let (result, deleted) = work.await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
                 workbench.refresh_task_states(cx);
+                if let Ok(task) = &result {
+                    workbench.tell_task_ended(task, cx);
+                }
                 match result {
                     Err(error) => toast(
                         window,
@@ -1196,25 +1263,26 @@ impl Workbench {
             let name = name.clone();
             cx.background_spawn(async move {
                 let name = name.trim().trim_end_matches('/');
-                if Path::new(name).is_absolute() {
-                    let root = repo_root(name)?;
-                    return tasks::registry(&root)?.record_for_path(&root).cloned();
-                }
-                repo_root(&place)
-                    .and_then(|root| tasks::registry(&root))
-                    .and_then(|registry| registry.record_named(name).cloned())
+                let record = if Path::new(name).is_absolute() {
+                    repo_root(name)
+                        .and_then(|root| tasks::registry(&root)?.record_for_path(&root).cloned())
+                } else {
+                    repo_root(&place)
+                        .and_then(|root| tasks::registry(&root))
+                        .and_then(|registry| registry.record_named(name).cloned())
+                };
+                record.ok_or_else(|| {
+                    tasks::ended_note(&place, name)
+                        .unwrap_or_else(|| format!("impulse tasks: no task named {name}"))
+                })
             })
         };
         cx.spawn_in(window, async move |workbench, cx| {
             let record = lookup.await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                let Some(record) = record else {
-                    return then(
-                        workbench,
-                        Err(format!("impulse tasks: no task named {name}")),
-                        window,
-                        cx,
-                    );
+                let record = match record {
+                    Ok(record) => record,
+                    Err(message) => return then(workbench, Err(message), window, cx),
                 };
                 if let Some(index) = workbench.workspace_at(&record.path) {
                     return then(workbench, Ok(index), window, cx);
@@ -1300,17 +1368,28 @@ impl Workbench {
                         v.requester_terminal = requester_terminal;
                     }
                 });
-                workbench.answer_when_finish_stops(view, name, reply, window, cx);
+                // The user lands it later: the agent hears then, unless it
+                // runs in the task itself, whose terminals go with it.
+                let told = terminal.as_ref().is_some_and(|terminal| {
+                    let inside = workbench.workspaces[index]
+                        .all_surfaces()
+                        .filter_map(Surface::terminal)
+                        .any(|t| t.entity_id() == terminal.entity_id());
+                    !inside && follow_task(&root, terminal, cx)
+                });
+                workbench.answer_when_finish_stops(view, name, told, reply, window, cx);
             },
         );
     }
 
     /// Start the Finish once it has loaded (unless it runs already), then
-    /// answer where it stops.
+    /// answer where it stops; `told` when the caller gets a note once the
+    /// task is archived.
     fn answer_when_finish_stops(
         &mut self,
         view: Entity<TaskFinishView>,
         name: String,
+        told: bool,
         reply: Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1350,7 +1429,8 @@ impl Workbench {
                 let problem = unavailable.or_else(|| {
                     (!running && !landing && !merged).then(|| {
                         format!(
-                            "This is the first Finish in {main}, so the user has to choose how work lands there. The Finish tab is open for them."
+                            "This is the first Finish in {main}, so the user has to choose how work lands there. The Finish tab is open for them.{}",
+                            if told { format!(" {TOLD_LATER}") } else { String::new() }
                         )
                     })
                 });
@@ -1377,7 +1457,7 @@ impl Workbench {
                 }
                 let stopped = view.read_with(cx, |v, _| {
                     (!v.is_running).then(|| {
-                        finish_answer(&v.task_name(), v.is_already_merged(), v.resumes(), v.step_report())
+                        finish_answer(&v.task_name(), v.is_already_merged(), v.resumes(), told, v.step_report())
                     })
                 });
                 match stopped {
@@ -1400,6 +1480,7 @@ impl Workbench {
         &mut self,
         name: String,
         cwd: String,
+        terminal: Option<Entity<TerminalView>>,
         reply: Reply,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1420,6 +1501,9 @@ impl Workbench {
             if !crate::agent_notify::app_in_front(cx) {
                 window.request_attention();
             }
+            // This answer tells the caller, so it gets no note as well.
+            let folder = task_registry::canonical(&root.to_string_lossy());
+            let caller = terminal.map(|t| t.read(cx).agent.id.clone());
             workbench.archive_task(index, window, cx);
             // Archive Task took it on (or said why not, in the window).
             if !crate::task_cleanup::is_archiving(id) {
@@ -1428,6 +1512,7 @@ impl Workbench {
                     format!("{name} can't be archived now (Impulse says why in its window)."),
                 );
             }
+            let answering = Answering::start(folder, caller);
             // It asks first; once it's past the questions the workspace
             // closes and the folder goes once the archive script (up to two
             // minutes) has run.
@@ -1441,6 +1526,7 @@ impl Workbench {
                         return;
                     }
                     if !root.exists() {
+                        answering.answered();
                         return send(
                             &reply,
                             ControlResponse::ok_message(format!(
@@ -1677,7 +1763,7 @@ mod tests {
                 "Archives the task.".into(),
             ),
         ];
-        let (ok, text, answer) = finish_answer("fix", false, true, report);
+        let (ok, text, answer) = finish_answer("fix", false, true, false, report.clone());
         assert!(ok);
         assert!(text.starts_with(
             "Ready to land; the user lands it from the Finish tab.\n\nCommit: done. Everything is committed.\n"
@@ -1688,6 +1774,10 @@ mod tests {
         let json = serde_json::to_value(&answer).unwrap();
         assert_eq!(json["waitingForUser"], true);
         assert_eq!(json["steps"][1]["status"], "waiting for the user");
+        let (_, text, _) = finish_answer("fix", false, true, true, report);
+        assert!(text.starts_with(
+            "Ready to land; the user lands it from the Finish tab. Impulse sends you a note here once the task is archived,"
+        ));
     }
 
     #[test]
@@ -1697,7 +1787,7 @@ mod tests {
             Status::Failed("Failed (exit status 1).".into()),
             String::new(),
         )];
-        let (ok, text, _) = finish_answer("fix", false, true, failed);
+        let (ok, text, _) = finish_answer("fix", false, true, true, failed);
         assert!(!ok);
         assert!(text.starts_with("Finish stopped at Check. Fix that, then call finish_task again."));
         let done = vec![(
@@ -1705,7 +1795,7 @@ mod tests {
             Status::Done("Archived.".into()),
             String::new(),
         )];
-        let (ok, text, answer) = finish_answer("fix", false, false, done);
+        let (ok, text, answer) = finish_answer("fix", false, false, true, done);
         assert!(ok && answer.finished);
         assert!(text.starts_with("Finished fix.\n\n"));
     }

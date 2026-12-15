@@ -21,6 +21,9 @@
 //   pi inbox    waits at its prompt for other agents' messages: the first
 //               it can't take (as while compacting), so Impulse hands it
 //               out again; each it takes runs a turn that answers it
+//   pi tasks    starts two tasks with Impulse's tools, asks to finish the
+//               first once ~/pi/finish-now appears, then waits at its
+//               prompt for Impulse's notes about them
 //   pi startup -- <brief>
 //               started with a first prompt that an extension's question
 //               at start-up holds (an MCP server's approval) until
@@ -180,6 +183,23 @@ if (mode === "turn" || mode === "nested") {
   result.asked = asked;
   await settle({ role: "assistant", stopReason: "stop" });
   console.log("Done.");
+} else if (mode === "tasks") {
+  const call = async (name, args) =>
+    (await tools.get(`impulse_${name}`).execute("call_3", args, undefined, undefined, ctx)).content
+      .map((part) => part.text)
+      .join("\n");
+  await emit("agent_start");
+  result.created = [
+    await call("create_task", { title: "Land me" }),
+    await call("create_task", { title: "Archive me" }),
+  ];
+  await settle({ role: "assistant", stopReason: "stop" });
+  mkdirSync(join(home, "pi"), { recursive: true });
+  writeFileSync(join(home, "pi", "tasks-created.json"), JSON.stringify(result));
+  while (!existsSync(join(home, "pi", "finish-now"))) await pause(0.5);
+  await emit("agent_start");
+  result.finish = await call("finish_task", { task: "land-me" });
+  await settle({ role: "assistant", stopReason: "stop" });
 } else if (mode === "failed") {
   await settle({
     role: "assistant",

@@ -20,6 +20,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{prelude::*, App, Context, Entity, Window};
 use impulse_git::{branches, operations, scoped_diff, snapshot};
 use impulse_kit::child_process::ChildProcess;
+use impulse_kit::git::ended_tasks::{self, EndedTask};
 use impulse_kit::git::task_overlap::{self, Pair};
 use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_kit::git::worktree_tasks;
@@ -244,6 +245,44 @@ pub(crate) fn remove_record(path: &str, root: &str) -> Option<TaskRecord> {
     TaskRegistry::update(&common, |registry| registry.remove(path))
         .ok()
         .flatten()
+}
+
+/// The last archived task called `name` (its folder, branch or folder's
+/// path) in the repository at `place`, or in the one its path says it was
+/// a task of. For names no task has any more.
+pub(crate) fn ended_task(place: &str, name: &str) -> Option<EndedTask> {
+    let name = name.trim().trim_end_matches('/');
+    // `<repo>.worktrees/<task>`, or Claude Code's own
+    // `<repo>/.claude/worktrees/<task>`.
+    let of_path = name.starts_with('/').then(|| {
+        [".worktrees/", "/.claude/worktrees/"]
+            .iter()
+            .filter_map(|marker| name.rfind(marker).map(|at| &name[..at]))
+            .collect::<Vec<_>>()
+    });
+    std::iter::once(place)
+        .chain(of_path.into_iter().flatten())
+        .filter_map(branches::common_git_directory)
+        .find_map(|common| ended_tasks::find(&ended_tasks::load(&common), name).cloned())
+}
+
+/// "fix-login was archived 5m ago. It was merged into…", for a name no
+/// task has any more; `None` when no archived task had it either.
+pub(crate) fn ended_note(place: &str, name: &str) -> Option<String> {
+    ended_task(place, name).map(|task| describe_ended(&task))
+}
+
+pub(crate) fn describe_ended(task: &EndedTask) -> String {
+    let ago = (chrono::Utc::now() - task.archived).num_seconds().max(0);
+    let when = match impulse_kit::dates::abbreviated_relative(ago) {
+        now if now == "now" => "just now".to_string(),
+        ago => ago,
+    };
+    format!(
+        "The task {} was archived {when}. {}",
+        task.name(),
+        task.describe()
+    )
 }
 
 /// Put an archived task's record back (Undo), with its slot when no task

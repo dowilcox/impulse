@@ -354,7 +354,7 @@ pub(crate) fn join(folder: &str, name: &str) -> String {
 }
 
 /// Dates as Swift's `.iso8601` strategy writes them: whole seconds, `Z`.
-mod iso8601 {
+pub(super) mod iso8601 {
     use super::*;
     use serde::{Deserializer, Serializer};
 

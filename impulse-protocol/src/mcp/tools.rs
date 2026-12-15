@@ -139,7 +139,8 @@ fn tasks() -> Vec<McpTool> {
             "One workspace in detail: what list_tasks says about it, plus the files it changes against its base, \
              its commits ahead of its base, whether it's merged into its base (squash merges included), its slot \
              and port values, the brief it was started with, and its agents with their terminals' ids. Name it by \
-             its folder or branch, as list_tasks shows (the main checkout by its listed name).",
+             its folder or branch, as list_tasks shows (the main checkout by its listed name). For a task that has \
+             been archived, it says when, what it was merged into, and whether its branch is kept.",
         )
         .property("task", string(TASK))
         .any_repository()
@@ -775,7 +776,8 @@ fn task_actions() -> Vec<McpTool> {
              opens it). An agent \
              started with a brief begins on it by itself, with no message from you; if it shows needs input \
              before its first turn, it is asking the user something at start-up (allowing a project's MCP server, \
-             say), and starts on the brief once they answer.",
+             say), and starts on the brief once they answer. When the task is archived, Impulse sends you a note \
+             saying what became of it.",
         )
         .property(
             "title",
@@ -826,7 +828,9 @@ fn task_actions() -> Vec<McpTool> {
             "Open Impulse's Finish for a task and run its steps: everything committed, synced with its base, \
              the project's check passed, then landed (merged and pushed, or pushed for review) and cleaned up. \
              Landing (for a task already merged, the clean-up) always waits for the user. Answers with the step \
-             it stopped at and why, so you can fix a failing check and call again.",
+             it stopped at and why, so you can fix a failing check and call again. Once the user has landed the \
+             task and it's archived, Impulse sends you a note (unless you run in that task, whose terminals \
+             close), so end your turn rather than wait for it.",
         )
         .property("task", string(TASK_ONLY))
         .any_repository()

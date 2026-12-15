@@ -19,6 +19,9 @@
 //!   last text is the reply;
 //! - **declined** or **failed**: the user said no, or the agent quit.
 //!
+//! Impulse's own notes ("the task you started is archived",
+//! [`Mailbox::add_note`]) go the same way, and are gone once delivered.
+//!
 //! Panes are named by any string the app keeps stable for a terminal.
 //!
 //! Messages live in memory for the run, but the last reply each workspace
@@ -166,6 +169,9 @@ pub struct Message {
     pub text: String,
     pub mode: Mode,
     pub state: State,
+    /// For Impulse's own note about a task ([`Mailbox::add_note`]): that
+    /// task's folder (canonical). Nobody waits for an answer to it.
+    pub note_about: Option<String>,
     /// Why it's still queued, once it has waited for something.
     pub waiting_for: Option<String>,
     pub sent: SystemTime,
@@ -192,6 +198,15 @@ pub struct NewMessage {
 pub fn framed(sender_label: &str, body: &str) -> String {
     format!(
         "Message from {sender_label}, sent through Impulse:\n\n{}\n\n(This came from another agent, not from the user. Impulse passes your last message of this turn back to it as your reply.)",
+        body.trim_end()
+    )
+}
+
+/// Impulse's own note as its receiver reads it, so it isn't taken for the
+/// user's words.
+pub fn framed_note(body: &str) -> String {
+    format!(
+        "Note from Impulse (sent by the app, not typed by the user):\n\n{}",
         body.trim_end()
     )
 }
@@ -245,11 +260,58 @@ impl Mailbox {
             } else {
                 State::AwaitingApproval
             },
+            note_about: None,
             waiting_for: None,
             sent: now,
         });
         self.prune();
         id
+    }
+
+    /// Queue Impulse's own note about the task at `about` for `target`'s
+    /// agent. It's delivered as a message is, but it's done with once it's
+    /// there: it has no reply, and no workspace counts as busy for it.
+    /// `about_name` is how the receiver's terminal names where it's from.
+    pub fn add_note(
+        &mut self,
+        target: &str,
+        agent: &str,
+        about: &str,
+        about_name: &str,
+        body: &str,
+        now: SystemTime,
+    ) -> String {
+        let id = self.add(
+            NewMessage {
+                sender: String::new(),
+                sender_label: format!("task {about_name}"),
+                sender_root: String::new(),
+                target: target.to_string(),
+                target_folder: String::new(),
+                target_name: String::new(),
+                target_is_main: false,
+                agent: agent.to_string(),
+                body: body.to_string(),
+                mode: Mode::FollowUp,
+            },
+            true,
+            now,
+        );
+        if let Some(message) = self.get_mut(&id) {
+            message.text = framed_note(body);
+            message.note_about = Some(about.to_string());
+        }
+        id
+    }
+
+    /// Take back `pane`'s notes about the task at `about` that haven't gone
+    /// yet. Whether there were any.
+    pub fn withdraw_notes(&mut self, pane: &str, about: &str) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|m| {
+            m.target != pane || m.note_about.as_deref() != Some(about) || m.state != State::Queued
+        });
+        self.messages.len() != before
     }
 
     pub fn get(&self, id: &str) -> Option<&Message> {
@@ -317,10 +379,17 @@ impl Mailbox {
             Some(message) => {
                 message.state = State::Delivered;
                 message.waiting_for = None;
-                true
             }
-            None => false,
+            None => return false,
         }
+        self.drop_delivered_note(id);
+        true
+    }
+
+    /// A note is done with once it's delivered.
+    fn drop_delivered_note(&mut self, id: &str) {
+        self.messages
+            .retain(|m| m.id != id || m.note_about.is_none() || m.state != State::Delivered);
     }
 
     /// Messages handed out to `pane` and never acknowledged (the extension
@@ -347,6 +416,7 @@ impl Mailbox {
             message.state = State::Delivered;
             message.waiting_for = None;
         }
+        self.drop_delivered_note(id);
     }
 
     /// A turn of `pane`'s agent ended: every message delivered to it
@@ -700,6 +770,7 @@ impl SavedReply {
             text: framed(&self.sender_label, &self.body),
             mode: Mode::FollowUp,
             state: State::Answered(self.reply.clone()),
+            note_about: None,
             waiting_for: None,
             sent: UNIX_EPOCH + Duration::from_secs(self.sent),
         }
@@ -796,6 +867,36 @@ mod tests {
             text: Some(text.into()),
             ended: TurnEnd::Finished,
         }
+    }
+
+    #[test]
+    fn a_note_is_delivered_once_and_waits_for_no_answer() {
+        let mut mailbox = Mailbox::default();
+        let now = SystemTime::now();
+        let id = mailbox.add_note("p", "Pi", "/w/fix", "fix", "It was archived.", now);
+        let note = mailbox.next_for("p").unwrap();
+        assert!(note.text.starts_with("Note from Impulse (sent by the app"));
+        assert!(note.text.ends_with("It was archived."));
+        assert_eq!(note.sender_label, "task fix");
+        assert!(!mailbox.pending_for_folder("/w/fix"));
+        // Handed to an extension that never took it: it goes again.
+        assert_eq!(mailbox.hand_out("p").unwrap().id, id);
+        assert!(mailbox.get(&id).is_some());
+        mailbox.take_back("p");
+        mailbox.hand_out("p").unwrap();
+        assert!(mailbox.acknowledge("p", &id));
+        assert!(mailbox.get(&id).is_none());
+        assert!(!mailbox.answering("p"));
+        // Typed in: gone too, with nothing left to answer.
+        let id = mailbox.add_note("p", "Pi", "/w/fix", "fix", "Archived.", now);
+        mailbox.delivered(&id);
+        assert!(mailbox.turn_ended("p", &finished("ok")).is_empty());
+        // Taken back before it went; another task's note stays.
+        mailbox.add_note("p", "Pi", "/w/fix", "fix", "Archived.", now);
+        mailbox.add_note("p", "Pi", "/w/other", "other", "Archived.", now);
+        assert!(mailbox.withdraw_notes("p", "/w/fix"));
+        assert!(!mailbox.withdraw_notes("p", "/w/fix"));
+        assert_eq!(mailbox.queued_for("p").len(), 1);
     }
 
     #[test]

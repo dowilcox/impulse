@@ -1,6 +1,6 @@
 //! The git rules that need no repository (the Swift `ImpulseKit/Git`
-//! folder): task worktrees and their registry, the commit graph's lanes,
-//! ref names and decorations, History's filter, diff scopes, what a shell
+//! folder): task worktrees, their registry and the archived ones, the
+//! commit graph's lanes, ref names and decorations, History's filter, diff scopes, what a shell
 //! command does with git, where workspaces change the same files, conflict
 //! prompts, what a server says during a push, the editor's change
 //! marks and conflict blocks, and Diff View's layout. Reading and writing a
@@ -12,6 +12,7 @@ pub mod conflict_prompt;
 pub mod diff_scope;
 pub mod diff_view;
 pub mod editor_marks;
+pub mod ended_tasks;
 pub mod history_query;
 pub mod refs;
 pub mod server_message;

@@ -19,6 +19,10 @@
 //! without hooks, just the fact that the turn ended). Everything lives in
 //! memory for the app's run; nothing survives a restart.
 //!
+//! Impulse's own notes go the same ways: the agent that started a task, or
+//! asked to finish it, hears when the user's Finish or Archive Task has
+//! archived it (`Workbench::tell_task_ended`), and if it's brought back.
+//!
 //! The calls that wait on another agent (`send --wait`, `tasks wait`,
 //! `reply --wait`) are edges of one `WaitGraph`; a call that would close a
 //! circle answers at once instead of hanging both agents.
@@ -106,6 +110,13 @@ struct Store {
     asking: HashSet<EntityId>,
     /// Messages whose question comes after the one up, per window.
     queued: HashMap<EntityId, VecDeque<Queued>>,
+    /// The panes told when a task is archived, by its folder (canonical):
+    /// those whose agent started it or asked to finish it.
+    followers: HashMap<String, Vec<String>>,
+    /// The panes that heard a task was archived, who hear if it's back.
+    told_archived: HashMap<String, Vec<String>>,
+    /// Tasks being archived for a pane's own request, whose answer tells it.
+    answering_archive: HashMap<String, String>,
     /// Messages let through only because their repository was trusted
     /// (`agent_task_messages` set to trusted_projects), with that
     /// repository's main checkout: checked again before they go.
@@ -283,9 +294,11 @@ pub(crate) fn resolve(cwd: &str, target: &Target) -> Result<Resolved, String> {
         )),
         (Some(task), false) => Ok(resolved(name_of(&task.path), &task.path, false)),
         (None, true) => Ok(resolved(repository.clone(), &main, true)),
-        (None, false) => Err(format!(
-            "impulse tasks: no task named {name}. Run `impulse tasks` (list_tasks) for the names; --main is the main checkout."
-        )),
+        (None, false) => Err(crate::tasks::ended_note(&main, &name).unwrap_or_else(|| {
+            format!(
+                "impulse tasks: no task named {name}. Run `impulse tasks` (list_tasks) for the names; --main is the main checkout."
+            )
+        })),
     }
 }
 
@@ -301,7 +314,10 @@ pub(crate) fn resolve_anywhere(cwd: &str, target: &Target) -> Result<Resolved, S
     }
     let root = impulse_git::branches::repo_root(path)
         .map(|r| r.trim_end_matches('/').to_string())
-        .ok_or_else(|| format!("{path} isn't in a git repository."))?;
+        .ok_or_else(|| {
+            crate::tasks::ended_note(cwd, path)
+                .unwrap_or_else(|| format!("{path} isn't in a git repository."))
+        })?;
     let main = crate::tasks::main_checkout_root(&root);
     if task_registry::canonical(&root) == task_registry::canonical(&main) {
         return resolve(&root, &Target::MainCheckout);
@@ -504,6 +520,8 @@ pub(crate) fn drop_revoked(pane: &str, cx: &App) {
             .mailbox
             .queued_for(pane)
             .into_iter()
+            // Impulse's own notes aren't another agent's messages.
+            .filter(|m| m.note_about.is_none())
             .map(|m| m.id.clone())
             .collect();
         for id in waiting {
@@ -939,8 +957,10 @@ pub(crate) fn hook_event(
         }
         s.stop_blocks.insert(pane.to_string(), blocks + 1);
         // As a prompt would: stopped with Esc, no Stop comes, and the
-        // next prompt says so.
-        s.prompted.insert(pane.to_string());
+        // next prompt says so. Impulse's notes have no answer to miss.
+        if queued.iter().any(|m| m.note_about.is_none()) {
+            s.prompted.insert(pane.to_string());
+        }
         for message in &queued {
             s.mailbox.delivered(&message.id);
         }
@@ -1000,6 +1020,158 @@ pub(crate) fn inbox(
         });
     })
     .detach();
+}
+
+// MARK: Telling agents a task is archived
+
+/// Have the agent in `terminal` told when the task at `folder` is archived.
+/// False when no agent runs there.
+pub(crate) fn follow_task(folder: &str, terminal: &Entity<TerminalView>, cx: &App) -> bool {
+    let tracker = &terminal.read(cx).agent;
+    if tracker.agent.is_none() {
+        return false;
+    }
+    let pane = tracker.id.clone();
+    remember(&pane, terminal);
+    let folder = task_registry::canonical(folder);
+    with(|s| {
+        let panes = s.followers.entry(folder).or_default();
+        if !panes.contains(&pane) {
+            panes.push(pane);
+        }
+    });
+    true
+}
+
+/// A pane's own request to archive a task, under way: its answer tells the
+/// pane, so it gets no note. One that ends unanswered (declined, or the
+/// agent gave up waiting) changes nothing.
+pub(crate) struct Answering {
+    folder: String,
+    answered: Cell<bool>,
+}
+
+impl Answering {
+    pub fn start(folder: String, pane: Option<String>) -> Self {
+        if let Some(pane) = pane {
+            with(|s| s.answering_archive.insert(folder.clone(), pane));
+        }
+        Answering {
+            folder,
+            answered: Cell::new(false),
+        }
+    }
+
+    /// The caller is told; `tell_task_ended` may still be to come.
+    pub fn answered(&self) {
+        self.answered.set(true);
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if !self.answered.get() {
+            with(|s| s.answering_archive.remove(&self.folder));
+        }
+    }
+}
+
+/// `pane`'s agent, by its display name, if one runs there.
+fn running_agent(pane: &str, cx: &App) -> Option<String> {
+    let terminal = with(|s| s.terminals.get(pane).and_then(|w| w.upgrade()))?;
+    let tracker = &terminal.read(cx).agent;
+    let agent = tracker.agent.as_ref()?;
+    (tracker.state()? != AgentState::Exited).then(|| agent.display_name.clone())
+}
+
+fn send_note(pane: &str, agent: &str, folder: &str, text: &str, cx: &mut App) {
+    with(|s| {
+        s.mailbox.add_note(
+            pane,
+            agent,
+            folder,
+            &name_of(folder),
+            &cleaned(text),
+            SystemTime::now(),
+        )
+    });
+    pump(pane, cx);
+}
+
+/// An archived task is back (Undo, Restore Task): the agents told it was
+/// archived are told that too, or never hear of either, and are told again
+/// when it's next archived.
+pub(crate) fn tell_task_restored(folder: &str, cx: &mut App) {
+    let folder = task_registry::canonical(folder);
+    let told = with(|s| {
+        let told = s.told_archived.remove(&folder).unwrap_or_default();
+        s.followers.insert(folder.clone(), told.clone());
+        told
+    });
+    for pane in told {
+        let Some(agent) = running_agent(&pane, cx) else {
+            continue;
+        };
+        if with(|s| s.mailbox.withdraw_notes(&pane, &folder)) {
+            continue;
+        }
+        let text = format!(
+            "The user brought the task {} back after it was archived: its folder {folder} and its branch are there again, and what was merged stays merged. No answer is needed.",
+            name_of(&folder)
+        );
+        send_note(&pane, &agent, &folder, &text, cx);
+    }
+}
+
+impl Workbench {
+    /// A task is archived: tell the agents that started it or asked to
+    /// finish it. After a restart, which forgets their terminals, that's
+    /// the agent in the workspace the task was asked for from, if only one
+    /// runs there.
+    pub(crate) fn tell_task_ended(
+        &mut self,
+        task: &crate::task_cleanup::ArchivedTask,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ended) = &task.ended else { return };
+        let folder = ended.path.clone();
+        let (followers, answered) = with(|s| {
+            (
+                // Not for another task made at the same path later.
+                s.followers.remove(&folder).unwrap_or_default(),
+                s.answering_archive.remove(&folder),
+            )
+        });
+        let mut told: Vec<(String, String)> = followers
+            .into_iter()
+            .filter_map(|pane| running_agent(&pane, cx).map(|agent| (pane, agent)))
+            .collect();
+        if told.is_empty() {
+            let from = task.record.as_ref().and_then(|r| r.requested_from.as_ref());
+            if let Some(from) = from {
+                let agents = agents_at(from, Some((cx.entity_id(), self)), cx);
+                if let [only] = agents.as_slice() {
+                    remember(&only.pane, &only.terminal);
+                    told.push((only.pane.clone(), only.agent.clone()));
+                }
+            }
+        }
+        with(|s| {
+            let panes = told.iter().map(|(pane, _)| pane.clone()).collect();
+            s.told_archived.insert(folder.clone(), panes);
+        });
+        let text = format!(
+            "The task {} of {}, which you started or asked to finish, is done with. {} No answer is needed: go on with anything that waited for it.",
+            ended.name(),
+            name_of(&task.main_root),
+            ended.describe()
+        );
+        for (pane, agent) in told {
+            if answered.as_ref() != Some(&pane) {
+                send_note(&pane, &agent, &folder, &text, cx);
+            }
+        }
+    }
 }
 
 // MARK: Waiting on a workspace
@@ -1687,6 +1859,45 @@ mod tests {
                 ended: TurnEnd::Finished
             })
         );
+    }
+
+    #[test]
+    fn a_stop_hook_delivers_a_note_that_nothing_answers() {
+        with(|s| {
+            s.mailbox.add_note(
+                "note-pane",
+                "Claude Code",
+                "/r/fix",
+                "fix",
+                "It was archived.",
+                SystemTime::now(),
+            )
+        });
+        let stop = || {
+            hook_event(
+                "note-pane",
+                Some("claude"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                None,
+            )
+        };
+        assert!(stop().unwrap().starts_with("Note from Impulse"));
+        assert_eq!(stop(), None);
+        // Stopped with Esc after a note, a message that comes next isn't
+        // taken for one whose turn was stopped.
+        assert!(!with(|s| s.prompted.contains("note-pane")));
+    }
+
+    #[test]
+    fn an_archive_request_that_ends_unanswered_leaves_the_note_to_come() {
+        let asked = |folder: &str| with(|s| s.answering_archive.get(folder).cloned());
+        drop(Answering::start("/r/declined".into(), Some("p".into())));
+        assert_eq!(asked("/r/declined"), None);
+        let answering = Answering::start("/r/archived".into(), Some("p".into()));
+        answering.answered();
+        drop(answering);
+        assert_eq!(asked("/r/archived").as_deref(), Some("p"));
     }
 
     #[test]

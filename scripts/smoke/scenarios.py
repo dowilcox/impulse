@@ -1453,6 +1453,103 @@ def check_mcp(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# An agent hears when its tasks are archived: a stand-in Pi starts two with
+# Impulse's tools and asks to finish one, which stops at Land. The user's
+# Continue lands and archives it, and Pi gets a note; archiving the other by
+# hand sends one too, and Undo says it's back. `impulse tasks show` and
+# `send` say what became of a task that's gone.
+
+TASKS_ENDED = HOME / "tasks-ended"
+
+
+def setup_tasks_ended() -> None:
+    setup_tasks()
+    setup_pi()
+    write(PI_EXTENSIONS / "impulse.js", PI_EXTENSION_SOURCE.read_text())
+    write(REPO_ROOT / ".git" / "impulse" / "project.toml", '[finish]\nland = "merge"\n')
+    TASKS_ENDED.mkdir(parents=True, exist_ok=True)
+
+
+def pi_received(count: int) -> str:
+    """A file that appears once Pi has taken `count` messages."""
+    return (f"run=for i in $(seq 60); do [ \"$(grep -o deliverAs {PI_OUT / 'tasks-received.json'} 2>/dev/null "
+            f"| wc -l)\" -ge {count} ] && break; sleep 0.5; done; "
+            f"cp {PI_OUT / 'tasks-received.json'} {TASKS_ENDED}/; touch {TASKS_ENDED / f'received-{count}'}")
+
+
+TASKS_ENDED_ACTIONS = [
+    "until=prompt", "trust-project-settings", "run=pi tasks",
+    "until=40:sheet", "sleep=2", "task-sheet-create", f"until=60:file:{WORKTREES / 'land-me'}", "sleep=4",
+    "until=40:sheet", "sleep=2", "task-sheet-create", f"until=60:file:{WORKTREES / 'archive-me'}", "sleep=4",
+    f"until=40:file:{PI_OUT / 'tasks-created.json'}",
+    "select-workspace=land-me", "until=20:prompt",
+    f"run=echo 'from the task' >> README.md && git commit -qam 'Change to land' && touch {PI_OUT / 'finish-now'}",
+    f"until=90:file:{PI_OUT / 'tasks.json'}", "sleep=1", "dump=ended-waits",
+    # The user's Continue.
+    "finish-run", f"until=120:no-file:{WORKTREES / 'land-me'}", "sleep=2",
+    "select-workspace=smoke-repo", "newtab", "until=prompt",
+    pi_received(1), f"until=40:file:{TASKS_ENDED / 'received-1'}", "dump=ended-landed",
+    f"run=impulse tasks show land-me > {TASKS_ENDED / 'show.txt'} 2>&1; "
+    f"impulse tasks show {WORKTREES / 'land-me'} --json > {TASKS_ENDED / 'show.json'} 2>&1; "
+    f"impulse tasks send land-me Hi > {TASKS_ENDED / 'send.txt'} 2>&1; "
+    f"impulse tasks show never-was > {TASKS_ENDED / 'never.txt'} 2>&1; touch {TASKS_ENDED / 'asked'}",
+    f"until=30:file:{TASKS_ENDED / 'asked'}",
+    # Archived by hand, then brought back.
+    "select-workspace=archive-me", "command=archive_task", "until=10:sheet", "sheet-button=Archive",
+    f"until=30:no-file:{WORKTREES / 'archive-me'}", "until=10:toast:Archived",
+    "select-workspace=smoke-repo", "newtab", "until=prompt",
+    pi_received(2), f"until=40:file:{TASKS_ENDED / 'received-2'}",
+    "toast-action=Archived", f"until=30:file:{WORKTREES / 'archive-me'}", "sleep=1",
+    "select-workspace=smoke-repo", "newtab", "until=prompt",
+    pi_received(3), f"until=40:file:{TASKS_ENDED / 'received-3'}", "dump=ended-restored",
+]
+
+
+def check_tasks_ended(run) -> None:
+    def read(name: str) -> str:
+        file = TASKS_ENDED / name
+        return file.read_text() if file.exists() else ""
+
+    file = PI_OUT / "tasks.json"
+    asked = json.loads(file.read_text()) if file.exists() else {}
+    run.expect(len(asked.get("created", [])) == 2 and all("Started task" in c for c in asked["created"]),
+               "the agent starts two tasks", asked.get("created"))
+    finish = asked.get("finish", "")
+    run.expect("Ready to land" in finish and "Impulse sends you a note here once the task is archived" in finish,
+               "its Finish waits for the user, and says a note will follow", finish)
+    landed = git(REPO_REMOTE, "log", "main", "--format=%h %s")
+    run.expect("Change to land" in landed, "the user's Continue lands it", landed)
+
+    received = [m["text"] for m in json.loads(read("tasks-received.json") or "{}").get("received", [])]
+    if run.expect(len(received) == 3, "the agent gets three notes: landed, archived, brought back", received):
+        run.expect(received[0].startswith("Note from Impulse (sent by the app, not typed by the user):")
+                   and "The task land-me of smoke-repo" in received[0]
+                   and "merged into origin/main as " in received[0] and "its branch land-me deleted" in received[0],
+                   "the first says what it was merged into, and that its branch is gone", received[0])
+        run.expect("The task archive-me of smoke-repo" in received[1] and "its branch archive-me kept" in received[1]
+                   and "Archiving merges nothing" in received[1],
+                   "one for a task archived by hand says nothing was merged", received[1])
+        run.expect("brought the task archive-me back" in received[2], "Undo tells it the task is back", received[2])
+
+    show = read("show.txt")
+    run.expect("The task land-me was archived" in show and "merged into origin/main as " in show,
+               "tasks show says what became of an archived task", show)
+    try:
+        answer = json.loads(read("show.json"))
+    except json.JSONDecodeError:
+        answer = {}
+    run.expect(answer.get("state") == "archived" and answer.get("mergedInto") == "origin/main"
+               and answer.get("branchDeleted") is True and answer.get("name") == "land-me",
+               "by its folder's path too, as data", read("show.json"))
+    run.expect("The task land-me was archived" in read("send.txt"),
+               "a message to it is refused, saying the same", read("send.txt"))
+    run.expect("no task named never-was" in read("never.txt"), "a name no task had is still unknown", read("never.txt"))
+    file = REPO_ROOT / ".git" / "impulse" / "ended-tasks.json"
+    ended = json.loads(file.read_text())["tasks"] if file.exists() else []
+    run.expect([t["branch"] for t in ended] == ["land-me"], "a restored task isn't listed as archived", ended)
+
+
+# ---------------------------------------------------------------------------
 # Scratch: Scratch Workspace opens it (once), it closes beside others, Undo
 # brings it back, and it's kept as a window's last workspace.
 
@@ -1765,6 +1862,10 @@ SCENARIOS = [
                              "an agent finishing its own task",
      "session": folder_session(REPO_ROOT), "setup": setup_mcp, "actions": MCP_ACTIONS, "check": check_mcp,
      "timeout": 360},
+    {"name": "tasks-ended", "about": "an agent that starts tasks and asks to finish one gets a note once the user "
+                                     "has landed or archived them, or brought one back; tasks show on an archived task",
+     "session": folder_session(REPO_ROOT), "setup": setup_tasks_ended, "actions": TASKS_ENDED_ACTIONS,
+     "check": check_tasks_ended, "timeout": 480},
     {"name": "mcp-window", "about": "the window's tools: open_workspace (in the background, then asked), "
                                     "list_workspaces, get_editor_context, open_terminal typed and run, "
                                     "close_terminal, close_workspace quietly, kept and closed",

@@ -4,7 +4,8 @@
 //! script in a terminal, merges the branch into its base and pushes (a
 //! `--no-ff` merge in a throwaway worktree, `impulse_git::landing`) or
 //! pushes it for review, updates the main checkout when that's safe, and
-//! archives the task, deleting its branch if it hasn't moved. A step that
+//! archives the task, deleting its branch if it hasn't moved (and tells the
+//! agents that wait to hear of it: `Workbench::tell_task_ended`). A step that
 //! stops says why and what to do; Continue picks up from there.
 
 use std::collections::HashMap;
@@ -1752,6 +1753,7 @@ impl Workbench {
                                 task.deleted_branch_commit = cleanup.deleted_commit;
                                 kept = cleanup.kept;
                             }
+                            task.note_ended(Some(target.clone()), landed.clone());
                             task
                         });
                         (result, removed.script_failed, kept)
@@ -1768,6 +1770,7 @@ impl Workbench {
                             Err(error) => toast(window, cx, ToastKind::Warning, format!("Couldn't archive {branch}"), Some(error), None),
                             Ok(task) => {
                                 w.refresh_task_states(cx);
+                                w.tell_task_ended(&task, cx);
                                 let what = if task.deleted_branch_commit.is_some() {
                                     "The task is archived and its branch deleted."
                                 } else {
