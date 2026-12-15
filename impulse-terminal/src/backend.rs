@@ -1450,6 +1450,8 @@ pub struct TerminalBackend {
     /// changes alacritty's damage tracker does not cover (selection, search
     /// highlights, colors, focus). Starts true so the first frame paints fully.
     force_full_damage: AtomicBool,
+    /// The viewport has a row more than the screen (`set_extra_row`).
+    extra_row: AtomicBool,
     /// What the reader thread has done to the grid.
     changes: Arc<GridChanges>,
     /// `changes.version` at the last `take_damage()`.
@@ -1718,6 +1720,7 @@ impl TerminalBackend {
             wakeup_pending,
             password_input,
             force_full_damage: AtomicBool::new(true),
+            extra_row: AtomicBool::new(false),
             changes,
             damage_version: AtomicU64::new(0),
             notifier,
@@ -2121,7 +2124,7 @@ impl TerminalBackend {
             let grid = term.grid();
             (
                 *term.mode(),
-                term.screen_lines(),
+                self.viewport_rows(&term),
                 grid.display_offset() as i64,
                 grid.history_size() as i64,
                 i64::from(grid.cursor.point.line.0),
@@ -2263,7 +2266,7 @@ impl TerminalBackend {
             let grid = term.grid();
             (
                 term.mode().contains(TermMode::ALT_SCREEN),
-                term.screen_lines(),
+                self.viewport_rows(&term),
                 grid.display_offset(),
                 grid.history_size(),
                 grid.cursor.point.line.0,
@@ -2363,7 +2366,7 @@ impl TerminalBackend {
         let mode = content.mode;
         let cursor = content.cursor;
         let num_cols = term.columns();
-        let num_lines = term.screen_lines();
+        let num_lines = self.viewport_rows(&term);
         // When the viewport is scrolled into history, `display_iter` emits
         // points with negative line numbers. Shift by `display_offset` so
         // each cell maps to a 0-based viewport row.
@@ -2424,7 +2427,7 @@ impl TerminalBackend {
         let mut search_ranges = self
             .search
             .lock()
-            .map(|mut s| s.visible_matches(&term))
+            .map(|mut s| s.visible_matches(&term, num_lines))
             .unwrap_or_default();
         // The header counts each kind in a u16 (grid_buffer_size reserves
         // that much at most).
@@ -2472,7 +2475,21 @@ impl TerminalBackend {
         let mut last_contrast: Option<(RgbColor, RgbColor, RgbColor)> = None;
         // Image placeholders continue from the cell to their left.
         let mut placeholders = (i32::MIN, graphics::PlaceholderRow::default());
-        for indexed in content.display_iter {
+        let grid = term.grid();
+        let extra = (term.screen_lines()..num_lines).flat_map(|row| {
+            let line = alacritty_terminal::index::Line(row as i32 - display_offset);
+            (0..num_cols).map(move |col| {
+                let point = alacritty_terminal::index::Point::new(
+                    line,
+                    alacritty_terminal::index::Column(col),
+                );
+                alacritty_terminal::grid::Indexed {
+                    point,
+                    cell: &grid[point],
+                }
+            })
+        });
+        for indexed in content.display_iter.chain(extra) {
             let row_i32 = indexed.point.line.0 + display_offset;
             let col = indexed.point.column.0;
             if row_i32 >= 0 && (row_i32 as usize) < num_lines && col < num_cols {
@@ -2550,7 +2567,7 @@ impl TerminalBackend {
         // thread). This prevents a race where the buffer is allocated for the
         // old grid size, then write_grid_to_buffer() sees the new (larger)
         // grid and returns 0 because the buffer is too small.
-        let lines = self.rows;
+        let lines = self.rows.saturating_add(1);
         let cols = self.cols;
         // Selection can produce at most one range per visible line. Search can
         // produce one range per visible cell for dense or single-character
@@ -2705,7 +2722,7 @@ impl TerminalBackend {
         } else {
             images.row_base() + grid.history_size() as i64
         };
-        images.layer(alt, top, grid.display_offset(), grid.screen_lines())
+        images.layer(alt, top, grid.display_offset(), self.viewport_rows(&term))
     }
 
     /// An image's pixels, once it's decoded.
@@ -2727,6 +2744,20 @@ impl TerminalBackend {
         self.term
             .lock()
             .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+    }
+
+    /// Have the viewport go on for one row below the screen's height, for a
+    /// frontend scrolling by less than a row: the grid, the blocks, matches
+    /// and images then include that row. Only while scrolled back, as there
+    /// is none below the last.
+    pub fn set_extra_row(&self, extra: bool) {
+        self.extra_row.store(extra, Ordering::Relaxed);
+    }
+
+    /// The rows the viewport shows: the screen's, and the extra one.
+    fn viewport_rows<T>(&self, term: &Term<T>) -> usize {
+        let extra = self.extra_row.load(Ordering::Relaxed) && term.grid().display_offset() > 0;
+        term.screen_lines() + usize::from(extra)
     }
 
     /// How far the viewport is scrolled back into the scrollback, in lines
@@ -2796,7 +2827,7 @@ impl TerminalBackend {
     pub fn hyperlink_at(&self, col: usize, row: usize) -> Option<String> {
         let term = self.term.lock();
         let grid = term.grid();
-        if row >= grid.screen_lines() || col >= grid.columns() {
+        if row >= self.viewport_rows(&term) || col >= grid.columns() {
             return None;
         }
         let point = viewport_point(&term, col, row);

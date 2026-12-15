@@ -238,6 +238,7 @@ impl TerminalView {
     /// Highlight block `id` and scroll it to the top.
     fn go_to_block(&mut self, id: u64, cx: &mut Context<Self>) {
         self.blocks.highlighted = Some(id);
+        self.part_row = 0.0;
         self.backend.scroll_to_command_block(TerminalBlockId(id));
         cx.notify();
     }
@@ -387,6 +388,7 @@ impl TerminalView {
             }
         }
         self.blocks.cursor = Some(cursor);
+        self.part_row = 0.0;
         self.backend
             .scroll_to_command_block(TerminalBlockId(cursor));
         cx.notify();

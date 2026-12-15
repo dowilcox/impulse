@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use impulse_terminal::{TerminalBackend, TerminalConfig};
+use impulse_terminal::{CELL_STRIDE, FIXED_HEADER_SIZE, RANGE_ENTRY_SIZE};
 
 fn backend(script: &str, rows: u16) -> TerminalBackend {
     let config = TerminalConfig {
@@ -97,4 +98,43 @@ fn only_changes_are_damage() {
     assert_eq!(backend.take_damage(), Some(vec![]));
     // None of that is output.
     assert_eq!(backend.output_version(), output);
+}
+
+/// The rows of the grid's snapshot, as text.
+fn rows(backend: &TerminalBackend) -> Vec<String> {
+    let mut buffer = vec![0; backend.grid_buffer_size()];
+    let length = backend.write_grid_to_buffer(&mut buffer);
+    assert!(length > 0);
+    let number = |at: usize| usize::from(u16::from_le_bytes([buffer[at], buffer[at + 1]]));
+    let (cols, lines) = (number(0), number(2));
+    let cells = FIXED_HEADER_SIZE + (number(12) + number(14)) * RANGE_ENTRY_SIZE;
+    (0..lines)
+        .map(|row| {
+            let text: String = (0..cols)
+                .map(|col| char::from(buffer[cells + (row * cols + col) * CELL_STRIDE]))
+                .collect();
+            text.trim_end().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn an_extra_row_shows_the_one_below_the_screen() {
+    let backend = backend(
+        "for i in 1 2 3 4 5 6 7 8; do echo $i; done; printf end; sleep 60",
+        3,
+    );
+    wait_for(&backend, "end");
+    settle(&backend);
+    backend.set_extra_row(true);
+    assert_eq!(rows(&backend), ["7", "8", "end"], "none below the last row");
+    assert_eq!(backend.block_overlay().rows, 3);
+    backend.scroll(1);
+    assert_eq!(rows(&backend), ["6", "7", "8", "end"]);
+    assert_eq!(backend.block_overlay().rows, 4);
+    assert_eq!(backend.block_overlay().cursor_row, Some(3));
+    backend.scroll(100);
+    assert_eq!(rows(&backend), ["1", "2", "3", "4"]);
+    backend.set_extra_row(false);
+    assert_eq!(rows(&backend), ["1", "2", "3"]);
 }

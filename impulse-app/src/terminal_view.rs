@@ -234,6 +234,20 @@ fn wheel_lines(delta: ScrollDelta, cell_height: Pixels) -> f32 {
     }
 }
 
+/// Where scrolling by `lines` takes a view at display offset `offset` with
+/// `part` of the row below showing, as another such pair, no further down
+/// than the offset `lowest`.
+fn scrolled(offset: usize, part: f32, lines: f32, lowest: usize) -> (usize, f32) {
+    // Counted from the offset, as a long scrollback's has more digits than
+    // an f32 keeps.
+    let by = (lines - part).max(lowest as f32 - offset as f32);
+    let whole = by.ceil();
+    let part = whole - by;
+    // Less than a pixel's worth is none, so the view can rest on a row.
+    let part = if part < 0.01 { 0.0 } else { part };
+    ((offset as f32 + whole).max(0.0) as usize, part)
+}
+
 fn mouse_report(button: u8, col: usize, row: usize, release: bool, sgr: bool) -> Vec<u8> {
     if sgr {
         let end = if release { 'm' } else { 'M' };
@@ -251,7 +265,7 @@ fn mouse_report(button: u8, col: usize, row: usize, release: bool, sgr: bool) ->
 }
 
 /// What a grid snapshot was read at: the scroll place and the size.
-type GridKey = (usize, (u16, u16));
+type GridKey = (usize, (u16, u16), bool);
 
 pub fn rgba(c: KitRgba) -> Rgba {
     Rgba {
@@ -637,6 +651,10 @@ pub struct TerminalView {
     /// Lines of wheel scroll toward the next page key in a full-screen
     /// program without mouse reporting.
     page_scroll: f32,
+    /// How much of the row below the screen's shows, as a trackpad scrolls
+    /// by less than a row: the view is this part of a row further down than
+    /// the grid's display offset.
+    pub(crate) part_row: f32,
     /// Where the pointer last moved over the grid.
     pointer: Point<Pixels>,
     /// The hovered web link's target, shown after `LINK_TIP_DELAY`.
@@ -981,6 +999,7 @@ impl TerminalView {
             motion_cell: None,
             scroll_remainder: 0.0,
             page_scroll: 0.0,
+            part_row: 0.0,
             pointer: Point::default(),
             link_tip: None,
             _link_tip_timer: None,
@@ -1388,10 +1407,19 @@ impl TerminalView {
     /// The grid, the block overlay and the modes, read again only when
     /// they changed (a blink or a hover reuses the last ones).
     fn snapshot(&mut self) -> (Option<Rc<Grid>>, BlockOverlay, TerminalMode) {
+        // Whole rows at the bottom, and for programs that own the grid.
+        if self.part_row > 0.0 && (self.backend.display_offset() == 0 || !self.scrolls_smoothly()) {
+            self.part_row = 0.0;
+        }
+        self.backend.set_extra_row(self.part_row > 0.0);
         if !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty()) {
             self.grid_dirty = true;
         }
-        let key = (self.backend.display_offset(), self.backend.dimensions());
+        let key = (
+            self.backend.display_offset(),
+            self.backend.dimensions(),
+            self.part_row > 0.0,
+        );
         let grid = match &self.grid_cache {
             Some((grid, at)) if !self.grid_dirty && *at == key => Some(grid.clone()),
             _ => {
@@ -1583,8 +1611,19 @@ impl TerminalView {
         let row = self.row_layout.row_at(y.max(px(0.)));
         (
             col.min(self.size.0.saturating_sub(1) as usize),
-            row.min(self.size.1.saturating_sub(1) as usize),
+            row.min((self.size.1 as usize + self.extra_rows()).saturating_sub(1)),
         )
+    }
+
+    /// 1 while a part of the row below the screen's shows.
+    fn extra_rows(&self) -> usize {
+        usize::from(self.part_row > 0.0)
+    }
+
+    /// A trackpad moves the view by the pixel, not by the row: not in a
+    /// program that draws the whole screen or is told of the wheel.
+    fn scrolls_smoothly(&self) -> bool {
+        !self.backend.mode().contains(TerminalMode::ALT_SCREEN) && !self.mouse_reporting()
     }
 
     /// Right-click: the terminal's menu, with the clicked block's actions
@@ -2045,7 +2084,12 @@ impl TerminalView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let lines = wheel_lines(event.delta, self.metrics.height) + self.scroll_remainder;
+        let lines = wheel_lines(event.delta, self.metrics.height);
+        if matches!(event.delta, ScrollDelta::Pixels(_)) && self.scrolls_smoothly() {
+            self.scroll_remainder = 0.0;
+            return self.scroll_smoothly(lines, cx);
+        }
+        let lines = lines + self.scroll_remainder;
         let whole = lines.trunc();
         self.scroll_remainder = lines - whole;
         if whole == 0.0 {
@@ -2077,13 +2121,42 @@ impl TerminalView {
             }
         } else {
             let mut delta = whole as i32;
-            // Scrolling down stops where the tucked-away prompt begins.
-            if let (true, Some(floor), false) = (delta < 0, self.tuck.floor, self.command_running) {
+            if delta < 0 {
                 let offset = self.backend.display_offset() as i32;
-                delta = delta.max(floor as i32 - offset).min(0);
+                delta = delta.max(self.lowest_offset() as i32 - offset).min(0);
             }
+            self.part_row = 0.0;
             if delta != 0 {
                 self.backend.scroll(delta);
+            }
+        }
+        self.hover_cell = None;
+        cx.notify();
+    }
+
+    /// The display offset scrolling down stops at: where the tucked-away
+    /// prompt begins.
+    fn lowest_offset(&self) -> usize {
+        self.tuck
+            .floor
+            .filter(|_| !self.command_running)
+            .unwrap_or(0)
+    }
+
+    /// Move the view by `lines`, whole or not, up into the scrollback when
+    /// positive.
+    fn scroll_smoothly(&mut self, lines: f32, cx: &mut Context<Self>) {
+        let offset = self.backend.display_offset();
+        let (to, part) = scrolled(offset, self.part_row, lines, self.lowest_offset());
+        if (to, part) == (offset, self.part_row) {
+            return;
+        }
+        self.part_row = part;
+        if to != offset {
+            self.backend.scroll(to as i32 - offset as i32);
+            if self.backend.display_offset() < to {
+                // The scrollback's top.
+                self.part_row = 0.0;
             }
         }
         self.hover_cell = None;
@@ -2253,6 +2326,7 @@ impl TerminalView {
 
     fn page_up(&mut self, _: &ScrollPageUp, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-pageup", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(self.size.1 as i32 - 1);
         }
         cx.notify();
@@ -2260,6 +2334,7 @@ impl TerminalView {
 
     fn page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-pagedown", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(-(self.size.1 as i32 - 1));
         }
         cx.notify();
@@ -2267,6 +2342,7 @@ impl TerminalView {
 
     fn scroll_top(&mut self, _: &ScrollToTop, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-home", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(i32::MAX / 2);
         }
         cx.notify();
@@ -2628,6 +2704,11 @@ impl RowLayout {
         }
     }
 
+    /// What row `row` takes: nothing, or a run's one gap, when collapsed.
+    fn height_of(&self, row: usize) -> Pixels {
+        self.top(row + 1) - self.top(row)
+    }
+
     /// A block's top edge, where its separator goes: in the middle of the
     /// collapsed gap above it, if there is one.
     fn border(&self, row: usize) -> Pixels {
@@ -2690,6 +2771,8 @@ struct Frame {
     /// Rows drawn: those above the prompt the input bar stands in for.
     draw_rows: usize,
     y_offset: Pixels,
+    /// The screen's rows, when the view is scrolled by a part of one.
+    cut_to: Option<usize>,
     layout: RowLayout,
     /// Blocks moved to or selected (accent wash and stripe).
     emphasized: HashSet<u64>,
@@ -2708,6 +2791,11 @@ struct Frame {
 }
 
 impl Frame {
+    /// Whether blocks are marked out.
+    fn decorates(&self) -> bool {
+        self.decorate && !self.overlay.alt_screen && !self.mode.contains(TerminalMode::ALT_SCREEN)
+    }
+
     /// The sticky header: "❯ command" (cut to fit) and the block's status
     /// on a bar over the top row, with the failed or running stripe.
     fn paint_sticky_header(
@@ -2811,6 +2899,27 @@ impl Frame {
             window.paint_quad(fill(bounds, cell_hsla(bg)));
             return;
         };
+        // Scrolled by a part of a row, the first and last rows are cut off
+        // where whole ones end.
+        let Some(screen) = self.cut_to else {
+            self.paint_rows(grid, bounds, window, cx);
+            return self.paint_pinned(grid, bounds, window, cx);
+        };
+        window.paint_quad(fill(bounds, cell_hsla(bg)));
+        let rows = gpui_kit::ContentMask {
+            bounds: Bounds::new(
+                bounds.origin + point(px(0.), px(PADDING)),
+                size(bounds.size.width, self.metrics.height * screen as f32),
+            ),
+        };
+        window.with_content_mask(Some(rows), |window| {
+            self.paint_rows(grid, bounds, window, cx)
+        });
+        self.paint_pinned(grid, bounds, window, cx)
+    }
+
+    fn paint_rows(&self, grid: &Grid, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let bg = rgb_color(&self.theme.terminal_bg);
         let rows = self.draw_rows.min(grid.rows);
         let m = self.metrics;
         let origin = bounds.origin + point(px(PADDING), px(PADDING) + self.y_offset);
@@ -2828,9 +2937,7 @@ impl Frame {
         let muted = KitRgba::from_hex(&self.theme.fg_muted);
         let red = KitRgba::from_hex(&self.theme.red);
         let fg = KitRgba::from_hex(&self.theme.fg);
-        let decorate = self.decorate
-            && !self.overlay.alt_screen
-            && !self.mode.contains(TerminalMode::ALT_SCREEN);
+        let decorate = self.decorates();
         let block_rows = |start: i32, end: i32| {
             let start = start.max(0) as usize;
             let end = (end.max(0) as usize).min(rows.saturating_sub(1));
@@ -3229,7 +3336,18 @@ impl Frame {
                 }
             });
         }
+    }
 
+    /// What lies over the rows where they are: the sticky header, hints.
+    fn paint_pinned(&self, grid: &Grid, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let bg = rgb_color(&self.theme.terminal_bg);
+        let rows = self.draw_rows.min(grid.rows);
+        let m = self.metrics;
+        let origin = bounds.origin + point(px(PADDING), px(PADDING) + self.y_offset);
+        let layout = &self.layout;
+        let muted = KitRgba::from_hex(&self.theme.fg_muted);
+        let red = KitRgba::from_hex(&self.theme.red);
+        let decorate = self.decorates();
         // Warp-style sticky header: when a block starts above the viewport,
         // its command stays along the top edge so you know whose output
         // you're reading.
@@ -3808,6 +3926,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let rows = grid.rows as i32;
+        // The screen's rows, without the one scrolled partly into view.
+        let screen = rows - self.extra_rows() as i32;
         let mut last = rows - 1;
         let mut anchor = false;
         // An image hanging below the last output is content too: one placed
@@ -3836,9 +3956,9 @@ impl TerminalView {
                 anchor = !fills;
                 // Not by a grid whose resize hasn't landed: the bar grows as
                 // a command ends, and the frame after that has the rows.
-                let fitted = (grid.cols, grid.rows) == (self.size.0 as usize, self.size.1 as usize);
+                let fitted = (grid.cols, screen) == (self.size.0 as usize, self.size.1 as i32);
                 if fills && self.tuck.armed && fitted {
-                    let hidden = (rows - 1) - last;
+                    let hidden = (screen - 1) - last;
                     if hidden <= 0 {
                         self.tuck.armed = false;
                     } else if !self.tuck.pending {
@@ -3846,6 +3966,7 @@ impl TerminalView {
                         self.tuck.scrolled = true;
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |view, cx| {
+                                view.part_row = 0.0;
                                 view.backend.scroll(hidden);
                                 view.tuck.pending = false;
                                 view.tuck.output = view.backend.output_version();
@@ -3878,10 +3999,17 @@ impl TerminalView {
         let ch = self.metrics.height;
         self.row_layout = RowLayout::new(ch, collapsed);
         // The last row meets the bar; collapsed rows free space at the top.
-        self.y_offset = if (anchor || collapsing) && last >= 0 {
-            (ch * rows as f32 - (self.row_layout.top(last as usize) + ch)).max(px(0.))
+        let part = self.part_row;
+        let hidden = if last == screen {
+            // What's still to come of the row scrolled partly into view.
+            self.row_layout.height_of(last as usize) * (1.0 - part)
         } else {
             px(0.)
+        };
+        self.y_offset = if (anchor || collapsing) && last >= 0 {
+            (ch * screen as f32 + hidden - self.row_layout.top(last as usize + 1)).max(-ch)
+        } else {
+            ch * -part
         };
         self.draw_rows = draw_rows;
     }
@@ -4123,6 +4251,7 @@ impl TerminalView {
                                         .then(|| colors(&view.theme).palette),
                                     draw_rows: view.draw_rows,
                                     y_offset: view.y_offset,
+                                    cut_to: (view.part_row > 0.0).then_some(view.size.1 as usize),
                                     layout: view.row_layout.clone(),
                                     emphasized,
                                     bookmarks: view.blocks.bookmarks.clone(),
@@ -4422,6 +4551,28 @@ mod pace_tests {
 
     const NONE: Duration = Duration::ZERO;
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn a_trackpad_scrolls_by_parts_of_a_row() {
+        let near = |(offset, part): (usize, f32), to: usize, rest: f32| {
+            assert!(
+                offset == to && (part - rest).abs() < 0.001,
+                "{offset} {part}"
+            );
+        };
+        // Up by a quarter row: the row above, three quarters of it hidden,
+        // and three quarters of the one that was last.
+        near(scrolled(0, 0.0, 0.25, 0), 1, 0.75);
+        near(scrolled(1, 0.75, 0.5, 0), 1, 0.25);
+        near(scrolled(1, 0.25, 0.25, 0), 1, 0.0);
+        near(scrolled(1, 0.0, 2.5, 0), 4, 0.5);
+        // And down again, as far as the prompt tucked away.
+        near(scrolled(4, 0.5, -1.25, 0), 3, 0.75);
+        near(scrolled(3, 0.75, -9.0, 2), 2, 0.0);
+        near(scrolled(3, 0.75, -9.0, 0), 0, 0.0);
+        near(scrolled(0, 0.0, -0.5, 0), 0, 0.0);
+        near(scrolled(900_001, 0.5, 0.25, 0), 900_001, 0.25);
+    }
 
     #[test]
     fn only_later_output_brings_a_tucked_prompt_back() {

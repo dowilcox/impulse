@@ -474,7 +474,7 @@ Hints cover only what's visible on screen. When there's nothing to label, a noti
 
 Each terminal keeps **Scrollback lines** (`terminal_scrollback`, 10,000 by default, up to 1,000,000) of output. A change applies to terminals you open afterward.
 
-- Scroll with the trackpad or wheel. While you're scrolled up, new output doesn't move the view; scroll back to the bottom to follow it again. Running a command, or typing to a program in the grid, jumps to the bottom.
+- Scroll with the trackpad, which moves the output by the pixel, or the wheel, by whole lines. While you're scrolled up, new output doesn't move the view; scroll back to the bottom to follow it again. Running a command, or typing to a program in the grid, jumps to the bottom.
 - **Scroll to bottom on output** (`terminal_scroll_on_output`, on by default) keeps the view at the newest output.
 - In a full-screen program that doesn't use the mouse, scrolling sends Page Up and Page Down to it.
 

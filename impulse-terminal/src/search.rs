@@ -585,20 +585,20 @@ impl TerminalSearch {
         self.first_from = None;
     }
 
-    /// Return all match ranges visible in the current viewport for the grid
-    /// snapshot buffer. These ranges drive the amber highlight rendering.
-    pub fn visible_matches<T>(&mut self, term: &Term<T>) -> Vec<HighlightRange> {
+    /// Return all match ranges visible in the viewport, `num_lines` rows
+    /// from its top, for the grid snapshot buffer. These ranges drive the amber highlight rendering.
+    pub fn visible_matches<T>(&mut self, term: &Term<T>, num_lines: usize) -> Vec<HighlightRange> {
         let regex = match self.regex.as_mut() {
             Some(r) => r,
             None => return Vec::new(),
         };
 
-        let num_lines = term.screen_lines();
         let num_cols = term.columns();
         let mut ranges = Vec::new();
 
         // Search through the entire visible viewport.
-        let (start, end, display_offset) = Self::viewport_bounds(term);
+        let (start, mut end, display_offset) = Self::viewport_bounds(term);
+        end.line = Line(num_lines as i32 - 1 - display_offset);
 
         // Use regex_search_right to iterate through all matches in the viewport.
         let mut cursor = start;
@@ -983,7 +983,7 @@ mod tests {
             let total = find(&mut search, &terminal, pattern).total;
             (
                 total,
-                terminal.with(|term, _| search.visible_matches(term).len()),
+                terminal.with(|term, _| search.visible_matches(term, term.screen_lines()).len()),
             )
         };
         assert_eq!(count("b"), (3, 3));

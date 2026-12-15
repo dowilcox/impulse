@@ -375,6 +375,23 @@ fn report(label: &str, value: Value) {
 
 // MARK: The run
 
+/// Scroll by `points` over the middle of the first window.
+fn wheel(points: f32, cx: &mut App) {
+    use gpui_kit::{point, px, PlatformInput, ScrollDelta, ScrollWheelEvent};
+    let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        let size = window.viewport_size();
+        let event = ScrollWheelEvent {
+            position: point(size.width * 0.6, size.height * 0.5),
+            delta: ScrollDelta::Pixels(point(px(0.), px(points))),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::ScrollWheel(event), cx);
+    });
+}
+
 /// The first window's workbench, with its window.
 fn with_workbench<R>(
     cx: &mut App,
@@ -432,11 +449,17 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 ///     sleep=<seconds>
 ///     until=[<seconds>:]<condition>   wait until it holds (30 s by default)
 ///     frames=<label>:<kind>[:<count>] frames timed (`time_frames`)
+///     wheel=<points>                  a trackpad's scroll over the middle of
+///                                     the window, up when positive
 ///     task=<title>                    New Task with that title, created
 ///     agent-sheet-apply               Agent Integration's Install/Remove
 async fn perform(action: &str, cx: &mut AsyncApp) {
     if let Some(seconds) = action.strip_prefix("sleep=") {
         return sleep(cx, seconds.parse().unwrap_or(0.)).await;
+    }
+    if let Some(points) = action.strip_prefix("wheel=") {
+        let points = points.parse::<f32>().unwrap_or(0.);
+        return cx.update(|cx| wheel(points, cx));
     }
     if let Some(spec) = action.strip_prefix("until=") {
         let (timeout, condition) = match spec.split_once(':') {

@@ -98,6 +98,7 @@ impl TerminalView {
         };
         match find.query.pattern() {
             Some(pattern) => {
+                self.part_row = 0.0;
                 self.backend.search(&pattern);
             }
             None => self.backend.search_clear(),
@@ -113,6 +114,7 @@ impl TerminalView {
         if find.query.pattern().is_none() {
             return;
         }
+        self.part_row = 0.0;
         if forward {
             self.backend.search_next();
         } else {
