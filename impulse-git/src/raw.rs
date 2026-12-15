@@ -64,6 +64,23 @@ pub(crate) fn with_repo<R>(path: &str, body: impl FnOnce(&Repository) -> R) -> R
     Ok(result)
 }
 
+/// Which file a path is and when it was last written; `None` for none.
+pub(crate) type Stamp = Option<(u64, SystemTime, u64)>;
+
+pub(crate) fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let id = 0;
+    // A folder's time changes with every file written in it: only which
+    // folder it is counts.
+    if meta.is_dir() {
+        return Some((id, SystemTime::UNIX_EPOCH, 0));
+    }
+    Some((id, meta.modified().ok()?, meta.len()))
+}
+
 /// How many repositories short reads have left open; for tests.
 #[doc(hidden)]
 pub fn idle_handle_count() -> usize {

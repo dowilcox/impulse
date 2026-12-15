@@ -2,11 +2,13 @@
 //! editor diffs its buffer against (the index version).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use git2::{Oid, Repository};
+
 use crate::operations::{git_with, Call};
-use crate::raw::{canonical_path, open_repo, unix_time, workdir};
+use crate::raw::{canonical_path, open_repo, stamp, unix_time, workdir, Stamp};
 use crate::MAX_DIFF_CONTENT_SIZE;
 
 /// Who last changed a line.
@@ -112,14 +114,74 @@ pub fn blame(path: &str, root: &str) -> HashMap<usize, BlameLine> {
 /// (every line is new); `None` when it isn't in a repository, is ignored, or
 /// is binary.
 pub fn base_content(absolute_path: &str) -> Option<String> {
-    let repo = open_repo(absolute_path).ok()?;
-    let workdir = workdir(&repo).ok()?;
+    let canonical = canonical_path(absolute_path).unwrap_or_else(|| absolute_path.to_string());
+    base_in(&open_repo(absolute_path).ok()?, &canonical, None)?.ok()
+}
+
+/// Which index version of a file `base_content` gave, to read it again only
+/// when it's another one (`base_content_if_changed`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BaseVersion {
+    file: String,
+    entry: Oid,
+    index: PathBuf,
+    written: Stamp,
+}
+
+/// `base_content`, unless the file's index entry is still the one `known`
+/// tells of: then `None`. While the index wasn't written since, that takes
+/// no reading of it (20 ms in a large repository). `known` is kept up for
+/// the next time: empty for a file that isn't in the index, whose answer
+/// ignore files change too.
+pub fn base_content_if_changed(
+    absolute_path: &str,
+    known: &mut Option<BaseVersion>,
+) -> Option<Option<String>> {
+    let file = canonical_path(absolute_path).unwrap_or_else(|| absolute_path.to_string());
+    let before = known.take().filter(|known| known.file == file);
+    if let Some(before) = &before {
+        if before.written.is_some() && stamp(&before.index) == before.written {
+            *known = Some(before.clone());
+            return None;
+        }
+    }
+    let Ok(repo) = open_repo(absolute_path) else {
+        return Some(None);
+    };
+    let index = repo.path().join("index");
+    // Before it's read: written meanwhile, it's read again next time.
+    let written = stamp(&index);
+    let mut entry = None;
+    let content = base_in(&repo, &file, Some((&mut entry, before.map(|b| b.entry))));
+    *known = entry.map(|entry| BaseVersion {
+        file,
+        entry,
+        index,
+        written,
+    });
+    match content {
+        Some(Err(Unchanged)) => None,
+        content => Some(content.and_then(Result::ok)),
+    }
+}
+
+/// The file's index entry is the one already known.
+struct Unchanged;
+
+/// `base_content` of the file at `canonical` in `repo`. With `version`, the
+/// file's index entry goes in its first part, and one that's the second part
+/// isn't read again.
+fn base_in(
+    repo: &Repository,
+    canonical: &str,
+    version: Option<(&mut Option<Oid>, Option<Oid>)>,
+) -> Option<Result<String, Unchanged>> {
+    let workdir = workdir(repo).ok()?;
     let prefix = if workdir.ends_with('/') {
         workdir
     } else {
         format!("{workdir}/")
     };
-    let canonical = canonical_path(absolute_path).unwrap_or_else(|| absolute_path.to_string());
     let relative = canonical.strip_prefix(&prefix)?;
 
     let index = repo.index().ok()?;
@@ -128,11 +190,17 @@ pub fn base_content(absolute_path: &str) -> Option<String> {
         if repo.is_path_ignored(relative).unwrap_or(false) {
             return None;
         }
-        return Some(String::new());
+        return Some(Ok(String::new()));
     };
+    if let Some((found, known)) = version {
+        *found = Some(entry.id);
+        if known == Some(entry.id) {
+            return Some(Err(Unchanged));
+        }
+    }
     let blob = repo.find_blob(entry.id).ok()?;
     if blob.is_binary() || blob.size() as u64 > MAX_DIFF_CONTENT_SIZE {
         return None;
     }
-    String::from_utf8(blob.content().to_vec()).ok()
+    String::from_utf8(blob.content().to_vec()).ok().map(Ok)
 }

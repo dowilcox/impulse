@@ -53,7 +53,7 @@ pub use branches::{
 };
 pub use changed_files::{changed_files, ChangeSet, ChangedFile};
 pub use cli::{CliError, CliOutput, ErrorKind};
-pub use git_blame::{base_content, BlameLine};
+pub use git_blame::{base_content, base_content_if_changed, BaseVersion, BlameLine};
 pub use history_query::HistoryQuery;
 pub use hunks::{file_hunks, DiffHunk, DiffLine, DiffLineKind, FileHunks, WordSpan};
 pub use markers::{diff_markers, DiffMarker};

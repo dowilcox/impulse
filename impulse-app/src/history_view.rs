@@ -207,6 +207,12 @@ pub struct HistoryView {
     /// spinner shows under the rows.
     paging: bool,
     exhausted: bool,
+    /// Nothing was read yet: it is when it's first drawn, or asked for a
+    /// commit (a restored tab may stay hidden).
+    unread: bool,
+    /// The repository changed since the last read, which follows when it's
+    /// next drawn: a hidden tab doesn't follow every change.
+    stale: bool,
     error: Option<String>,
     /// A commit to select once its page is loaded (Show Commit for This
     /// Line).
@@ -257,7 +263,8 @@ impl HistoryView {
             // snapshot as it was, so this comes from the watcher's events.
             cx.subscribe(&repository, |view, _, event: &RepositoryEvent, cx| {
                 if event.moves_refs() {
-                    view.schedule_refresh(cx);
+                    view.stale = true;
+                    cx.notify();
                 }
             }),
             // The snapshot changed (not for progress lines): refresh too.
@@ -267,7 +274,8 @@ impl HistoryView {
                     let now = repository.read(cx).generation;
                     if now != seen {
                         seen = now;
-                        view.schedule_refresh(cx);
+                        view.stale = true;
+                        cx.notify();
                     }
                 })
             },
@@ -277,7 +285,7 @@ impl HistoryView {
             path: path.clone(),
             query: HistoryQuery::default(),
         };
-        let mut view = HistoryView {
+        HistoryView {
             root,
             trust,
             path,
@@ -311,6 +319,8 @@ impl HistoryView {
             loading: false,
             paging: false,
             exhausted: false,
+            unread: true,
+            stale: false,
             error: None,
             reveal: None,
             graph_height: load_graph_height(),
@@ -318,9 +328,16 @@ impl HistoryView {
             _query_reload: None,
             _refresh: None,
             _subscriptions: subscriptions,
-        };
-        view.reload(cx);
-        view
+        }
+    }
+
+    /// Drawn: read history the first time, and what changed since.
+    fn read_if_needed(&mut self, cx: &mut Context<Self>) {
+        if self.unread {
+            self.reload(cx);
+        } else if std::mem::take(&mut self.stale) {
+            self.schedule_refresh(cx);
+        }
     }
 
     /// "History · trailhead", or the followed file's name.
@@ -377,6 +394,8 @@ impl HistoryView {
     /// Read history from the start.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
+        self.unread = false;
+        self.stale = false;
         self.clear(cx);
         self.tips = None;
         self.loading = false;
@@ -683,6 +702,9 @@ impl HistoryView {
     /// it's there (at most a few thousand commits back).
     pub fn reveal(&mut self, sha: String, cx: &mut Context<Self>) {
         self.reveal = Some(sha);
+        if self.unread {
+            return self.reload(cx);
+        }
         self.reveal_pending(cx);
     }
 
@@ -1385,6 +1407,7 @@ fn paint_graph(
 
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.read_if_needed(cx);
         let p = self.palette.clone();
         let lanes = if self.shows_graph() {
             self.max_lanes

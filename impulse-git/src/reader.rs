@@ -13,11 +13,11 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use git2::{Repository, Status, StatusOptions, StatusShow};
 
-use crate::raw::{canonical_path, lexically_normalized, lossy, open_repo, workdir};
+use crate::raw::{canonical_path, lexically_normalized, lossy, open_repo, stamp, workdir, Stamp};
 use crate::snapshot::{snapshot_of, RepoSnapshot, StatusSections};
 use crate::status::{by_folder, status_code};
 
@@ -44,23 +44,6 @@ struct Kept {
     repo: Repository,
     opened: Instant,
     stamps: Vec<(PathBuf, Stamp)>,
-}
-
-/// Which file a path is and when it was last written; `None` for none.
-type Stamp = Option<(u64, SystemTime, u64)>;
-
-fn stamp(path: &PathBuf) -> Stamp {
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let id = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let id = 0;
-    // A folder's time changes with every file written in it: only which
-    // folder it is counts.
-    if meta.is_dir() {
-        return Some((id, SystemTime::UNIX_EPOCH, 0));
-    }
-    Some((id, meta.modified().ok()?, meta.len()))
 }
 
 impl Kept {
