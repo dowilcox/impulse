@@ -721,8 +721,6 @@ pub enum TerminalViewEvent {
     Notice(String),
     /// A command finished, with its exit status when the shell said.
     CommandEnded(Option<i32>),
-    /// The shell's directory changed (OSC 7).
-    DirectoryChanged(String),
 }
 
 impl gpui_kit::EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -841,9 +839,8 @@ impl TerminalView {
             let Some(dir) = dir else { continue };
             let _ = view.update(cx, |view, cx| {
                 if !view.osc7_seen && dir != view.cwd {
-                    view.cwd = dir.clone();
+                    view.cwd = dir;
                     view.refresh_branch(cx);
-                    cx.emit(TerminalViewEvent::DirectoryChanged(dir));
                     cx.notify();
                 }
             });
@@ -1151,9 +1148,8 @@ impl TerminalView {
                 TerminalEvent::CwdChanged(path) => {
                     self.osc7_seen = true;
                     if path != self.cwd {
-                        self.cwd = path.clone();
+                        self.cwd = path;
                         self.refresh_branch(cx);
-                        cx.emit(TerminalViewEvent::DirectoryChanged(path));
                     }
                 }
                 TerminalEvent::PromptStart => {

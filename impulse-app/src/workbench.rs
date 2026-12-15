@@ -175,6 +175,8 @@ pub struct Workbench {
     theme_id: String,
     /// The Increase Contrast the palette was made with.
     contrast: bool,
+    /// The settings the tabs were last styled with (`apply_settings`).
+    styled: impulse_kit::settings::Settings,
     /// The command palette and quick open (`palette.rs`).
     pub(crate) command_palette: Entity<crate::palette::Palette>,
     _settings: gpui_kit::Subscription,
@@ -328,6 +330,7 @@ impl Workbench {
             theme_override: args.theme.clone(),
             theme_id,
             contrast,
+            styled: settings.clone(),
             command_palette: {
                 let (workbench, colors) = (cx.weak_entity(), palette.clone());
                 cx.new(|cx| crate::palette::Palette::new(workbench, colors, window, cx))
@@ -475,6 +478,7 @@ impl Workbench {
             self.sidebar_seen = sidebar;
             self.sidebar_shown = sidebar.0;
             self.sidebar_px = sidebar.1 as f32;
+            cx.notify();
         }
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
         let theme_id = self
@@ -482,6 +486,16 @@ impl Workbench {
             .clone()
             .unwrap_or_else(|| settings.color_scheme.clone());
         let contrast = crate::display_options::increase_contrast(cx);
+        // Restyling every tab costs several milliseconds: not when only
+        // state kept for new windows changed (the open files, this
+        // window's size at quit).
+        let same_look = self.styled.looks_like(&settings)
+            && theme_id == self.theme_id
+            && contrast == self.contrast;
+        self.styled = settings.clone();
+        if same_look {
+            return;
+        }
         if theme_id != self.theme_id || contrast != self.contrast {
             if theme_id != self.theme_id && window.is_window_active() {
                 self.report_theme_problem(&theme_id, window, cx);
@@ -641,18 +655,6 @@ impl Workbench {
                     workbench.open_commit(sha.clone(), cwd, window, cx)
                 }
                 TerminalViewEvent::Notice(notice) => workbench.set_notice(notice.clone(), cx),
-                // Where the next launch starts (Swift's lastDirectory): the
-                // terminal in front, not one cd-ing in the background.
-                TerminalViewEvent::DirectoryChanged(dir) => {
-                    let in_front = matches!(
-                        workbench.focused_surface(),
-                        Some(Surface::Terminal(t)) if t == terminal
-                    );
-                    if in_front && SettingsStore::get(cx).last_directory != *dir {
-                        let dir = dir.clone();
-                        SettingsStore::update(cx, |s| s.last_directory = dir);
-                    }
-                }
                 _ => {}
             },
         )

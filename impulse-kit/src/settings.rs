@@ -203,6 +203,8 @@ settings! {
     /// Fetch open repositories every N minutes (0 = off).
     git_auto_fetch_minutes: i64 = "git_auto_fetch_minutes" => 0,
     review_context_lines: i64 = "review_context_lines" => 3,
+    /// Where the next launch started, in older versions: read and kept, no
+    /// longer written.
     last_directory: String = "last_directory" => String::new(),
     open_files: Vec<String> = "open_files" => Vec::new(),
     // -- Editor --
@@ -329,6 +331,21 @@ impl Settings {
         }
         self.window_width = self.window_width.clamp(400, 10000);
         self.window_height = self.window_height.clamp(300, 10000);
+    }
+
+    /// Whether `other` differs only in the state Impulse keeps in the file
+    /// for new windows (a window's size, the open files, the sidebar's
+    /// width): nothing on screen is drawn from it.
+    pub fn looks_like(&self, other: &Settings) -> bool {
+        let state = Settings {
+            window_width: other.window_width,
+            window_height: other.window_height,
+            sidebar_width: other.sidebar_width,
+            last_directory: other.last_directory.clone(),
+            open_files: other.open_files.clone(),
+            ..self.clone()
+        };
+        state == *other
     }
 
     /// Move fonts still on an old platform default ("monospace", "SF Mono")
@@ -1189,6 +1206,24 @@ pub fn json_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_state_changes_nothing_on_screen() {
+        let settings = Settings::default();
+        let mut resized = settings.clone();
+        resized.window_width += 100;
+        resized.window_height += 100;
+        resized.sidebar_width += 20;
+        resized.open_files = vec!["/p/a.rs".into()];
+        resized.last_directory = "/p".into();
+        assert!(settings.looks_like(&resized));
+        let mut themed = resized.clone();
+        themed.color_scheme = "dracula".into();
+        assert!(!settings.looks_like(&themed));
+        let mut font = settings.clone();
+        font.font_size += 1;
+        assert!(!settings.looks_like(&font));
+    }
 
     #[test]
     fn defaults_round_trip() {

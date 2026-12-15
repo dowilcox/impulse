@@ -77,8 +77,9 @@ impl SettingsStore {
         match store.file.load(true) {
             Some(settings) => {
                 store.base = settings.clone();
-                if settings != store.settings || had_warning {
-                    store.settings = settings;
+                let same = !had_warning && settings.looks_like(&store.settings);
+                store.settings = settings;
+                if !same {
                     cx.refresh_windows();
                 }
             }
@@ -91,7 +92,8 @@ impl SettingsStore {
         }
     }
 
-    /// Change settings and save them.
+    /// Change settings and save them. The windows draw again, unless only
+    /// state kept for new windows changed (`Settings::looks_like`).
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
         let store = cx.global_mut::<SettingsStore>();
         let mut settings = store.settings.clone();
@@ -100,11 +102,16 @@ impl SettingsStore {
         if settings == store.settings {
             return;
         }
-        store.settings = settings;
-        if store.save() {
+        let before = std::mem::replace(&mut store.settings, settings);
+        let merged = store.save();
+        // What was saved may hold changes made outside Impulse too.
+        let same = store.settings.looks_like(&before);
+        if merged {
             cx.defer(announce_merge);
         }
-        cx.refresh_windows();
+        if !same {
+            cx.refresh_windows();
+        }
     }
 
     /// Write the settings; true when the file had changed outside Impulse
