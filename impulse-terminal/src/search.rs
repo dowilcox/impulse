@@ -523,6 +523,17 @@ impl TerminalSearch {
                 });
                 if let Some(hit) = first {
                     self.last_match = Some((hit, matches.epoch));
+                } else if let Some((hit, epoch)) = self.last_match {
+                    // The rows moved since it was found (the find bar takes
+                    // some as it opens): the match nearest to where it was.
+                    if epoch != matches.epoch {
+                        let next = matches.hits.partition_point(|h| h.at() < hit.at());
+                        let near = [Some(next), next.checked_sub(1)]
+                            .into_iter()
+                            .filter_map(|i| matches.hits.get(i?))
+                            .min_by_key(|h| (h.row - hit.row).abs());
+                        self.last_match = near.map(|hit| (*hit, matches.epoch));
+                    }
                 }
                 self.matches = Some(matches);
                 first.is_some() && self.current(rows).is_some()
@@ -547,15 +558,18 @@ impl TerminalSearch {
             return stats;
         };
         stats.capped = matches.capped;
-        if matches.epoch != rows.epoch {
-            stats.total = matches.hits.len();
-            return stats;
-        }
-        let hits = &matches.hits[matches.kept(rows)..];
+        // Rows that have moved since can't be told from ones gone.
+        let kept = if matches.epoch == rows.epoch {
+            matches.kept(rows)
+        } else {
+            0
+        };
+        let hits = &matches.hits[kept..];
         stats.total = hits.len();
         stats.current = self
-            .current(rows)
-            .and_then(|hit| hits.binary_search_by_key(&hit.at(), Hit::at).ok())
+            .last_match
+            .filter(|(_, epoch)| *epoch == matches.epoch)
+            .and_then(|(hit, _)| hits.binary_search_by_key(&hit.at(), Hit::at).ok())
             .map_or(0, |i| i + 1);
         stats
     }
@@ -859,11 +873,30 @@ mod tests {
         }
         let stats = terminal.with(|_, rows| search.stats(rows));
         assert_eq!((stats.total, stats.current), (30, 1));
-        // And one after the count: what it found is from another layout.
+        // And one after the count, which stands until the next.
         terminal.resize(20, 10);
-        assert_eq!(terminal.with(|_, rows| search.stats(rows)).current, 0);
+        let stats = terminal.with(|_, rows| search.stats(rows));
+        assert_eq!((stats.total, stats.current), (30, 1));
         finish(&mut search, &terminal);
         assert_eq!(terminal.with(|_, rows| search.stats(rows)).total, 30);
+    }
+
+    #[test]
+    fn the_current_match_stays_when_the_find_bar_takes_a_row() {
+        let terminal = Terminal::new(20, 10, &numbered(0..950));
+        terminal.print(b"needle a, needle b\r\nend");
+        let mut search = TerminalSearch::new();
+        terminal.with(|term, rows| search.search(term, rows, "needle"));
+        terminal.with(|term, rows| search.search_next(term, rows));
+        let job = terminal.with(|_, rows| search.job(rows, Arc::clone(&terminal)));
+        terminal.resize(20, 9);
+        let mut job = job.expect("a job");
+        while let Some(step) = job.next() {
+            terminal.with(|_, rows| search.progress(rows, step));
+        }
+        let stats = terminal.with(|_, rows| search.stats(rows));
+        assert_eq!((stats.total, stats.current), (12, 12));
+        assert_eq!(current_text(&search, &terminal), "needle a, needle b");
     }
 
     #[test]
