@@ -22,8 +22,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     canvas, div, list, prelude::*, px, AnyElement, AnyView, App, Context, FocusHandle, FontWeight,
-    Hsla, KeyDownEvent, ListAlignment, ListState, Pixels, ScrollHandle, SharedString, TextRun,
-    Window,
+    Hsla, KeyDownEvent, ListAlignment, ListState, Pixels, SharedString, TextRun, Window,
 };
 use impulse_git::hunks::{DiffLine, DiffLineKind};
 use impulse_git::scoped_diff::{DiffOptions, FileDiff};
@@ -483,10 +482,7 @@ pub struct ReviewView {
     /// The navigator's filter field (`navigator`), made on first render.
     nav_filter: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
     _nav_filter_events: Option<gpui_kit::Subscription>,
-    /// The navigator's scroll, and the file it last scrolled to (the one
-    /// at the top of the diff).
-    nav_scroll: ScrollHandle,
-    nav_top: Option<usize>,
+    navigator: navigator::Navigator,
     /// The view's width in the last frame (whether the navigator fits).
     width: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     pub scope: DiffScope,
@@ -602,8 +598,7 @@ impl ReviewView {
             composer: None,
             nav_filter: None,
             _nav_filter_events: None,
-            nav_scroll: ScrollHandle::new(),
-            nav_top: None,
+            navigator: Default::default(),
             width: Default::default(),
             editing: None,
             stale: false,
@@ -1014,6 +1009,7 @@ impl ReviewView {
     }
 
     fn rebuild_rows(&mut self) {
+        self.navigator.files_changed();
         let mut rows = vec![Row::PageTop];
         for (index, file) in self.files.iter().enumerate() {
             rows.push(Row::FileHeader(index));
