@@ -2864,7 +2864,7 @@ impl Frame {
         // No more of the command is shaped than could fit, its characters
         // half a cell wide; then it's cut where the shaped text runs out of
         // room.
-        let most = (f32::from(room / m.width).max(1.) * 2.) as usize + 3;
+        let most = ((room / m.width).max(1.) * 2.) as usize + 3;
         let full: String = ['\u{276F}', ' ']
             .into_iter()
             .chain(command.chars())
