@@ -565,26 +565,6 @@ impl TerminalView {
         }
     }
 
-    /// The most recent block with a command.
-    fn latest_command(&self) -> Option<String> {
-        self.backend
-            .command_blocks()
-            .into_iter()
-            .rev()
-            .filter_map(|b| b.command)
-            .find(|c| !c.trim().is_empty())
-    }
-
-    /// The output of the most recent block that printed something.
-    fn latest_output(&self) -> Option<String> {
-        self.backend
-            .command_blocks()
-            .into_iter()
-            .rev()
-            .map(|b| b.output)
-            .find(|o| !o.is_empty())
-    }
-
     /// Open the ⋯ menu (`full` false: the block's actions and block
     /// navigation) or the right-click menu at `at`: an `NSMenu` on macOS,
     /// as Swift's `NSMenu.popUp`; elsewhere drawn by `block_menu`.
@@ -648,7 +628,7 @@ impl TerminalView {
             let has_selection = self.backend.selected_text().is_some_and(|t| !t.is_empty());
             let can_paste = cx.read_from_clipboard().is_some();
             let has_history = !crate::command_history::CommandHistory::recent(cx).is_empty()
-                || !self.backend.command_blocks().is_empty();
+                || self.backend.has_command_blocks();
             items.extend([
                 ("copy", "Copy", has_selection),
                 ("paste", "Paste", can_paste),
@@ -721,17 +701,17 @@ impl TerminalView {
             ("copy", _) => self.copy_selection(cx),
             ("paste", _) => self.paste_clipboard(window, cx),
             ("copy_last_command", _) => {
-                if let Some(command) = self.latest_command() {
+                if let Some(command) = self.backend.latest_command() {
                     cx.write_to_clipboard(ClipboardItem::new_string(command));
                 }
             }
             ("copy_last_output", _) => {
-                if let Some(output) = self.latest_output() {
+                if let Some(output) = self.backend.latest_output() {
                     cx.write_to_clipboard(ClipboardItem::new_string(output));
                 }
             }
             ("rerun_last", _) => {
-                if let Some(command) = self.latest_command() {
+                if let Some(command) = self.backend.latest_command() {
                     self.backend.scroll_to_bottom();
                     self.backend.rerun_command(&command);
                 }

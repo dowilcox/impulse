@@ -461,10 +461,7 @@ impl TerminalView {
 
     /// The running (or last) command's text.
     fn blocks_last_command(&self) -> Option<String> {
-        self.backend
-            .command_block_summaries()
-            .last()
-            .and_then(|b| b.command.clone())
+        self.backend.last_command_block().and_then(|b| b.command)
     }
 
     /// The command running in the terminal, if any.
@@ -473,10 +470,9 @@ impl TerminalView {
             return None;
         }
         self.backend
-            .command_block_summaries()
-            .last()
+            .last_command_block()
             .filter(|b| b.ended_at_ms.is_none())
-            .and_then(|b| b.command.clone())
+            .and_then(|b| b.command)
     }
 
     // MARK: The agent

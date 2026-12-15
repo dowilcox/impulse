@@ -2106,6 +2106,32 @@ impl TerminalBackend {
             .unwrap_or_default()
     }
 
+    /// Whether there are command blocks.
+    pub fn has_command_blocks(&self) -> bool {
+        self.blocks
+            .lock()
+            .is_ok_and(|blocks| blocks.iter_blocks().next().is_some())
+    }
+
+    /// The newest command block, running or not, without its output.
+    pub fn last_command_block(&self) -> Option<TerminalCommandBlockSummary> {
+        let blocks = self.blocks.lock().ok()?;
+        let block = blocks.iter_blocks().next_back()?;
+        Some(block.into())
+    }
+
+    /// The newest command there is, blank ones aside.
+    pub fn latest_command(&self) -> Option<String> {
+        let blocks = self.blocks.lock().ok()?;
+        blocks.latest_command().map(str::to_string)
+    }
+
+    /// The output of the newest command block that printed any.
+    pub fn latest_output(&self) -> Option<String> {
+        let blocks = self.blocks.lock().ok()?;
+        blocks.latest_output().map(str::to_string)
+    }
+
     /// One command block with its captured output.
     pub fn command_block(&self, id: u64) -> Option<TerminalCommandBlock> {
         self.blocks
