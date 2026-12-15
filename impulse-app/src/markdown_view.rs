@@ -23,7 +23,7 @@
 //! so it takes in rows that aren't drawn; to the window's text selection
 //! (GPUI Kit's `TextSelection`) the preview is one participant.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,11 +38,12 @@ use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::input::{Copy, EditorState, InputEvent, Rope, SelectAll};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    canvas, div, list, prelude::*, px, relative, AnyElement, App, Bounds, ClipboardItem, Context,
-    CursorStyle, Entity, ExternalPaths, FocusHandle, FontStyle, FontWeight, Hitbox, HitboxBehavior,
-    Hsla, Image, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, StrikethroughStyle,
-    Subscription, Task, TextRun, WeakEntity, Window,
+    canvas, div, list, prelude::*, px, relative, size, AnyElement, App, Bounds, ClipboardItem,
+    Context, CursorStyle, Entity, ExternalPaths, FocusHandle, FontStyle, FontWeight, Hitbox,
+    HitboxBehavior, Hsla, Image, ImgResourceLoader, KeyBinding, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Resource,
+    ScrollHandle, SharedString, Size, StrikethroughStyle, Subscription, Task, TextRun, WeakEntity,
+    Window,
 };
 use impulse_kit::markdown_blocks::{self, Align};
 use impulse_kit::markdown_page::{
@@ -52,7 +53,7 @@ use impulse_kit::markdown_page::{
 
 use crate::editor_git::EditorGitAction;
 use crate::editor_tab::EditorTab;
-use crate::markdown_text::{MixedRun, MixedText, PageText, Screen};
+use crate::markdown_text::{MixedRun, MixedText, PageText, Screen, CELL_PADDING};
 use crate::workbench_chrome::hsla;
 
 /// The preview page's colors (`markdown_theme::theme_to_markdown_colors`).
@@ -93,6 +94,8 @@ const CODE: f32 = BODY * 0.88;
 const OVERDRAW: f32 = 400.;
 /// An edit is parsed once typing has paused this long.
 const PARSE_DELAY: Duration = Duration::from_millis(60);
+/// While typing goes on, edits are parsed this often.
+const PARSE_EVERY: Duration = Duration::from_millis(250);
 /// A document up to this long is parsed as the preview opens (about 10 ms
 /// for this much); a longer one appears when the background has parsed it.
 const PARSE_AT_ONCE: usize = 1024 * 1024;
@@ -274,6 +277,45 @@ type KnownColors = HashMap<(String, Arc<str>), CodeColors>;
 struct Parsed {
     page: Page,
     colors: Vec<Option<CodeColors>>,
+    /// The theme those are of.
+    look: Look,
+}
+
+/// How long to wait before parsing edits, the `first` and `last` of which
+/// came that long ago: until a pause, or until they've waited long enough.
+fn parse_wait(first: Duration, last: Duration) -> Duration {
+    PARSE_DELAY
+        .saturating_sub(last)
+        .min(PARSE_EVERY.saturating_sub(first))
+}
+
+/// The size an image file is drawn at, in points, as GPUI loads it; from its
+/// header, without decoding it.
+fn image_size(path: &Path) -> Option<Size<Pixels>> {
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = if reader.format().is_some() {
+        let mut decoder = reader.into_decoder().ok()?;
+        let (width, height) = decoder.dimensions();
+        use image::metadata::Orientation;
+        match decoder.orientation().ok()? {
+            Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH => (height as f64, width as f64),
+            _ => (width as f64, height as f64),
+        }
+    } else {
+        // GPUI takes any other file for an SVG.
+        let most = impulse_kit::svg_preview::MAX_SVG_SIZE as u64;
+        std::fs::metadata(path).ok().filter(|m| m.len() <= most)?;
+        impulse_kit::svg_preview::declared_size(&std::fs::read_to_string(path).ok()?)?
+    };
+    let known = |side: f64| side.is_finite() && side > 0.;
+    (known(width) && known(height)).then(|| size(px(width as f32), px(height as f32)))
 }
 
 /// `text` parsed, its code colored from `known` and, until `budget` is
@@ -294,7 +336,11 @@ fn parse(text: &str, known: &KnownColors, look: &Look, budget: Duration) -> Pars
                 })
         })
         .collect();
-    Parsed { page, colors }
+    Parsed {
+        page,
+        colors,
+        look: look.clone(),
+    }
 }
 
 /// What an SVG file's preview shows: the sanitized image, or `None` when
@@ -335,8 +381,12 @@ pub(crate) struct MarkdownPreview {
     path: PathBuf,
     /// On screen (or in a tab behind): edits are followed.
     shown: bool,
-    /// The text changed since it was last read.
+    /// The text changed since it was last read, first and last then.
     stale: bool,
+    first_edit: Instant,
+    last_edit: Instant,
+    /// Reads the text until it's no longer stale.
+    parsing: Option<Task<()>>,
     look: Look,
     page: Arc<Page>,
     /// Each code block's colors, once they're worked out.
@@ -355,6 +405,11 @@ pub(crate) struct MarkdownPreview {
     /// The images drawn, by link: the file each leads to, and when that was
     /// looked up.
     images: HashMap<String, (Instant, Option<PathBuf>)>,
+    /// The size of each image in the page, by link: its row has the room
+    /// for it before it's loaded.
+    image_sizes: HashMap<String, Size<Pixels>>,
+    /// The images drawn that were still loading.
+    loading: HashMap<String, PathBuf>,
     screen: Rc<Screen>,
     focus: FocusHandle,
     /// The preview among the window's selectable text.
@@ -368,7 +423,7 @@ pub(crate) struct MarkdownPreview {
     auto_scroll: AutoScroll,
     /// The link pressed, and where.
     pressed: Option<(String, Point<Pixels>)>,
-    _parse: Option<Task<()>>,
+    _sizes: Option<Task<()>>,
     _highlight: Option<Task<()>>,
     _changes: Subscription,
     #[cfg(debug_assertions)]
@@ -418,9 +473,13 @@ impl MarkdownPreview {
         );
         let changes = cx.subscribe(state, |preview, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                preview.last_edit = Instant::now();
+                if !preview.stale {
+                    preview.first_edit = preview.last_edit;
+                }
                 preview.stale = true;
-                if preview.shown {
-                    preview.read_text(PARSE_DELAY, cx);
+                if preview.shown && preview.parsing.is_none() {
+                    preview.follow_edits(cx);
                 }
             }
         });
@@ -440,6 +499,8 @@ impl MarkdownPreview {
             code_scrolls: HashMap::new(),
             code_widths: HashMap::new(),
             images: HashMap::new(),
+            image_sizes: HashMap::new(),
+            loading: HashMap::new(),
             screen: Rc::default(),
             focus: cx.focus_handle(),
             participant,
@@ -448,7 +509,10 @@ impl MarkdownPreview {
             selecting: false,
             auto_scroll: AutoScroll::default(),
             pressed: None,
-            _parse: None,
+            parsing: None,
+            first_edit: Instant::now(),
+            last_edit: Instant::now(),
+            _sizes: None,
             _highlight: None,
             _changes: changes,
             #[cfg(debug_assertions)]
@@ -463,10 +527,11 @@ impl MarkdownPreview {
         if self.path != path {
             self.path = path.to_path_buf();
             self.images.clear();
+            self.image_sizes.clear();
             self.stale = true;
         }
         if shown && self.stale {
-            self.read_text(Duration::ZERO, cx);
+            self.read_text(cx);
         }
     }
 
@@ -484,29 +549,45 @@ impl MarkdownPreview {
 
     // MARK: Parsing and highlighting
 
-    /// Parses the editor's text after `delay`, in the background: at once
-    /// when there's no delay and it's short.
-    fn read_text(&mut self, delay: Duration, cx: &mut Context<Self>) {
-        self.stale = false;
-        let svg = self.is_svg();
-        let at_once = delay.is_zero() && self.state.read(cx).text().len() <= PARSE_AT_ONCE;
-        if at_once {
-            self._parse = None;
-            let text = self.state.read(cx).text().to_string();
-            if svg {
-                self.set_svg(svg_image(&text), cx);
-            } else {
-                let parsed = parse(&text, &self.known_colors(), &self.look, Duration::ZERO);
-                self.set_parsed(parsed, cx);
+    /// Reads the editor's text as the preview opens: at once, or in the
+    /// background when it's long.
+    fn read_text(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).text().len() > PARSE_AT_ONCE {
+            // Long enough ago to be read now.
+            if let Some(before) = Instant::now().checked_sub(PARSE_EVERY) {
+                self.first_edit = before;
             }
-            return;
+            return self.follow_edits(cx);
         }
-        self._parse = Some(cx.spawn(async move |preview, cx| {
-            if !delay.is_zero() {
-                cx.background_executor().timer(delay).await;
+        self.stale = false;
+        self.parsing = None;
+        let text = self.state.read(cx).text().to_string();
+        if self.is_svg() {
+            self.set_svg(svg_image(&text), cx);
+        } else {
+            let parsed = parse(&text, &self.known_colors(), &self.look, Duration::ZERO);
+            self.set_parsed(parsed, cx);
+        }
+    }
+
+    /// Parses the editor's text in the background until it has all the
+    /// edits. One more doesn't stop a parse under way: while a key repeats,
+    /// none would ever finish.
+    fn follow_edits(&mut self, cx: &mut Context<Self>) {
+        self.parsing = Some(cx.spawn(async move |preview, cx| loop {
+            let Ok(wait) = preview.update(cx, |preview, _| {
+                parse_wait(preview.first_edit.elapsed(), preview.last_edit.elapsed())
+            }) else {
+                return;
+            };
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+                continue;
             }
-            let Ok((text, known, look)) = preview.update(cx, |preview, cx| {
+            let Ok((svg, text, known, look)) = preview.update(cx, |preview, cx| {
+                preview.stale = false;
                 (
+                    preview.is_svg(),
                     preview.state.read(cx).text().clone(),
                     preview.known_colors(),
                     preview.look.clone(),
@@ -514,20 +595,42 @@ impl MarkdownPreview {
             }) else {
                 return;
             };
-            if svg {
+            let done = if svg {
                 let image = cx
                     .background_spawn(async move { svg_image(&text.to_string()) })
                     .await;
-                let _ = preview.update(cx, |preview, cx| preview.set_svg(image, cx));
+                preview.update(cx, |preview, cx| {
+                    preview.set_svg(image, cx);
+                    preview.caught_up()
+                })
             } else {
                 let parsed = cx
                     .background_spawn(async move {
                         parse(&text.to_string(), &known, &look, HIGHLIGHT_WITH_PARSE)
                     })
                     .await;
-                let _ = preview.update(cx, |preview, cx| preview.set_parsed(parsed, cx));
+                preview.update(cx, |preview, cx| {
+                    preview.set_parsed(parsed, cx);
+                    preview.caught_up()
+                })
+            };
+            if done.unwrap_or(true) {
+                return;
             }
         }));
+    }
+
+    /// Whether every edit has been read, or will be as the preview opens:
+    /// the next one starts `follow_edits` again.
+    fn caught_up(&mut self) -> bool {
+        let done = !self.stale || !self.shown;
+        if done {
+            if let Some(task) = self.parsing.take() {
+                // It's what is running: left to return.
+                task.detach();
+            }
+        }
+        done
     }
 
     fn set_svg(&mut self, image: SvgImage, cx: &mut Context<Self>) {
@@ -557,6 +660,12 @@ impl MarkdownPreview {
     fn set_parsed(&mut self, parsed: Parsed, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.page, Arc::new(parsed.page));
         self.colors = parsed.colors;
+        if !parsed.look.colors_code_as(&self.look) {
+            // The theme changed while it was parsed.
+            self.colors.iter_mut().for_each(|colors| *colors = None);
+        }
+        // What's painted is the old document until the next frame.
+        self.screen.clear();
         let rows = self.page.rows_changed(&old);
         let replaced = rows.same_above..rows.before - rows.same_below;
         let top = self.list.logical_scroll_top();
@@ -584,6 +693,19 @@ impl MarkdownPreview {
             .filter_map(|(text, mixed)| Some((texts.moved(text)?, mixed)))
             .collect();
         self.code_widths.clear();
+        let code_of = |text: usize| {
+            let codes = &self.page.codes;
+            codes.binary_search_by_key(&text, |code| code.text).ok()
+        };
+        self.code_scrolls = std::mem::take(&mut self.code_scrolls)
+            .into_iter()
+            .filter_map(|(code, scroll)| {
+                let moved = texts.moved(old.codes.get(code)?.text);
+                // One being edited stays where it was.
+                let same = (old.codes.len() == self.page.codes.len()).then_some(code);
+                Some((moved.and_then(code_of).or(same)?, scroll))
+            })
+            .collect();
         let kept = |at: At| {
             Some(At {
                 text: texts.moved(at.text)?,
@@ -599,7 +721,81 @@ impl MarkdownPreview {
         }
         self.select(selection, cx);
         self.highlight_rest(cx);
+        self.measure_images(cx);
         cx.notify();
+    }
+
+    /// Reads the sizes of the page's images in the background, so their
+    /// rows have the room for them before they're drawn.
+    fn measure_images(&mut self, cx: &mut Context<Self>) {
+        let links: HashSet<String> = self
+            .page
+            .rows
+            .iter()
+            .filter_map(|row| match &row.content {
+                Content::Image { url, .. } => Some(url.clone()),
+                _ => None,
+            })
+            .collect();
+        self.image_sizes.retain(|url, _| links.contains(url));
+        let unknown: Vec<String> = links
+            .into_iter()
+            .filter(|url| !self.image_sizes.contains_key(url))
+            .collect();
+        if unknown.is_empty() {
+            self._sizes = None;
+            return;
+        }
+        let folder = self.folder();
+        self._sizes = Some(cx.spawn(async move |preview, cx| {
+            let sizes: Vec<(String, Size<Pixels>)> = cx
+                .background_spawn(async move {
+                    unknown
+                        .into_iter()
+                        .filter_map(|url| {
+                            let size = image_size(&local_image(&folder, &url)?)?;
+                            Some((url, size))
+                        })
+                        .collect()
+                })
+                .await;
+            if sizes.is_empty() {
+                return;
+            }
+            let _ = preview.update(cx, |preview, cx| {
+                for (url, size) in sizes {
+                    preview.remeasure_image(&url);
+                    preview.image_sizes.insert(url, size);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Has the rows of an image measured again; what's on screen stays
+    /// where it is when they're above it.
+    fn remeasure_image(&self, link: &str) {
+        for (index, row) in self.page.rows.iter().enumerate() {
+            if matches!(&row.content, Content::Image { url, .. } if url == link) {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
+    }
+
+    /// Measures the rows again of images that have loaded since they were
+    /// drawn: the size read from a file's header can be missing, or wrong.
+    fn check_loading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (url, path) in std::mem::take(&mut self.loading) {
+            let resource = Resource::Path(path.clone().into());
+            if window
+                .use_asset::<ImgResourceLoader>(&resource, cx)
+                .is_some()
+            {
+                self.remeasure_image(&url);
+            } else {
+                self.loading.insert(url, path);
+            }
+        }
     }
 
     /// Highlights the code that has no colors yet in the background, the
@@ -742,7 +938,9 @@ impl MarkdownPreview {
         let Some((text, offset)) = self.screen.exactly(position) else {
             return;
         };
-        let source = &self.page.texts[text].text;
+        let Some(source) = self.page.texts.get(text).map(|text| &text.text) else {
+            return;
+        };
         let range = if event.click_count == 2 {
             word_range_at(source, offset)
         } else {
@@ -849,10 +1047,6 @@ impl MarkdownPreview {
         let registration = TextSelectionRegistration::new(hitbox.clone(), bounds)
             .with_rendered_element(&participant, window, cx);
         participant.register(registration, window, cx);
-        if screen.over_link.get() {
-            window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-        }
-
         window.on_mouse_event({
             let (preview, hitbox, screen) = (preview.downgrade(), hitbox.clone(), screen.clone());
             move |event: &MouseDownEvent, phase, window, cx| {
@@ -916,6 +1110,17 @@ impl MarkdownPreview {
                 }
             }
         });
+    }
+
+    /// The pointing hand over a link: set once the rows are painted, as a
+    /// scroll or an edit can bring one under a pointer that hasn't moved.
+    fn show_cursor(preview: &Entity<Self>, hitbox: &Hitbox, window: &mut Window, cx: &App) {
+        let preview = preview.read(cx);
+        let over = hitbox.is_hovered(window) && preview.link_at(window.mouse_position()).is_some();
+        preview.screen.over_link.set(over);
+        if over {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
     }
 
     /// Guesses the heights of the rows not measured at this width, so the
@@ -1088,26 +1293,44 @@ impl MarkdownPreview {
                             .flex_1()
                             .min_w_0()
                             .px(px(12.))
-                            .py(px(8.))
+                            .py(px(CELL_PADDING))
                             .border_r_1()
                             .border_color(c.border)
                             .when(*head, |d| d.bg(c.code_bg).font_weight(FontWeight::SEMIBOLD))
                             .when(align == Align::Center, |d| d.text_center())
                             .when(align == Align::Right, |d| d.text_right())
-                            .child(self.text(page, text, c.fg, *head, BODY, Some(align), cx)),
+                            .child(
+                                self.text(page, text, c.fg, *head, BODY, Some(align), cx)
+                                    .in_table_row(index),
+                            ),
                     );
                 }
                 line.into_any_element()
             }
             Content::Image { url, alt } => match self.image(url) {
-                Some(path) => div()
-                    .child(
-                        gpui_kit::img(path)
-                            .max_w_full()
-                            .rounded(px(4.))
-                            .object_fit(gpui_kit::ObjectFit::ScaleDown),
-                    )
-                    .into_any_element(),
+                Some(path) => {
+                    let resource = Resource::Path(path.clone().into());
+                    let loaded = window.use_asset::<ImgResourceLoader>(&resource, cx);
+                    let mut room = None;
+                    if loaded.is_none() {
+                        room = self.image_sizes.get(url).copied();
+                        self.loading.insert(url.clone(), path.clone());
+                    }
+                    div()
+                        .child(
+                            gpui_kit::img(path)
+                                .max_w_full()
+                                // As it sizes itself once it's loaded.
+                                .when_some(room, |img, size| {
+                                    img.w(size.width)
+                                        .h(size.height)
+                                        .aspect_ratio(size.width / size.height)
+                                })
+                                .rounded(px(4.))
+                                .object_fit(gpui_kit::ObjectFit::ScaleDown),
+                        )
+                        .into_any_element()
+                }
                 // Remote images aren't loaded (the Swift page's CSP allows
                 // only file: and data:).
                 None => div()
@@ -1349,6 +1572,7 @@ impl MarkdownPreview {
     fn page_element(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let c = self.look.colors;
         let (preview, focus) = (cx.entity(), self.focus.clone());
+        let painted = preview.clone();
         div()
             .id("markdown-preview")
             .relative()
@@ -1395,18 +1619,29 @@ impl MarkdownPreview {
                 .size_full(),
             )
             .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |_, hitbox, window, cx| Self::show_cursor(&painted, &hitbox, window, cx),
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .vertical_scrollbar(&self.list)
             .into_any_element()
     }
 }
 
 impl Render for MarkdownPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(debug_assertions)]
         {
             self.renders += 1;
         }
         self.refresh_look(cx);
+        self.check_loading(window, cx);
         self.screen.clear();
         let body = if self.is_svg() {
             self.svg_element()
@@ -1462,9 +1697,14 @@ impl Render for MarkdownPreview {
 ///     click TEXT, double TEXT, triple TEXT    at TEXT's first character
 ///     shift-click TEXT
 ///     drag TEXT => TEXT       from one's start to the other's
+///     cover TEXT              a drag from the left part of its first
+///                             character to the right part of its last
+///     inside TEXT             the same, from the right part of its first
+///                             to the left part of its last
 ///     press TEXT              the button held there
 ///     move-to TEXT            the pointer moved, the button down
 ///     move-above, move-below  past the preview's top or bottom edge
+///     hover TEXT              the pointer there, no button down
 ///     release                 the button let go where the pointer is
 ///     select-all              as ⌘A does in the preview
 ///     button                  a click on the first Run button on screen
@@ -1490,7 +1730,10 @@ pub(crate) fn debug_preview(
             .texts
             .iter()
             .enumerate()
-            .find_map(|(i, text)| preview.screen.place(i, text.text.find(wanted)?))
+            .find_map(|(i, text)| {
+                let place = preview.screen.place(i, text.text.find(wanted)?, 0.);
+                Some(place? + point(px(2.), px(0.)))
+            })
             .ok_or_else(|| format!("preview-do={command}: “{wanted}” isn't on screen"))
     };
     let press = |position, click_count, shift, window: &mut Window, cx: &mut App| {
@@ -1548,6 +1791,37 @@ pub(crate) fn debug_preview(
             move_to(to - point(px(2.), px(0.)), window, cx);
             release(1, window, cx);
         }
+        "cover" | "inside" => {
+            let last = argument.char_indices().next_back().map_or(0, |(i, _)| i);
+            let (left, right) = if command == "cover" {
+                (0.25, 0.75)
+            } else {
+                (0.75, 0.25)
+            };
+            let ends = {
+                let preview = preview.read(cx);
+                let mut texts = preview.page.texts.iter().enumerate();
+                texts.find_map(|(i, text)| {
+                    let at = text.text.find(argument)?;
+                    let place = |at, across| preview.screen.place(i, at, across);
+                    Some((place(at, left)?, place(at + last, right)?))
+                })
+            };
+            let (from, to) =
+                ends.ok_or_else(|| format!("preview-do={command}: “{argument}” isn't on screen"))?;
+            press(from, 1, false, window, cx);
+            window.draw(cx).clear(cx);
+            move_to(to, window, cx);
+            release(1, window, cx);
+        }
+        "hover" => {
+            let event = MouseMoveEvent {
+                position: find(argument, cx)?,
+                pressed_button: None,
+                modifiers: Modifiers::default(),
+            };
+            window.dispatch_event(PlatformInput::MouseMove(event), cx);
+        }
         "press" => press(find(argument, cx)?, 1, false, window, cx),
         "move-to" => move_to(find(argument, cx)? - point(px(2.), px(0.)), window, cx),
         "move-above" => move_to(page.origin + point(px(60.), px(-30.)), window, cx),
@@ -1566,8 +1840,15 @@ pub(crate) fn debug_preview(
         }
         "scroll" => {
             let by = argument.parse().unwrap_or(0.);
+            // Under the pointer, when it's over the page.
+            let pointer = window.mouse_position();
+            let position = if page.contains(&pointer) {
+                pointer
+            } else {
+                page.center()
+            };
             let event = ScrollWheelEvent {
-                position: page.center(),
+                position,
                 delta: ScrollDelta::Pixels(point(px(0.), px(by))),
                 ..Default::default()
             };
@@ -1604,6 +1885,19 @@ pub(crate) fn debug_shown(
         .map(|t| (t.text, t.start, t.len))
         .collect();
     shown.sort();
+    // Where each text on screen starts, from the top of the preview.
+    let origin = preview.list.viewport_bounds().origin.y;
+    let places: serde_json::Map<String, serde_json::Value> = preview
+        .screen
+        .texts
+        .borrow()
+        .iter()
+        .filter(|t| t.start == 0)
+        .map(|t| {
+            let text = preview.page.texts[t.text].text.to_string();
+            (text, f32::from(t.bounds.top() - origin).into())
+        })
+        .collect();
     let shown: Vec<&str> = shown
         .into_iter()
         .map(|(text, start, len)| &preview.page.texts[text].text[start..start + len])
@@ -1611,6 +1905,8 @@ pub(crate) fn debug_shown(
     serde_json::json!({
         "selected": selected,
         "shown": shown,
+        "places": places,
+        "pointing": preview.screen.over_link.get(),
         "rows": preview.page.rows.len(),
         "top": preview.list.logical_scroll_top().item_ix,
         "code": preview.colors.len(),
@@ -1859,5 +2155,43 @@ mod tests {
         assert_eq!(runs(1..6), [(2, red), (3, plain)]);
         assert_eq!(runs(10..13), [(3, plain)]);
         assert_eq!(runs(10..10), [(0, plain)]);
+    }
+
+    #[test]
+    fn edits_are_parsed_after_a_pause_or_every_so_often() {
+        let ms = Duration::from_millis;
+        // One edit waits for the pause.
+        assert_eq!(parse_wait(ms(0), ms(0)), PARSE_DELAY);
+        assert_eq!(parse_wait(ms(60), ms(60)), ms(0));
+        // More put it off, but not for ever.
+        assert_eq!(parse_wait(ms(100), ms(10)), ms(50));
+        assert_eq!(parse_wait(ms(240), ms(0)), ms(10));
+        assert_eq!(parse_wait(ms(250), ms(0)), ms(0));
+        assert_eq!(parse_wait(ms(9000), ms(0)), ms(0));
+    }
+
+    #[test]
+    fn an_images_size_is_read_from_its_header() {
+        let folder = std::env::temp_dir().join(format!("impulse-md-sizes-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = folder.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            image_size(&path).map(|s| (f32::from(s.width), f32::from(s.height)))
+        };
+        let shot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/screenshot-mac.png");
+        let (width, height) = image::image_dimensions(&shot).unwrap();
+        // By what's in it, whatever its name says.
+        assert_eq!(
+            file("shot.jpg", &std::fs::read(&shot).unwrap()),
+            Some((width as f32, height as f32))
+        );
+        assert_eq!(
+            file("a.svg", br#"<svg width="40" viewBox="0 0 20 10"></svg>"#),
+            Some((40., 20.))
+        );
+        assert_eq!(file("notes.txt", b"not an image"), None);
+        assert_eq!(file("empty.png", b""), None);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

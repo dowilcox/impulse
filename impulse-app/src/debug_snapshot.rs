@@ -426,6 +426,9 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 ///     sleep=<seconds>
 ///     until=[<seconds>:]<condition>   wait until it holds (30 s by default)
 ///     frames=<label>:<kind>[:<count>] frames timed (`time_frames`)
+///     typing=<label>:<seconds>        a letter typed every 30 ms, as a key
+///                                     held down, then what the preview
+///                                     shows before any pause
 ///     task=<title>                    New Task with that title, created
 ///     agent-sheet-apply               Agent Integration's Install/Remove
 async fn perform(action: &str, cx: &mut AsyncApp) {
@@ -452,6 +455,22 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
     if let Some(spec) = action.strip_prefix("frames=") {
         cx.update(|cx| time_frames(spec, cx));
         return;
+    }
+    if let Some(spec) = action.strip_prefix("typing=") {
+        let (label, seconds) = spec.split_once(':').unwrap_or((spec, "1"));
+        let until = Instant::now() + Duration::from_secs_f64(seconds.parse().unwrap_or(1.));
+        while Instant::now() < until {
+            cx.update(|cx| {
+                with_workbench(cx, |workbench, window, cx| {
+                    if let Some(editor) = workbench.active_editor().cloned() {
+                        editor.update(cx, |e, cx| e.debug_edit("type a", window, cx));
+                    }
+                });
+            });
+            sleep(cx, 0.03).await;
+        }
+        let report = format!("preview-do={label}:");
+        return cx.update(|cx| perform_now(&report, cx));
     }
     // `lsp=label:kind:line:character[:new name]` asks the selected editor's
     // server (EditorTab::debug_lsp) and reports the answer; `lsp-wait=` asks

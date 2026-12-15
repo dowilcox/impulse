@@ -17,9 +17,13 @@ use std::rc::Rc;
 
 use gpui_kit::{
     fill, point, prelude::*, px, size, App, AvailableSpace, Bounds, Corners, Element, ElementId,
-    GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, ShapedLine, SharedString,
-    StyledText, TextAlign, TextLayout, TextRun, Window,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, LineLayout, Pixels, Point, ShapedLine,
+    SharedString, StyledText, TextAlign, TextLayout, TextRun, Window, WrappedLineLayout,
 };
+
+/// The space above and below a table cell's text (its bottom border is 1
+/// more).
+pub(crate) const CELL_PADDING: f32 = 8.;
 
 /// What the preview painted in its last frame.
 #[derive(Default)]
@@ -41,9 +45,25 @@ impl Screen {
     /// the one beside it, else the end of the last one above it.
     pub fn nearest(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
         let texts = self.texts.borrow();
+        // A table row's cells are each as tall as its tallest: under a
+        // short one is still that cell.
+        let reach = |t: &Painted| -> (Pixels, Pixels) {
+            let own = |t: &Painted| (t.bounds.top(), t.bounds.bottom());
+            let Some(row) = t.table_row else {
+                return own(t);
+            };
+            let cells = texts.iter().filter(|other| other.table_row == Some(row));
+            let (top, bottom) = cells
+                .map(own)
+                .fold(own(t), |(top, bottom), (a, b)| (top.min(a), bottom.max(b)));
+            (top - px(CELL_PADDING), bottom + px(CELL_PADDING + 1.))
+        };
         let beside = texts
             .iter()
-            .filter(|t| t.bounds.top() <= position.y && position.y < t.bounds.bottom())
+            .filter(|t| {
+                let (top, bottom) = reach(t);
+                top <= position.y && position.y < bottom
+            })
             .min_by(|a, b| {
                 let away = |t: &Painted| {
                     f32::from(t.bounds.left() - position.x)
@@ -66,14 +86,15 @@ impl Screen {
         }
     }
 
-    /// The middle of the character at `offset` of `text`, if it was painted.
+    /// Just inside the character at `offset` of `text`, if it was painted:
+    /// `across` of the way from its left to its right.
     #[cfg(debug_assertions)]
-    pub fn place(&self, text: usize, offset: usize) -> Option<Point<Pixels>> {
+    pub fn place(&self, text: usize, offset: usize, across: f32) -> Option<Point<Pixels>> {
         let texts = self.texts.borrow();
         let painted = texts
             .iter()
             .find(|t| t.text == text && (t.start..t.start + t.len).contains(&offset))?;
-        painted.place(offset - painted.start)
+        painted.place(offset - painted.start, across)
     }
 
     /// The text and byte offset of the character at `position`.
@@ -92,6 +113,8 @@ pub(crate) struct Painted {
     pub start: usize,
     pub len: usize,
     pub bounds: Bounds<Pixels>,
+    /// The table row it's a cell of, by the page's rows.
+    table_row: Option<usize>,
     layout: Layout,
 }
 
@@ -110,18 +133,38 @@ impl Painted {
     }
 
     #[cfg(debug_assertions)]
-    fn place(&self, offset: usize) -> Option<Point<Pixels>> {
+    fn place(&self, offset: usize, across: f32) -> Option<Point<Pixels>> {
+        // The character's width: to the next one on its line, or the line's
+        // end.
+        let wide = |layout: &LineLayout, at: usize| {
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            let mut next = glyphs.filter(|g| g.index > at).map(|g| g.position.x);
+            next.next().unwrap_or(layout.width) - layout.x_for_index(at)
+        };
         match &self.layout {
             Layout::Plain(layout) => {
-                Some(layout.position_for_index(offset)? + point(px(2.), layout.line_height() / 2.))
+                let mut start = 0;
+                let lines = layout.line_layouts();
+                let line = lines.iter().find(|line| {
+                    let found = offset <= start + line.len();
+                    if !found {
+                        start += line.len() + 1;
+                    }
+                    found
+                })?;
+                let width = wide(&line.unwrapped_layout, offset - start);
+                let middle = layout.line_height() / 2.;
+                Some(layout.position_for_index(offset)? + point(width * across, middle))
             }
             Layout::Mixed(lines) => {
                 let line = lines.lines.iter().find(|l| l.range.contains(&offset))?;
                 let piece = line.pieces.iter().find(|p| p.range.contains(&offset))?;
+                let at = offset - piece.range.start;
                 let x = lines.inset(line, self.bounds.size.width)
                     + piece.x
-                    + piece.shaped.x_for_index(offset - piece.range.start);
-                Some(self.bounds.origin + point(x + px(2.), line.top + line.height / 2.))
+                    + piece.shaped.x_for_index(at)
+                    + wide(&piece.shaped, at) * across;
+                Some(self.bounds.origin + point(x, line.top + line.height / 2.))
             }
         }
     }
@@ -146,15 +189,60 @@ fn nearest_in_plain(layout: &TextLayout, position: Point<Pixels>) -> usize {
     for line in layout.line_layouts() {
         let bottom = top + line.size(height).height;
         if at.y < bottom {
-            return start
-                + match line.closest_index_for_position(point(at.x, at.y - top), height) {
-                    Ok(index) | Err(index) => index,
-                };
+            let row = ((at.y - top) / height) as usize;
+            return start + nearest_in_row(&line, row, at.x);
         }
         top = bottom;
         start += line.len() + 1;
     }
     layout.len()
+}
+
+/// The character boundary nearest `x` in a wrapped line's `row`.
+fn nearest_in_row(line: &WrappedLineLayout, row: usize, x: Pixels) -> usize {
+    let layout = &line.unwrapped_layout;
+    let wrap = |at: usize| {
+        let boundary = line.wrap_boundaries.get(at)?;
+        let glyph = layout
+            .runs
+            .get(boundary.run_ix)?
+            .glyphs
+            .get(boundary.glyph_ix)?;
+        Some((glyph.index, glyph.position.x))
+    };
+    let (start, left) = row.checked_sub(1).and_then(wrap).unwrap_or_default();
+    let (end, right) = wrap(row).unwrap_or((layout.len, layout.width));
+    let x = x + left;
+    if x >= right {
+        return end;
+    }
+    nearest_boundary(layout, x).clamp(start, end)
+}
+
+/// The character boundary nearest `x`, by the middle of the character it's
+/// over. `LineLayout::closest_index_for_x` goes by where characters start,
+/// which puts all of the last one nearest the line's end.
+fn nearest_boundary(line: &LineLayout, x: Pixels) -> usize {
+    let (mut start, mut left) = (0, px(0.));
+    for glyph in line.runs.iter().flat_map(|run| &run.glyphs) {
+        // A character can be several glyphs.
+        if glyph.index == start {
+            continue;
+        }
+        if glyph.position.x > x {
+            return if x - left < glyph.position.x - x {
+                start
+            } else {
+                glyph.index
+            };
+        }
+        (start, left) = (glyph.index, glyph.position.x);
+    }
+    if x - left < line.width - x {
+        start
+    } else {
+        line.len
+    }
 }
 
 /// The rectangles a selection from `start` to `end` fills in a text in
@@ -572,10 +660,7 @@ impl MixedLines {
         for piece in &line.pieces {
             if x < piece.right {
                 return piece.range.start
-                    + piece
-                        .shaped
-                        .closest_index_for_x((x - piece.x).max(px(0.)))
-                        .min(piece.range.len());
+                    + nearest_boundary(&piece.shaped, x - piece.x).min(piece.range.len());
             }
         }
         line.range.end
@@ -671,6 +756,7 @@ pub(crate) struct PageText {
     /// goes on in lines after it.
     selected: Option<(Range<usize>, bool)>,
     selection: Hsla,
+    table_row: Option<usize>,
     screen: Rc<Screen>,
 }
 
@@ -695,6 +781,7 @@ impl PageText {
             body: Body::Plain(StyledText::new(content).with_runs(runs)),
             selected: None,
             selection: Hsla::default(),
+            table_row: None,
             screen: screen.clone(),
         }
     }
@@ -708,8 +795,15 @@ impl PageText {
             body: Body::Mixed(content, Rc::default()),
             selected: None,
             selection: Hsla::default(),
+            table_row: None,
             screen: screen.clone(),
         }
+    }
+
+    /// A cell of the table row at `row` of the page.
+    pub fn in_table_row(mut self, row: usize) -> Self {
+        self.table_row = Some(row);
+        self
     }
 
     /// The part of the page's text that's selected, if any.
@@ -843,6 +937,7 @@ impl Element for PageText {
             start: self.start,
             len: self.len,
             bounds,
+            table_row: self.table_row,
             layout,
         });
     }
@@ -921,5 +1016,85 @@ mod tests {
             )),
             [(40., 20., 110., 40.)]
         );
+    }
+
+    /// A line of `count` characters 10 wide, wrapped before each of `wraps`.
+    fn line(count: usize, wraps: &[usize]) -> WrappedLineLayout {
+        let glyphs = (0..count)
+            .map(|i| gpui_kit::ShapedGlyph {
+                id: gpui_kit::GlyphId(0),
+                position: point(px(i as f32 * 10.), px(0.)),
+                index: i,
+                is_emoji: false,
+            })
+            .collect();
+        WrappedLineLayout {
+            unwrapped_layout: std::sync::Arc::new(LineLayout {
+                width: px(count as f32 * 10.),
+                runs: vec![gpui_kit::ShapedRun {
+                    font_id: gpui_kit::FontId(0),
+                    glyphs,
+                }],
+                len: count,
+                ..Default::default()
+            }),
+            wrap_boundaries: wraps
+                .iter()
+                .map(|at| gpui_kit::WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: *at,
+                })
+                .collect(),
+            wrap_width: None,
+        }
+    }
+
+    #[test]
+    fn the_nearest_boundary_goes_by_each_characters_middle() {
+        let text = line(3, &[]);
+        let at = |x: f32| nearest_in_row(&text, 0, px(x));
+        assert_eq!([at(-5.), at(4.), at(6.), at(14.), at(16.)], [0, 0, 1, 1, 2]);
+        // The last character as well.
+        assert_eq!([at(24.), at(26.), at(99.)], [2, 3, 3]);
+        // And the only one.
+        let one = line(1, &[]);
+        assert_eq!(nearest_in_row(&one, 0, px(4.)), 0);
+        assert_eq!(nearest_in_row(&one, 0, px(6.)), 1);
+        assert_eq!(nearest_in_row(&line(0, &[]), 0, px(4.)), 0);
+    }
+
+    #[test]
+    fn each_row_of_a_wrapped_line_goes_by_its_own_characters() {
+        let text = line(6, &[3]);
+        let at = |row: usize, x: f32| nearest_in_row(&text, row, px(x));
+        assert_eq!([at(0, 24.), at(0, 26.), at(0, 99.)], [2, 3, 3]);
+        assert_eq!([at(1, -5.), at(1, 4.), at(1, 6.)], [3, 3, 4]);
+        assert_eq!([at(1, 24.), at(1, 26.), at(1, 99.)], [5, 6, 6]);
+    }
+
+    #[test]
+    fn under_a_short_cell_is_that_cell() {
+        let cell = |text: usize, x: f32, tall: f32| Painted {
+            text,
+            start: 0,
+            len: 4,
+            bounds: Bounds::new(point(px(x), px(10.)), size(px(80.), px(tall))),
+            table_row: Some(7),
+            layout: Layout::Mixed(Rc::new(MixedLines {
+                lines: Vec::new(),
+                width: px(80.),
+                height: px(tall),
+                len: 4,
+                align: TextAlign::Left,
+            })),
+        };
+        let screen = Screen::default();
+        screen
+            .texts
+            .replace(vec![cell(1, 0., 20.), cell(2, 100., 60.)]);
+        assert_eq!(screen.nearest(point(px(20.), px(50.))), Some((1, 4)));
+        assert_eq!(screen.nearest(point(px(120.), px(50.))), Some((2, 4)));
+        // Its padding too.
+        assert_eq!(screen.nearest(point(px(20.), px(76.))), Some((1, 4)));
     }
 }

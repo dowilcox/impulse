@@ -357,7 +357,7 @@ For a quick search without the panel, type `%` and the text in the palette. See 
 Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mkdn`) can be shown rendered:
 
 - **Toggle Markdown Preview** (⇧⌘M, in the View menu, or the **Preview** button in the status bar) swaps the editor for the rendered page in the same tab. Do it again to go back to the text.
-- **Open Preview to the Side** (in the command palette) puts the rendered page in the right half of the tab, with the editor on the left. It updates shortly after you stop typing and keeps its scroll position. Run it again to close it.
+- **Open Preview to the Side** (in the command palette) puts the rendered page in the right half of the tab, with the editor on the left. It updates as you type and keeps its scroll position. Run it again to close it.
 
 ![README.md in the editor with its rendered preview beside it, including a shell code block with a Run button](images/editor-markdown-preview.png)
 

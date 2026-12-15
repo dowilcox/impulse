@@ -237,7 +237,20 @@ PREVIEW_PLAIN = "\n".join([
 ])
 
 
+# Images between two stretches of text, reached by a link past them.
+IMAGES_MD = (
+    "[Past the images](#past-the-images)\n\n"
+    + "".join(f"Before {n}.\n\n" for n in range(60))
+    + "![a picture](picture.png)\n\n![a drawing](drawing.svg)\n\n## Past the images\n\n"
+    + "".join(f"After {n}.\n\n" for n in range(60))
+)
+
+
 def setup_preview() -> None:
+    write(SMOKE / "images.md", IMAGES_MD)
+    write(SMOKE / "picture.png", tiny_png(60, 300))
+    write(SMOKE / "drawing.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="200">'
+                                 '<rect width="60" height="200" fill="teal"/></svg>')
     write(SMOKE / "preview.md", PREVIEW_MD)
     write(SMOKE / "preview-linked.txt", "linked\n")
     write(PROJECT.parent / "outside.txt", "outside the project\n")
@@ -255,6 +268,13 @@ PREVIEW_ACTIONS = [
     "preview-do=backwards:drag Pack food => boots",
     "preview-do=word:double install",
     "preview-do=line:triple water",
+    # By the middle of each character, the last of a line and of inline code
+    # as well.
+    "preview-do=cover-code:cover install", "preview-do=inside-code:inside install",
+    "preview-do=cover-line:cover Trail guide", "preview-do=inside-line:inside Trail guide",
+    # The pointing hand goes when the link scrolls from under the pointer.
+    "preview-do=over-link:hover the forecast", "preview-do=scrolled-off:scroll -600",
+    "preview-do=scrolled-back:scroll 600",
     "preview-do=click:click Pack food",
     "preview-do=extended:click Start\nshift-click then read",
     # The clicks have given the preview the keyboard.
@@ -282,6 +302,14 @@ PREVIEW_ACTIONS = [
     "preview-do=file:click the crlf file", "sleep=1", "dump=followed-link",
     # Run sends the lines after "$ " to a terminal.
     "open=smoke/preview.md", "sleep=1", "preview-do=run:button", "sleep=4", "dump=run",
+    # Up from below images that weren't drawn yet, 100 points a step: they
+    # have their room, so the text doesn't move when they load.
+    "open=smoke/images.md", "until=editor", "preview-beside", "sleep=1",
+    "preview-do=jump:click Past the images", "sleep=1", "preview-do=past:",
+    "preview-do=up-images:" + "scroll 100\n" * 7, "sleep=2", "preview-do=loaded:",
+    # A key held down: the preview keeps up before there's a pause.
+    "preview-do=to-top:" + "scroll 100000\n" * 3, "edit=first:cursor 1:1", "typing=held-key:1.5",
+    "dump=images",
 ]
 
 
@@ -300,6 +328,12 @@ def check_preview(run) -> None:
              "a drag upwards selects across blocks")
     selected("word", "install", "a double click selects a word of inline code")
     selected("line", "Pack water", "a triple click selects the line")
+    selected("cover-code", "install", "a drag takes in characters by their middles, in inline code")
+    selected("inside-code", "nstal", "and leaves out ones it covers less of")
+    selected("cover-line", "Trail guide", "a drag takes in a line's last character by its middle")
+    selected("inside-line", "rail guid", "and leaves it out before that")
+    pointing = [results[label]["pointing"] for label in ("over-link", "scrolled-off", "scrolled-back")]
+    run.expect(pointing == [True, False, True], "the pointing hand follows the link under it as it scrolls", pointing)
     selected("click", "", "a click selects nothing")
     selected("extended", "Start with npm install and boots, ", "a shift-click extends the selection")
     selected("all", PREVIEW_PLAIN, "Select All copies the whole document as plain text")
@@ -335,6 +369,13 @@ def check_preview(run) -> None:
     inputs = [t["input"] for t in surfaces(run.dump("run"), "terminal")]
     run.expect("echo run-from-preview" in commands + inputs, "Run sends the command to a terminal",
                {"commands": commands, "inputs": inputs})
+
+    images = run.dump("images")["results"]
+    heading = [images[label]["places"].get("Past the images") for label in ("past", "up-images", "loaded")]
+    run.expect(None not in heading and abs(heading[1] - heading[0] - 700) < 1 and abs(heading[2] - heading[1]) < 1,
+               "images loading above don't move the text below them", heading)
+    held = images["held-key"]["shown"][0]
+    run.expect(held.startswith("aaa"), "the preview follows a key held down", held[:80])
 
 
 # ---------------------------------------------------------------------------

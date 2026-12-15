@@ -299,15 +299,29 @@ impl Page {
     }
 
     /// The part of `text` between `start` and `end`, which are in order.
+    /// An offset past the text's end or inside a character is taken back to
+    /// the nearest one before it that isn't.
     pub fn selected(&self, text: usize, start: At, end: At) -> Option<Range<usize>> {
         if !(start.text..=end.text).contains(&text) {
             return None;
         }
-        let from = if text == start.text { start.offset } else { 0 };
-        let to = if text == end.text {
-            end.offset
+        let source = &self.texts.get(text)?.text;
+        let within = |offset: usize| {
+            let mut offset = offset.min(source.len());
+            while !source.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        let from = if text == start.text {
+            within(start.offset)
         } else {
-            self.texts.get(text)?.text.len()
+            0
+        };
+        let to = if text == end.text {
+            within(end.offset)
+        } else {
+            source.len()
         };
         (from < to).then_some(from..to)
     }
@@ -796,6 +810,17 @@ mod tests {
         let (start, end) = page.everything().unwrap();
         assert_eq!(page.copy(start, end), "one\ntwo");
         assert_eq!(Page::parse("").everything(), None);
+        assert_eq!(Page::parse("").copy(at(0, 0), at(3, 9)), "");
+    }
+
+    #[test]
+    fn copies_with_offsets_the_text_no_longer_has() {
+        let page = Page::parse("caf\u{e9}\n\nend\n");
+        // Inside the é, past the end, and in a text that's gone.
+        assert_eq!(page.copy(at(0, 1), at(0, 4)), "af");
+        assert_eq!(page.copy(at(0, 99), at(1, 99)), "end");
+        assert_eq!(page.copy(at(1, 1), at(9, 2)), "nd");
+        assert_eq!(page.selected(9, at(0, 0), at(9, 2)), None);
     }
 
     #[test]
