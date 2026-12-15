@@ -74,7 +74,9 @@ impulse-kit/              pure logic (no UI, testable on any OS), its
 impulse-git/              git: libgit2 (git2,
                           vendored 1.9.7, no network transports) for reads,
                           the git CLI for writes, safety snapshots, task
-                          landing, change moves, operation abort, search,
+                          landing, change moves, operation abort, search
+                          (read on several threads, streamed in order,
+                          ended by a search::StopOnDrop),
                           watcher; checked against the golden fixtures in
                           tests/fixtures/
 impulse-protocol/         control-socket messages (the same bytes the
@@ -255,7 +257,8 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           TerminalView::perform_block_command), the sticky
                           block header (Frame::paint_sticky_header), the
                           Search panel
-                          (search_panel.rs; workbench_search.rs opens
+                          (search_panel.rs, whose SearchResults the
+                          palette's % takes too; workbench_search.rs opens
                           results and runs Replace All with Undo, reloading
                           clean editors with EditorTab::reload_from_disk),
                           tasks (tasks.rs: registry, identity, trust, prep;

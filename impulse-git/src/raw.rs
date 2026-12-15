@@ -207,7 +207,8 @@ pub(crate) fn read_git_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    let mut bytes = Vec::new();
+    // Room for one byte more, so a file that isn't growing is read at once.
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
