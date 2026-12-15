@@ -234,6 +234,8 @@ pub(crate) fn note_result(label: &str, value: String) {
 /// also printed), layout and paint but not presenting them. Kinds:
 ///
 ///     chrome          the window's own views, the panes unchanged
+///     pane            the focused terminal or editor alone, as its output
+///                     or caret draws it
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
@@ -304,6 +306,14 @@ fn time_frames(spec: &str, cx: &mut App) {
                 });
             }
             (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
+            (_, "pane") => {
+                let surface = workbench.read(cx).focused_surface();
+                match surface.map(|s| (s.terminal().cloned(), s.editor().cloned())) {
+                    Some((Some(terminal), _)) => terminal.update(cx, |_, cx| cx.notify()),
+                    Some((_, Some(editor))) => editor.update(cx, |_, cx| cx.notify()),
+                    _ => return fail(format!("frames={spec}: no terminal or editor in front")),
+                }
+            }
             (_, "scroll") => send(
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position: middle,
