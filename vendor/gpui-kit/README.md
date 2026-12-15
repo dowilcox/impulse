@@ -199,6 +199,15 @@ because gpui-component builds that struct as a full literal.
   completion popovers render a language server's Markdown that way); without
   one, only `http` and `https` links open. They opened any scheme through
   the OS (`file:` to an app, custom handlers). Not an option: a fix.
+- **Long lines and wrapping** (`input/editor/display_map/text_wrapper.rs`,
+  `inline_line.rs`; `input/base/element.rs`): soft wrapping counts columns
+  for ASCII text where the font is monospaced and its tabs go to even stops
+  (`Columns`, which measures that first) instead of measuring each line a
+  dozen times: 10,000 lines of code wrapped in 250 to 700 ms. A row over
+  1,000 bytes (`LONG_ROW`) is shaped in pieces the text itself decides
+  (`row_pieces`, `shape_row`), so a key in a minified file shapes one piece
+  again instead of the whole line (130 ms at 100 KB); rows and pieces out of
+  sight aren't painted, and a row's runs are found by binary search.
 
 ### gpui-component
 

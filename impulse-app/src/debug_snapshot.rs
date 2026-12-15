@@ -237,6 +237,8 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
+///     edit            a letter typed in the editor in front
+///     wrap            its word wrap turned on, then off, and so on
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
@@ -304,6 +306,30 @@ fn time_frames(spec: &str, cx: &mut App) {
                 });
             }
             (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
+            (_, "edit") => {
+                let typed = with_workbench(cx, |workbench, window, cx| {
+                    let editor = workbench.active_editor()?;
+                    editor.update(cx, |tab, cx| tab.debug_edit("type x", window, cx));
+                    Some(())
+                });
+                if typed.flatten().is_none() {
+                    return fail(format!("frames={spec}: no editor in front"));
+                }
+            }
+            // On the editor itself: a changed setting reaches it only after
+            // all the frames are timed.
+            (_, "wrap") => {
+                let wrapped = with_workbench(cx, |workbench, window, cx| {
+                    let editor = workbench.active_editor()?.read(cx).state.clone();
+                    editor.update(cx, |state, cx| {
+                        state.set_soft_wrap(step % 2 == 0, window, cx)
+                    });
+                    Some(())
+                });
+                if wrapped.flatten().is_none() {
+                    return fail(format!("frames={spec}: no editor in front"));
+                }
+            }
             (_, "scroll") => send(
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
                     position: middle,

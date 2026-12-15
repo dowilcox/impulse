@@ -10,7 +10,7 @@
 mod display_map;
 mod inline_line;
 // Impulse: `InlayLabel`, an inlay hint's fragment.
-pub(crate) use inline_line::{InlayLabel, InlineFragment, InputLine};
+pub(crate) use inline_line::{InlayLabel, InlineFragment, InputLine, row_pieces};
 mod fold_map;
 mod folding;
 mod text_wrapper;
