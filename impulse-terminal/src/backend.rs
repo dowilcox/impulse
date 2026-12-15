@@ -35,7 +35,7 @@ use crate::history::{
     command_history_rerun_input, CommandHistoryContext, CommandHistoryQuery, CommandHistoryRecord,
     CommandHistorySearchResult, CommandHistoryStore,
 };
-use crate::osc_scanner::{OscEvent, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
+use crate::osc_scanner::{OscEvent, OscEventSpan, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
 use crate::search::{
     Look, Rows, Scan, SearchJob, SearchResult, SearchStats, SearchStep, TerminalSearch,
 };
@@ -394,6 +394,12 @@ struct OutputPipeline {
     alt_screen: bool,
 }
 
+/// What `OutputPipeline::scan` found in one read.
+struct Scanned {
+    events: Vec<OscEventSpan>,
+    skips: Vec<OscSkip>,
+}
+
 impl OutputPipeline {
     fn new(nonce: Option<String>, max_scrollback: usize, replies: Replies) -> Self {
         Self {
@@ -518,7 +524,19 @@ impl OutputPipeline {
         }
     }
 
-    /// Handle one read of PTY output.
+    /// Scan one read of PTY output for the sequences Impulse handles, for
+    /// `apply`. Done before taking the term's lock: an OSC 7's folder is
+    /// looked up here, which can take a while on a slow disk.
+    fn scan(&mut self, bytes: &[u8]) -> Scanned {
+        self.scanner.scan(bytes);
+        Scanned {
+            events: self.scanner.drain_event_spans(),
+            skips: self.scanner.drain_skips(),
+        }
+    }
+
+    /// `scan` and `apply` in one.
+    #[cfg(test)]
     fn process<T: EventListener>(
         &mut self,
         term: &mut Term<T>,
@@ -528,11 +546,36 @@ impl OutputPipeline {
         history_context: &CommandHistoryContext,
         event_tx: &EventSink,
     ) {
-        // Scan for OSC sequences, then use their offsets to capture command
-        // output without the shell's marks.
-        self.scanner.scan(bytes);
-        let osc_events = self.scanner.drain_event_spans();
-        let skips = self.scanner.drain_skips();
+        let scanned = self.scan(bytes);
+        self.apply(
+            term,
+            bytes,
+            scanned,
+            blocks,
+            history,
+            history_context,
+            event_tx,
+        );
+    }
+
+    /// Hand one read of PTY output to the terminal, doing what was scanned
+    /// in it where it stands: the sequences' offsets leave the shell's marks
+    /// out of the command output captured.
+    #[allow(clippy::too_many_arguments)]
+    fn apply<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        bytes: &[u8],
+        scanned: Scanned,
+        blocks: &Mutex<CommandBlockTracker>,
+        history: &Mutex<CommandHistoryStore>,
+        history_context: &CommandHistoryContext,
+        event_tx: &EventSink,
+    ) {
+        let Scanned {
+            events: osc_events,
+            skips,
+        } = scanned;
         let n = bytes.len();
         let mut output_cursor = 0usize;
         let mut parsed = 0usize;
@@ -1245,6 +1288,25 @@ enum BackendMsg {
     Shutdown,
 }
 
+/// The next queued command. Of resizes one after another only the last
+/// counts: each reflows the whole scrollback, so a window's edge dragged
+/// faster than that would otherwise leave the terminal resizing long after.
+/// The command found behind them waits in `held`.
+fn next_command(queue: &Receiver<BackendMsg>, held: &mut Option<BackendMsg>) -> Option<BackendMsg> {
+    let mut msg = held.take().or_else(|| queue.try_recv().ok())?;
+    while matches!(msg, BackendMsg::Resize { .. }) {
+        match queue.try_recv() {
+            Ok(next @ BackendMsg::Resize { .. }) => msg = next,
+            Ok(other) => {
+                *held = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(msg)
+}
+
 /// Input waiting for the program past which the terminal's own answers to
 /// its queries are dropped: a program that floods queries without reading
 /// its input would otherwise grow the queue without end.
@@ -1751,10 +1813,14 @@ impl TerminalBackend {
                             columns: cols as usize,
                             screen_lines: rows as usize,
                         };
-                        let mut term = term.lock();
-                        resize_term(&mut term, &blocks, &images, size, max_scrollback);
-                        changes.moved();
-                        changes.touched();
+                        {
+                            let mut term = term.lock();
+                            resize_term(&mut term, &blocks, &images, size, max_scrollback);
+                            changes.moved();
+                            changes.touched();
+                        }
+                        // The frontend drew its frame before this landed.
+                        send_wakeup(&event_tx, &wakeup_pending);
                         true
                     }
                     BackendMsg::Shutdown => false,
@@ -1771,11 +1837,12 @@ impl TerminalBackend {
 
         let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
         let mut writable_registered = false;
+        let mut held = None;
 
         'event_loop: loop {
             // Drain all pending commands first (non-blocking), among them
             // the answers to queries in the output just read.
-            while let Ok(msg) = cmd_rx.try_recv() {
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
                 if !handle_cmd(msg, &mut pty, &mut pending_input) {
                     break 'event_loop;
                 }
@@ -1829,7 +1896,7 @@ impl TerminalBackend {
 
             // A command-channel notify wakes the poller with no events. Drain
             // commands immediately instead of waiting for the next PTY event.
-            while let Ok(msg) = cmd_rx.try_recv() {
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
                 if !handle_cmd(msg, &mut pty, &mut pending_input) {
                     break 'event_loop;
                 }
@@ -1881,10 +1948,12 @@ impl TerminalBackend {
                             // marks are recorded against the exact grid state at
                             // each shell-integration mark.
                             {
+                                let scanned = pipeline.scan(&buf[..n]);
                                 let mut term = term.lock();
-                                pipeline.process(
+                                pipeline.apply(
                                     &mut term,
                                     &buf[..n],
+                                    scanned,
                                     &blocks,
                                     &history,
                                     &history_context,
@@ -3225,6 +3294,42 @@ mod tests {
         sink.notifier.arm();
         sink.send(TerminalEvent::Bell);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resizes_in_a_row_become_the_last_one() {
+        use super::{next_command, BackendMsg};
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let resize = |cols| BackendMsg::Resize {
+            cols,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let input = |text: &str| BackendMsg::Input(text.into());
+        for msg in [
+            resize(1),
+            resize(2),
+            input("a"),
+            input("b"),
+            resize(3),
+            resize(4),
+            resize(5),
+            BackendMsg::Shutdown,
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let mut held = None;
+        let order: Vec<String> = std::iter::from_fn(|| next_command(&rx, &mut held))
+            .map(|msg| match msg {
+                BackendMsg::Resize { cols, .. } => cols.to_string(),
+                BackendMsg::Input(text) => String::from_utf8(text).unwrap(),
+                BackendMsg::Shutdown => "end".into(),
+                BackendMsg::Reply(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, ["2", "a", "b", "5", "end"]);
+        assert!(held.is_none());
     }
 
     #[test]
