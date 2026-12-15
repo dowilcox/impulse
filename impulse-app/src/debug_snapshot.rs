@@ -765,17 +765,14 @@ fn perform_now(action: &str, cx: &mut App) {
             }
             ("tree-expand", Some(relative)) => {
                 // A folder in the file tree, by root-relative path.
-                let show_hidden = crate::settings_store::SettingsStore::get(cx).sidebar_show_hidden;
-                let workspace = workbench.workspace_mut();
-                let path = workspace.root.join(relative);
-                if !workspace.expanded_dirs.contains(&path) {
-                    let entries = crate::workspace::list_dir(&path, show_hidden);
-                    workspace.children.insert(path.clone(), entries);
-                    workspace.expanded_dirs.insert(path);
-                    // Remembered, as a click would (Swift: expandDirectory).
-                    workspace.save_expanded();
-                }
-                cx.notify();
+                // Remembered, as a click would (Swift: expandDirectory).
+                let path = workbench.workspace().root.join(relative);
+                workbench.change_open_folders(
+                    |open| {
+                        open.insert(path);
+                    },
+                    cx,
+                );
             }
             ("settings", Some(query)) => workbench.open_settings(Some(query), window, cx),
             ("preview", Some(path)) => {

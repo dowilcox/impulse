@@ -100,6 +100,8 @@ pub struct Workbench {
     pub(crate) notice: Option<String>,
     /// The trusted folders (shared by every window).
     pub(crate) trust: Arc<WorkspaceTrust>,
+    /// Its answers for what each frame asks.
+    pub(crate) trust_answers: crate::workbench_trust::TrustAnswers,
     pub(crate) panel: SidebarPanel,
     /// The file tree's keyboard focus, its selected row (the open file's
     /// until the keys move it) and its scrolling.
@@ -197,6 +199,8 @@ pub struct Workbench {
     pub(crate) known_overlaps: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// The folders the file tree has listed, watched (`tree_watch`).
     pub(crate) tree_watch: crate::tree_watch::TreeWatch,
+    /// The file tree's rows, kept until they change.
+    pub(crate) file_tree: crate::tree_watch::file_tree::FileTree,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -296,6 +300,7 @@ impl Workbench {
             focus: cx.focus_handle(),
             notice: None,
             trust: args.trust_store.clone(),
+            trust_answers: Default::default(),
             panel: SidebarPanel::Files,
             tree_focus: cx.focus_handle(),
             tree_selection: None,
@@ -345,6 +350,7 @@ impl Workbench {
             close_confirmed: false,
             restricted_noted: Default::default(),
             tree_watch: crate::tree_watch::TreeWatch::new(),
+            file_tree: Default::default(),
             known_overlaps: Default::default(),
         }
     }
@@ -1446,15 +1452,6 @@ impl Workbench {
                 }
             });
         }));
-        cx.notify();
-    }
-
-    /// Read every listed folder again (files were created, moved or deleted).
-    pub(crate) fn reload_tree(&mut self, cx: &mut Context<Self>) {
-        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
-        for workspace in &mut self.workspaces {
-            workspace.reload_tree(show_hidden);
-        }
         cx.notify();
     }
 

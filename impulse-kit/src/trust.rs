@@ -24,6 +24,8 @@ struct State {
     /// Restricted even inside a trusted folder.
     restricted: BTreeSet<String>,
     enabled: bool,
+    /// Counts the changes (`WorkspaceTrust::revision`).
+    revision: u64,
 }
 
 pub struct WorkspaceTrust {
@@ -71,7 +73,15 @@ impl WorkspaceTrust {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.state.lock().unwrap().enabled = enabled;
+        let mut state = self.state.lock().unwrap();
+        state.revision += u64::from(state.enabled != enabled);
+        state.enabled = enabled;
+    }
+
+    /// Goes up with every change, so an answer kept from before one can be
+    /// told from a current one.
+    pub fn revision(&self) -> u64 {
+        self.state.lock().unwrap().revision
     }
 
     /// Whether Impulse may run code from `path` (a file or folder).
@@ -173,6 +183,7 @@ impl WorkspaceTrust {
     /// `after` reads the state with the change made.
     fn change<T>(&self, change: Change, after: impl FnOnce(&State) -> T) -> T {
         let mut state = self.state.lock().unwrap();
+        state.revision += 1;
         let Some(file) = &self.file else {
             change.apply(&mut state);
             return after(&state);

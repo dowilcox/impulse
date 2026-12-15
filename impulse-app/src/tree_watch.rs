@@ -14,9 +14,9 @@ use gpui_kit::{Context, Task, Window};
 
 use self::folder_watch::{paths_key, FolderWatch, Seen};
 use crate::repository_state::RepositoryStore;
-use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 
+pub(crate) mod file_tree;
 pub(crate) mod folder_watch;
 
 /// Changes come in bursts (a checkout, a build): wait for the rest.
@@ -82,7 +82,7 @@ impl Workbench {
                     next = receiver.try_recv().ok();
                 }
                 let gone = this
-                    .update(cx, |w, cx| w.tree_entries_changed(&changed, &dirs, cx))
+                    .update(cx, |w, cx| w.tree_entries_changed(&changed, dirs, cx))
                     .is_err();
                 if gone {
                     break;
@@ -96,32 +96,16 @@ impl Workbench {
     fn tree_entries_changed(
         &mut self,
         changed: &HashSet<PathBuf>,
-        dirs: &HashSet<PathBuf>,
+        dirs: HashSet<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
-        let mut any = false;
         if touches_git_dir(changed) {
             // `sync_git` (every render) holds the new repository, or lets
             // go of the removed one.
             RepositoryStore::forget_roots(cx);
-            any = true;
-        }
-        for workspace in &mut self.workspaces {
-            // A folder that's gone takes its listing with it.
-            workspace.children.retain(|dir, _| dir.is_dir());
-            workspace.expanded_dirs.retain(|dir| dir.is_dir());
-            for dir in dirs {
-                if workspace.children.contains_key(dir) {
-                    let entries = crate::workspace::list_dir(dir, show_hidden);
-                    workspace.children.insert(dir.clone(), entries);
-                    any = true;
-                }
-            }
-        }
-        if any {
             cx.notify();
         }
+        self.read_folders(dirs, cx);
     }
 
     /// Watch exactly the folders the tree has listed.

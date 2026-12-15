@@ -24,6 +24,40 @@ fn offers_parent(parent: &str) -> bool {
     !["/", "/Users", "/Volumes", "/home", home.as_str()].contains(&normalized.as_str())
 }
 
+/// Whether folders are trusted, for what's asked on every frame:
+/// `WorkspaceTrust::is_trusted` resolves the path's symlinks each time.
+/// Asked again when the trusted folders change, and every 2 s in case the
+/// path leads elsewhere. What runs a project's code asks the store itself.
+#[derive(Default)]
+pub(crate) struct TrustAnswers(
+    std::cell::RefCell<std::collections::HashMap<String, (u64, std::time::Instant, bool)>>,
+);
+
+impl TrustAnswers {
+    const LAST: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(crate) fn is_trusted(
+        &self,
+        trust: &impulse_kit::trust::WorkspaceTrust,
+        path: &str,
+    ) -> bool {
+        let revision = trust.revision();
+        let mut answers = self.0.borrow_mut();
+        if let Some((asked, at, answer)) = answers.get(path) {
+            if *asked == revision && at.elapsed() < Self::LAST {
+                return *answer;
+            }
+        }
+        answers.retain(|_, (_, at, _)| at.elapsed() < Self::LAST);
+        let answer = trust.is_trusted(path);
+        answers.insert(
+            path.to_string(),
+            (revision, std::time::Instant::now(), answer),
+        );
+        answer
+    }
+}
+
 impl Workbench {
     fn is_trusted_folder(&self, index: usize, cx: &App) -> bool {
         let Some(workspace) = self.workspaces.get(index) else {
@@ -38,7 +72,9 @@ impl Workbench {
         let workspace = self.workspace();
         workspace.kind == Kind::Folder
             && workspace.lsp.is_none()
-            && !self.trust.is_trusted(&workspace.root.to_string_lossy())
+            && !self
+                .trust_answers
+                .is_trusted(&self.trust, &workspace.root.to_string_lossy())
     }
 
     /// The folder is trusted: run language servers for it, else ask once
@@ -916,6 +952,19 @@ pub(crate) fn is_trusted(path: &str) -> bool {
 #[cfg(test)]
 mod revoke_tests {
     use super::*;
+
+    #[test]
+    fn a_kept_answer_follows_a_change_at_once() {
+        let trust = impulse_kit::trust::WorkspaceTrust::new(None);
+        let answers = TrustAnswers::default();
+        assert!(!answers.is_trusted(&trust, "/nowhere/app"));
+        trust.trust("/nowhere/app");
+        assert!(answers.is_trusted(&trust, "/nowhere/app"));
+        trust.restrict("/nowhere/app");
+        assert!(!answers.is_trusted(&trust, "/nowhere/app"));
+        trust.set_enabled(false);
+        assert!(answers.is_trusted(&trust, "/nowhere/app"));
+    }
 
     #[test]
     fn restricting_a_repository_restricts_its_tasks() {

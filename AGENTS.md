@@ -286,7 +286,10 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           tree_watch::folder_watch::FolderWatch that
                           editor_watch.rs uses too: one watcher, its set of
                           folders changed in one go off the main thread;
-                          listed again when its entries change; a .git coming or
+                          listed again in the background when its entries
+                          change; its rows in tree_watch/file_tree.rs:
+                          FileTree, kept until a listing, the open folders
+                          or the root change, only folders on show listed; a .git coming or
                           going makes RepositoryStore::forget_roots look for
                           each folder's repository again; the open folders
                           remembered per project, Workspace::save_expanded),

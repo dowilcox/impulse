@@ -13,8 +13,9 @@ use impulse_kit::chrome::{metrics, Rgba as KitRgba};
 
 use crate::context_menu::{MenuSpec, RightClickMenu as _};
 use crate::settings_store::SettingsStore;
+use crate::tree_watch::file_tree::TreeRow;
 use crate::workbench::{SidebarPanel, Workbench};
-use crate::workspace::{Kind, Surface, Workspace};
+use crate::workspace::{Kind, Surface};
 
 pub(crate) fn hsla(color: KitRgba) -> Hsla {
     crate::terminal_view::rgba(color).into()
@@ -517,61 +518,7 @@ pub(crate) fn abbreviate_home(path: &str) -> String {
     }
 }
 
-/// One row of the file tree.
-#[derive(Clone)]
-struct TreeRow {
-    path: PathBuf,
-    name: String,
-    is_dir: bool,
-    depth: usize,
-}
-
-/// The visible rows: the root's entries, and those of every expanded
-/// folder under them.
-fn tree_rows(workspace: &Workspace, root: &Path) -> Vec<TreeRow> {
-    fn walk(w: &Workspace, dir: &Path, depth: usize, rows: &mut Vec<TreeRow>) {
-        for (name, is_dir) in w.children.get(dir).map(Vec::as_slice).unwrap_or_default() {
-            let path = dir.join(name);
-            let expanded = *is_dir && w.expanded_dirs.contains(&path);
-            rows.push(TreeRow {
-                path: path.clone(),
-                name: name.clone(),
-                is_dir: *is_dir,
-                depth,
-            });
-            if expanded {
-                walk(w, &path, depth + 1, rows);
-            }
-        }
-    }
-    let mut rows = Vec::new();
-    walk(workspace, root, 0, &mut rows);
-    rows
-}
-
 impl Workbench {
-    /// The folder the file tree shows: a folder workspace's root, or for
-    /// Scratch the active tab's folder (for a file, where the tree was when
-    /// it opened: `tree_dirs`).
-    pub(crate) fn tree_root(&self, cx: &gpui_kit::App) -> PathBuf {
-        let workspace = self.workspace();
-        match workspace.kind {
-            Kind::Folder => workspace.root.clone(),
-            Kind::Scratch => self
-                .focused_surface()
-                .and_then(|s| {
-                    let opened_at = match s {
-                        Surface::Editor(e) => self.tree_dirs.get(&e.entity_id()),
-                        Surface::Image(i) => self.tree_dirs.get(&i.entity_id()),
-                        _ => None,
-                    };
-                    opened_at.cloned().or_else(|| s.directory(cx))
-                })
-                .filter(|d| d.is_dir())
-                .unwrap_or_else(|| workspace.root.clone()),
-        }
-    }
-
     /// The sidebar's current panel has the keyboard.
     pub(crate) fn panel_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         match self.panel {
@@ -585,8 +532,7 @@ impl Workbench {
     /// (else its first row).
     pub(crate) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.tree_focus, cx);
-        let root = self.tree_root(cx);
-        let rows = tree_rows(self.workspace(), &root);
+        let rows = self.tree_rows(cx);
         let open = self.active_editor().map(|e| e.read(cx).path.clone());
         let current = self.tree_selection.clone().or(open);
         if !rows.iter().any(|r| Some(&r.path) == current.as_ref()) {
@@ -606,8 +552,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = self.tree_root(cx);
-        let rows = tree_rows(self.workspace(), &root);
+        let rows = self.tree_rows(cx);
         if rows.is_empty() {
             return;
         }
@@ -667,15 +612,14 @@ impl Workbench {
     }
 
     fn toggle_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
-        let workspace = self.workspace_mut();
-        if !workspace.expanded_dirs.remove(&path) {
-            let entries = crate::workspace::list_dir(&path, show_hidden);
-            workspace.children.insert(path.clone(), entries);
-            workspace.expanded_dirs.insert(path);
-        }
-        workspace.save_expanded();
-        cx.notify();
+        self.change_open_folders(
+            |open| {
+                if !open.remove(&path) {
+                    open.insert(path);
+                }
+            },
+            cx,
+        );
     }
 
     /// A tab's context menu. Its actions find the tab by id when chosen:
@@ -1831,7 +1775,13 @@ impl Workbench {
             .into_any_element()
     }
 
-    pub(crate) fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Search shows the tree under its field until there's a query
+        // (Swift's LeftDockView).
+        let tree_under_search =
+            self.panel == SidebarPanel::Search && self.search.read(cx).query_is_empty(cx);
+        let tree =
+            (self.panel == SidebarPanel::Files || tree_under_search).then(|| self.tree_rows(cx));
         let p = &self.palette;
         let settings = SettingsStore::get(cx).clone();
         let root = self.tree_root(cx);
@@ -1856,40 +1806,8 @@ impl Workbench {
             .flex_col()
             .flex_1()
             .min_h_0();
-        // Search shows the tree under its field until there's a query
-        // (Swift's LeftDockView).
-        let tree_under_search =
-            self.panel == SidebarPanel::Search && self.search.read(cx).query_is_empty(cx);
-        if self.panel == SidebarPanel::Files || tree_under_search {
-            // Scratch's tree follows the tab: list its folder when it's new
-            // (once: kept with the workspace's other folders after).
-            let rows = if workspace.children.contains_key(&root) {
-                tree_rows(workspace, &root)
-            } else {
-                let entries = crate::workspace::list_dir(&root, settings.sidebar_show_hidden);
-                let (listed, folder) = (entries.clone(), root.clone());
-                let this = cx.entity();
-                cx.defer(move |cx| {
-                    this.update(cx, |this, cx| {
-                        this.workspace_mut()
-                            .children
-                            .entry(folder)
-                            .or_insert(listed);
-                        cx.notify();
-                    })
-                });
-                entries
-                    .into_iter()
-                    .map(|(name, is_dir)| TreeRow {
-                        path: root.join(&name),
-                        name,
-                        is_dir,
-                        depth: 0,
-                    })
-                    .collect()
-            };
-            // Only the rows on screen are built (Swift's LazyVStack).
-            let rows = Rc::new(rows);
+        // Only the rows on screen are built (Swift's LazyVStack).
+        if let Some(rows) = tree {
             files = files
                 .child(
                     gpui_kit::uniform_list(
@@ -2167,10 +2085,7 @@ impl Workbench {
                                 false,
                             )
                             .on_click(cx.listener(|w, _, _, cx| {
-                                let workspace = w.workspace_mut();
-                                workspace.expanded_dirs.clear();
-                                workspace.save_expanded();
-                                cx.notify();
+                                w.change_open_folders(|open| open.clear(), cx)
                             })),
                         )
                         .child(
