@@ -55,8 +55,33 @@ struct State {
     open: HashMap<String, u64>,
     /// Each turn's repository, once its start snapshot is taken.
     roots: HashMap<u64, String>,
-    pruned: HashSet<String>,
+    /// How many turns each checkout started in this run.
+    started: HashMap<String, usize>,
     next_id: u64,
+}
+
+/// How many turns a checkout records between one pruning and the next.
+const TURNS_PER_PRUNE: usize = 20;
+
+impl State {
+    /// A turn started in `root`: whether old checkpoints go now, at the
+    /// first of a run and every `TURNS_PER_PRUNE` after it.
+    fn prune_due(&mut self, root: &str) -> bool {
+        let turns = self.started.entry(root.to_string()).or_default();
+        *turns += 1;
+        (*turns - 1).is_multiple_of(TURNS_PER_PRUNE)
+    }
+
+    /// The refs of each terminal's latest turn, running or done: Review Last
+    /// Turn and Restore work however many turns others made since.
+    fn latest_refs(&self) -> HashSet<String> {
+        self.turns
+            .values()
+            .filter_map(|turns| turns.last())
+            .flat_map(|turn| std::iter::once(&turn.start).chain(&turn.end))
+            .map(|snapshot| snapshot.ref_name.clone())
+            .collect()
+    }
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
@@ -120,7 +145,7 @@ pub fn turn_started(terminal: &str, agent_name: &str, cwd: &str) {
         ) else {
             return;
         };
-        let first = {
+        let due = {
             let mut state = state();
             state.roots.insert(id, root.clone());
             state.turns.entry(terminal).or_default().push(Turn {
@@ -130,9 +155,9 @@ pub fn turn_started(terminal: &str, agent_name: &str, cwd: &str) {
                 start: snapshot,
                 end: None,
             });
-            state.pruned.insert(root.clone())
+            state.prune_due(&root)
         };
-        if first {
+        if due {
             prune_now(&root);
         }
     });
@@ -297,12 +322,14 @@ pub fn prune(root: &str) {
 /// deleted ref. By ref name alone: a repository's worktrees share its refs,
 /// and the names are unique.
 fn prune_now(root: &str) {
-    let deleted: HashSet<String> = safety::prune(
+    let latest = state().latest_refs();
+    let deleted: HashSet<String> = safety::prune_except(
         root,
         safety::CHECKPOINT_PREFIX,
         200,
         safety::DEFAULT_MAX_AGE,
         crate::workbench_trust::is_trusted(root),
+        |name| latest.contains(name),
     )
     .into_iter()
     .collect();
@@ -345,6 +372,40 @@ mod tests {
             .status()
             .expect("git");
         assert!(status.success());
+    }
+
+    #[test]
+    fn old_checkpoints_go_every_so_many_turns() {
+        let mut state = State::default();
+        let due: Vec<usize> = (0..2 * TURNS_PER_PRUNE + 1)
+            .filter(|_| state.prune_due("/a"))
+            .collect();
+        assert_eq!(due, [0, TURNS_PER_PRUNE, 2 * TURNS_PER_PRUNE]);
+        assert!(state.prune_due("/b"), "each checkout counts its own");
+    }
+
+    #[test]
+    fn a_terminal_s_latest_turn_is_kept() {
+        let snapshot = |name: &str| SafetySnapshot {
+            ref_name: name.into(),
+            commit: String::new(),
+            index_tree: None,
+            date: std::time::SystemTime::now(),
+            reason: String::new(),
+        };
+        let turn = |id, start: &str, end: Option<&str>| Turn {
+            id,
+            agent_name: String::new(),
+            repo_root: String::new(),
+            start: snapshot(start),
+            end: end.map(snapshot),
+        };
+        let mut state = State::default();
+        let one = vec![turn(1, "a", Some("b")), turn(2, "c", Some("d"))];
+        state.turns.insert("T1".into(), one);
+        state.turns.insert("T2".into(), vec![turn(3, "e", None)]);
+        let latest = state.latest_refs();
+        assert_eq!(latest, ["c", "d", "e"].map(String::from).into());
     }
 
     #[test]
