@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use impulse_kit::layout_tree::{LayoutRect, LayoutTree, PaneDirection, SplitAxis};
 
+use crate::editor_tab::EditorTab;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::hsla;
@@ -280,7 +281,7 @@ impl Workbench {
         let fill = || gpui_kit::StyleRefinement::default().size_full();
         let body: AnyElement = match surface {
             Surface::Terminal(t) => t.clone().cached(fill()).into_any_element(),
-            Surface::Editor(e) => e.clone().cached(fill()).into_any_element(),
+            Surface::Editor(e) => Self::editor_pane(e, cx),
             Surface::Review(r) => r.clone().into_any_element(),
             Surface::History(h) => h.clone().into_any_element(),
             Surface::Image(i) => i.clone().into_any_element(),
@@ -316,6 +317,42 @@ impl Workbench {
                 )
             })
             .into_any_element()
+    }
+
+    /// An editor, with its preview beside it or in its place. Each is a
+    /// cached view of the pane's: GPUI draws whatever is inside a view that
+    /// changed anew, so a preview inside the editor's would be drawn again
+    /// at each blink of the caret.
+    fn editor_pane(editor: &Entity<EditorTab>, cx: &App) -> AnyElement {
+        let fill = || gpui_kit::StyleRefinement::default().size_full();
+        match editor.read(cx).shown_preview() {
+            None => editor.clone().cached(fill()).into_any_element(),
+            Some((preview, false)) => preview.cached(fill()).into_any_element(),
+            // The editor on the left half, the preview from 1 pt past the
+            // middle, as the Swift tab lays them out (no rule between
+            // them).
+            Some((preview, true)) => div()
+                .flex()
+                .size_full()
+                .child(
+                    editor.clone().cached(
+                        gpui_kit::StyleRefinement::default()
+                            .flex_none()
+                            .w(relative(0.5))
+                            .h_full(),
+                    ),
+                )
+                .child(div().flex_none().w(px(1.)).h_full())
+                .child(
+                    preview.cached(
+                        gpui_kit::StyleRefinement::default()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full(),
+                    ),
+                )
+                .into_any_element(),
+        }
     }
 
     /// A click landed in pane `id` of tab `tab`.

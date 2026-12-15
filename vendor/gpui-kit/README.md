@@ -106,6 +106,9 @@ because gpui-component builds that struct as a full literal.
   than replaying the frame before; and a run outside the selection no
   longer asks for the window's selected text twice a frame (a walk over
   every participant), which can't change unless the run is selected.
+- **Words and lines of text** (`text_boundary.rs`, its export in
+  `lib.rs`): `word_range_at` and `line_range_at` are public, for text an app
+  selects itself (the Markdown preview's double and triple clicks).
 - **View zones** (`input/editor/display_map/view_zones.rs`,
   `input/base/view_zones.rs`; `display_map.rs`, `text_wrapper.rs`,
   `element.rs`, `layout.rs`, `state.rs`, `indent.rs`): Monaco's

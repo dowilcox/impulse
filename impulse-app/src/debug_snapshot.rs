@@ -237,6 +237,9 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
+///     type            a letter typed at the active editor's cursor
+///     caret           the active editor's caret moved, as each blink
+///                     redraws it
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
@@ -314,6 +317,20 @@ fn time_frames(spec: &str, cx: &mut App) {
             ),
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
+            (_, "type" | "caret") => {
+                with_workbench(cx, |workbench, window, cx| {
+                    let Some(editor) = workbench.active_editor().cloned() else {
+                        return fail(format!("frames={spec}: no editor is selected"));
+                    };
+                    editor.update(cx, |editor, cx| {
+                        if kind == "type" {
+                            editor.debug_edit("type a", window, cx);
+                        } else {
+                            editor.state.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                });
+            }
             _ => return fail(format!("frames={spec}: unknown kind")),
         }
         draw(cx);
@@ -651,6 +668,33 @@ fn perform_now(action: &str, cx: &mut App) {
         };
         if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
             let _ = handle.update(cx, |_, window, cx| click(window, x, y, cx));
+        }
+        return;
+    }
+    // `preview-do=label:script`, commands to the selected editor's preview
+    // (`markdown_view::debug_preview`), one a line; what it then shows is
+    // reported. They're mouse events too.
+    if let ("preview-do", Some(spec)) = (name, argument) {
+        let (label, script) = spec.split_once(':').unwrap_or((spec, ""));
+        let preview = with_workbench(cx, |workbench, _, cx| {
+            let editor = workbench.active_editor()?.read(cx);
+            Some(editor.shown_preview()?.0)
+        });
+        let Some(preview) = preview.flatten() else {
+            return fail(format!("preview-do={label}: no preview is open"));
+        };
+        if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
+            let _ = handle.update(cx, |_, window, cx| {
+                for command in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Err(error) =
+                        crate::markdown_view::debug_preview(&preview, command, window, cx)
+                    {
+                        fail(error);
+                    }
+                }
+                let shown = crate::markdown_view::debug_shown(&preview, window, cx);
+                report(label, shown);
+            });
         }
         return;
     }

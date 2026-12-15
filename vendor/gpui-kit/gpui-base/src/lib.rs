@@ -190,6 +190,8 @@ pub use text::{
     Text, TextView, TextViewDefaults, TextViewMotion, TextViewPlugin, TextViewState, TextViewStyle,
     html, markdown, markdown_ast,
 };
+// Impulse: for text an app selects itself.
+pub use text_boundary::{line_range_at, word_range_at};
 pub use text_selection::{
     TextSelection, TextSelectionContentKey, TextSelectionCoverage, TextSelectionEndpoint,
     TextSelectionEvent, TextSelectionHandle, TextSelectionLayer, TextSelectionProjection,

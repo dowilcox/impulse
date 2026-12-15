@@ -211,6 +211,133 @@ def check_editor(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# The Markdown preview: text selected in rows that are no longer drawn and
+# copied as plain text, links, the Run button, and edits beside it.
+
+PREVIEW_SECTIONS = 60
+PREVIEW_CODE = [f"let value_{n} = {n};" for n in range(120)]
+PREVIEW_MD = (
+    "# Trail guide\n\n"
+    "Start with `npm install` and **boots**, then read [the forecast](#section-40) or\n"
+    "[the crlf file](preview-linked.txt), not [outside](../../../outside.txt) or [a link](preview-symlink.txt).\n\n"
+    "- [x] Pack `water`\n- [ ] Pack food\n\n"
+    "| Trail | Length |\n|-------|-------:|\n| Ridge | `12` km |\n\n"
+    "```bash\n$ echo run-from-preview\noutput\n```\n\n"
+    + "".join(f"## Section {n}\n\nParagraph {n} with `code {n}` in it.\n\n" for n in range(PREVIEW_SECTIONS))
+    + "```rust\n" + "\n".join(PREVIEW_CODE) + "\n```\n\nThe very end.\n"
+)
+# What Select All copies: each text a line, without the markup.
+PREVIEW_PLAIN = "\n".join([
+    "Trail guide",
+    "Start with npm install and boots, then read the forecast or the crlf file, not outside or a link.",
+    "Pack water", "Pack food", "Trail", "Length", "Ridge", "12 km",
+    "$ echo run-from-preview\noutput",
+    *(line for n in range(PREVIEW_SECTIONS) for line in (f"Section {n}", f"Paragraph {n} with code {n} in it.")),
+    *PREVIEW_CODE, "The very end.",
+])
+
+
+def setup_preview() -> None:
+    write(SMOKE / "preview.md", PREVIEW_MD)
+    write(SMOKE / "preview-linked.txt", "linked\n")
+    write(PROJECT.parent / "outside.txt", "outside the project\n")
+    link = SMOKE / "preview-symlink.txt"
+    link.unlink(missing_ok=True)
+    link.symlink_to(PROJECT.parent / "outside.txt")
+
+
+PREVIEW_ACTIONS = [
+    "until=prompt",
+    "open=smoke/preview.md", "until=editor", "preview-beside", "sleep=2",
+    "preview-do=opened:",
+    # Inside a paragraph with inline code, across blocks, words and lines.
+    "preview-do=within:drag npm => boots",
+    "preview-do=backwards:drag Pack food => boots",
+    "preview-do=word:double install",
+    "preview-do=line:triple water",
+    "preview-do=click:click Pack food",
+    "preview-do=extended:click Start\nshift-click then read",
+    # The clicks have given the preview the keyboard.
+    "preview-do=select-all:select-all", "preview-do=all:",
+    # A press elsewhere in the window clears it.
+    "click=60:300", "preview-do=cleared:",
+    # Held past the bottom edge, the page scrolls and the selection follows.
+    "preview-do=held:press Trail guide\nmove-below",
+    "sleep=4", "preview-do=scrolled:", "preview-do=let-go:release",
+    "sleep=1", "preview-do=after:",
+    # Back over rows that were drawn a while ago.
+    "preview-do=end:end", "preview-do=code:triple let value_119",
+    "preview-do=from-end:press The very end\nmove-above", "sleep=2",
+    "preview-do=up:release",
+    # A link to a heading scrolls to it; a caret that blinks in the editor
+    # beside it, or moves, doesn't draw the preview again (once its
+    # scrollbar has faded out).
+    "preview-do=top:scroll 100000\nscroll 100000", "preview-do=anchor:click the forecast", "sleep=5",
+    "preview-do=still:", "frames=caret:caret:5", "edit=moved:cursor 4:1", "sleep=1", "preview-do=blinked:",
+    # An edit above keeps what's on screen where it was.
+    "edit=typed:cursor 1:1\ntype Typed first.\\n\\n", "sleep=1", "preview-do=typed:",
+    # Links leaving the project, or through a symlink, open nothing.
+    "preview-do=back:scroll 100000\nscroll 100000",
+    "preview-do=outside:click outside\nclick a link", "sleep=1", "dump=refused-links",
+    "preview-do=file:click the crlf file", "sleep=1", "dump=followed-link",
+    # Run sends the lines after "$ " to a terminal.
+    "open=smoke/preview.md", "sleep=1", "preview-do=run:button", "sleep=4", "dump=run",
+]
+
+
+def check_preview(run) -> None:
+    results = run.dump("run")["results"]
+
+    def selected(label: str, wanted: str, what: str) -> None:
+        found = results[label]["selected"]
+        run.expect(found == wanted, what, {"selected": found[:400], "wanted": wanted[:400]})
+
+    opened = results["opened"]
+    run.expect(opened["code"] == opened["highlighted"] == 2, "both code blocks have their colors", opened)
+    run.expect(len(opened["shown"]) < 80, "only the rows on screen are drawn", len(opened["shown"]))
+    selected("within", "npm install and ", "a drag selects in a paragraph with inline code")
+    selected("backwards", "boots, then read the forecast or the crlf file, not outside or a link.\nPack water",
+             "a drag upwards selects across blocks")
+    selected("word", "install", "a double click selects a word of inline code")
+    selected("line", "Pack water", "a triple click selects the line")
+    selected("click", "", "a click selects nothing")
+    selected("extended", "Start with npm install and boots, ", "a shift-click extends the selection")
+    selected("all", PREVIEW_PLAIN, "Select All copies the whole document as plain text")
+    selected("cleared", "", "a press elsewhere clears the selection")
+
+    scrolled = results["scrolled"]
+    run.expect(scrolled["top"] > results["held"]["top"], "a drag held past the edge scrolls", scrolled["top"])
+    run.expect("Trail guide" not in scrolled["shown"], "the drag's start has scrolled away", scrolled["shown"][:3])
+    released = results["let-go"]["selected"]
+    run.expect(PREVIEW_PLAIN.startswith(released) and len(released) > 400,
+               "the selection takes in rows that aren't drawn", released[-200:])
+    run.expect(results["after"]["top"] == results["let-go"]["top"], "letting go stops the scrolling",
+               [results["let-go"]["top"], results["after"]["top"]])
+    selected("code", "let value_119 = 119;", "a triple click selects a line of code")
+    up = results["up"]["selected"]
+    run.expect(PREVIEW_PLAIN.endswith(up + "\nThe very end.") and len(up) > 400,
+               "a drag held above the page selects upwards", {"start": up[:200], "end": up[-200:]})
+
+    still, blinked = results["still"], results["blinked"]
+    run.expect(still["shown"][0] == "Section 40", "a link to a heading scrolls to it", still["shown"][:3])
+    run.expect(blinked["renders"] == still["renders"], "the editor's caret doesn't draw the preview again",
+               [still["renders"], blinked["renders"]])
+    typed = results["typed"]
+    run.expect(typed["shown"][0] == "Section 40" and typed["rows"] == still["rows"] + 1,
+               "an edit above updates the preview and leaves its place alone", typed["shown"][:3])
+
+    refused = run.dump("refused-links")
+    run.expect(editor(refused, "outside.txt") is None and editor(refused, "preview-symlink.txt") is None,
+               "links out of the project, or through a symlink, open nothing")
+    run.expect(editor(run.dump("followed-link"), "preview-linked.txt") is not None,
+               "a link to a file opens it")
+    commands = [b["command"] for t in surfaces(run.dump("run"), "terminal") for b in t["blocks"]]
+    inputs = [t["input"] for t in surfaces(run.dump("run"), "terminal")]
+    run.expect("echo run-from-preview" in commands + inputs, "Run sends the command to a terminal",
+               {"commands": commands, "inputs": inputs})
+
+
+# ---------------------------------------------------------------------------
 # Terminal, in each shell: command blocks with their exit codes and folder,
 # paths quoted for the shell (as drops and Impulse's own commands do), and
 # shell integration marks that output can't fake. In zsh also the impulse
@@ -1819,6 +1946,8 @@ def check_session(run) -> None:
 SCENARIOS = [
     {"name": "editor", "about": "editing, saving, reloading and refusing files",
      "session": ONE, "setup": setup_editor, "actions": EDITOR_ACTIONS, "check": check_editor},
+    {"name": "editor-preview", "about": "the Markdown preview: selecting, links, Run, and edits beside it",
+     "session": ONE, "setup": setup_preview, "actions": PREVIEW_ACTIONS, "check": check_preview},
     terminal_scenario("zsh", "/bin/zsh", cli=True),
     terminal_scenario("bash", "/bin/bash"),
     terminal_scenario("fish", "/opt/homebrew/bin/fish"),

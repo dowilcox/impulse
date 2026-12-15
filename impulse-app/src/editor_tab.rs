@@ -64,15 +64,13 @@ pub struct EditorTab {
     pub use_spaces: bool,
     /// The next change is a reload from disk, not an edit.
     reloading: bool,
-    /// A Markdown preview: instead of the editor (false) or beside it (true).
+    /// A Markdown or SVG preview: instead of the editor (false) or beside
+    /// it (true). Set by `set_preview`.
     pub preview: Option<bool>,
-    /// The previewed text and its blocks (`markdown_view`).
-    markdown: std::cell::RefCell<
-        Option<(
-            String,
-            std::rc::Rc<Vec<impulse_kit::markdown_blocks::Block>>,
-        )>,
-    >,
+    /// The preview, once it's been opened: a view of its own that the pane
+    /// draws (`Workbench::editor_pane`), kept while it's closed for its
+    /// scroll position.
+    preview_view: Option<Entity<crate::markdown_view::MarkdownPreview>>,
     /// A message for the status bar ("changed on disk", a failed save).
     pub notice: Option<String>,
     pub(crate) state: Entity<EditorState>,
@@ -140,8 +138,6 @@ pub struct EditorTab {
     too_large_told: bool,
     /// It's settings.json, checked against its schema as it changes.
     settings_file: bool,
-    /// The Markdown preview's scroll, for its `#anchor` links.
-    preview_scroll: gpui_kit::ScrollHandle,
     /// Where `go_to` put the cursor before the editor's first layout: its
     /// line is centered once there is one.
     pending_center: Option<Position>,
@@ -354,11 +350,7 @@ impl EditorTab {
                 cx.notify();
                 return;
             }
-            // A preview beside the editor follows every edit, as does the
-            // Diff View.
-            if tab.preview.is_some() {
-                cx.notify();
-            }
+            // The Diff View follows every edit (as a preview does by itself).
             if tab.diff.is_some() {
                 tab.refresh_diff(crate::editor_diff::DIFF_DELAY, cx);
             }
@@ -396,7 +388,7 @@ impl EditorTab {
             tab_size,
             use_spaces,
             preview: None,
-            markdown: Default::default(),
+            preview_view: None,
             untitled: None,
             reloading: false,
             notice: opened
@@ -436,7 +428,6 @@ impl EditorTab {
             lsp_pending: Default::default(),
             too_large_told: false,
             settings_file: false,
-            preview_scroll: gpui_kit::ScrollHandle::new(),
             pending_center: None,
             inlay: Default::default(),
         };
@@ -1214,74 +1205,36 @@ impl EditorTab {
         if !impulse_kit::markdown_preview::is_previewable_file(&path) {
             return Err("Open a Markdown or SVG file to preview it.".into());
         }
-        self.preview = match self.preview {
+        let preview = match self.preview {
             Some(current) if current == beside => None,
             _ => Some(beside),
         };
-        cx.notify();
+        self.set_preview(preview, cx);
         Ok(())
     }
 
-    fn preview_element(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let text = self.state.read(cx).text().to_string();
-        if impulse_kit::svg_preview::is_svg_file(&self.path.to_string_lossy()) {
-            return Self::svg_preview(&text);
+    /// Shows the preview in the editor's place or beside it, or closes it.
+    pub(crate) fn set_preview(&mut self, preview: Option<bool>, cx: &mut Context<Self>) {
+        self.preview = preview;
+        if preview.is_some() && self.preview_view.is_none() {
+            let (editor, state, path) = (cx.weak_entity(), &self.state, &self.path);
+            self.preview_view = Some(
+                cx.new(|cx| crate::markdown_view::MarkdownPreview::new(editor, state, path, cx)),
+            );
         }
-        // Parsed again only when the text changed.
-        let blocks = {
-            let mut cache = self.markdown.borrow_mut();
-            match cache.as_ref() {
-                Some((source, blocks)) if *source == text => blocks.clone(),
-                _ => {
-                    let blocks = std::rc::Rc::new(impulse_kit::markdown_blocks::parse(&text));
-                    *cache = Some((text, blocks.clone()));
-                    blocks
-                }
-            }
-        };
-        let folder = self
-            .path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_default();
-        let scroll = self.preview_scroll.clone();
-        crate::markdown_view::preview(&blocks, &folder, &scroll, cx)
+        if let Some(view) = &self.preview_view {
+            view.update(cx, |view, cx| {
+                view.set_shown(preview.is_some(), &self.path, cx)
+            });
+        }
+        cx.notify();
     }
 
-    /// The SVG drawn centered and scaled down to fit, without its scripts,
-    /// `foreignObject` and event handlers (`svg_preview::sanitize_svg`).
-    fn svg_preview(source: &str) -> gpui_kit::AnyElement {
-        // Drawn at its declared size (at a Retina display's scale) before
-        // it's scaled down: a file can declare any size.
-        let body = if source.len() > impulse_kit::svg_preview::MAX_SVG_SIZE
-            || !impulse_kit::svg_preview::fits_preview(source, 2.0)
-        {
-            gpui_kit::div()
-                .child("This SVG is too large to preview, or its size can't be read.")
-                .into_any_element()
-        } else {
-            let svg = impulse_kit::svg_preview::sanitize_svg(source);
-            let image = std::sync::Arc::new(gpui_kit::Image::from_bytes(
-                gpui_kit::ImageFormat::Svg,
-                svg.into_bytes(),
-            ));
-            gpui_kit::img(image)
-                .max_w_full()
-                .max_h_full()
-                .object_fit(gpui_kit::ObjectFit::Contain)
-                .into_any_element()
-        };
-        gpui_kit::div()
-            .id("svg-preview")
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.))
-            .child(body)
-            .into_any_element()
+    /// The preview being shown, and whether it's beside the editor.
+    pub(crate) fn shown_preview(
+        &self,
+    ) -> Option<(Entity<crate::markdown_view::MarkdownPreview>, bool)> {
+        self.preview_view.clone().zip(self.preview)
     }
 
     #[cfg(debug_assertions)]
@@ -2040,26 +1993,11 @@ impl Render for EditorTab {
                     }
                 },
             ))
-            .map(|d| match (self.preview, &self.diff) {
-                (None, Some(_)) => d.child(self.diff_element(editor, cx)),
-                (None, None) => d.child(editor),
-                (Some(false), _) => d.child(self.preview_element(cx)),
-                // The editor on the left half, the preview from 1 pt past
-                // the middle, as the Swift tab lays them out (no rule
-                // between them). A fixed half: flex shares would give the
-                // padded preview more.
-                (Some(true), _) => d
-                    .flex()
-                    .child(
-                        gpui_kit::div()
-                            .flex_none()
-                            .w(gpui_kit::relative(0.5))
-                            .min_w_0()
-                            .h_full()
-                            .child(editor),
-                    )
-                    .child(gpui_kit::div().flex_none().w(px(1.)).h_full())
-                    .child(self.preview_element(cx)),
+            // A preview isn't in here: the pane draws it, beside this view
+            // or in its place.
+            .child(match (self.preview, &self.diff) {
+                (None, Some(_)) => self.diff_element(editor, cx),
+                _ => editor,
             })
     }
 }
