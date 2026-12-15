@@ -1316,6 +1316,10 @@ pub struct TerminalBackend {
     /// changes alacritty's damage tracker does not cover (selection, search
     /// highlights, colors, focus). Starts true so the first frame paints fully.
     force_full_damage: AtomicBool,
+    /// The grid changed since the last `take_damage()`: output parsed, a
+    /// synchronized update let go, a resize. Set by the reader thread,
+    /// holding the term's lock.
+    content_changed: Arc<AtomicBool>,
     /// Wakes the frontend when events arrive (see `set_wakeup_callback`).
     notifier: Arc<WakeNotifier>,
     /// The PTY master, or -1 after the reader thread has closed it.
@@ -1528,6 +1532,8 @@ impl TerminalBackend {
         let term_clone = Arc::clone(&term);
         let blocks_clone = Arc::clone(&blocks);
         let history_clone = Arc::clone(&history);
+        let content_changed = Arc::new(AtomicBool::new(false));
+        let content_changed_clone = Arc::clone(&content_changed);
         let wakeup_pending_clone = Arc::clone(&wakeup_pending);
         let password_input_clone = Arc::clone(&password_input);
         let poller_clone = Arc::clone(&poller);
@@ -1548,6 +1554,7 @@ impl TerminalBackend {
                     history_clone,
                     history_context,
                     wakeup_pending_clone,
+                    content_changed_clone,
                     password_input_clone,
                     max_scrollback,
                     shell_nonce,
@@ -1577,6 +1584,7 @@ impl TerminalBackend {
             wakeup_pending,
             password_input,
             force_full_damage: AtomicBool::new(true),
+            content_changed,
             notifier,
             master_fd,
             images,
@@ -1602,6 +1610,7 @@ impl TerminalBackend {
         history: Arc<Mutex<CommandHistoryStore>>,
         history_context: CommandHistoryContext,
         wakeup_pending: Arc<AtomicBool>,
+        content_changed: Arc<AtomicBool>,
         password_input: Arc<AtomicBool>,
         max_scrollback: usize,
         shell_nonce: String,
@@ -1675,7 +1684,9 @@ impl TerminalBackend {
                             columns: cols as usize,
                             screen_lines: rows as usize,
                         };
-                        resize_term(&mut term.lock(), &blocks, &images, size, max_scrollback);
+                        let mut term = term.lock();
+                        resize_term(&mut term, &blocks, &images, size, max_scrollback);
+                        content_changed.store(true, Ordering::Relaxed);
                         true
                     }
                     BackendMsg::Shutdown => false,
@@ -1739,7 +1750,11 @@ impl TerminalBackend {
 
             if events.is_empty() && sync_deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
-                pipeline.stop_sync(&mut term.lock(), &blocks);
+                {
+                    let mut term = term.lock();
+                    pipeline.stop_sync(&mut term, &blocks);
+                    content_changed.store(true, Ordering::Relaxed);
+                }
                 send_wakeup(&event_tx, &wakeup_pending);
                 continue;
             }
@@ -1797,14 +1812,18 @@ impl TerminalBackend {
                             // Hold the term lock across the chunk so block row
                             // marks are recorded against the exact grid state at
                             // each shell-integration mark.
-                            pipeline.process(
-                                &mut term.lock(),
-                                &buf[..n],
-                                &blocks,
-                                &history,
-                                &history_context,
-                                &event_tx,
-                            );
+                            {
+                                let mut term = term.lock();
+                                pipeline.process(
+                                    &mut term,
+                                    &buf[..n],
+                                    &blocks,
+                                    &history,
+                                    &history_context,
+                                    &event_tx,
+                                );
+                                content_changed.store(true, Ordering::Relaxed);
+                            }
 
                             // Notify frontend of content change.
                             send_wakeup(&event_tx, &wakeup_pending);
@@ -2400,18 +2419,26 @@ impl TerminalBackend {
     /// Take the damage accumulated since the last call and reset tracking.
     ///
     /// Returns `None` when the entire viewport must be repainted, or
-    /// `Some(rows)` with the viewport row indices that changed. Selection,
+    /// `Some(rows)` with the viewport row indices that changed, none when
+    /// nothing did. alacritty reports the cursor's row every time, changed
+    /// or not, so its rows count only once the reader thread has touched
+    /// the grid (`content_changed`); telling by the cells reported wouldn't
+    /// do, as a character written in the last column damages the cursor's
+    /// cell alone. Selection,
     /// search highlights, color, and focus changes are not covered by
     /// alacritty's damage tracker, so the methods mutating that state set
     /// `force_full_damage` and this method honours it.
     pub fn take_damage(&self) -> Option<Vec<u16>> {
         let force_full = self.force_full_damage.swap(false, Ordering::Relaxed);
         let mut term = self.term.lock();
+        let changed = self.content_changed.swap(false, Ordering::Relaxed);
         let result = collect_term_damage(&mut term);
-        if force_full {
-            None
-        } else {
-            result
+        match result {
+            _ if force_full => None,
+            // Scrolled: alacritty's own full damage.
+            None => None,
+            Some(_) if !changed => Some(Vec::new()),
+            rows => rows,
         }
     }
 
