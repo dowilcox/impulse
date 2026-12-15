@@ -41,7 +41,7 @@ use impulse_terminal::{
     EXTRA_UNDERLINE_COLOR, EXTRA_ZERO_WIDTH, FIXED_HEADER_SIZE, RANGE_ENTRY_SIZE,
 };
 
-use crate::command_editor::{CommandEditor, EditorColors};
+use crate::command_editor::{Blink, CommandEditor, EditorColors};
 use crate::command_history::CommandHistory;
 use crate::find_bar::FindBar;
 use crate::repository_state::RepositoryStore;
@@ -642,11 +642,8 @@ pub struct TerminalView {
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
     /// Text being composed by an input method, shown at the cursor.
     marked: Option<String>,
-    blink_on: bool,
-    /// Whether the grid had the focus when last drawn: only then does its
-    /// cursor blink (each blink redraws the window).
-    shown_focused: bool,
-    last_input: Instant,
+    /// The grid's cursor.
+    caret: Blink,
     /// `IMPULSE_PANE_TOKEN`: how `impulse` in this terminal names it.
     pub token: String,
     /// The id of the terminal whose agent opened this one (open_terminal):
@@ -736,10 +733,9 @@ pub struct TerminalView {
     /// The agent running in it, and its attention mark (`agent_tracker`).
     pub(crate) agent: crate::agent_tracker::AgentTracker,
     _wake: gpui_kit::Task<()>,
-    _blink: gpui_kit::Task<()>,
-    /// The shell's own folder, read every few seconds while it sends no
+    /// The shell's own folder, read every few seconds until it sends an
     /// OSC 7 (Swift's `startCwdPolling`).
-    _cwd_poll: gpui_kit::Task<()>,
+    cwd_poll: Option<gpui_kit::Task<()>>,
     /// The shell has told its folder with OSC 7 (then it's trusted alone:
     /// over ssh it names a remote folder).
     osc7_seen: bool,
@@ -896,10 +892,7 @@ impl TerminalView {
             let Ok(Some(pid)) = view.update(cx, |view, _| {
                 (!view.osc7_seen && view.exited.is_none()).then(|| view.backend.child_pid())
             }) else {
-                if view.upgrade().is_none() {
-                    break;
-                }
-                continue;
+                break;
             };
             let dir = cx
                 .background_executor()
@@ -914,30 +907,6 @@ impl TerminalView {
                     cx.notify();
                 }
             });
-        });
-        let blink = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(530))
-                .await;
-            let alive = this.update(cx, |view, cx| {
-                // Solid while typing, as macOS text cursors are, and not
-                // blinking at all without the focus, in a window that isn't
-                // the active one (Swift's `shouldBlink`), or while the input
-                // bar has the caret.
-                let blinks = view.shown_focused
-                    && cx.active_window() == Some(view.window_handle)
-                    && !view.bar_shown(cx)
-                    && SettingsStore::get(cx).terminal_cursor_blink
-                    && view.last_input.elapsed() > Duration::from_millis(600);
-                let on = !blinks || !view.blink_on;
-                if on != view.blink_on {
-                    view.blink_on = on;
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
         });
 
         let shell_path = impulse_kit::shell::login::default_shell_path();
@@ -999,9 +968,7 @@ impl TerminalView {
             secondary_held: false,
             window_handle: window.window_handle(),
             marked: None,
-            blink_on: true,
-            shown_focused: false,
-            last_input: Instant::now(),
+            caret: Blink::default(),
             editor,
             bar: InputBar::default(),
             shell: ShellType::detect(&shell_path),
@@ -1043,8 +1010,7 @@ impl TerminalView {
             draw_rows: usize::MAX,
             agent: Default::default(),
             _wake: wake,
-            _blink: blink,
-            _cwd_poll: cwd_poll,
+            cwd_poll: Some(cwd_poll),
             osc7_seen: false,
         };
         view.refresh_branch(cx);
@@ -1220,6 +1186,7 @@ impl TerminalView {
             match event {
                 TerminalEvent::CwdChanged(path) => {
                     self.osc7_seen = true;
+                    self.cwd_poll = None;
                     if path != self.cwd {
                         self.cwd = path.clone();
                         self.refresh_branch(cx);
@@ -1455,8 +1422,7 @@ impl TerminalView {
 
     /// Typing goes to the bottom of the output, as in other terminals.
     fn typed(&mut self) {
-        self.last_input = Instant::now();
-        self.blink_on = true;
+        self.caret.show();
         if self.backend.display_offset() > 0 {
             self.backend.scroll_to_bottom();
         }
@@ -3969,6 +3935,16 @@ impl TerminalView {
     }
 }
 
+impl TerminalView {
+    /// Its window became the active one, or no longer is.
+    pub(crate) fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_note_watched(window, cx);
+        // Its cursors blink only in the active one.
+        self.editor.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The window it's in now (the Quick Terminal's comes back in a new
@@ -3977,7 +3953,13 @@ impl Render for TerminalView {
         self.pace.drawn();
         let view = cx.entity();
         let focused = self.focus.is_focused(window);
-        self.shown_focused = focused;
+        // Not without the focus, in a window that isn't the active one, or
+        // while the input bar has the caret.
+        let blinks = focused
+            && window.is_window_active()
+            && !self.bar_shown(cx)
+            && SettingsStore::get(cx).terminal_cursor_blink;
+        self.caret.drawn(blinks, |view| &mut view.caret, cx);
         let contains_focus = self.focus_handle().contains_focused(window, cx);
         if contains_focus {
             self.note_active();
@@ -4148,7 +4130,7 @@ impl Render for TerminalView {
                                     // The input bar owns the caret while
                                     // it stands in for the prompt.
                                     hide_cursor: view.bar_shown(cx),
-                                    blink_on: view.blink_on,
+                                    blink_on: view.caret.on(),
                                     cursor_shape: settings.terminal_cursor_shape.clone(),
                                     marked: view.marked.clone(),
                                     decorate: settings.terminal_blocks && !view.direct,

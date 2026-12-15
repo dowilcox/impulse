@@ -273,7 +273,7 @@ impl Workbench {
                 .filter_map(|s| s.terminal().cloned())
                 .collect::<Vec<_>>();
             for terminal in terminals {
-                terminal.update(cx, |terminal, cx| terminal.agent_note_watched(window, cx));
+                terminal.update(cx, |terminal, cx| terminal.window_activated(window, cx));
             }
         })
         .detach();

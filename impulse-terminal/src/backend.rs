@@ -3503,9 +3503,9 @@ mod tests {
     #[test]
     fn rows_move_when_the_scrollback_is_cleared_or_the_screen_changes() {
         use super::{GridChanges, OutputPipeline};
-        use alacritty_terminal::event::VoidListener;
         use crate::blocks::CommandBlockTracker;
         use crate::history::{CommandHistoryContext, CommandHistoryStore};
+        use alacritty_terminal::event::VoidListener;
         use std::sync::Mutex;
 
         let mut term = term_with_scrollback(50, 20, 5, VoidListener);
