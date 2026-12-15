@@ -170,3 +170,84 @@ fn many_untracked_files_are_cut_off_alike() {
     let read = compare(&mut RepoReader::new(&repo.root), &repo.root, "many");
     assert!(read.snapshot.unwrap().untracked_truncated);
 }
+
+/// Whether the index has the extension `name`.
+fn index_has(repo: &TempRepo, name: &[u8; 4]) -> bool {
+    let index = std::fs::read(format!("{}/.git/index", repo.root)).unwrap();
+    index.windows(4).any(|bytes| bytes == name)
+}
+
+#[test]
+fn a_sparse_index_isnt_half_read() {
+    setup();
+    let repo = TempRepo::create();
+    let deep: Vec<String> = (0..5).map(|i| format!("deep/x/y{i}.txt")).collect();
+    let mut files: Vec<(&str, &str)> = deep.iter().map(|path| (path.as_str(), "1\n")).collect();
+    files.extend([("keep/z.txt", "1\n"), ("src/b.txt", "1\n")]);
+    repo.commit(&files, "one");
+    repo.git(&["checkout", "-qb", "other"]).unwrap();
+    repo.commit(&[("deep/x/y1.txt", "theirs\n")], "theirs");
+    repo.git(&["checkout", "-q", "main"]).unwrap();
+    repo.commit(&[("deep/x/y1.txt", "ours\n")], "ours");
+    let cone = ["sparse-checkout", "set", "--cone", "--sparse-index", "keep"];
+    repo.git(&cone).unwrap();
+
+    // A conflict outside the cone: git writes every entry again.
+    assert!(repo.git(&["merge", "-q", "other"]).is_err());
+    assert!(!index_has(&repo, b"sdir"));
+    let mut reader = RepoReader::new(&repo.root);
+    let read = compare(&mut reader, &repo.root, "conflicted");
+    assert_eq!(read.snapshot.unwrap().conflicted.len(), 1);
+
+    // Resolved, its folders are single entries, which libgit2 can't read.
+    repo.write("deep/x/y1.txt", "resolved\n");
+    repo.git(&["add", "--sparse", "."]).unwrap();
+    repo.git(&["commit", "-qm", "merged"]).unwrap();
+    repo.git(&["sparse-checkout", "reapply"]).unwrap();
+    assert!(index_has(&repo, b"sdir"));
+    repo.write("keep/z.txt", "edited\n");
+    for context in ["sparse", "sparse, again"] {
+        let read = compare(&mut reader, &repo.root, context);
+        assert!(read.snapshot.unwrap().staged.is_empty(), "{context}");
+    }
+
+    // And back to one it can.
+    repo.git(&["sparse-checkout", "disable"]).unwrap();
+    let read = compare(&mut reader, &repo.root, "disabled");
+    assert_eq!(read.snapshot.unwrap().unstaged.len(), 1);
+}
+
+#[test]
+fn a_split_index_isnt_half_read() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")], "1");
+    let mut reader = RepoReader::new(&repo.root);
+    compare(&mut reader, &repo.root, "whole");
+    repo.git(&["update-index", "--split-index"]).unwrap();
+    assert!(index_has(&repo, b"link"));
+    compare(&mut reader, &repo.root, "split");
+    // An entry replaced in the shared index has no path in this one.
+    repo.write("b.txt", "changed\n");
+    repo.git(&["add", "b.txt"]).unwrap();
+    repo.write("a.txt", "changed\n");
+    for context in ["split, staged", "split, again"] {
+        let read = compare(&mut reader, &repo.root, context);
+        assert!(read.snapshot.unwrap().staged.is_empty(), "{context}");
+    }
+    repo.git(&["update-index", "--no-split-index"]).unwrap();
+    let read = compare(&mut reader, &repo.root, "whole again");
+    assert_eq!(read.snapshot.unwrap().staged.len(), 1);
+}
+
+#[test]
+fn an_index_that_goes_is_gone() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "a\n")], "one");
+    let mut reader = RepoReader::new(&repo.root);
+    compare(&mut reader, &repo.root, "there");
+    repo.remove(".git/index");
+    let read = compare(&mut reader, &repo.root, "gone");
+    assert_eq!(read.snapshot.unwrap().staged.len(), 1);
+}

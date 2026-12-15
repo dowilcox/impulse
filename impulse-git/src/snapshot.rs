@@ -12,7 +12,7 @@ use git2::{
     StatusShow,
 };
 
-use crate::raw::{git_dir, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
+use crate::raw::{git_dir, index_entry, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
 use crate::scoped_diff::{make_diff, DiffOptions};
 use crate::types::{ChangeStatus, DiffScope, FileChange, RepoOperation};
 use crate::MAX_DIFF_CONTENT_SIZE;
@@ -451,8 +451,7 @@ fn line_count_signatures(
     }
     let workdir = workdir(repo).unwrap_or_default();
     for change in changes.iter().filter(|c| c.old_path.is_none()) {
-        let blob = index
-            .get_path(Path::new(&change.path), 0)
+        let blob = index_entry(&index, &change.path)
             .map(|entry| entry.id.to_string())
             .unwrap_or_else(|| "-".into());
         if *scope == DiffScope::Staged {

@@ -12,7 +12,7 @@
 //! untracked folders alone are walked once more for the snapshot's list.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use git2::{Repository, Status, StatusOptions, StatusShow};
@@ -75,6 +75,42 @@ impl Kept {
     fn is_current(&self) -> bool {
         self.opened.elapsed() < HANDLE_LIFETIME
             && self.stamps.iter().all(|(path, was)| stamp(path) == *was)
+            && self.has_index()
+            && self.reads_index()
+    }
+
+    /// Whether there is an index: without one, a handle that had read one
+    /// goes on with that.
+    fn has_index(&self) -> bool {
+        let index = self.repo.index();
+        index.is_ok_and(|index| index.path().is_some_and(Path::exists))
+    }
+
+    /// Whether libgit2 has the index as it is on disk. One it can't read (a
+    /// sparse or split one) leaves a handle that had read another with half
+    /// of it, and a walk doesn't say so.
+    fn reads_index(&self) -> bool {
+        let index = self.repo.index();
+        index.is_ok_and(|mut index| index.read(false).is_ok())
+    }
+
+    fn read(&mut self, root: &str) -> RepoStatus {
+        let Ok(repo_root) = workdir(&self.repo) else {
+            return RepoStatus::default();
+        };
+        let mut letters = HashMap::new();
+        let snapshot = snapshot_of(&mut self.repo, |repo| {
+            let (sections, statuses) = walk(repo).unwrap_or_default();
+            letters = statuses;
+            sections
+        });
+        let letters = letters
+            .into_iter()
+            .filter_map(|(path, status)| Some((path, status_code(status)?)));
+        RepoStatus {
+            statuses: by_folder(letters, &repo_root, root),
+            snapshot,
+        }
     }
 }
 
@@ -88,33 +124,31 @@ impl RepoReader {
     }
 
     pub fn read(&mut self) -> RepoStatus {
-        let kept = match self.kept.take().filter(Kept::is_current) {
-            Some(kept) => self.kept.insert(kept),
-            None => {
-                let path =
-                    canonical_path(&self.root).unwrap_or_else(|| lexically_normalized(&self.root));
-                let Ok(repo) = open_repo(&path) else {
-                    return RepoStatus::default();
-                };
-                self.kept.insert(Kept::new(repo))
+        let mut status = RepoStatus::default();
+        // Again if the index became one libgit2 can't read during the walk.
+        for _ in 0..3 {
+            let kept = self.kept.take().filter(Kept::is_current);
+            let Some(mut kept) = kept.or_else(|| self.open()) else {
+                return RepoStatus::default();
+            };
+            let loaded = kept.repo.index().is_ok();
+            status = kept.read(&self.root);
+            if kept.reads_index() {
+                self.kept = Some(kept);
+                break;
             }
-        };
-        let Ok(repo_root) = workdir(&kept.repo) else {
-            return RepoStatus::default();
-        };
-        let mut letters = HashMap::new();
-        let snapshot = snapshot_of(&mut kept.repo, |repo| {
-            let (sections, statuses) = walk(repo).unwrap_or_default();
-            letters = statuses;
-            sections
-        });
-        let letters = letters
-            .into_iter()
-            .filter_map(|(path, status)| Some((path, status_code(status)?)));
-        RepoStatus {
-            statuses: by_folder(letters, &repo_root, &self.root),
-            snapshot,
+            // One a repository just opened can't read fails the whole walk:
+            // no changes, rather than half of them.
+            if !loaded {
+                break;
+            }
         }
+        status
+    }
+
+    fn open(&self) -> Option<Kept> {
+        let path = canonical_path(&self.root).unwrap_or_else(|| lexically_normalized(&self.root));
+        open_repo(&path).ok().map(Kept::new)
     }
 }
 

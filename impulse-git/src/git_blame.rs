@@ -2,13 +2,13 @@
 //! editor diffs its buffer against (the index version).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use git2::{Oid, Repository};
 
 use crate::operations::{git_with, Call};
-use crate::raw::{canonical_path, open_repo, stamp, unix_time, workdir, Stamp};
+use crate::raw::{canonical_path, index_entry, open_repo, stamp, unix_time, workdir, Stamp};
 use crate::MAX_DIFF_CONTENT_SIZE;
 
 /// Who last changed a line.
@@ -185,7 +185,7 @@ fn base_in(
     let relative = canonical.strip_prefix(&prefix)?;
 
     let index = repo.index().ok()?;
-    let Some(entry) = index.get_path(Path::new(relative), 0) else {
+    let Some(entry) = index_entry(&index, relative) else {
         // Not in the index: untracked (all new) unless ignored.
         if repo.is_path_ignored(relative).unwrap_or(false) {
             return None;
