@@ -405,7 +405,7 @@ impl Workspace {
 
     pub fn refresh_branch(&mut self) {
         self.branch = if self.kind == Kind::Folder {
-            git_branch(&self.root)
+            git_branch(&self.root).unwrap_or_default()
         } else {
             String::new()
         };
@@ -487,15 +487,9 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> Vec<(String, bool)> {
     entries
 }
 
-pub fn git_branch(dir: &Path) -> String {
-    impulse_git::cli::run(
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-        &dir.to_string_lossy(),
-        impulse_git::cli::RunOptions {
-            timeout: Some(std::time::Duration::from_secs(5)),
-            ..Default::default()
-        },
-    )
-    .map(|o| o.stdout.trim().to_string())
-    .unwrap_or_default()
+/// The branch checked out in `dir`, or the commit a detached HEAD is at (as
+/// `RepositoryState::branch_label` shows them). Read without starting git:
+/// every restored workspace asks on the main thread before the window opens.
+pub fn git_branch(dir: &Path) -> Option<String> {
+    impulse_git::branches::branch_for_path(&dir.to_string_lossy())
 }

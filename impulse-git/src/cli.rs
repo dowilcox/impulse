@@ -503,15 +503,30 @@ impl LineSplitter {
 /// is resolved against the user's real login environment. Captured once, with
 /// a timeout, and kept; falls back to this process's `PATH` plus common
 /// install prefixes.
+///
+/// An app that captures it too says so (`use_login_path`), so a login shell
+/// starts only once.
 pub fn login_path() -> String {
     static PATH: OnceLock<String> = OnceLock::new();
     PATH.get_or_init(|| {
+        if let Some(provided) = LOGIN_PATH_FROM.get() {
+            return provided();
+        }
         let captured = capture_login_path().unwrap_or_default();
         let fallback =
             std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
         merge_paths(&[&captured, &fallback, "/opt/homebrew/bin:/usr/local/bin"])
     })
     .clone()
+}
+
+static LOGIN_PATH_FROM: OnceLock<fn() -> String> = OnceLock::new();
+
+/// Take the login `PATH` from `path` (which may block, and keeps its answer)
+/// instead of asking a login shell of this crate's own. Call it before any
+/// git command runs.
+pub fn use_login_path(path: fn() -> String) {
+    let _ = LOGIN_PATH_FROM.set(path);
 }
 
 /// Joins colon-separated PATH strings, dropping empty and duplicate entries

@@ -20,6 +20,14 @@ pub fn branch_for_path(path: &str) -> Option<String> {
     Some(target.to_string()[..7].to_string())
 }
 
+/// The branch checked out in the repository holding `path`; `None` when HEAD
+/// is detached too, unlike `branch_for_path`.
+pub fn checked_out_branch(path: &str) -> Option<String> {
+    let repo = open_repo(path).ok()?;
+    let head = repo.head().ok()?;
+    head.is_branch().then(|| lossy(head.shorthand_bytes()))
+}
+
 /// Local branch names, sorted bytewise. Empty outside a repository or on
 /// error.
 pub fn branches_for_path(path: &str) -> Vec<String> {
