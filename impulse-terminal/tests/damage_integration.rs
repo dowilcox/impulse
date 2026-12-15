@@ -138,3 +138,23 @@ fn an_extra_row_shows_the_one_below_the_screen() {
     backend.set_extra_row(false);
     assert_eq!(rows(&backend), ["1", "2", "3"]);
 }
+
+#[test]
+fn a_change_on_the_extra_row_is_damage() {
+    // The last line alone changes, as a progress line does.
+    let backend = backend(
+        "stty -echo; for i in 1 2 3 4 5; do echo $i; done; printf ' 10%%'; read a; \
+         printf '\\r 90%%'; read a; sleep 60",
+        3,
+    );
+    wait_for(&backend, "10%");
+    backend.scroll(1);
+    backend.set_extra_row(true);
+    settle(&backend);
+    assert_eq!(rows(&backend), ["3", "4", "5", " 10%"]);
+    backend.write(b"\n");
+    wait_for(&backend, "90%");
+    assert_eq!(backend.take_damage(), None, "the row below the screen's");
+    assert_eq!(backend.take_damage(), Some(vec![]));
+    assert_eq!(rows(&backend)[3], " 90%");
+}

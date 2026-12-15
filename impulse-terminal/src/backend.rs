@@ -2626,6 +2626,8 @@ impl TerminalBackend {
             // Scrolled: alacritty's own full damage.
             None => None,
             Some(_) if !changed => Some(Vec::new()),
+            // alacritty leaves out the line below the screen's.
+            Some(_) if self.viewport_rows(&term) > term.screen_lines() => None,
             rows => rows,
         }
     }
