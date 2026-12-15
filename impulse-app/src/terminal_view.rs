@@ -534,6 +534,16 @@ struct Tuck {
     scrolled: bool,
     /// The display offset scrolling down stops at, at an idle prompt.
     floor: Option<usize>,
+    /// The output there was when the grid scrolled: a drain coming after
+    /// that for what came before doesn't bring the prompt back.
+    output: u64,
+}
+
+impl Tuck {
+    /// Whether `output` shows the bottom again, with the view at `offset`.
+    fn undone_by(&self, output: u64, offset: usize) -> bool {
+        offset > 0 && output != self.output && self.floor.is_some_and(|floor| offset <= floor)
+    }
 }
 
 /// Between two drains of a terminal on screen. Each one takes the grid's
@@ -602,8 +612,8 @@ pub struct TerminalView {
     grid_dirty: bool,
     /// The images programs show, as GPU textures.
     textures: Textures,
-    /// Damage a snapshot took before the wake handler saw it.
-    damage_seen: bool,
+    /// The output the last drain saw (`TerminalBackend::output_version`).
+    output_seen: u64,
     pace: DrainPace,
     /// The block overlay by `block_overlay_key`.
     overlay_cache: RefCell<Option<(u64, BlockOverlay)>>,
@@ -944,7 +954,7 @@ impl TerminalView {
             grid_cache: None,
             grid_dirty: true,
             textures: Textures::default(),
-            damage_seen: false,
+            output_seen: 0,
             pace: DrainPace::default(),
             overlay_cache: RefCell::default(),
             title: String::new(),
@@ -1309,16 +1319,22 @@ impl TerminalView {
             self.grid_dirty = true;
             changed = true;
         }
-        if std::mem::take(&mut self.damage_seen) || damaged {
+        let output = self.backend.output_version();
+        if output != self.output_seen {
+            self.output_seen = output;
             self.agent_output(cx);
             // Output brings the view to the bottom unless the user is
             // reading back past where the prompt was tucked away.
-            let offset = self.backend.display_offset();
-            if offset > 0
-                && self.tuck.floor.is_some_and(|floor| offset <= floor)
+            if self.tuck.undone_by(output, self.backend.display_offset())
                 && SettingsStore::get(cx).terminal_scroll_on_output
             {
                 self.backend.scroll_to_bottom();
+                // The shell drawing its prompt again (after a resize) has it
+                // tucked away again.
+                self.tuck = Tuck {
+                    armed: !self.command_running,
+                    ..Tuck::default()
+                };
                 changed = true;
             }
         }
@@ -1361,7 +1377,6 @@ impl TerminalView {
     fn snapshot(&mut self) -> (Option<Rc<Grid>>, BlockOverlay, TerminalMode) {
         if !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty()) {
             self.grid_dirty = true;
-            self.damage_seen = true;
         }
         let key = (self.backend.display_offset(), self.backend.dimensions());
         let grid = match &self.grid_cache {
@@ -3806,7 +3821,10 @@ impl TerminalView {
                 // Without the blank lines shells print before a prompt.
                 last = grid.last_non_blank_row(last, covered).max(below_images);
                 anchor = !fills;
-                if fills && self.tuck.armed {
+                // Not by a grid whose resize hasn't landed: the bar grows as
+                // a command ends, and the frame after that has the rows.
+                let fitted = (grid.cols, grid.rows) == (self.size.0 as usize, self.size.1 as usize);
+                if fills && self.tuck.armed && fitted {
                     let hidden = (rows - 1) - last;
                     if hidden <= 0 {
                         self.tuck.armed = false;
@@ -3817,6 +3835,7 @@ impl TerminalView {
                             let _ = this.update(cx, |view, cx| {
                                 view.backend.scroll(hidden);
                                 view.tuck.pending = false;
+                                view.tuck.output = view.backend.output_version();
                                 cx.notify();
                             });
                         })
@@ -4331,6 +4350,22 @@ mod pace_tests {
 
     const NONE: Duration = Duration::ZERO;
     const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn only_later_output_brings_a_tucked_prompt_back() {
+        let tuck = Tuck {
+            floor: Some(2),
+            output: 7,
+            ..Tuck::default()
+        };
+        // A late drain for the output the prompt came with.
+        assert!(!tuck.undone_by(7, 2));
+        assert!(tuck.undone_by(8, 2));
+        // Reading back, at the bottom already, or nothing tucked.
+        assert!(!tuck.undone_by(8, 3));
+        assert!(!tuck.undone_by(8, 0));
+        assert!(!Tuck::default().undone_by(8, 1));
+    }
 
     #[test]
     fn a_wake_after_quiet_drains_at_once() {

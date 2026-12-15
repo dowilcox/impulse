@@ -330,6 +330,8 @@ impl Handler for IgnoreAll {}
 struct GridChanges {
     /// Output parsed, a synchronized update let go, a resize.
     version: AtomicU64,
+    /// Output alone: parsed, or let go by a synchronized update.
+    output: AtomicU64,
     /// Rows no longer where they were counted: a resize, the scrollback
     /// cleared, the other screen. Output scrolling them doesn't move them.
     epoch: AtomicU64,
@@ -338,6 +340,11 @@ struct GridChanges {
 impl GridChanges {
     fn touched(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn written(&self) {
+        self.output.fetch_add(1, Ordering::Relaxed);
+        self.touched();
     }
 
     fn moved(&self) {
@@ -1888,7 +1895,7 @@ impl TerminalBackend {
                 {
                     let mut term = term.lock();
                     pipeline.stop_sync(&mut term, &blocks);
-                    changes.touched();
+                    changes.written();
                 }
                 send_wakeup(&event_tx, &wakeup_pending);
                 continue;
@@ -1959,7 +1966,7 @@ impl TerminalBackend {
                                     &history_context,
                                     &event_tx,
                                 );
-                                changes.touched();
+                                changes.written();
                             }
 
                             // Notify frontend of content change.
@@ -2578,6 +2585,12 @@ impl TerminalBackend {
             Some(_) if !changed => Some(Vec::new()),
             rows => rows,
         }
+    }
+
+    /// A number that moves with the program's output, and not with a
+    /// resize, scrolling or a selection, which are damage as well.
+    pub fn output_version(&self) -> u64 {
+        self.changes.output.load(Ordering::Relaxed)
     }
 
     /// Force the next `take_damage()` to report full damage.

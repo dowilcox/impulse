@@ -59,6 +59,7 @@ fn only_changes_are_damage() {
     assert_eq!(backend.take_damage(), None);
     wait_for(&backend, "ready");
     settle(&backend);
+    assert_ne!(backend.output_version(), 0);
     for _ in 0..3 {
         assert_eq!(backend.take_damage(), Some(vec![]), "nothing changed");
     }
@@ -83,6 +84,7 @@ fn only_changes_are_damage() {
     backend.write(b"\n");
     wait_for(&backend, "end");
     settle(&backend);
+    let output = backend.output_version();
     backend.scroll(2);
     assert_eq!(backend.take_damage(), None, "scrolled");
     assert_eq!(backend.take_damage(), Some(vec![]));
@@ -93,4 +95,6 @@ fn only_changes_are_damage() {
     assert_eq!(backend.take_damage(), None, "resizing");
     settle(&backend);
     assert_eq!(backend.take_damage(), Some(vec![]));
+    // None of that is output.
+    assert_eq!(backend.output_version(), output);
 }
