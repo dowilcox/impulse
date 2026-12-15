@@ -251,3 +251,37 @@ fn an_index_that_goes_is_gone() {
     let read = compare(&mut reader, &repo.root, "gone");
     assert_eq!(read.snapshot.unwrap().staged.len(), 1);
 }
+
+#[test]
+fn ahead_and_behind_follow_a_clone_made_deeper() {
+    setup();
+    let origin = TempRepo::create();
+    for i in 0..6 {
+        origin.commit(&[("a.txt", &format!("{i}\n"))], &format!("{i}"));
+    }
+    origin
+        .git(&["checkout", "-q", "-b", "side", "HEAD~3"])
+        .unwrap();
+    origin.commit(&[("b.txt", "b\n")], "side");
+    let clone = format!("{}-clone", origin.root);
+    let _remove = RemoveOnDrop(clone.clone());
+    let url = format!("file://{}", origin.root);
+    let shallow = ["clone", "-q", "--depth=2", "--no-single-branch"];
+    origin
+        .git(&[&shallow[..], &["-b", "main", &url, &clone]].concat())
+        .unwrap();
+    let repo = TempRepo::at(&clone);
+    repo.git(&["branch", "-q", "-u", "origin/side"]).unwrap();
+    let mut reader = RepoReader::new(&clone);
+    let counts = |read: RepoStatus| {
+        let snapshot = read.snapshot.unwrap();
+        (snapshot.ahead, snapshot.behind)
+    };
+    let shallow = counts(compare(&mut reader, &clone, "shallow"));
+    repo.git(&["fetch", "-q", "--deepen=1"]).unwrap();
+    compare(&mut reader, &clone, "deeper");
+    repo.git(&["fetch", "-q", "--unshallow"]).unwrap();
+    let whole = counts(compare(&mut reader, &clone, "whole"));
+    assert_eq!(whole, (3, 1));
+    assert_ne!(shallow, whole, "the boundary was in the way");
+}

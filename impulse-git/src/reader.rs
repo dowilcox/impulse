@@ -48,14 +48,16 @@ struct Kept {
 
 impl Kept {
     /// libgit2 notices by itself when the index, a ref, a pack or an ignore
-    /// file changed, but reads the configuration once: the repository is
-    /// opened again when one of its files changed, or the git folder was
-    /// replaced.
+    /// file changed, but reads the configuration once, and goes on with the
+    /// commits it parsed while a shallow clone ended at them: the repository
+    /// is opened again when one of those files changed, or the git folder
+    /// was replaced.
     fn new(repo: Repository) -> Self {
         let mut paths = vec![
             repo.path().to_path_buf(),
             repo.commondir().join("config"),
             repo.path().join("config.worktree"),
+            repo.commondir().join("shallow"),
         ];
         paths.extend(git2::Config::find_global());
         paths.extend(git2::Config::find_xdg());
