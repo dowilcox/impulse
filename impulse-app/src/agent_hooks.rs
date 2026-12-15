@@ -9,7 +9,7 @@
 //! merges a branch a task is still working on, and dependency files that
 //! changed under it; and Pi whether to trust a folder as Impulse does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -117,41 +117,6 @@ pub(crate) fn describe(state: AgentState) -> &'static str {
 
 // MARK: The repository's workspaces
 
-/// What each of the repository's workspaces changes: uncommitted files
-/// and commits since its base (the Swift `OverlapMonitor.changes`), with
-/// the tasks Impulse made. Off the main thread; empty without tasks.
-fn workspace_changes(main: &str) -> (Vec<TaskRecord>, Vec<Changes>) {
-    let tasks = crate::tasks::registry(main)
-        .map(|r| r.tasks)
-        .unwrap_or_default();
-    let trusted = crate::workbench_trust::is_trusted(main);
-    let changes = crate::tasks::changes(main, &tasks, trusted);
-    (tasks, changes)
-}
-
-/// `workspace_changes`' changes, read again at most every few seconds: an
-/// agent's edits come in bursts, and each would otherwise run git in every
-/// worktree of the repository.
-fn recent_workspace_changes(main: &str) -> Vec<Changes> {
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
-    type Recent = HashMap<String, (Instant, Vec<Changes>)>;
-    static RECENT: Mutex<Option<Recent>> = Mutex::new(None);
-    const FRESH: Duration = Duration::from_secs(3);
-    if let Some((at, changes)) = RECENT.lock().unwrap().get_or_insert_default().get(main) {
-        if at.elapsed() < FRESH {
-            return changes.clone();
-        }
-    }
-    let (_, changes) = workspace_changes(main);
-    RECENT
-        .lock()
-        .unwrap()
-        .get_or_insert_default()
-        .insert(main.to_string(), (Instant::now(), changes.clone()));
-    changes
-}
-
 /// The repository's workspaces as `impulse tasks` shows them, from the
 /// point of view of the workspace at `cwd`, agents not yet filled in. Off
 /// the main thread; `None` outside a repository.
@@ -165,10 +130,15 @@ pub fn build_listing(cwd: &str) -> Option<TaskListing> {
 pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
     let main = crate::tasks::main_checkout_root(&repo_root(place)?);
     let common = impulse_git::branches::common_git_directory(&main)?;
-    let (tasks, changes) = workspace_changes(&main);
     let caller = repo_root(caller)
         .map(|root| task_registry::canonical(&root))
         .unwrap_or_default();
+    let tasks = crate::tasks::registry(&main)
+        .map(|r| r.tasks)
+        .unwrap_or_default();
+    let snapshots = crate::tasks::repository_snapshots(&main, &tasks, Some(&caller));
+    let trusted = crate::workbench_trust::is_trusted(&main);
+    let changes = crate::tasks::changes(&main, &tasks, &snapshots, trusted);
     // The task's own env file (its ports and values) is no overlap.
     let env_file = crate::tasks::project_config(&main)
         .map(|c| c.env_file)
@@ -194,8 +164,8 @@ pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
             })
             .unwrap_or_default()
     };
-    let main_snapshot = impulse_git::snapshot(&main, false);
     let main_path = task_registry::canonical(&main);
+    let main_snapshot = snapshots.get(&main_path);
     let tracked = main_snapshot.as_ref().is_some_and(|s| s.upstream.is_some());
     let mut workspaces = vec![Workspace {
         name: name_of(&main),
@@ -229,7 +199,8 @@ pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
             head: impulse_git::scoped_diff::resolve_commit(&main, &branch),
             is_main_checkout: false,
             is_caller: path == caller,
-            uncommitted: impulse_git::snapshot(&task.path, false)
+            uncommitted: snapshots
+                .get(&path)
                 .map_or(0, |s| s.changed_file_count() as i64),
             ahead: counts.map(|(ahead, _)| ahead as i64),
             behind: counts.map(|(_, behind)| behind as i64),
@@ -769,7 +740,7 @@ impl Workbench {
                     if task_registry::canonical(&pane_main) != task_registry::canonical(&main) {
                         return None;
                     }
-                    let changes = recent_workspace_changes(&main);
+                    let changes = crate::tasks::known_changes(&main);
                     let me = task_registry::canonical(&root);
                     let relative = task_registry::canonical(&file)
                         .strip_prefix(&format!("{me}/"))?
@@ -1223,7 +1194,8 @@ pub(crate) fn merge_candidates(refs: &[String], cwd: &str) -> Vec<MergeCandidate
     };
     let remotes = impulse_git::operations::remotes(&root);
     let me = task_registry::canonical(&root);
-    refs.iter()
+    let merged: Vec<(String, TaskRecord, String)> = refs
+        .iter()
         .filter_map(|reference| {
             let branch = remotes
                 .iter()
@@ -1235,14 +1207,21 @@ pub(crate) fn merge_candidates(refs: &[String], cwd: &str) -> Vec<MergeCandidate
             }
             let commit =
                 impulse_git::scoped_diff::resolve_commit(&root, &format!("refs/heads/{branch}"))?;
-            Some(MergeCandidate {
-                branch: branch.to_string(),
-                path: record.path.clone(),
-                uncommitted: impulse_git::snapshot(&record.path, false)
-                    .map_or(0, |s| s.changed_file_count()),
-                last_commit: impulse_git::operations::commit_date(&commit, &root),
-                commit,
-            })
+            Some((branch.to_string(), record.clone(), commit))
+        })
+        .collect();
+    let checkouts = merged.iter().map(|(_, record, _)| record.path.as_str());
+    let snapshots = crate::tasks::snapshots(checkouts, None);
+    merged
+        .into_iter()
+        .map(|(branch, record, commit)| MergeCandidate {
+            branch,
+            uncommitted: snapshots
+                .get(&task_registry::canonical(&record.path))
+                .map_or(0, |s| s.changed_file_count()),
+            path: record.path,
+            last_commit: impulse_git::operations::commit_date(&commit, &root),
+            commit,
         })
         .collect()
 }

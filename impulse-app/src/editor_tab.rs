@@ -432,7 +432,8 @@ impl EditorTab {
             inlay: Default::default(),
         };
         tab.apply_settings(&settings, window, cx);
-        tab.refresh_git(cx);
+        // Read when it's first drawn (a restored tab may not be for long).
+        tab.git.stale = true;
         if crate::settings_json::is_settings_file(&tab.path) {
             tab.check_settings_file(cx);
         }
@@ -1216,6 +1217,10 @@ impl EditorTab {
     /// Shows the preview in the editor's place or beside it, or closes it.
     pub(crate) fn set_preview(&mut self, preview: Option<bool>, cx: &mut Context<Self>) {
         self.preview = preview;
+        if preview.is_some() {
+            // The editor may not be drawn while it's in its place.
+            self.refresh_git_if_stale(cx);
+        }
         if preview.is_some() && self.preview_view.is_none() {
             let (editor, state, path) = (cx.weak_entity(), &self.state, &self.path);
             self.preview_view = Some(
@@ -1774,6 +1779,7 @@ pub(crate) fn gutter_inset(
 
 impl Render for EditorTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_git_if_stale(cx);
         self.apply_inline_text(window, cx);
         self.sync_git_zones(cx);
         self.sync_diff_zones(window, cx);

@@ -4,7 +4,7 @@
 //! diff, so hunk and line indices line up exactly (git's own diff can split
 //! hunks differently because of its heuristics).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use git2::{
     Commit, Delta, Diff, DiffDelta, Index, IndexEntry, IndexTime, ObjectType, Oid, Patch,
@@ -87,29 +87,177 @@ pub fn changed_files_in_scope(
     } else {
         HashMap::new()
     };
-    let mut changes = Vec::with_capacity(count);
-    for delta in diff.deltas() {
-        let new_path = delta.new_file().path_bytes().map(lossy);
-        let old_path = delta.old_file().path_bytes().map(lossy);
-        let Some(path) = new_path.or_else(|| old_path.clone()) else {
-            continue;
-        };
-        let status = change_status(delta.status());
-        let stat = stats.get(&path);
-        changes.push(FileChange {
-            old_path: if status == ChangeStatus::Renamed {
-                old_path
-            } else {
-                None
-            },
-            status,
-            added: stat.filter(|s| !s.is_binary).map(|s| s.added),
-            removed: stat.filter(|s| !s.is_binary).map(|s| s.removed),
-            is_binary: stat.map_or(delta.flags().is_binary(), |s| s.is_binary),
-            path,
-        });
+    Ok(diff
+        .deltas()
+        .filter_map(|delta| {
+            let mut change = file_change(&delta)?;
+            if let Some(stat) = stats.get(&change.path) {
+                change.added = (!stat.is_binary).then_some(stat.added);
+                change.removed = (!stat.is_binary).then_some(stat.removed);
+                change.is_binary = stat.is_binary;
+            }
+            Some(change)
+        })
+        .collect())
+}
+
+/// `delta`'s file, without line counts.
+fn file_change(delta: &DiffDelta) -> Option<FileChange> {
+    let old_path = delta.old_file().path_bytes().map(lossy);
+    let path = delta
+        .new_file()
+        .path_bytes()
+        .map(lossy)
+        .or_else(|| old_path.clone())?;
+    let status = change_status(delta.status());
+    Some(FileChange {
+        old_path: old_path.filter(|_| status == ChangeStatus::Renamed),
+        is_binary: delta.flags().is_binary(),
+        ..FileChange::new(path, status)
+    })
+}
+
+/// What `diffs_in_scope` reports, in this order.
+pub enum ScopeDiff {
+    /// The changed files, as `changed_files_in_scope` lists them but without
+    /// line counts (each file's diff has them).
+    Files(Vec<FileChange>),
+    /// The diff of the next file of the list.
+    Diff(Box<Result<FileDiff, GitError>>),
+}
+
+/// Every changed file in `scope` with its diff, the same as
+/// `changed_files_in_scope` and then `file_diff` for each, but from one open
+/// repository and one diff: comparing the trees, the index and the working
+/// tree again for each file takes seconds in a large repository. `report`
+/// gets the file list first, then the diffs one at a time, and returns
+/// whether to go on.
+pub fn diffs_in_scope(
+    repo_path: &str,
+    scope: &DiffScope,
+    options: &DiffOptions,
+    mut report: impl FnMut(ScopeDiff) -> bool,
+) -> Result<(), GitError> {
+    let repo = open_repo(repo_path)?;
+    let workdir = workdir(&repo)?;
+    let mut diff = make_diff(&repo, scope, &[], options)?;
+    let sizes = SideSizes::new(&diff);
+    // A path can be listed twice: a file that became a symlink is deleted
+    // and added. Which of the two comes first, the one `file_diff` takes (and
+    // so staging one of its hunks), depends on whether there are renames
+    // among the files diffed: such a file is diffed by itself.
+    let mut listed = HashSet::new();
+    let mut twice = HashSet::new();
+    for path in diff.deltas().filter_map(|d| Some(file_change(&d)?.path)) {
+        if let Some(path) = listed.replace(path) {
+            twice.insert(path);
+        }
     }
-    Ok(changes)
+    let _ = diff.find_similar(None);
+
+    let mut changes = Vec::with_capacity(diff.deltas().len());
+    let mut indices = Vec::with_capacity(diff.deltas().len());
+    for (index, delta) in diff.deltas().enumerate() {
+        if let Some(change) = file_change(&delta) {
+            indices.push((!twice.contains(&change.path)).then_some(index));
+            changes.push(change);
+        }
+    }
+    if !report(ScopeDiff::Files(changes.clone())) {
+        return Ok(());
+    }
+    for (change, index) in changes.iter().zip(indices) {
+        let file = scope_file_diff(
+            &repo, &workdir, &diff, index, &sizes, change, scope, options,
+        );
+        if !report(ScopeDiff::Diff(Box::new(file))) {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// One file's diff, taken from the whole scope's, where it's delta `index`,
+/// or made by itself without one.
+#[allow(clippy::too_many_arguments)]
+fn scope_file_diff(
+    repo: &Repository,
+    workdir: &str,
+    diff: &Diff,
+    index: Option<usize>,
+    sizes: &SideSizes,
+    change: &FileChange,
+    scope: &DiffScope,
+    options: &DiffOptions,
+) -> Result<FileDiff, GitError> {
+    validate_rel_path_lexically(workdir, &change.path)?;
+    let alone = || {
+        let old_path = change.old_path.as_deref();
+        file_diff_in(repo, workdir, &change.path, old_path, scope, options)
+    };
+    let Some((index, delta)) = index.and_then(|i| Some((i, diff.get_delta(i)?))) else {
+        return alone();
+    };
+    // Looking for renames reads the size of a blob whose size wasn't known,
+    // which a diff of this file by itself may not: where that could tell (in
+    // what's too large to show, and in `content_id`), this file is diffed by
+    // itself.
+    let (old_size, new_size) = sizes.of(&delta);
+    let (old_now, new_now) = (delta.old_file().size(), delta.new_file().size());
+    let resized = (old_size, new_size) != (old_now, new_now);
+    let largest = old_size.max(new_size).max(old_now).max(new_now);
+    if resized && largest > MAX_DIFF_CONTENT_SIZE {
+        return alone();
+    }
+    let file = delta_file_diff(diff, index, &delta, &change.path, workdir);
+    if resized && !file.content_id.is_empty() {
+        return alone();
+    }
+    Ok(file)
+}
+
+/// Each side's size before renames are looked for, by its path.
+struct SideSizes {
+    old: HashMap<Vec<u8>, u64>,
+    new: HashMap<Vec<u8>, u64>,
+}
+
+impl SideSizes {
+    fn new(diff: &Diff) -> Self {
+        let mut sizes = SideSizes {
+            old: HashMap::new(),
+            new: HashMap::new(),
+        };
+        for delta in diff.deltas() {
+            // An added file has no old side and a deleted one no new side,
+            // though both name the path.
+            if !matches!(delta.status(), Delta::Added | Delta::Untracked) {
+                if let Some(path) = delta.old_file().path_bytes() {
+                    sizes.old.insert(path.to_vec(), delta.old_file().size());
+                }
+            }
+            if delta.status() != Delta::Deleted {
+                if let Some(path) = delta.new_file().path_bytes() {
+                    sizes.new.insert(path.to_vec(), delta.new_file().size());
+                }
+            }
+        }
+        sizes
+    }
+
+    /// The old and new side's, for a delta that may have become a rename.
+    fn of(&self, delta: &DiffDelta) -> (u64, u64) {
+        let size = |sizes: &HashMap<Vec<u8>, u64>, file: git2::DiffFile| {
+            file.path_bytes()
+                .and_then(|path| sizes.get(path))
+                .copied()
+                .unwrap_or_default()
+        };
+        (
+            size(&self.old, delta.old_file()),
+            size(&self.new, delta.new_file()),
+        )
+    }
 }
 
 /// The diff of one file in `scope`. `old_path` (renames) widens the pathspec
@@ -124,17 +272,28 @@ pub fn file_diff(
     let repo = open_repo(repo_path)?;
     let workdir = workdir(&repo)?;
     validate_rel_path_lexically(&workdir, path)?;
+    file_diff_in(&repo, &workdir, path, old_path, scope, options)
+}
+
+/// `file_diff` in an open repository, for a path already checked.
+fn file_diff_in(
+    repo: &Repository,
+    workdir: &str,
+    path: &str,
+    old_path: Option<&str>,
+    scope: &DiffScope,
+    options: &DiffOptions,
+) -> Result<FileDiff, GitError> {
     let paths: Vec<&str> = std::iter::once(path).chain(old_path).collect();
-    let mut diff = make_diff(&repo, scope, &paths, options)?;
+    let mut diff = make_diff(repo, scope, &paths, options)?;
     let _ = diff.find_similar(None);
-    let language = language_for_path(&join_path(&workdir, path));
 
     let Some((index, delta)) = find_delta(&diff, path, old_path) else {
         return Ok(FileDiff {
             path: path.into(),
             old_path: old_path.map(Into::into),
             status: ChangeStatus::Modified,
-            language,
+            language: language_for_path(&join_path(workdir, path)),
             is_binary: false,
             too_large: false,
             truncated: false,
@@ -147,11 +306,23 @@ pub fn file_diff(
             content_id: String::new(),
         });
     };
-    let mut file = extract_file_diff(&diff, index, &delta, path, language);
+    Ok(delta_file_diff(&diff, index, &delta, path, workdir))
+}
+
+/// Delta `index` of `diff` as the diff of `path`.
+fn delta_file_diff(
+    diff: &Diff,
+    index: usize,
+    delta: &DiffDelta,
+    path: &str,
+    workdir: &str,
+) -> FileDiff {
+    let language = language_for_path(&join_path(workdir, path));
+    let mut file = extract_file_diff(diff, index, delta, path, language);
     if file.is_binary || file.too_large || file.truncated {
-        file.content_id = content_id(&delta, &workdir);
+        file.content_id = content_id(delta, workdir);
     }
-    Ok(file)
+    file
 }
 
 /// Both sides of `delta`: each object and size, and for a side not hashed
@@ -455,18 +626,27 @@ fn merge_base_tree<'r>(repo: &'r Repository, base: &str) -> Result<Tree<'r>, Git
 
 // MARK: Extraction
 
+/// The delta of `path`: the one that ends up there, else one that started
+/// there or at `old_path` (a copy's source can have changed too, and comes
+/// before the copy when its name sorts first).
 fn find_delta<'d>(
     diff: &'d Diff,
     path: &str,
     old_path: Option<&str>,
 ) -> Option<(usize, DiffDelta<'d>)> {
-    diff.deltas().enumerate().find(|(_, delta)| {
-        let new = delta.new_file().path_bytes().map(lossy);
-        let old = delta.old_file().path_bytes().map(lossy);
-        new.as_deref() == Some(path)
-            || old.as_deref() == Some(path)
-            || (old_path.is_some() && old.as_deref() == old_path)
-    })
+    let is = |file: git2::DiffFile, path: Option<&str>| {
+        path.is_some() && file.path_bytes().map(lossy).as_deref() == path
+    };
+    let find = |matches: &dyn Fn(&DiffDelta) -> bool| {
+        diff.deltas()
+            .enumerate()
+            .find(|(_, delta)| matches(delta))
+            .map(|(index, _)| index)
+    };
+    let index = find(&|delta| is(delta.new_file(), Some(path))).or_else(|| {
+        find(&|delta| is(delta.old_file(), Some(path)) || is(delta.old_file(), old_path))
+    })?;
+    Some((index, diff.get_delta(index)?))
 }
 
 pub(crate) fn change_status(status: Delta) -> ChangeStatus {
