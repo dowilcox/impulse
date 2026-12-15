@@ -170,11 +170,13 @@ fn agent_named(id: &str) -> Result<&'static AgentKind, String> {
 /// repository at `cwd`. Off the main thread.
 pub fn task_detail(workspace: Workspace, cwd: &str, trusted: bool) -> TaskDetail {
     let mut detail = TaskDetail::new(workspace);
+    // Read now, and the count with it: the listing's may be from a moment ago.
+    let snapshot = impulse_git::snapshot(&detail.workspace.path, false);
+    detail.workspace.uncommitted = snapshot
+        .as_ref()
+        .map_or(0, |s| s.changed_file_count() as i64);
+    detail.uncommitted_files = tasks::uncommitted(snapshot.as_ref()).into_iter().collect();
     let workspace = &detail.workspace;
-    detail.uncommitted_files =
-        tasks::uncommitted(impulse_git::snapshot(&workspace.path, false).as_ref())
-            .into_iter()
-            .collect();
     if workspace.is_main_checkout {
         return detail;
     }

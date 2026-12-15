@@ -17,7 +17,7 @@
 //! aren't trusted. The git CLI reads Impulse makes on its own (`read_git`)
 //! run with `cli::restricted_environment` there.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use impulse_git::operations::{self, GitResult, OperationError};
 use impulse_git::safety::{self, SafetySnapshot};
 use impulse_git::watcher::Change;
 use impulse_git::{RepoReader, RepoSnapshot, RepoStatus, RepoWatcher};
+use impulse_kit::git::task_registry;
 
 /// The file tree's status letters: folder path, then name, then letter
 /// (`impulse_git::all_statuses`).
@@ -38,6 +39,20 @@ pub type StatusMap = HashMap<String, HashMap<String, String>>;
 /// How long a watcher that failed to start waits before a refresh tries
 /// again: each try walks the whole tree.
 const WATCH_RETRY: Duration = Duration::from_secs(60);
+
+/// The snapshots the open repositories were last read with, by canonical
+/// root, for work off the main thread that would read the same working trees
+/// again (`held_snapshot`).
+static HELD: Mutex<BTreeMap<String, Arc<RepoSnapshot>>> = Mutex::new(BTreeMap::new());
+
+/// The snapshot an open workspace holds of the repository at `root` (a
+/// canonical path), while its files are watched: as it was when changes were
+/// last read, moments ago while files are changing. `None` where nothing
+/// watches the folder.
+pub(crate) fn held_snapshot(root: &str) -> Option<Arc<RepoSnapshot>> {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.get(root).cloned()
+}
 
 pub enum RepositoryEvent {
     /// HEAD moved (a commit, pull, merge or checkout, from Impulse or a
@@ -75,6 +90,8 @@ pub struct RepositoryState {
     waiting: Vec<oneshot::Sender<()>>,
     watcher: Option<RepoWatcher>,
     _watching: Option<Task<()>>,
+    /// Its place in `HELD`, once it has one.
+    held: Option<String>,
     /// When the watcher last failed to start (too many folders for the
     /// system's inotify watches): a refresh after `WATCH_RETRY` tries again.
     watch_failed: Option<Instant>,
@@ -159,6 +176,7 @@ impl RepositoryState {
             waiting: Vec::new(),
             watcher: None,
             _watching: None,
+            held: None,
             watch_failed: None,
             lock: Arc::new(Mutex::new(())),
             last_fetch: None,
@@ -183,8 +201,11 @@ impl RepositoryState {
         let trusted = self.trusted;
         let lock = self.lock.clone();
         let reader = self.reader.clone();
+        // A read that began before the watcher did can have missed a change
+        // nothing will tell of: it isn't passed on to others.
+        let watched = self.watcher.is_some();
         cx.spawn(async move |this, cx| {
-            let (status, cost) = cx
+            let (status, held, cost) = cx
                 .background_spawn(async move {
                     // Never in the middle of an operation, which would read
                     // its half-done state (the Swift app's serial queue).
@@ -204,15 +225,33 @@ impl RepositoryState {
                             operation_abort::DEFAULT_RECORD_AGE,
                         );
                     }
-                    (status, cost)
+                    let held = status
+                        .snapshot
+                        .as_ref()
+                        .filter(|_| watched)
+                        .map(|s| (task_registry::canonical(&root), Arc::new(s.clone())));
+                    (status, held, cost)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.pace.finished(cost);
+                this.hold(held);
                 this.refreshed(status, waiting, cx)
             });
         })
         .detach();
+    }
+
+    /// Has `HELD` give out `snapshot` (with the canonical root), or nothing.
+    fn hold(&mut self, snapshot: Option<(String, Arc<RepoSnapshot>)>) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(root) = self.held.take() {
+            held.remove(&root);
+        }
+        if let Some((root, snapshot)) = snapshot {
+            held.insert(root.clone(), snapshot);
+            self.held = Some(root);
+        }
     }
 
     /// Files changed on disk: read the snapshot again, when `Pace` lets it.
@@ -517,6 +556,12 @@ impl RepositoryState {
                     .map(|h| h[..h.len().min(7)].to_string())
             })
             .filter(|b| !b.is_empty())
+    }
+}
+
+impl Drop for RepositoryState {
+    fn drop(&mut self) {
+        self.hold(None);
     }
 }
 
