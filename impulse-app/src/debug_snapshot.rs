@@ -425,7 +425,10 @@ pub fn run(cx: &mut App) {
             perform(action, cx).await;
             sleep(cx, 0.6).await;
             #[cfg(all(target_os = "macos", feature = "snapshot"))]
-            cx.update(check_kept);
+            if checks_kept() {
+                hold_still(cx).await;
+                cx.update(check_kept);
+            }
         }
         sleep(cx, config.delay / 2.).await;
         cx.update(capture);
@@ -1980,6 +1983,41 @@ fn capture(cx: &mut App) {
     let _ = std::fs::write(config.output.join("snapshot.log"), report);
 }
 
+/// The window's next frame, drawn now.
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+fn next_image(handle: gpui_kit::AnyWindowHandle, cx: &mut App) -> Option<image::RgbaImage> {
+    draw_frame(handle, cx);
+    let image = handle.update(cx, |_, window, _| window.render_to_image().ok());
+    image.ok().flatten()
+}
+
+/// Wait while a dialog slides in, a few seconds at most: `check_kept` would
+/// take that for a stale view. Nothing is refreshed, which would mend one.
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+async fn hold_still(cx: &mut AsyncApp) {
+    let images = |cx: &mut App| -> Vec<_> {
+        let mut windows = crate::session::workbenches(cx);
+        windows.retain(|(_, handle)| {
+            let dialog = handle.update(cx, |_, window, cx| window.has_active_dialog(cx));
+            dialog.unwrap_or(false)
+        });
+        let images = windows.iter().map(|(_, handle)| next_image(*handle, cx));
+        images.map(|i| i.map(|i| i.into_raw())).collect()
+    };
+    let mut last = cx.update(images);
+    if last.is_empty() {
+        return;
+    }
+    for _ in 0..10 {
+        sleep(cx, 0.15).await;
+        let now = cx.update(images);
+        if now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
 /// With `IMPULSE_SNAPSHOT_CHECK_KEPT` set, after each action: a frame with
 /// the views kept as drawn (the chrome's parts, the panes) has to look like
 /// one with every view drawn again. Where it doesn't, something changed
@@ -1988,20 +2026,15 @@ fn capture(cx: &mut App) {
 /// may write in between), and the working rings stand still.
 #[cfg(all(target_os = "macos", feature = "snapshot"))]
 fn check_kept(cx: &mut App) {
-    let Some(config) = config().filter(|_| checks_kept()) else {
+    let Some(config) = config() else {
         return;
-    };
-    let image = |handle: gpui_kit::AnyWindowHandle, cx: &mut App| {
-        draw_frame(handle, cx);
-        let image = handle.update(cx, |_, window, _| window.render_to_image().ok());
-        image.ok().flatten()
     };
     for (workbench, handle) in crate::session::workbenches(cx) {
         // Settled first: what the last frames asked for is drawn.
         draw_frame(handle, cx);
-        let kept = image(handle, cx);
+        let kept = next_image(handle, cx);
         let _ = handle.update(cx, |_, window, _| window.refresh());
-        let (Some(kept), Some(fresh)) = (kept, image(handle, cx)) else {
+        let (Some(kept), Some(fresh)) = (kept, next_image(handle, cx)) else {
             continue;
         };
         if kept.dimensions() != fresh.dimensions() || kept.as_raw() == fresh.as_raw() {
