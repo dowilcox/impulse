@@ -60,12 +60,8 @@ impl Workbench {
         let index = match self.workspaces.iter().position(|w| w.kind == Kind::Scratch) {
             Some(index) => index,
             None => {
-                let id = self.next_id();
-                self.workspaces.push(crate::workspace::Workspace::new(
-                    id,
-                    Kind::Scratch,
-                    crate::workspace::home(),
-                ));
+                let scratch = self.new_workspace(Kind::Scratch, crate::workspace::home(), cx);
+                self.workspaces.push(scratch);
                 self.workspaces.len() - 1
             }
         };

@@ -501,8 +501,7 @@ impl Workbench {
         if kind == Kind::Folder && !root.is_dir() {
             return None;
         }
-        let id = self.next_id();
-        let mut workspace = Workspace::new(id, kind, root);
+        let mut workspace = self.new_workspace(kind, root, cx);
         workspace.custom_name = saved.name.clone();
         workspace.expanded = saved.expanded.unwrap_or(false);
         let mut restored_active = 0;
