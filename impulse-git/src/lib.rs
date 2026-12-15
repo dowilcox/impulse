@@ -36,6 +36,7 @@ pub mod patch;
 pub mod path_validation;
 pub mod process;
 mod raw;
+pub mod reader;
 pub mod repo_cache;
 pub mod safety;
 pub mod scoped_diff;
@@ -58,6 +59,7 @@ pub use hunks::{file_hunks, DiffHunk, DiffLine, DiffLineKind, FileHunks, WordSpa
 pub use markers::{diff_markers, DiffMarker};
 pub use operations::{GitResult, OperationError};
 pub use raw::idle_handle_count;
+pub use reader::{RepoReader, RepoStatus};
 pub use safety::SafetySnapshot;
 pub use scoped_diff::{DiffOptions, FileDiff};
 pub use snapshot::{snapshot, RepoSnapshot};

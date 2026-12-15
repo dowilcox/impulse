@@ -507,6 +507,7 @@ pub struct ReviewView {
     message: Option<String>,
     base_branch: Option<String>,
     reads: reads::Reads,
+    pace: crate::repository_state::Pace,
     /// A file to show once the list has it (absolute path).
     pending_reveal: Option<std::path::PathBuf>,
     /// The scope changed but its files aren't here yet: the ones shown are
@@ -593,6 +594,7 @@ impl ReviewView {
             message: None,
             base_branch,
             reads: reads::Reads::default(),
+            pace: Default::default(),
             pending_reveal: None,
             outgoing: false,
             comments: impulse_kit::review_comments::CommentStore::load(PathBuf::new()),
@@ -668,17 +670,10 @@ impl ReviewView {
         // This read sees every change so far.
         self.stale = false;
         cx.notify();
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
         let theme = highlight_theme(cx);
-        let shown = self.shown(theme.clone());
         let (parts, received) = async_channel::unbounded();
         let parts = (self.files.is_empty() || self.outgoing).then_some(parts);
-        let task = {
-            let ticket = ticket.clone();
-            cx.background_spawn(async move {
-                read_scope(&root, &scope, &options, &shown, &ticket, parts)
-            })
-        };
+        let task = self.read(&ticket, &theme, parts, cx);
         cx.spawn(async move |this, cx| {
             while let Ok(part) = received.recv().await {
                 let _ = this.update(cx, |view, cx| {
@@ -688,11 +683,12 @@ impl ReviewView {
                     }
                 });
             }
-            let result = task.await;
+            let (result, cost) = task.await;
             let _ = this.update(cx, |view, cx| {
                 let Some(again) = view.reads.finish(&ticket) else {
                     return;
                 };
+                view.pace.finished(cost);
                 view.stale |= again;
                 view.loading = false;
                 match result {
@@ -713,6 +709,24 @@ impl ReviewView {
         })
         .detach();
         self.read_reviewed(cx);
+    }
+
+    /// `read_scope` in the background, and how long it took.
+    fn read(
+        &self,
+        ticket: &reads::Ticket,
+        theme: &Arc<HighlightTheme>,
+        parts: Option<async_channel::Sender<ScopePart>>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<(Result<ScopePart, String>, Duration)> {
+        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let shown = self.shown(theme.clone());
+        let ticket = ticket.clone();
+        cx.background_spawn(async move {
+            let started = Instant::now();
+            let result = read_scope(&root, &scope, &options, &shown, &ticket, parts);
+            (result, started.elapsed())
+        })
     }
 
     /// What's shown now, for `read_scope`.
@@ -799,26 +813,35 @@ impl ReviewView {
     }
 
     /// A refresh that only touches the rows when something changed. One at
-    /// a time: a change during one is read after it.
+    /// a time, and not back to back while files keep changing (`Pace`): a
+    /// change during one is read after it.
     fn refresh_quietly(&mut self, cx: &mut Context<Self>) {
         let Some(ticket) = self.reads.start_quiet() else {
             return;
         };
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        let theme = highlight_theme(cx);
-        let shown = self.shown(theme.clone());
-        let task = {
-            let ticket = ticket.clone();
-            cx.background_spawn(async move {
-                read_scope(&root, &scope, &options, &shown, &ticket, None)
-            })
-        };
+        let wait = self.pace.wait();
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let Ok(Some((theme, task))) = this.update(cx, |view, cx| {
+                if ticket.superseded() {
+                    return None;
+                }
+                view.reads.begin(&ticket);
+                view.read_reviewed(cx);
+                let theme = highlight_theme(cx);
+                let task = view.read(&ticket, &theme, None, cx);
+                Some((theme, task))
+            }) else {
+                return;
+            };
+            let (result, cost) = task.await;
             let _ = this.update(cx, |view, cx| {
                 let Some(again) = view.reads.finish(&ticket) else {
                     return;
                 };
+                view.pace.finished(cost);
                 if again {
                     // Read again when it's next drawn.
                     view.stale = true;
@@ -852,7 +875,6 @@ impl ReviewView {
             });
         })
         .detach();
-        self.read_reviewed(cx);
     }
 
     /// A new file list with the first files' diffs (the rest follow with

@@ -6,16 +6,21 @@
 //! ref change, and after every git action Impulse runs. One state per
 //! repository root, shared by every window that shows it.
 //!
-//! Both reads go through libgit2, which never runs a program the
-//! repository's configuration names (no fsmonitor hook, filter or merge
-//! driver), so they're safe in folders that aren't trusted. The git CLI
-//! reads Impulse makes on its own (`read_git`) run with
-//! `cli::restricted_environment` there.
+//! One refresh runs at a time, with one more after it when something changed
+//! meanwhile. Changes that keep coming (a build, an agent writing files) are
+//! read at most a third of the time (`Pace`); what Impulse itself did is
+//! read at once.
+//!
+//! The snapshot and the letters are read together (`RepoReader`), through
+//! libgit2, which never runs a program the repository's configuration names
+//! (no fsmonitor hook, filter or merge driver), so it's safe in folders that
+//! aren't trusted. The git CLI reads Impulse makes on its own (`read_git`)
+//! run with `cli::restricted_environment` there.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task, WeakEntity};
@@ -24,7 +29,7 @@ use impulse_git::operation_abort;
 use impulse_git::operations::{self, GitResult, OperationError};
 use impulse_git::safety::{self, SafetySnapshot};
 use impulse_git::watcher::Change;
-use impulse_git::{RepoSnapshot, RepoWatcher};
+use impulse_git::{RepoReader, RepoSnapshot, RepoStatus, RepoWatcher};
 
 /// The file tree's status letters: folder path, then name, then letter
 /// (`impulse_git::all_statuses`).
@@ -59,19 +64,63 @@ pub struct RepositoryState {
     pub trusted: bool,
     /// Counts the refreshes that changed something (not progress lines).
     pub generation: u64,
+    /// Reads the repository, and keeps it open for the next refresh.
+    reader: Arc<Mutex<RepoReader>>,
+    pace: Pace,
     refresh_in_flight: bool,
-    refresh_queued: bool,
+    refresh_queued: Option<Queued>,
+    /// A refresh due once the last one's cost allows it.
+    paced: Option<Task<()>>,
+    /// Told when the next refresh to start is done.
     waiting: Vec<oneshot::Sender<()>>,
     watcher: Option<RepoWatcher>,
     _watching: Option<Task<()>>,
     /// When the watcher last failed to start (too many folders for the
     /// system's inotify watches): a refresh after `WATCH_RETRY` tries again.
-    watch_failed: Option<std::time::Instant>,
+    watch_failed: Option<Instant>,
     /// Operations run one at a time, as on the Swift app's serial queue.
     lock: Arc<Mutex<()>>,
     /// When the background fetch last started (`git_auto_fetch_minutes`).
-    last_fetch: Option<std::time::Instant>,
+    last_fetch: Option<Instant>,
     quiet_fetch_in_flight: bool,
+}
+
+/// How the refresh after the one in progress starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Queued {
+    /// When `Pace` lets it: files changed.
+    Paced,
+    /// At once: Impulse did something, and shows what came of it.
+    AtOnce,
+}
+
+/// Keeps reads that follow changes on disk from running back to back: after
+/// one, the next waits about twice as long as that one took, so changes that
+/// keep coming cost at most a third of a core. A change after a quiet spell
+/// is read at once.
+#[derive(Default)]
+pub struct Pace {
+    last: Option<(Instant, Duration)>,
+}
+
+/// The longest a change waits to be read.
+const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+
+impl Pace {
+    /// A read that took `cost` is over.
+    pub fn finished(&mut self, cost: Duration) {
+        self.last = Some((Instant::now(), cost));
+    }
+
+    /// How long the next read waits.
+    pub fn wait(&self) -> Duration {
+        let Some((finished, cost)) = self.last else {
+            return Duration::ZERO;
+        };
+        (cost * 2)
+            .min(LONGEST_PAUSE)
+            .saturating_sub(finished.elapsed())
+    }
 }
 
 impl RepositoryEvent {
@@ -94,6 +143,7 @@ impl EventEmitter<RepositoryEvent> for RepositoryState {}
 impl RepositoryState {
     fn new(root: String, cx: &mut Context<Self>) -> Self {
         let mut state = RepositoryState {
+            reader: Arc::new(Mutex::new(RepoReader::new(&root))),
             root,
             snapshot: None,
             statuses: HashMap::new(),
@@ -102,8 +152,10 @@ impl RepositoryState {
             activity_detail: None,
             trusted: false,
             generation: 0,
+            pace: Pace::default(),
             refresh_in_flight: false,
-            refresh_queued: false,
+            refresh_queued: None,
+            paced: None,
             waiting: Vec::new(),
             watcher: None,
             _watching: None,
@@ -116,50 +168,79 @@ impl RepositoryState {
         state
     }
 
-    /// Read the snapshot again (bursts coalesce; never on the main thread).
+    /// Read the snapshot again, at once or right after the refresh in
+    /// progress (never on the main thread).
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.refresh_in_flight {
-            self.refresh_queued = true;
+            self.refresh_queued = Some(Queued::AtOnce);
             return;
         }
         self.refresh_in_flight = true;
+        self.paced = None;
+        // Those waiting see this refresh: it starts after they asked.
+        let waiting = std::mem::take(&mut self.waiting);
         let root = self.root.clone();
         let trusted = self.trusted;
         let lock = self.lock.clone();
+        let reader = self.reader.clone();
         cx.spawn(async move |this, cx| {
-            let (snapshot, statuses) = cx
+            let (status, cost) = cx
                 .background_spawn(async move {
                     // Never in the middle of an operation, which would read
                     // its half-done state (the Swift app's serial queue).
                     let _turn = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let snapshot = impulse_git::snapshot(&root, true);
+                    let started = Instant::now();
+                    let status = reader.lock().unwrap_or_else(|e| e.into_inner()).read();
+                    let cost = started.elapsed();
                     // A merge, cherry-pick or revert just started (an agent's,
                     // say): note the work from before it, so Abort can put
                     // exactly that back. Only in a trusted folder: recording
                     // runs git, which can run programs the repository's
                     // configuration names.
-                    let started = snapshot.as_ref().and_then(|s| s.operation.as_ref());
-                    if trusted && started.is_some_and(operation_abort::applies) {
+                    let operation = status.snapshot.as_ref().and_then(|s| s.operation.as_ref());
+                    if trusted && operation.is_some_and(operation_abort::applies) {
                         operation_abort::record_start_if_needed(
                             &root,
                             operation_abort::DEFAULT_RECORD_AGE,
                         );
                     }
-                    let statuses = impulse_git::all_statuses(&root, false).unwrap_or_default();
-                    (snapshot, statuses)
+                    (status, cost)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| this.refreshed(snapshot, statuses, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.pace.finished(cost);
+                this.refreshed(status, waiting, cx)
+            });
         })
         .detach();
     }
 
+    /// Files changed on disk: read the snapshot again, when `Pace` lets it.
+    fn refresh_paced(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_in_flight {
+            self.refresh_queued.get_or_insert(Queued::Paced);
+            return;
+        }
+        if self.paced.is_some() {
+            return;
+        }
+        let wait = self.pace.wait();
+        if wait.is_zero() {
+            return self.refresh(cx);
+        }
+        self.paced = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.refresh(cx));
+        }));
+    }
+
     fn refreshed(
         &mut self,
-        snapshot: Option<RepoSnapshot>,
-        statuses: StatusMap,
+        status: RepoStatus,
+        waiting: Vec<oneshot::Sender<()>>,
         cx: &mut Context<Self>,
     ) {
+        let RepoStatus { snapshot, statuses } = status;
         self.refresh_in_flight = false;
         // Only a real change tells observers (editors read the index on each).
         let changed = !self.loaded || snapshot != self.snapshot || statuses != self.statuses;
@@ -181,13 +262,13 @@ impl RepositoryState {
         }
         self.statuses = statuses;
         self.start_watching(cx);
-        if self.refresh_queued {
-            self.refresh_queued = false;
-            self.refresh(cx);
-        } else {
-            for waiter in self.waiting.drain(..) {
-                let _ = waiter.send(());
-            }
+        match self.refresh_queued.take() {
+            Some(Queued::AtOnce) => self.refresh(cx),
+            Some(Queued::Paced) => self.refresh_paced(cx),
+            None => {}
+        }
+        for waiter in waiting {
+            let _ = waiter.send(());
         }
         if changed {
             self.generation += 1;
@@ -195,7 +276,7 @@ impl RepositoryState {
         }
     }
 
-    /// Resolves once the refresh in progress (or the next one) is done.
+    /// Resolves once a refresh that started after this call is done.
     pub fn next_refresh(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<()> {
         let (sender, receiver) = oneshot::channel();
         self.waiting.push(sender);
@@ -238,9 +319,7 @@ impl RepositoryState {
                 Ok(watcher) => watcher,
                 Err(error) => {
                     log::warn!("couldn't watch {root}: {error}");
-                    let _ = this.update(cx, |this, _| {
-                        this.watch_failed = Some(std::time::Instant::now())
-                    });
+                    let _ = this.update(cx, |this, _| this.watch_failed = Some(Instant::now()));
                     return;
                 }
             };
@@ -253,7 +332,7 @@ impl RepositoryState {
             while let Ok(change) = receiver.recv().await {
                 let changed = this.update(cx, |this, cx| {
                     cx.emit(RepositoryEvent::FilesChanged(change));
-                    this.refresh(cx)
+                    this.refresh_paced(cx)
                 });
                 if changed.is_err() {
                     break;
@@ -265,7 +344,7 @@ impl RepositoryState {
     /// A fetch the user asked for: the background fetch waits its full
     /// interval again.
     pub fn fetched(&mut self) {
-        self.last_fetch = Some(std::time::Instant::now());
+        self.last_fetch = Some(Instant::now());
     }
 
     /// Run a git operation off the main thread (one at a time per
@@ -453,7 +532,7 @@ impl RepositoryState {
             return;
         }
         self.quiet_fetch_in_flight = true;
-        self.last_fetch = Some(std::time::Instant::now());
+        self.last_fetch = Some(Instant::now());
         let root = self.root.clone();
         let task = cx.background_spawn(async move {
             impulse_git::operations::fetch(false, None, &root, Duration::from_secs(120), None)
@@ -608,6 +687,23 @@ impl RepositoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_after_changes_leave_room_between_them() {
+        let mut pace = Pace::default();
+        assert!(pace.wait().is_zero(), "nothing was read yet");
+        pace.finished(Duration::from_secs(1));
+        let wait = pace.wait();
+        assert!(wait > Duration::from_millis(1500) && wait <= Duration::from_secs(2));
+        // Long over: a change is read at once.
+        pace.last = Some((
+            Instant::now() - Duration::from_secs(3),
+            Duration::from_secs(1),
+        ));
+        assert!(pace.wait().is_zero());
+        pace.finished(Duration::from_secs(60));
+        assert!(pace.wait() <= LONGEST_PAUSE);
+    }
 
     #[test]
     fn ref_and_operation_changes_move_refs() {

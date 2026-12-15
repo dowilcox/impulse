@@ -57,6 +57,14 @@ impl Reads {
         Some(self.next())
     }
 
+    /// A quiet read that waited its turn starts now: it sees the changes
+    /// made while it waited.
+    pub(super) fn begin(&mut self, ticket: &Ticket) {
+        if !ticket.superseded() {
+            self.again = false;
+        }
+    }
+
     /// `ticket`'s read is over. `None` when it was superseded: its result is
     /// dropped. Else whether the repository changed meanwhile, so it has to
     /// be read once more.
@@ -109,6 +117,15 @@ mod tests {
         assert_eq!(reads.finish(&old), None);
         assert!(reads.start_quiet().is_none(), "the new one still runs");
         assert_eq!(reads.finish(&new), Some(true));
+    }
+
+    #[test]
+    fn a_read_that_waited_covers_the_changes_meanwhile() {
+        let mut reads = Reads::default();
+        let ticket = reads.start_quiet().unwrap();
+        assert!(reads.start_quiet().is_none());
+        reads.begin(&ticket);
+        assert_eq!(reads.finish(&ticket), Some(false));
     }
 
     #[test]
