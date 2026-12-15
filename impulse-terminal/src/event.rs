@@ -27,6 +27,9 @@ pub enum TerminalEvent {
     CursorBlinkingChange,
     /// Terminal requested exit.
     Exit,
+    /// The shell couldn't be started: there's no PTY and never was. Why is
+    /// in the grid.
+    StartFailed,
     /// Working directory changed (OSC 7).
     CwdChanged(String),
     /// Shell prompt started (OSC 133;A).
@@ -62,7 +65,4 @@ pub enum TerminalEvent {
     /// An image was placed, removed or finished decoding: redraw (fetch
     /// `TerminalBackend::image_layer` again).
     ImagesChanged,
-    /// Internal: Term sends PtyWrite for device query responses (e.g., DA1).
-    /// Filtered out in poll_events() and forwarded back to the PTY as input.
-    PtyWrite(String),
 }

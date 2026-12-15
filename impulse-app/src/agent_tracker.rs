@@ -461,10 +461,7 @@ impl TerminalView {
 
     /// The running (or last) command's text.
     fn blocks_last_command(&self) -> Option<String> {
-        self.backend
-            .command_block_summaries()
-            .last()
-            .and_then(|b| b.command.clone())
+        self.backend.last_command_block().and_then(|b| b.command)
     }
 
     /// The command running in the terminal, if any.
@@ -473,10 +470,9 @@ impl TerminalView {
             return None;
         }
         self.backend
-            .command_block_summaries()
-            .last()
+            .last_command_block()
             .filter(|b| b.ended_at_ms.is_none())
-            .and_then(|b| b.command.clone())
+            .and_then(|b| b.command)
     }
 
     // MARK: The agent
@@ -580,8 +576,11 @@ impl TerminalView {
         if self.agent.from_hooks && self.command_running {
             return;
         }
-        let shell = self.backend.child_pid() as i32;
-        let leader = self.backend.foreground_pid().filter(|pid| *pid != shell);
+        let shell = self.shell_pid();
+        let leader = self
+            .backend
+            .foreground_pid()
+            .filter(|pid| Some(*pid) != shell);
         let Some(leader) = leader.filter(|_| self.command_running) else {
             return self.end_agent(cx);
         };

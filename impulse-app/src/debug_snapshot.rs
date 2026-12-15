@@ -237,15 +237,20 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     scroll          a 40 pt wheel step over the middle of the window
 ///     drag            a text selection dragged on from the middle
 ///     hover           the pointer moved over the middle
-///     caret           the active editor's caret moved, as each blink
-///                     redraws it
+///     caret           the caret of the pane in front redrawn, as a blink
+///                     does: the editor's, or the terminal's input bar's
+///     terminal        the terminal in front redrawn, its output unchanged
+///     typing          a letter typed in its input bar
 ///     edit            a letter typed in the editor in front, with what
 ///                     follows from it (`time_edits`)
 ///     wrap            its word wrap turned on, then off, and so on
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
-fn time_frames(spec: &str, cx: &mut App) {
+///
+/// Each change and each frame is an update of its own, as in the app: what
+/// a change notifies is told before the frame it asked for.
+fn time_frames(spec: &str, cx: &mut gpui_kit::AsyncApp) {
     use gpui_kit::{
         point, px, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
         PlatformInput, Point, ScrollDelta, ScrollWheelEvent,
@@ -262,13 +267,14 @@ fn time_frames(spec: &str, cx: &mut App) {
             .unwrap_or(20)
             .max(1),
     };
-    let Some((workbench, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+    let window = cx.update(|cx| crate::session::workbenches(cx).into_iter().next());
+    let Some((workbench, handle)) = window else {
         return fail(format!("frames={spec}: no window"));
     };
-    let draw = |cx: &mut App| {
+    let draw = |cx: &mut gpui_kit::AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
     };
-    let send = |event: PlatformInput, cx: &mut App| {
+    let send = |event: PlatformInput, cx: &mut gpui_kit::AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.dispatch_event(event, cx));
     };
     let Ok(size) = handle.update(cx, |_, window, _| window.viewport_size()) else {
@@ -304,20 +310,24 @@ fn time_frames(spec: &str, cx: &mut App) {
         let started = Instant::now();
         match (command, kind) {
             (Some(id), _) => {
-                with_workbench(cx, |workbench, window, cx| {
-                    workbench.run_command(id, window, cx)
+                cx.update(|cx| {
+                    with_workbench(cx, |workbench, window, cx| {
+                        workbench.run_command(id, window, cx)
+                    })
                 });
             }
             (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
             // On the editor itself: a changed setting reaches it only after
             // all the frames are timed.
             (_, "wrap") => {
-                let wrapped = with_workbench(cx, |workbench, window, cx| {
-                    let editor = workbench.active_editor()?.read(cx).state.clone();
-                    editor.update(cx, |state, cx| {
-                        state.set_soft_wrap(step % 2 == 0, window, cx)
-                    });
-                    Some(())
+                let wrapped = cx.update(|cx| {
+                    with_workbench(cx, |workbench, window, cx| {
+                        let editor = workbench.active_editor()?.read(cx).state.clone();
+                        editor.update(cx, |state, cx| {
+                            state.set_soft_wrap(step % 2 == 0, window, cx)
+                        });
+                        Some(())
+                    })
                 });
                 if wrapped.flatten().is_none() {
                     return fail(format!("frames={spec}: no editor in front"));
@@ -334,13 +344,33 @@ fn time_frames(spec: &str, cx: &mut App) {
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
             (_, "caret") => {
-                with_workbench(cx, |workbench, _, cx| {
-                    let Some(editor) = workbench.active_editor().cloned() else {
-                        return fail(format!("frames={spec}: no editor is selected"));
-                    };
-                    let state = editor.read(cx).state.clone();
-                    state.update(cx, |_, cx| cx.notify());
+                let drawn = cx.update(|cx| {
+                    if let Some(editor) = workbench.read(cx).active_editor().cloned() {
+                        let state = editor.read(cx).state.clone();
+                        state.update(cx, |_, cx| cx.notify());
+                    } else {
+                        let terminal = workbench.read(cx).active_terminal().cloned()?;
+                        let bar = terminal.read(cx).editor.clone();
+                        bar.update(cx, |_, cx| cx.notify());
+                    }
+                    Some(())
                 });
+                if drawn.is_none() {
+                    return fail(format!("frames={spec}: no editor or terminal in front"));
+                }
+            }
+            (_, "terminal" | "typing") => {
+                let terminal = cx.update(|cx| {
+                    let terminal = workbench.read(cx).active_terminal().cloned()?;
+                    Some((terminal.read(cx).editor.clone(), terminal))
+                });
+                let Some((bar, terminal)) = terminal else {
+                    return fail(format!("frames={spec}: no terminal in front"));
+                };
+                match kind {
+                    "terminal" => terminal.update(cx, |_, cx| cx.notify()),
+                    _ => bar.update(cx, |bar, cx| bar.insert_text("x", cx)),
+                }
             }
             _ => return fail(format!("frames={spec}: unknown kind")),
         }
@@ -407,6 +437,23 @@ fn report(label: &str, value: Value) {
 
 // MARK: The run
 
+/// Scroll by `points` over the middle of the first window.
+fn wheel(points: f32, cx: &mut App) {
+    use gpui_kit::{point, px, PlatformInput, ScrollDelta, ScrollWheelEvent};
+    let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+        return;
+    };
+    let _ = handle.update(cx, |_, window, cx| {
+        let size = window.viewport_size();
+        let event = ScrollWheelEvent {
+            position: point(size.width * 0.6, size.height * 0.5),
+            delta: ScrollDelta::Pixels(point(px(0.), px(points))),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::ScrollWheel(event), cx);
+    });
+}
+
 /// The first window's workbench, with its window.
 fn with_workbench<R>(
     cx: &mut App,
@@ -464,6 +511,8 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 ///     sleep=<seconds>
 ///     until=[<seconds>:]<condition>   wait until it holds (30 s by default)
 ///     frames=<label>:<kind>[:<count>] frames timed (`time_frames`)
+///     wheel=<points>                  a trackpad's scroll over the middle of
+///                                     the window, up when positive
 ///     typing=<label>:<seconds>        a letter typed every 30 ms, as a key
 ///                                     held down, then what the preview
 ///                                     shows before any pause
@@ -472,6 +521,10 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 async fn perform(action: &str, cx: &mut AsyncApp) {
     if let Some(seconds) = action.strip_prefix("sleep=") {
         return sleep(cx, seconds.parse().unwrap_or(0.)).await;
+    }
+    if let Some(points) = action.strip_prefix("wheel=") {
+        let points = points.parse::<f32>().unwrap_or(0.);
+        return cx.update(|cx| wheel(points, cx));
     }
     if let Some(spec) = action.strip_prefix("until=") {
         let (timeout, condition) = match spec.split_once(':') {
@@ -496,7 +549,7 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
             let count = parts.next().and_then(|n| n.parse().ok()).unwrap_or(20);
             return time_edits(label, count, cx);
         }
-        cx.update(|cx| time_frames(spec, cx));
+        time_frames(spec, cx);
         return;
     }
     if let Some(spec) = action.strip_prefix("typing=") {

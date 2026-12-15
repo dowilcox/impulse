@@ -52,7 +52,7 @@ fn read_s_flips_password_input_on_and_off() {
         shell_path: script.to_string_lossy().to_string(),
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
 
     // `read -s` disables ECHO while keeping canonical mode → password mode on.
     assert!(

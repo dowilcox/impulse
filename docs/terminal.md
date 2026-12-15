@@ -393,7 +393,7 @@ Press ⌘F (**Edit ▸ Find…**) in a terminal to search its whole scrollback. 
 
 ![The terminal find bar searching for "forecast", with its match count and the Match case, Whole word and Regular expression toggles](images/terminal-find.png)
 
-- Matches are highlighted as you type, and the count shows at the right: `2 of 7`, `7 found`, `No results`, or `Invalid pattern` for a regular expression that doesn't parse. Counting stops at 9,999 (`9999+`).
+- Matches are highlighted as you type, and the count shows at the right: `2 of 7`, `7 found`, `No results`, or `Invalid pattern` for a regular expression that doesn't parse. Counting stops at 9,999 (`9999+`). In a long scrollback the first match shows at once and the count follows, with `Counting…` until it's there.
 - Press Return or click the down chevron for the next match; ⇧↩ or the up chevron for the previous one.
 - **Aa** (Match case): searches are case-insensitive until you turn this on.
 - **ab** (Whole word): matches whole words only.
@@ -474,7 +474,7 @@ Hints cover only what's visible on screen. When there's nothing to label, a noti
 
 Each terminal keeps **Scrollback lines** (`terminal_scrollback`, 10,000 by default, up to 1,000,000) of output. A change applies to terminals you open afterward.
 
-- Scroll with the trackpad or wheel. While you're scrolled up, new output doesn't move the view; scroll back to the bottom to follow it again. Running a command, or typing to a program in the grid, jumps to the bottom.
+- Scroll with the trackpad, which moves the output by the pixel, or the wheel, by whole lines. While you're scrolled up, new output doesn't move the view; scroll back to the bottom to follow it again. Running a command, or typing to a program in the grid, jumps to the bottom.
 - **Scroll to bottom on output** (`terminal_scroll_on_output`, on by default) keeps the view at the newest output.
 - In a full-screen program that doesn't use the mouse, scrolling sends Page Up and Page Down to it.
 

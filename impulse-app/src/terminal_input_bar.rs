@@ -297,7 +297,7 @@ impl TerminalView {
         if !self.bar.completions.is_empty() {
             self.schedule_completions(text, cx);
         }
-        cx.notify();
+        self.notify_controls(cx);
     }
 
     // MARK: Running commands
@@ -777,7 +777,7 @@ impl TerminalView {
         self.bar.completions = result.candidates;
         self.bar.completion_span = Some(result.span);
         self.bar.selected = 0;
-        cx.notify();
+        self.notify_controls(cx);
     }
 
     /// Fetch candidates again shortly (the menu follows typing).
@@ -826,7 +826,7 @@ impl TerminalView {
         self.bar.completion_prefix.clear();
         self.bar.selected = 0;
         self.bar.completion_generation += 1;
-        cx.notify();
+        self.notify_controls(cx);
     }
 
     fn move_selection(&mut self, delta: i32, cx: &mut Context<Self>) {
@@ -835,7 +835,7 @@ impl TerminalView {
             return;
         }
         self.bar.selected = ((self.bar.selected as i32 + delta).rem_euclid(count)) as usize;
-        cx.notify();
+        self.notify_controls(cx);
     }
 
     /// Put the highlighted candidate in place of the token. A folder (which
@@ -1055,7 +1055,7 @@ impl TerminalView {
                     return false;
                 }
                 view.bar.spinner_step = view.bar.spinner_step.wrapping_add(1);
-                cx.notify();
+                view.notify_controls(cx);
                 true
             });
             if !matches!(go_on, Ok(true)) {

@@ -105,7 +105,8 @@ impl Workbench {
             .and_then(|token| self.terminal_with_token(token, cx));
         let from_shell = terminal
             .as_ref()
-            .is_some_and(|t| descends(caller, t.read(cx).shell_pid()));
+            .and_then(|t| t.read(cx).shell_pid())
+            .is_some_and(|shell| descends(caller, shell));
         // Where things run: the caller's folder only when it's the pane's
         // own shell (or started from it), else the pane's.
         let pane_cwd = terminal.as_ref().map(|t| t.read(cx).cwd.clone());

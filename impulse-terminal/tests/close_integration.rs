@@ -21,14 +21,9 @@ fn closed_terminals_hang_up_together() {
                 ],
                 ..TerminalConfig::default()
             };
-            TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend")
+            TerminalBackend::new(config, 80, 24, 8, 16)
         })
         .collect();
-    let pids: Vec<libc::pid_t> = backends
-        .iter()
-        .map(|b| b.child_pid() as libc::pid_t)
-        .collect();
-
     // Wait until every trap is set.
     let deadline = Instant::now() + Duration::from_secs(5);
     for backend in &backends {
@@ -37,6 +32,11 @@ fn closed_terminals_hang_up_together() {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    let pids: Vec<libc::pid_t> = backends
+        .iter()
+        .map(|b| b.child_pid().expect("started") as libc::pid_t)
+        .collect();
 
     let started = Instant::now();
     for backend in &backends {

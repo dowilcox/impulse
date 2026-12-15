@@ -42,7 +42,7 @@ fn start(script: &std::path::Path, restored: Option<&str>) -> TerminalBackend {
         restored_transcript: restored.map(str::to_string),
         ..TerminalConfig::default()
     };
-    TerminalBackend::new(config, 40, 24, 8, 16).expect("spawn backend")
+    TerminalBackend::new(config, 40, 24, 8, 16)
 }
 
 fn wait_for_prompt(backend: &TerminalBackend) {

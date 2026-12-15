@@ -33,7 +33,7 @@ fn unfinished_synchronized_update_is_flushed() {
         shell_path: script.to_string_lossy().to_string(),
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
 
     let end = Instant::now() + Duration::from_secs(4);
     let mut seen = false;

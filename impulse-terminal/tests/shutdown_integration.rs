@@ -15,8 +15,7 @@ fn shutdown_ends_a_shell_that_ignores_sighup() {
         ],
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
-    let pid = backend.child_pid() as libc::pid_t;
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
 
     // Wait until the trap is set.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -25,6 +24,7 @@ fn shutdown_ends_a_shell_that_ignores_sighup() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let pid = backend.child_pid().expect("started") as libc::pid_t;
     let started = Instant::now();
     backend.shutdown();
     // The reader thread finished (shutdown gives up waiting after 2 s), and
@@ -51,8 +51,7 @@ fn shutdown_reads_what_the_shell_writes_as_it_exits() {
         ],
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
-    let pid = backend.child_pid() as libc::pid_t;
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !backend.transcript(24, false).contains("ready") {
@@ -60,6 +59,7 @@ fn shutdown_reads_what_the_shell_writes_as_it_exits() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let pid = backend.child_pid().expect("started") as libc::pid_t;
     let started = Instant::now();
     backend.shutdown();
     // Well inside the grace before SIGKILL.

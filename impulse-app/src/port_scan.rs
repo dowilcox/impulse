@@ -143,7 +143,8 @@ impl Workbench {
                 let pids = workspace
                     .all_surfaces()
                     .filter_map(|s| s.terminal())
-                    .flat_map(|t| tree(t.read(cx).shell_pid()))
+                    .filter_map(|t| t.read(cx).shell_pid())
+                    .flat_map(tree)
                     .collect();
                 (workspace.id, pids)
             })

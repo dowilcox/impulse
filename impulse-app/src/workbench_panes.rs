@@ -276,11 +276,12 @@ impl Workbench {
         let p = &self.palette;
         let dim = if p.is_light { 0.28 } else { 0.34 };
         let tab_id = tab.id;
-        // Terminals and editors are cached views: output in one terminal,
-        // or typing in one editor, redraws that pane, not every pane.
+        // Editors are cached views, and so is a terminal's grid inside it:
+        // output in one terminal, or typing in one editor, redraws that
+        // pane, not every pane.
         let fill = || gpui_kit::StyleRefinement::default().size_full();
         let body: AnyElement = match surface {
-            Surface::Terminal(t) => t.clone().cached(fill()).into_any_element(),
+            Surface::Terminal(t) => t.clone().into_any_element(),
             Surface::Editor(e) => Self::editor_pane(e, cx),
             Surface::Review(r) => r.clone().into_any_element(),
             Surface::History(h) => h.clone().into_any_element(),

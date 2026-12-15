@@ -148,7 +148,7 @@ impl TerminalView {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = this.update(cx, |view, cx| {
                     view.agent.toolbelt_tick = None;
-                    cx.notify();
+                    view.notify_controls(cx);
                 });
             }));
         }
@@ -168,8 +168,7 @@ impl TerminalView {
             status_text(state, elapsed)
         };
         let id = self.agent.id.clone();
-        let turns = crate::agent_checkpoints::turns(&id);
-        let has_turns = !turns.is_empty();
+        let has_turns = crate::agent_checkpoints::has_turns(&id);
         let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
         let compose_hint = impulse_kit::keybindings::display_for(
             "agent_composer",
@@ -240,19 +239,7 @@ impl TerminalView {
             )
         });
         let view = cx.entity().downgrade();
-        let count = turns.len();
-        let listed: Vec<(usize, String)> = turns
-            .iter()
-            .enumerate()
-            .rev()
-            .take(12)
-            .map(|(index, turn)| {
-                // Only the newest turn of an agent that's mid-turn is
-                // running; one restored from an earlier session isn't.
-                let running = busy && index + 1 == count && turn.end.is_none();
-                (index, turn_label(index, turn.start.date, running))
-            })
-            .collect();
+        let pane = id.clone();
         let turns_menu = Button::new("toolbelt-turns")
             .ghost()
             .compact()
@@ -261,12 +248,17 @@ impl TerminalView {
             .label("Turns")
             .tooltip("Turns this agent took: review one, or restore the files to before it")
             .dropdown(move |_, _| {
-                if listed.is_empty() {
+                let turns = crate::agent_checkpoints::turns(&pane);
+                if turns.is_empty() {
                     return MenuSpec::new().item_enabled("No turns yet", false, |_, _| {});
                 }
                 let mut menu = MenuSpec::new();
-                for (index, label) in &listed {
-                    let (index, review, restore) = (*index, view.clone(), view.clone());
+                for (index, turn) in turns.iter().enumerate().rev().take(12) {
+                    // Only the newest turn of an agent that's mid-turn is
+                    // running; one restored from an earlier session isn't.
+                    let running = busy && index + 1 == turns.len() && turn.end.is_none();
+                    let label = turn_label(index, turn.start.date, running);
+                    let (review, restore) = (view.clone(), view.clone());
                     menu = menu
                         .separator()
                         .item(format!("Review {label}"), move |_, cx| {
@@ -376,17 +368,6 @@ impl TerminalView {
             return None;
         }
         let label = subagents_label(list.running_count(), list.all().len());
-        let listed: Vec<(String, Option<String>, Option<String>)> = list
-            .all()
-            .iter()
-            .map(|subagent| {
-                let worktree = subagent
-                    .worktree
-                    .clone()
-                    .filter(|folder| std::path::Path::new(folder).is_dir());
-                (subagent_line(subagent), worktree, subagent.result.clone())
-            })
-            .collect();
         let view = cx.entity().downgrade();
         let button = Button::new("toolbelt-subagents")
             .ghost()
@@ -395,15 +376,24 @@ impl TerminalView {
             .icon(gpui_kit::component::Icon::empty().path("icons/bot.svg"))
             .label(label)
             .tooltip("The subagents this agent started")
-            .dropdown(move |_, _| {
+            .dropdown(move |_, cx| {
                 let mut menu = MenuSpec::new();
-                for (line, worktree, result) in &listed {
+                let Some(terminal) = view.upgrade() else {
+                    return menu;
+                };
+                for subagent in terminal.read(cx).agent.subagents.all() {
+                    let line = subagent_line(subagent);
+                    let worktree = subagent
+                        .worktree
+                        .as_ref()
+                        .filter(|folder| std::path::Path::new(folder).is_dir());
+                    let result = &subagent.result;
                     if worktree.is_none() && result.is_none() {
-                        menu = menu.item_enabled(line.clone(), false, |_, _| {});
+                        menu = menu.item_enabled(line, false, |_, _| {});
                         continue;
                     }
                     let mut actions = MenuSpec::new();
-                    if let Some(folder) = worktree.clone() {
+                    if let Some(folder) = worktree.cloned() {
                         let view = view.clone();
                         actions = actions.item("Open Worktree", move |_, cx| {
                             let _ = view.update(cx, |_, cx| {
@@ -418,7 +408,7 @@ impl TerminalView {
                             ));
                         });
                     }
-                    menu = menu.submenu(line.clone(), actions);
+                    menu = menu.submenu(line, actions);
                 }
                 menu
             });
