@@ -718,6 +718,8 @@ pub struct TerminalView {
     // Find.
     pub(crate) find: Option<FindBar>,
     pub(crate) last_find: Option<TerminalFindQuery>,
+    /// The rest of the current search, while it runs (`follow_search`).
+    pub(crate) find_count: Option<gpui_kit::Task<()>>,
 
     // The prompt the bar stands in for.
     tuck: Tuck,
@@ -1033,6 +1035,7 @@ impl TerminalView {
             _file_check_retry: None,
             find: None,
             last_find: None,
+            find_count: None,
             tuck: Tuck::default(),
             last_content_row: None,
             y_offset: px(0.),

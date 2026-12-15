@@ -393,7 +393,7 @@ Press ⌘F (**Edit ▸ Find…**) in a terminal to search its whole scrollback. 
 
 ![The terminal find bar searching for "forecast", with its match count and the Match case, Whole word and Regular expression toggles](images/terminal-find.png)
 
-- Matches are highlighted as you type, and the count shows at the right: `2 of 7`, `7 found`, `No results`, or `Invalid pattern` for a regular expression that doesn't parse. Counting stops at 9,999 (`9999+`).
+- Matches are highlighted as you type, and the count shows at the right: `2 of 7`, `7 found`, `No results`, or `Invalid pattern` for a regular expression that doesn't parse. Counting stops at 9,999 (`9999+`). In a long scrollback the first match shows at once and the count follows, with `Counting…` until it's there.
 - Press Return or click the down chevron for the next match; ⇧↩ or the up chevron for the previous one.
 - **Aa** (Match case): searches are case-insensitive until you turn this on.
 - **ab** (Whole word): matches whole words only.

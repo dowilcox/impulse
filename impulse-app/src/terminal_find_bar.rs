@@ -3,11 +3,16 @@
 //! the grid, searching the scrollback. The query becomes the core's regex
 //! through `impulse_kit::terminal_find`.
 
-use gpui_kit::{AnyElement, Context, Window};
+use std::time::Duration;
+
+use gpui_kit::{AnyElement, AppContext as _, Context, Window};
 use impulse_kit::terminal_find::TerminalFindQuery;
 
 use crate::find_bar::{FindBar, FindHost};
 use crate::terminal_view::TerminalView;
+
+/// How long matches are counted before the bar says so.
+const COUNTING_AFTER: Duration = Duration::from_millis(100);
 
 impl FindHost for TerminalView {
     fn find_bar_mut(&mut self) -> Option<&mut FindBar> {
@@ -81,6 +86,7 @@ impl TerminalView {
         if let Some(find) = self.find.take() {
             self.last_find = Some(find.query);
         }
+        self.find_count = None;
         self.backend.search_clear();
         self.focus(window, cx);
         cx.notify();
@@ -96,8 +102,8 @@ impl TerminalView {
             }
             None => self.backend.search_clear(),
         }
-        find.stats = self.backend.search_stats();
-        cx.notify();
+        self.find_count = None;
+        self.follow_search(cx);
     }
 
     fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -112,7 +118,62 @@ impl TerminalView {
         } else {
             self.backend.search_prev();
         }
-        find.stats = self.backend.search_stats();
+        self.follow_search(cx);
+    }
+
+    /// Show where the search stands, and do what's left of it in the
+    /// background: the first match when it's far away, and the count when
+    /// there's none or output has come since.
+    fn follow_search(&mut self, cx: &mut Context<Self>) {
+        self.show_search_stats(cx);
+        if self.find_count.is_some() {
+            return;
+        }
+        let Some(mut job) = self.backend.search_job() else {
+            return;
+        };
+        self.find_count = Some(cx.spawn(async move |this, cx| {
+            // The count before stays up while a new one is quick.
+            let late = cx.spawn({
+                let this = this.clone();
+                async move |cx| {
+                    cx.background_executor().timer(COUNTING_AFTER).await;
+                    let _ = this.update(cx, |view, cx| {
+                        let counting = view.backend.search_counting();
+                        if let Some(find) = view.find.as_mut().filter(|_| counting) {
+                            find.counting = true;
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+            loop {
+                let step;
+                (step, job) = cx.background_spawn(async move { (job.next(), job) }).await;
+                let more = this.update(cx, |view, cx| {
+                    let more = step.is_some();
+                    match step {
+                        Some(step) => view.backend.search_progress(step),
+                        None => view.find_count = None,
+                    }
+                    view.show_search_stats(cx);
+                    more
+                });
+                if !more.unwrap_or(false) {
+                    break;
+                }
+            }
+            drop(late);
+        }));
+    }
+
+    fn show_search_stats(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = self.find.as_mut() {
+            if !self.backend.search_counting() {
+                find.stats = self.backend.search_stats();
+                find.counting = false;
+            }
+        }
         cx.notify();
     }
 

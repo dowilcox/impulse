@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,7 +36,9 @@ use crate::history::{
     CommandHistorySearchResult, CommandHistoryStore,
 };
 use crate::osc_scanner::{OscEvent, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
-use crate::search::{SearchResult, SearchStats, TerminalSearch};
+use crate::search::{
+    Look, Rows, Scan, SearchJob, SearchResult, SearchStats, SearchStep, TerminalSearch,
+};
 
 // ---------------------------------------------------------------------------
 // Event proxy — bridges alacritty events to our channel
@@ -322,6 +324,53 @@ struct IgnoreAll;
 
 impl Handler for IgnoreAll {}
 
+/// What the reader thread does to the grid, counted while it holds the
+/// term's lock.
+#[derive(Default)]
+struct GridChanges {
+    /// Output parsed, a synchronized update let go, a resize.
+    version: AtomicU64,
+    /// Rows no longer where they were counted: a resize, the scrollback
+    /// cleared, the other screen. Output scrolling them doesn't move them.
+    epoch: AtomicU64,
+}
+
+impl GridChanges {
+    fn touched(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn moved(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where `term`'s rows are (see `Rows`).
+    fn rows<T>(&self, term: &Term<T>, blocks: &Mutex<CommandBlockTracker>) -> Rows {
+        let top = blocks.lock().map_or(0, |blocks| blocks.row_base());
+        Rows {
+            top,
+            screen: top + term.grid().history_size() as i64,
+            epoch: self.epoch.load(Ordering::Relaxed),
+            version: self.version.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The terminal as a `SearchJob` sees it, locked a slice at a time.
+struct SearchedTerm {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    blocks: Arc<Mutex<CommandBlockTracker>>,
+    changes: Arc<GridChanges>,
+}
+
+impl Look for SearchedTerm {
+    fn look(&self, with: &mut dyn FnMut(&mut dyn Scan, Rows)) {
+        let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        with(&mut &*term, rows);
+    }
+}
+
 /// The reader thread's handling of PTY output: Impulse's own OSCs are
 /// picked out, the rest goes to alacritty's parser, and command-block rows
 /// are recorded against the grid as each mark arrives.
@@ -340,12 +389,17 @@ struct OutputPipeline {
     /// A cell's size in device pixels (`pack_cell`).
     cell_pixels: Arc<AtomicU32>,
     replies: Replies,
+    changes: Arc<GridChanges>,
+    /// The alternate screen was showing after the last output.
+    alt_screen: bool,
 }
 
 impl OutputPipeline {
     fn new(nonce: Option<String>, max_scrollback: usize, replies: Replies) -> Self {
         Self {
             replies,
+            changes: Arc::default(),
+            alt_screen: false,
             scanner: OscScanner::with_nonce(nonce),
             processor: Processor::new(),
             max_scrollback,
@@ -366,6 +420,12 @@ impl OutputPipeline {
         self.images = images;
         self.images_enabled = enabled;
         self.cell_pixels = cell_pixels;
+        self
+    }
+
+    /// Count what changes where the backend looks.
+    fn with_changes(mut self, changes: Arc<GridChanges>) -> Self {
+        self.changes = changes;
         self
     }
 
@@ -667,6 +727,11 @@ impl OutputPipeline {
         newlines: usize,
     ) {
         let history = term.grid().history_size();
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        if history < history_before || alt_screen != self.alt_screen {
+            self.alt_screen = alt_screen;
+            self.changes.moved();
+        }
         let mut evicted = trim_scrollback(term, self.max_scrollback);
         if evicted > 0 && history >= self.max_scrollback + SCROLLBACK_HEADROOM {
             // The headroom filled up (escape sequences that scroll a screen
@@ -1316,10 +1381,10 @@ pub struct TerminalBackend {
     /// changes alacritty's damage tracker does not cover (selection, search
     /// highlights, colors, focus). Starts true so the first frame paints fully.
     force_full_damage: AtomicBool,
-    /// The grid changed since the last `take_damage()`: output parsed, a
-    /// synchronized update let go, a resize. Set by the reader thread,
-    /// holding the term's lock.
-    content_changed: Arc<AtomicBool>,
+    /// What the reader thread has done to the grid.
+    changes: Arc<GridChanges>,
+    /// `changes.version` at the last `take_damage()`.
+    damage_version: AtomicU64,
     /// Wakes the frontend when events arrive (see `set_wakeup_callback`).
     notifier: Arc<WakeNotifier>,
     /// The PTY master, or -1 after the reader thread has closed it.
@@ -1532,8 +1597,8 @@ impl TerminalBackend {
         let term_clone = Arc::clone(&term);
         let blocks_clone = Arc::clone(&blocks);
         let history_clone = Arc::clone(&history);
-        let content_changed = Arc::new(AtomicBool::new(false));
-        let content_changed_clone = Arc::clone(&content_changed);
+        let changes = Arc::new(GridChanges::default());
+        let changes_clone = Arc::clone(&changes);
         let wakeup_pending_clone = Arc::clone(&wakeup_pending);
         let password_input_clone = Arc::clone(&password_input);
         let poller_clone = Arc::clone(&poller);
@@ -1554,7 +1619,7 @@ impl TerminalBackend {
                     history_clone,
                     history_context,
                     wakeup_pending_clone,
-                    content_changed_clone,
+                    changes_clone,
                     password_input_clone,
                     max_scrollback,
                     shell_nonce,
@@ -1584,7 +1649,8 @@ impl TerminalBackend {
             wakeup_pending,
             password_input,
             force_full_damage: AtomicBool::new(true),
-            content_changed,
+            changes,
+            damage_version: AtomicU64::new(0),
             notifier,
             master_fd,
             images,
@@ -1610,7 +1676,7 @@ impl TerminalBackend {
         history: Arc<Mutex<CommandHistoryStore>>,
         history_context: CommandHistoryContext,
         wakeup_pending: Arc<AtomicBool>,
-        content_changed: Arc<AtomicBool>,
+        changes: Arc<GridChanges>,
         password_input: Arc<AtomicBool>,
         max_scrollback: usize,
         shell_nonce: String,
@@ -1644,7 +1710,8 @@ impl TerminalBackend {
 
         let mut buf = [0u8; 0x10000]; // 64KB read buffer
         let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback, replies)
-            .with_images(Arc::clone(&images), images_enabled, cell_pixels);
+            .with_images(Arc::clone(&images), images_enabled, cell_pixels)
+            .with_changes(Arc::clone(&changes));
 
         #[cfg(unix)]
         let master_fd = {
@@ -1686,7 +1753,8 @@ impl TerminalBackend {
                         };
                         let mut term = term.lock();
                         resize_term(&mut term, &blocks, &images, size, max_scrollback);
-                        content_changed.store(true, Ordering::Relaxed);
+                        changes.moved();
+                        changes.touched();
                         true
                     }
                     BackendMsg::Shutdown => false,
@@ -1753,7 +1821,7 @@ impl TerminalBackend {
                 {
                     let mut term = term.lock();
                     pipeline.stop_sync(&mut term, &blocks);
-                    content_changed.store(true, Ordering::Relaxed);
+                    changes.touched();
                 }
                 send_wakeup(&event_tx, &wakeup_pending);
                 continue;
@@ -1822,7 +1890,7 @@ impl TerminalBackend {
                                     &history_context,
                                     &event_tx,
                                 );
-                                content_changed.store(true, Ordering::Relaxed);
+                                changes.touched();
                             }
 
                             // Notify frontend of content change.
@@ -2422,7 +2490,7 @@ impl TerminalBackend {
     /// `Some(rows)` with the viewport row indices that changed, none when
     /// nothing did. alacritty reports the cursor's row every time, changed
     /// or not, so its rows count only once the reader thread has touched
-    /// the grid (`content_changed`); telling by the cells reported wouldn't
+    /// the grid (`GridChanges::version`); telling by the cells reported wouldn't
     /// do, as a character written in the last column damages the cursor's
     /// cell alone. Selection,
     /// search highlights, color, and focus changes are not covered by
@@ -2431,7 +2499,8 @@ impl TerminalBackend {
     pub fn take_damage(&self) -> Option<Vec<u16>> {
         let force_full = self.force_full_damage.swap(false, Ordering::Relaxed);
         let mut term = self.term.lock();
-        let changed = self.content_changed.swap(false, Ordering::Relaxed);
+        let version = self.changes.version.load(Ordering::Relaxed);
+        let changed = self.damage_version.swap(version, Ordering::Relaxed) != version;
         let result = collect_term_damage(&mut term);
         match result {
             _ if force_full => None,
@@ -2748,47 +2817,46 @@ impl TerminalBackend {
         }
     }
 
-    /// Search for a regex pattern in the terminal. Returns the first match.
+    /// Search for a regex pattern in the terminal. Returns the first match
+    /// from the top of the viewport on when it's near; `search_job` does the
+    /// rest.
     pub fn search(&self, pattern: &str) -> SearchResult {
-        self.mark_force_full_damage();
-        let mut term = self.term.lock();
-        let Ok(mut search) = self.search.lock() else {
-            return SearchResult::no_match();
-        };
-        let result = search.search(&term, pattern);
-        Self::reveal_match(&mut term, &search, result)
+        self.search_with(|search, term, rows| search.search(term, rows, pattern))
     }
 
     /// Find the next search match after the current one.
     pub fn search_next(&self) -> SearchResult {
-        self.mark_force_full_damage();
-        let mut term = self.term.lock();
-        let Ok(mut search) = self.search.lock() else {
-            return SearchResult::no_match();
-        };
-        let result = search.search_next(&term);
-        Self::reveal_match(&mut term, &search, result)
+        self.search_with(TerminalSearch::search_next)
     }
 
     /// Find the previous search match before the current one.
     pub fn search_prev(&self) -> SearchResult {
+        self.search_with(TerminalSearch::search_prev)
+    }
+
+    /// Run a search, and scroll what it found into view.
+    fn search_with(
+        &self,
+        run: impl FnOnce(&mut TerminalSearch, &Term<EventProxy>, &Rows) -> SearchResult,
+    ) -> SearchResult {
         self.mark_force_full_damage();
         let mut term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
         let Ok(mut search) = self.search.lock() else {
             return SearchResult::no_match();
         };
-        let result = search.search_prev(&term);
-        Self::reveal_match(&mut term, &search, result)
+        let result = run(&mut search, &term, &rows);
+        Self::reveal_match(&mut term, search.current_match(&rows), result)
     }
 
     /// Scroll a match found in the scrollback into view; the result's row is
     /// then relative to the new viewport.
     fn reveal_match(
         term: &mut Term<EventProxy>,
-        search: &TerminalSearch,
+        current: Option<alacritty_terminal::index::Point>,
         result: SearchResult,
     ) -> SearchResult {
-        let Some(start) = search.current_match() else {
+        let Some(start) = current else {
             return result;
         };
         let before = term.grid().display_offset() as i32;
@@ -2803,12 +2871,48 @@ impl TerminalBackend {
         }
     }
 
-    /// Match count and position for the current search.
+    /// What's left to do of the search, if anything, for a background
+    /// thread: run `SearchJob::next` until there's no more, handing each
+    /// step to `search_progress`.
+    pub fn search_job(&self) -> Option<SearchJob> {
+        let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        let look = SearchedTerm {
+            term: Arc::clone(&self.term),
+            blocks: Arc::clone(&self.blocks),
+            changes: Arc::clone(&self.changes),
+        };
+        self.search.lock().ok()?.job(&rows, look)
+    }
+
+    /// Take what a job found, scrolling a first match into view. One from
+    /// before the search changed is ignored.
+    pub fn search_progress(&self, step: SearchStep) {
+        self.mark_force_full_damage();
+        let mut term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        let Ok(mut search) = self.search.lock() else {
+            return;
+        };
+        if search.progress(&rows, step) {
+            let current = search.current_match(&rows);
+            Self::reveal_match(&mut term, current, SearchResult::no_match());
+        }
+    }
+
+    /// Whether the current search's matches are still to be counted:
+    /// `search_stats` says nothing until a job has.
+    pub fn search_counting(&self) -> bool {
+        self.search.lock().is_ok_and(|search| search.counting())
+    }
+
+    /// Match count, as last counted, and position for the current search.
     pub fn search_stats(&self) -> SearchStats {
         let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
         self.search
             .lock()
-            .map(|mut search| search.stats(&term, 9_999))
+            .map(|search| search.stats(&rows))
             .unwrap_or_default()
     }
 
@@ -2823,6 +2927,8 @@ impl TerminalBackend {
 
 impl Drop for TerminalBackend {
     fn drop(&mut self) {
+        // Jobs still counting stop.
+        self.search_clear();
         self.shutdown();
     }
 }
@@ -3392,6 +3498,38 @@ mod tests {
             screen_lines,
         };
         alacritty_terminal::term::Term::new(config, &size, listener)
+    }
+
+    #[test]
+    fn rows_move_when_the_scrollback_is_cleared_or_the_screen_changes() {
+        use super::{GridChanges, OutputPipeline};
+        use alacritty_terminal::event::VoidListener;
+        use crate::blocks::CommandBlockTracker;
+        use crate::history::{CommandHistoryContext, CommandHistoryStore};
+        use std::sync::Mutex;
+
+        let mut term = term_with_scrollback(50, 20, 5, VoidListener);
+        let blocks = Mutex::new(CommandBlockTracker::new());
+        let history = Mutex::new(CommandHistoryStore::new());
+        let (sink, _rx) = test_sink();
+        let changes = Arc::new(GridChanges::default());
+        let mut pipeline =
+            OutputPipeline::new(None, 50, test_replies().0).with_changes(Arc::clone(&changes));
+        let mut moved = |bytes: &[u8]| {
+            let before = changes.rows(&term, &blocks);
+            let context = CommandHistoryContext::default();
+            pipeline.process(&mut term, bytes, &blocks, &history, &context, &sink);
+            let after = changes.rows(&term, &blocks);
+            (after.epoch != before.epoch, after.screen - before.screen)
+        };
+        // Output scrolls them, past the scrollback's end too, and no more.
+        assert_eq!(moved(&b"line\r\n".repeat(44)), (false, 40));
+        assert_eq!(moved(&b"line\r\n".repeat(3000)), (false, 3000));
+        assert_eq!(moved(b"\x1b[2Ktext\x1b[H"), (false, 0));
+        assert!(moved(b"\x1b[3J").0);
+        assert!(moved(b"\x1b[?1049h").0);
+        assert!(!moved(b"text").0);
+        assert!(moved(b"\x1b[?1049l").0);
     }
 
     /// The text of a grid line (0 is the top of the screen, negative lines
