@@ -243,7 +243,10 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
-fn time_frames(spec: &str, cx: &mut App) {
+///
+/// Each change and each frame is an update of its own, as in the app: what
+/// a change notifies is told before the frame it asked for.
+fn time_frames(spec: &str, cx: &mut gpui_kit::AsyncApp) {
     use gpui_kit::{
         point, px, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
         PlatformInput, Point, ScrollDelta, ScrollWheelEvent,
@@ -260,13 +263,14 @@ fn time_frames(spec: &str, cx: &mut App) {
             .unwrap_or(20)
             .max(1),
     };
-    let Some((workbench, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+    let window = cx.update(|cx| crate::session::workbenches(cx).into_iter().next());
+    let Some((workbench, handle)) = window else {
         return fail(format!("frames={spec}: no window"));
     };
-    let draw = |cx: &mut App| {
+    let draw = |cx: &mut gpui_kit::AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
     };
-    let send = |event: PlatformInput, cx: &mut App| {
+    let send = |event: PlatformInput, cx: &mut gpui_kit::AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.dispatch_event(event, cx));
     };
     let Ok(size) = handle.update(cx, |_, window, _| window.viewport_size()) else {
@@ -302,8 +306,10 @@ fn time_frames(spec: &str, cx: &mut App) {
         let started = Instant::now();
         match (command, kind) {
             (Some(id), _) => {
-                with_workbench(cx, |workbench, window, cx| {
-                    workbench.run_command(id, window, cx)
+                cx.update(|cx| {
+                    with_workbench(cx, |workbench, window, cx| {
+                        workbench.run_command(id, window, cx)
+                    })
                 });
             }
             (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
@@ -318,10 +324,13 @@ fn time_frames(spec: &str, cx: &mut App) {
             (_, "drag") => send(moved(along, Some(MouseButton::Left)), cx),
             (_, "hover") => send(moved(along, None), cx),
             (_, "terminal" | "caret" | "typing") => {
-                let Some(terminal) = workbench.read(cx).active_terminal().cloned() else {
+                let terminal = cx.update(|cx| {
+                    let terminal = workbench.read(cx).active_terminal().cloned()?;
+                    Some((terminal.read(cx).editor.clone(), terminal))
+                });
+                let Some((editor, terminal)) = terminal else {
                     return fail(format!("frames={spec}: no terminal"));
                 };
-                let editor = terminal.read(cx).editor.clone();
                 match kind {
                     "terminal" => terminal.update(cx, |_, cx| cx.notify()),
                     "caret" => editor.update(cx, |_, cx| cx.notify()),
@@ -447,7 +456,7 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
         }
     }
     if let Some(spec) = action.strip_prefix("frames=") {
-        cx.update(|cx| time_frames(spec, cx));
+        time_frames(spec, cx);
         return;
     }
     // `lsp=label:kind:line:character[:new name]` asks the selected editor's
