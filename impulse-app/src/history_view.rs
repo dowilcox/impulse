@@ -45,7 +45,17 @@ use crate::repository_state::{RepositoryEvent, RepositoryStore};
 use crate::review_view::ReviewView;
 use crate::workbench_chrome::{hsla, icon};
 
+/// The first page, read as fast as git can give one.
 const PAGE: usize = 300;
+/// Every page after it: git walks history from its start for each, so a few
+/// large ones cost far less than many small ones.
+const LATER_PAGE: usize = 4_000;
+/// `reveal` looks no further back than this.
+const REVEAL_LIMIT: usize = 6_000;
+/// The next page is read when this few rows are left below.
+const ROWS_AHEAD: usize = 50;
+/// How long the keyboard's selection rests on a commit before it's read.
+const REST: Duration = Duration::from_millis(100);
 const ROW_HEIGHT: f32 = 28.0;
 const LANE_WIDTH: f32 = 13.0;
 const MAX_LANES: usize = 8;
@@ -119,6 +129,35 @@ impl SearchKey {
     }
 }
 
+/// Commits with all that's worked out about them, off the main thread.
+struct Page {
+    entries: Vec<LogEntry>,
+    rows: Vec<GraphRow>,
+    keys: Vec<SearchKey>,
+    /// The layout after them, for the next page.
+    graph: GraphLayout,
+    /// The most lanes a row spans.
+    lanes: usize,
+}
+
+impl Page {
+    /// `entries`, which come right after the commits `graph` laid out.
+    fn new(entries: Vec<LogEntry>, mut graph: GraphLayout) -> Self {
+        let commits: Vec<GraphCommit> = entries
+            .iter()
+            .map(|e| GraphCommit::new(e.sha.clone(), e.parents.clone()))
+            .collect();
+        let rows = graph.append(&commits);
+        Page {
+            lanes: rows.iter().map(|r| r.width).max().unwrap_or(1),
+            keys: entries.iter().map(SearchKey::new).collect(),
+            rows,
+            graph,
+            entries,
+        }
+    }
+}
+
 /// Whether `root` is trusted, or every folder is (`ask_to_trust_folders`
 /// off).
 fn is_trusted(trust: &WorkspaceTrust, root: &str, cx: &App) -> bool {
@@ -146,7 +185,13 @@ pub struct HistoryView {
     /// The commits the loaded history starts from (`log::tips`).
     tips: Option<Vec<String>>,
     selected: Option<String>,
+    /// The commit whose details and changes were last asked for: the
+    /// selected one, once the keyboard rests on it.
+    shown: Option<String>,
     details: Option<CommitDetails>,
+    _details: Option<Task<()>>,
+    /// Shows the selected commit once the keyboard rests on it.
+    _rest: Option<Task<()>>,
     expanded: bool,
     outgoing: HashSet<String>,
     incoming: HashSet<String>,
@@ -249,7 +294,10 @@ impl HistoryView {
             max_lanes: 1,
             tips: None,
             selected: None,
+            shown: None,
             details: None,
+            _details: None,
+            _rest: None,
             expanded: false,
             outgoing: HashSet::new(),
             incoming: HashSet::new(),
@@ -329,12 +377,7 @@ impl HistoryView {
     /// Read history from the start.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.entries.clear();
-        self.rows.clear();
-        self.keys.clear();
-        self.visible.clear();
-        self.graph = GraphLayout::default();
-        self.max_lanes = 1;
+        self.clear(cx);
         self.tips = None;
         self.loading = false;
         self.paging = false;
@@ -349,7 +392,6 @@ impl HistoryView {
         cx.notify();
     }
 
-    /// The next page of history (the first when there's none yet).
     /// Whether the repository's folder is trusted (every folder is with
     /// "Ask before trusting folders" off): History's git reads are
     /// restricted otherwise (`impulse_git::log`).
@@ -357,18 +399,21 @@ impl HistoryView {
         is_trusted(&self.trust, &self.root, cx)
     }
 
+    /// The next page of history (the first when there's none yet).
     fn load_page(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.exhausted {
             return;
         }
         self.loading = true;
         self.paging = true;
-        let (root, request, skip, generation) = (
+        let (root, request, skip, graph, generation) = (
             self.root.clone(),
             self.applied.clone(),
             self.entries.len(),
+            self.graph.clone(),
             self.generation,
         );
+        let limit = if skip == 0 { PAGE } else { LATER_PAGE };
         let trusted = self.trusted(cx);
         let task = cx.background_spawn(async move {
             // Read before the first page, so a ref moving meanwhile shows
@@ -382,10 +427,10 @@ impl HistoryView {
                 request.path.as_deref(),
                 &request.query,
                 skip,
-                PAGE,
+                limit,
                 trusted,
             );
-            (tips, page)
+            (tips, page.map(|entries| Page::new(entries, graph)))
         });
         cx.spawn(async move |this, cx| {
             let (tips, page) = task.await;
@@ -398,7 +443,7 @@ impl HistoryView {
                 match page {
                     Ok(page) => {
                         view.error = None;
-                        view.exhausted = page.len() < PAGE;
+                        view.exhausted = page.entries.len() < limit;
                         if skip == 0 {
                             view.tips = tips;
                         }
@@ -422,21 +467,14 @@ impl HistoryView {
         .detach();
     }
 
-    /// Add a page: only its rows are laid out and filtered.
-    fn append(&mut self, page: Vec<LogEntry>) {
+    /// Add a page: only its rows are filtered.
+    fn append(&mut self, page: Page) {
         let start = self.entries.len();
-        let commits: Vec<GraphCommit> = page
-            .iter()
-            .map(|e| GraphCommit::new(e.sha.clone(), e.parents.clone()))
-            .collect();
-        let rows = self.graph.append(&commits);
-        self.max_lanes = self
-            .max_lanes
-            .max(rows.iter().map(|r| r.width).max().unwrap_or(1))
-            .min(MAX_LANES);
-        self.rows.extend(rows);
-        self.keys.extend(page.iter().map(SearchKey::new));
-        self.entries.extend(page);
+        self.max_lanes = self.max_lanes.max(page.lanes).min(MAX_LANES);
+        self.graph = page.graph;
+        self.rows.extend(page.rows);
+        self.keys.extend(page.keys);
+        self.entries.extend(page.entries);
         let text = self.search_text();
         let kept: Vec<usize> = (start..self.entries.len())
             .filter(|&i| self.keeps(i, &text))
@@ -444,15 +482,18 @@ impl HistoryView {
         self.visible.extend(kept);
     }
 
-    /// Show `history` from scratch, its graph laid out again.
-    fn replace(&mut self, history: Vec<LogEntry>) {
-        self.entries.clear();
-        self.rows.clear();
-        self.keys.clear();
+    /// No commits. Those there were may be many: freeing them isn't waited
+    /// for.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        let old = (
+            std::mem::take(&mut self.entries),
+            std::mem::take(&mut self.rows),
+            std::mem::take(&mut self.keys),
+        );
+        cx.background_spawn(async move { drop(old) }).detach();
         self.visible.clear();
         self.graph = GraphLayout::default();
         self.max_lanes = 1;
-        self.append(history);
     }
 
     fn search_text(&self) -> String {
@@ -580,7 +621,8 @@ impl HistoryView {
                     count,
                     trusted,
                 )
-                .ok();
+                .ok()
+                .map(|entries| Page::new(entries, GraphLayout::default()));
                 (current, None, page)
             }
         });
@@ -596,15 +638,18 @@ impl HistoryView {
                     view.apply_decorations(decorations, cx);
                 } else if let Some(page) = page {
                     view.tips = current;
-                    if page != view.entries {
-                        view.exhausted = page.len() < count;
-                        view.replace(page);
+                    if page.entries != view.entries {
+                        view.exhausted = page.entries.len() < count;
+                        view.clear(cx);
+                        view.append(page);
                         cx.notify();
                     }
                 } else {
                     // Not read: the next refresh reads everything again.
                     view.tips = None;
                 }
+                // Asked for meanwhile: no page could be read for it.
+                view.reveal_pending(cx);
             });
         })
         .detach();
@@ -652,7 +697,7 @@ impl HistoryView {
         if let Some(index) = found {
             self.reveal = None;
             self.select(index, ScrollStrategy::Center, cx);
-        } else if self.exhausted || self.entries.len() > 20 * PAGE {
+        } else if self.exhausted || self.entries.len() > REVEAL_LIMIT {
             self.reveal = None;
             if self.selected.is_none() {
                 if let Some(first) = self.visible.first().copied() {
@@ -670,10 +715,12 @@ impl HistoryView {
         self.reveal(sha, cx);
     }
 
-    /// The details and changes of `sha`, whether or not it's loaded.
+    /// The details and changes of `sha`, whether or not it's loaded. Those
+    /// shown stay until they're there; a commit passed on the way is dropped.
     fn show_commit(&mut self, sha: String, cx: &mut Context<Self>) {
+        self._rest = None;
         self.selected = Some(sha.clone());
-        self.expanded = false;
+        self.shown = Some(sha.clone());
         // A file's history shows that file in each commit (Swift's
         // `focusPath`).
         let focus = self
@@ -681,7 +728,7 @@ impl HistoryView {
             .as_ref()
             .map(|path| std::path::Path::new(&self.root).join(path));
         self.review.update(cx, |review, cx| {
-            review.set_scope(DiffScope::Commit { sha: sha.clone() }, cx);
+            review.show_scope(DiffScope::Commit { sha: sha.clone() }, cx);
             if let Some(path) = &focus {
                 review.reveal_path(path, cx);
             }
@@ -690,32 +737,42 @@ impl HistoryView {
         let trusted = self.trusted(cx);
         let task =
             cx.background_spawn(async move { impulse_git::log::details(&root, &sha, trusted) });
-        cx.spawn(async move |this, cx| {
+        self._details = Some(cx.spawn(async move |this, cx| {
             let details = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.details = details;
+                view.expanded = false;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// Select entry `index`, scrolled into view: a click or an arrow key
     /// only as far as it takes (`Nearest`), a reveal to the middle, as
     /// Swift's `scrollTo(sha)` and its `scrollToken` do.
     fn select(&mut self, index: usize, strategy: ScrollStrategy, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(index) else {
-            return;
-        };
-        let sha = entry.sha.clone();
+        if let Some(sha) = self.move_to(index, strategy, cx) {
+            self.show_commit(sha, cx);
+        }
+    }
+
+    /// Selects entry `index` without reading it yet; its SHA.
+    fn move_to(
+        &mut self,
+        index: usize,
+        strategy: ScrollStrategy,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let sha = self.entries.get(index)?.sha.clone();
         if let Some(row) = self.visible.iter().position(|&i| i == index) {
             self.scroll.scroll_to_item(row, strategy);
-            if row + 50 >= self.visible.len() {
+            if row + ROWS_AHEAD >= self.visible.len() {
                 self.load_page(cx);
             }
         }
-        self.show_commit(sha, cx);
+        self.selected = Some(sha.clone());
         cx.notify();
+        Some(sha)
     }
 
     fn selected_row(&self) -> Option<usize> {
@@ -735,10 +792,41 @@ impl HistoryView {
         if self.visible.is_empty() {
             return;
         }
+        self.move_selection(delta, cx);
+        cx.stop_propagation();
+    }
+
+    /// Moves the selection `delta` rows. With a key held, only the commit it
+    /// comes to rest on is read, not each one passed.
+    pub fn move_selection(&mut self, delta: i64, cx: &mut Context<Self>) {
+        if self.visible.is_empty() {
+            return;
+        }
         let row = self.selected_row().map(|r| r as i64).unwrap_or(-1);
         let next = (row + delta).clamp(0, self.visible.len() as i64 - 1) as usize;
-        self.select(self.visible[next], ScrollStrategy::Nearest, cx);
-        cx.stop_propagation();
+        let Some(sha) = self.move_to(self.visible[next], ScrollStrategy::Nearest, cx) else {
+            return;
+        };
+        self._rest = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(REST).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.shown.as_ref() != Some(&sha) {
+                    view.show_commit(sha, cx);
+                }
+            });
+        }));
+    }
+
+    /// What's loaded, selected and shown, for the snapshot's `dump=`.
+    pub fn debug_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "history",
+            "root": self.root,
+            "commits": self.entries.len(),
+            "rows": self.visible.len(),
+            "selected": self.selected,
+            "details": self.details.as_ref().map(|d| d.sha.clone()),
+        })
     }
 
     /// Copy `text` to the clipboard.
@@ -1319,7 +1407,10 @@ impl Render for HistoryView {
             None => uniform_list("history", count, move |range, _, cx| {
                 view.update(cx, |view, cx| {
                     // The last rows are on screen: read the next page.
-                    if range.end + 20 >= view.visible.len() && !view.loading && !view.exhausted {
+                    if range.end + ROWS_AHEAD >= view.visible.len()
+                        && !view.loading
+                        && !view.exhausted
+                    {
                         let this = cx.entity();
                         cx.defer(move |cx| this.update(cx, |view, cx| view.load_page(cx)));
                     }

@@ -854,6 +854,17 @@ fn perform_now(action: &str, cx: &mut App) {
                     history.update(cx, |h, cx| h.reveal(sha.to_string(), cx));
                 }
             }
+            // Down (or, negative, Up) so many times, as a key held does.
+            ("history-move", Some(rows)) => {
+                let rows: i64 = rows.parse().unwrap_or(0);
+                if let Some(Surface::History(history)) = workbench.focused_surface().cloned() {
+                    history.update(cx, |h, cx| {
+                        for _ in 0..rows.abs() {
+                            h.move_selection(rows.signum(), cx);
+                        }
+                    });
+                }
+            }
             ("expand-workspaces", None) => {
                 for workspace in &mut workbench.workspaces {
                     workspace.expanded = true;
@@ -1665,7 +1676,7 @@ fn describe(surface: &Surface, cx: &App) -> Value {
         }
         Surface::Image(i) => json!({"kind": "image", "path": i.read(cx).path.to_string_lossy()}),
         Surface::Review(r) => json!({"kind": "review", "root": r.read(cx).root}),
-        Surface::History(h) => json!({"kind": "history", "root": h.read(cx).root}),
+        Surface::History(h) => h.read(cx).debug_state(),
         other => json!({"kind": "tool", "title": other.name(cx)}),
     }
 }

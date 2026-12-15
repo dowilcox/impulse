@@ -1107,6 +1107,17 @@ impl ReviewView {
         self.refresh(cx);
     }
 
+    /// `set_scope`, with the diffs shown staying until the new ones are
+    /// there: History going from commit to commit doesn't flash.
+    pub fn show_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.outgoing = true;
+        self.composer = None;
+        self.editing = None;
+        self.rebuild_rows();
+        self.refresh(cx);
+    }
+
     fn set_viewed(&mut self, index: usize, viewed: bool, cx: &mut Context<Self>) {
         let key = self.scope_key();
         let was_complete = !self.files.is_empty() && self.files.iter().all(|f| f.viewed);
