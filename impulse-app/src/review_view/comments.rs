@@ -135,7 +135,7 @@ pub(super) fn outdated_ids(
     comments: &[ReviewComment],
     hunks: Option<&[DiffHunk]>,
 ) -> HashSet<String> {
-    let Some(hunks) = hunks else {
+    let Some(hunks) = hunks.filter(|_| !comments.is_empty()) else {
         return HashSet::new();
     };
     let (mut old, mut new) = (HashMap::new(), HashMap::new());
@@ -230,7 +230,12 @@ impl ReviewView {
 
     /// Give each file its comments and which of them are outdated.
     pub(super) fn assign_comments(&mut self) {
-        for file in &mut self.files {
+        self.assign_comments_to(0..self.files.len());
+    }
+
+    /// `assign_comments` for the files in `range` (as many as there are).
+    pub(super) fn assign_comments_to(&mut self, range: std::ops::Range<usize>) {
+        for file in self.files.iter_mut().take(range.end).skip(range.start) {
             file.comments = self.comments.for_path(&file.change.path);
             file.outdated = outdated_ids(
                 &file.comments,

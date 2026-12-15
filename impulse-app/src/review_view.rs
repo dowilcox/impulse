@@ -17,6 +17,8 @@ mod syntax;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     canvas, div, list, prelude::*, px, AnyElement, AnyView, App, Context, FocusHandle, FontWeight,
@@ -77,7 +79,9 @@ pub struct ReviewGit {
 /// One changed file and its view state.
 struct ReviewFile {
     change: FileChange,
-    diff: Option<FileDiff>,
+    diff: Option<Arc<FileDiff>>,
+    /// The diff's identity (`content_hash`), for "viewed".
+    hash: Option<String>,
     error: Option<String>,
     expanded: bool,
     viewed: bool,
@@ -94,11 +98,59 @@ struct ReviewFile {
     syntax: Option<std::rc::Rc<syntax::FileSyntax>>,
 }
 
-/// What a read of the scope found: its files, and each one's diff.
-struct ScopeRead {
-    changes: Vec<FileChange>,
-    diffs: Vec<Result<FileDiff, String>>,
-    reviewed: Option<impulse_git::safety::SafetySnapshot>,
+/// A file's diff as a read of the scope found it, and its identity.
+type LoadedDiff = Result<(Arc<FileDiff>, String), String>;
+
+/// What a read of the scope found since its last part: the file list (once,
+/// with the first part), and the next files' diffs.
+#[derive(Default)]
+struct ScopePart {
+    files: Option<Vec<FileChange>>,
+    diffs: Vec<LoadedDiff>,
+}
+
+/// While nothing is on screen yet, what's read so far shows this often.
+const PART_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Every file and diff in `scope`, read until `ticket` is superseded. A diff
+/// equal to the one in `known` (by path) is that one, so telling what
+/// changed takes no comparing. With `parts`, what's been read goes there
+/// every `PART_INTERVAL`; the rest is returned. Blocking.
+fn read_scope(
+    root: &str,
+    scope: &DiffScope,
+    options: &DiffOptions,
+    known: &HashMap<String, (Arc<FileDiff>, String)>,
+    ticket: &reads::Ticket,
+    parts: Option<async_channel::Sender<ScopePart>>,
+) -> Result<ScopePart, String> {
+    use impulse_git::scoped_diff::ScopeDiff;
+    let mut part = ScopePart::default();
+    let mut sent = Instant::now();
+    impulse_git::scoped_diff::diffs_in_scope(root, scope, options, |found| {
+        match found {
+            ScopeDiff::Files(files) => part.files = Some(files),
+            ScopeDiff::Diff(diff) => part.diffs.push(match *diff {
+                Ok(diff) => Ok(match known.get(&diff.path) {
+                    Some(known) if *known.0 == diff => known.clone(),
+                    _ => {
+                        let hash = content_hash(&diff);
+                        (Arc::new(diff), hash)
+                    }
+                }),
+                Err(error) => Err(error.to_string()),
+            }),
+        }
+        if let Some(parts) = &parts {
+            if sent.elapsed() >= PART_INTERVAL {
+                let _ = parts.try_send(std::mem::take(&mut part));
+                sent = Instant::now();
+            }
+        }
+        !ticket.superseded()
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(part)
 }
 
 /// One row of the list.
@@ -412,6 +464,9 @@ pub struct ReviewView {
     reads: reads::Reads,
     /// A file to show once the list has it (absolute path).
     pending_reveal: Option<std::path::PathBuf>,
+    /// The scope changed but its files aren't here yet: the ones shown are
+    /// the last scope's (`show_scope`).
+    outgoing: bool,
     /// The repository's review comments, and when their file last changed.
     comments: impulse_kit::review_comments::CommentStore,
     comments_stamp: Option<std::time::SystemTime>,
@@ -494,6 +549,7 @@ impl ReviewView {
             base_branch,
             reads: reads::Reads::default(),
             pending_reveal: None,
+            outgoing: false,
             comments: impulse_kit::review_comments::CommentStore::load(PathBuf::new()),
             comments_stamp: None,
             composer: None,
@@ -558,15 +614,34 @@ impl ReviewView {
         format!("{}:{}", self.root, scope_title(&self.scope))
     }
 
-    /// Read the changed files and every diff again.
+    /// Read the changed files and every diff again. With nothing on screen
+    /// to keep (a new review, another scope) they show as they're read, the
+    /// file list first; else all at once, so the diff doesn't jump.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let ticket = self.reads.start();
         self.loading = true;
         // This read sees every change so far.
         self.stale = false;
         cx.notify();
-        let task = self.read_diffs(ticket.clone(), cx);
+        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let known = self.known_diffs();
+        let (parts, received) = async_channel::unbounded();
+        let parts = (self.files.is_empty() || self.outgoing).then_some(parts);
+        let task = {
+            let ticket = ticket.clone();
+            cx.background_spawn(async move {
+                read_scope(&root, &scope, &options, &known, &ticket, parts)
+            })
+        };
         cx.spawn(async move |this, cx| {
+            while let Ok(part) = received.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if !ticket.superseded() {
+                        view.show_part(part, cx);
+                        cx.notify();
+                    }
+                });
+            }
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 let Some(again) = view.reads.finish(&ticket) else {
@@ -575,61 +650,70 @@ impl ReviewView {
                 view.stale |= again;
                 view.loading = false;
                 match result {
-                    Ok(read) => {
-                        view.reviewed = read.reviewed;
-                        view.merge(read.changes, read.diffs);
-                        view.rebuild_rows();
-                        if let Some(path) = view.pending_reveal.take() {
-                            view.reveal_path(&path, cx);
-                        }
-                    }
+                    Ok(part) => view.show_part(part, cx),
                     Err(error) => {
                         view.files.clear();
+                        view.outgoing = false;
                         view.focused = None;
                         view.message = Some(error);
+                        view.rebuild_rows();
                     }
                 }
-                view.rebuild_rows();
+                if let Some(path) = view.pending_reveal.take() {
+                    view.reveal_path(&path, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+        self.read_reviewed(cx);
     }
 
-    /// The scope's files and diffs, read in the background, stopping
-    /// between files once `ticket` is superseded (its result is dropped).
-    fn read_diffs(
-        &self,
-        ticket: reads::Ticket,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::Task<Result<ScopeRead, String>> {
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        cx.background_spawn(async move {
-            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope)
-                .map_err(|e| e.to_string())?;
-            let diffs: Vec<Result<FileDiff, String>> = changes
-                .iter()
-                .take_while(|_| !ticket.superseded())
-                .map(|c| {
-                    impulse_git::scoped_diff::file_diff(
-                        &root,
-                        &c.path,
-                        c.old_path.as_deref(),
-                        &scope,
-                        &options,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .collect();
-            let reviewed = (!ticket.superseded())
-                .then(|| latest_reviewed(&root))
-                .flatten();
-            Ok(ScopeRead {
-                changes,
-                diffs,
-                reviewed,
-            })
+    /// The diffs shown, by path, for `read_scope`.
+    fn known_diffs(&self) -> HashMap<String, (Arc<FileDiff>, String)> {
+        self.files
+            .iter()
+            .filter_map(|f| Some((f.change.path.clone(), (f.diff.clone()?, f.hash.clone()?))))
+            .collect()
+    }
+
+    /// The latest "reviewed" snapshot, for the scope menu.
+    fn read_reviewed(&self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let task = cx.background_spawn(async move { latest_reviewed(&root) });
+        cx.spawn(async move |this, cx| {
+            let reviewed = task.await;
+            let _ = this.update(cx, |view, _| view.reviewed = reviewed);
         })
+        .detach();
+    }
+
+    /// The next of what a read found.
+    fn show_part(&mut self, part: ScopePart, cx: &mut Context<Self>) {
+        if let Some(files) = part.files {
+            if std::mem::take(&mut self.outgoing) {
+                self.files.clear();
+                self.focused = None;
+                self.list.scroll_to(Default::default());
+            }
+            self.merge(files, part.diffs);
+        } else {
+            self.fill(part.diffs);
+        }
+        self.rebuild_rows();
+        // The file waited for is there.
+        if let Some(path) = &self.pending_reveal {
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            let loaded = self.files.iter().any(|f| {
+                (f.diff.is_some() || f.error.is_some())
+                    && std::path::Path::new(&f.change.path) == relative
+            });
+            if loaded {
+                let path = path.clone();
+                self.pending_reveal = None;
+                self.reveal_path(&path, cx);
+            }
+        }
     }
 
     /// The review comments' file changed: read it again.
@@ -657,7 +741,14 @@ impl ReviewView {
         let Some(ticket) = self.reads.start_quiet() else {
             return;
         };
-        let task = self.read_diffs(ticket.clone(), cx);
+        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let known = self.known_diffs();
+        let task = {
+            let ticket = ticket.clone();
+            cx.background_spawn(async move {
+                read_scope(&root, &scope, &options, &known, &ticket, None)
+            })
+        };
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
@@ -669,39 +760,44 @@ impl ReviewView {
                     view.stale = true;
                     cx.notify();
                 }
-                let Ok(read) = result else {
+                let Ok(ScopePart {
+                    files: Some(files),
+                    diffs,
+                }) = result
+                else {
                     return;
                 };
-                view.reviewed = read.reviewed;
-                let same = view.files.len() == read.changes.len()
-                    && view.files.iter().zip(&read.diffs).all(|(file, diff)| {
-                        match (&file.diff, diff) {
-                            (Some(a), Ok(b)) => a == b,
-                            _ => false,
-                        }
-                    });
+                let same =
+                    view.files.len() == files.len()
+                        && view.files.iter().zip(&diffs).all(|(file, diff)| {
+                            match (&file.diff, diff) {
+                                (Some(shown), Ok((diff, _))) => Arc::ptr_eq(shown, diff),
+                                _ => false,
+                            }
+                        });
                 if same {
                     return;
                 }
                 if view.is_composing() {
                     view.stale = true;
                 } else {
-                    view.merge(read.changes, read.diffs);
+                    view.merge(files, diffs);
                     view.rebuild_rows();
                     cx.notify();
                 }
             });
         })
         .detach();
+        self.read_reviewed(cx);
     }
 
-    /// New file list and diffs, keeping each file's view state.
-    fn merge(&mut self, changes: Vec<FileChange>, diffs: Vec<Result<FileDiff, String>>) {
-        let viewed = load_viewed(&self.scope_key());
-        let previous: HashMap<String, (bool, bool)> = self
+    /// A new file list with the first files' diffs (the rest follow with
+    /// `fill`), keeping each file's view state.
+    fn merge(&mut self, changes: Vec<FileChange>, diffs: Vec<LoadedDiff>) {
+        let previous: HashMap<String, bool> = self
             .files
             .iter()
-            .map(|f| (f.change.path.clone(), (f.expanded, f.viewed)))
+            .map(|f| (f.change.path.clone(), f.expanded))
             .collect();
         // A stage or revert still running stays guarded through a refresh.
         let busy: HashSet<String> = self
@@ -710,37 +806,30 @@ impl ReviewView {
             .filter(|f| f.busy)
             .map(|f| f.change.path.clone())
             .collect();
+        let viewed = load_viewed(&self.scope_key());
         self.files = changes
             .into_iter()
-            .zip(diffs)
-            .map(|(change, diff)| {
-                let (diff, error) = match diff {
-                    Ok(diff) => (Some(diff), None),
-                    Err(error) => (None, Some(error)),
-                };
-                let hash = diff.as_ref().map(content_hash);
-                let viewed_at = viewed.get(&change.path);
-                let is_viewed = viewed_at.is_some() && viewed_at == hash.as_ref();
-                let expanded = previous
+            .map(|change| ReviewFile {
+                diff: None,
+                hash: None,
+                error: None,
+                viewed: false,
+                changed_since_viewed: false,
+                // Viewed before: folded until its diff says whether it
+                // changed since.
+                expanded: previous
                     .get(&change.path)
-                    .map(|(e, _)| *e)
-                    .unwrap_or(!is_viewed);
-                ReviewFile {
-                    changed_since_viewed: viewed_at.is_some() && !is_viewed,
-                    viewed: is_viewed,
-                    expanded,
-                    busy: busy.contains(&change.path),
-                    error,
-                    diff,
-                    change,
-                    comments: Vec::new(),
-                    outdated: HashSet::new(),
-                    selection: None,
-                    syntax: None,
-                }
+                    .copied()
+                    .unwrap_or(!viewed.contains_key(&change.path)),
+                busy: busy.contains(&change.path),
+                change,
+                comments: Vec::new(),
+                outdated: HashSet::new(),
+                selection: None,
+                syntax: None,
             })
             .collect();
-        self.assign_comments();
+        self.set_diffs(0, diffs, &viewed, &previous);
         self.message = self.files.is_empty().then(|| empty_message(&self.scope));
         if let Some((file, hunk)) = self.focused {
             let valid = self
@@ -765,6 +854,50 @@ impl ReviewView {
                 self.composer = None;
             }
         }
+    }
+
+    /// The next files' diffs, after those of the parts before.
+    fn fill(&mut self, diffs: Vec<LoadedDiff>) {
+        let start = self
+            .files
+            .iter()
+            .position(|f| f.diff.is_none() && f.error.is_none())
+            .unwrap_or(self.files.len());
+        let viewed = load_viewed(&self.scope_key());
+        self.set_diffs(start, diffs, &viewed, &HashMap::new());
+    }
+
+    /// Gives the files from `start` their diffs. `viewed` is what's marked
+    /// viewed in this scope, `expanded` which files were open or folded
+    /// before (the others fold when they're viewed).
+    fn set_diffs(
+        &mut self,
+        start: usize,
+        diffs: Vec<LoadedDiff>,
+        viewed: &HashMap<String, String>,
+        expanded: &HashMap<String, bool>,
+    ) {
+        let count = diffs.len();
+        for (file, diff) in self.files.iter_mut().skip(start).zip(diffs) {
+            match diff {
+                Ok((diff, hash)) => {
+                    let counted = !diff.is_binary && !diff.too_large;
+                    file.change.is_binary = diff.is_binary;
+                    file.change.added = counted.then_some(diff.added);
+                    file.change.removed = counted.then_some(diff.removed);
+                    file.diff = Some(diff);
+                    file.hash = Some(hash);
+                }
+                Err(error) => file.error = Some(error),
+            }
+            let viewed_at = viewed.get(&file.change.path);
+            file.viewed = viewed_at.is_some() && viewed_at == file.hash.as_ref();
+            file.changed_since_viewed = viewed_at.is_some() && !file.viewed;
+            if file.changed_since_viewed && !expanded.contains_key(&file.change.path) {
+                file.expanded = true;
+            }
+        }
+        self.assign_comments_to(start..start + count);
     }
 
     fn rebuild_rows(&mut self) {
@@ -854,6 +987,7 @@ impl ReviewView {
 
     pub fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
         self.scope = scope;
+        self.outgoing = false;
         self.files.clear();
         self.focused = None;
         self.rebuild_rows();
@@ -863,7 +997,13 @@ impl ReviewView {
     fn set_viewed(&mut self, index: usize, viewed: bool, cx: &mut Context<Self>) {
         let key = self.scope_key();
         let was_complete = !self.files.is_empty() && self.files.iter().all(|f| f.viewed);
-        let Some(file) = self.files.get_mut(index) else {
+        // Not the last scope's files still showing, nor one whose diff isn't
+        // here yet: what's marked is the diff.
+        let Some(file) = self
+            .files
+            .get_mut(index)
+            .filter(|f| !self.outgoing && (f.diff.is_some() || f.error.is_some()))
+        else {
             return;
         };
         file.viewed = viewed;
@@ -871,9 +1011,9 @@ impl ReviewView {
         // Viewed files fold, as on GitHub.
         file.expanded = !viewed;
         let mut map = load_viewed(&key);
-        match (viewed, file.diff.as_ref()) {
-            (true, Some(diff)) => {
-                map.insert(file.change.path.clone(), content_hash(diff));
+        match (viewed, file.hash.clone()) {
+            (true, Some(hash)) => {
+                map.insert(file.change.path.clone(), hash);
             }
             _ => {
                 map.remove(&file.change.path);
