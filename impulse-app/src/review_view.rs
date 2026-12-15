@@ -11,6 +11,7 @@
 
 mod comments;
 mod navigator;
+mod reads;
 mod selection;
 mod syntax;
 
@@ -91,6 +92,13 @@ struct ReviewFile {
     selection: Option<selection::LineSelection>,
     /// Its lines' syntax colors, worked out when first shown (`syntax`).
     syntax: Option<std::rc::Rc<syntax::FileSyntax>>,
+}
+
+/// What a read of the scope found: its files, and each one's diff.
+struct ScopeRead {
+    changes: Vec<FileChange>,
+    diffs: Vec<Result<FileDiff, String>>,
+    reviewed: Option<impulse_git::safety::SafetySnapshot>,
 }
 
 /// One row of the list.
@@ -401,7 +409,7 @@ pub struct ReviewView {
     loading: bool,
     message: Option<String>,
     base_branch: Option<String>,
-    generation: u64,
+    reads: reads::Reads,
     /// A file to show once the list has it (absolute path).
     pending_reveal: Option<std::path::PathBuf>,
     /// The repository's review comments, and when their file last changed.
@@ -484,7 +492,7 @@ impl ReviewView {
             loading: false,
             message: None,
             base_branch,
-            generation: 0,
+            reads: reads::Reads::default(),
             pending_reveal: None,
             comments: impulse_kit::review_comments::CommentStore::load(PathBuf::new()),
             comments_stamp: None,
@@ -552,41 +560,24 @@ impl ReviewView {
 
     /// Read the changed files and every diff again.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let ticket = self.reads.start();
         self.loading = true;
+        // This read sees every change so far.
+        self.stale = false;
         cx.notify();
-        let task = cx.background_spawn(async move {
-            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope)
-                .map_err(|e| e.to_string())?;
-            let diffs: Vec<Result<FileDiff, String>> = changes
-                .iter()
-                .map(|c| {
-                    impulse_git::scoped_diff::file_diff(
-                        &root,
-                        &c.path,
-                        c.old_path.as_deref(),
-                        &scope,
-                        &options,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .collect();
-            let reviewed = latest_reviewed(&root);
-            Ok::<_, String>((changes, diffs, reviewed))
-        });
+        let task = self.read_diffs(ticket.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != generation {
+                let Some(again) = view.reads.finish(&ticket) else {
                     return;
-                }
+                };
+                view.stale |= again;
                 view.loading = false;
                 match result {
-                    Ok((changes, diffs, reviewed)) => {
-                        view.reviewed = reviewed;
-                        view.merge(changes, diffs);
+                    Ok(read) => {
+                        view.reviewed = read.reviewed;
+                        view.merge(read.changes, read.diffs);
                         view.rebuild_rows();
                         if let Some(path) = view.pending_reveal.take() {
                             view.reveal_path(&path, cx);
@@ -605,33 +596,20 @@ impl ReviewView {
         .detach();
     }
 
-    /// The review comments' file changed: read it again.
-    fn refresh_if_live(&mut self, cx: &mut Context<Self>) {
-        self.reload_comments_if_changed(cx);
-    }
-
-    /// The live scopes read again in the background once the repository
-    /// changed; fixed ones (a commit) never change.
-    fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
-        // "Last commit" follows HEAD as it moves.
-        let follows_head = matches!(&self.scope, DiffScope::Commit { sha } if sha == "HEAD");
-        if self.stale
-            && !self.loading
-            && (self.scope.includes_working_tree() || self.scope.supports_staging() || follows_head)
-        {
-            self.stale = false;
-            self.refresh_quietly(cx);
-        }
-    }
-
-    /// A refresh that only touches the rows when something changed.
-    fn refresh_quietly(&mut self, cx: &mut Context<Self>) {
+    /// The scope's files and diffs, read in the background, stopping
+    /// between files once `ticket` is superseded (its result is dropped).
+    fn read_diffs(
+        &self,
+        ticket: reads::Ticket,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<Result<ScopeRead, String>> {
         let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        let generation = self.generation;
-        let task = cx.background_spawn(async move {
-            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope).ok()?;
+        cx.background_spawn(async move {
+            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope)
+                .map_err(|e| e.to_string())?;
             let diffs: Vec<Result<FileDiff, String>> = changes
                 .iter()
+                .take_while(|_| !ticket.superseded())
                 .map(|c| {
                     impulse_git::scoped_diff::file_diff(
                         &root,
@@ -643,29 +621,72 @@ impl ReviewView {
                     .map_err(|e| e.to_string())
                 })
                 .collect();
-            let reviewed = latest_reviewed(&root);
-            Some((changes, diffs, reviewed))
-        });
+            let reviewed = (!ticket.superseded())
+                .then(|| latest_reviewed(&root))
+                .flatten();
+            Ok(ScopeRead {
+                changes,
+                diffs,
+                reviewed,
+            })
+        })
+    }
+
+    /// The review comments' file changed: read it again.
+    fn refresh_if_live(&mut self, cx: &mut Context<Self>) {
+        self.reload_comments_if_changed(cx);
+    }
+
+    /// The live scopes read again in the background once the repository
+    /// changed; fixed ones (a commit) never change.
+    fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
+        // "Last commit" follows HEAD as it moves.
+        let follows_head = matches!(&self.scope, DiffScope::Commit { sha } if sha == "HEAD");
+        let live = self.scope.includes_working_tree() || self.scope.supports_staging();
+        // While a comment is typed its row isn't rebuilt under it: the read
+        // waits until it's done.
+        if self.stale && (live || follows_head) && !self.is_composing() {
+            self.stale = false;
+            self.refresh_quietly(cx);
+        }
+    }
+
+    /// A refresh that only touches the rows when something changed. One at
+    /// a time: a change during one is read after it.
+    fn refresh_quietly(&mut self, cx: &mut Context<Self>) {
+        let Some(ticket) = self.reads.start_quiet() else {
+            return;
+        };
+        let task = self.read_diffs(ticket.clone(), cx);
         cx.spawn(async move |this, cx| {
-            let Some((changes, diffs, reviewed)) = task.await else {
-                return;
-            };
+            let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != generation {
+                let Some(again) = view.reads.finish(&ticket) else {
+                    return;
+                };
+                if again {
+                    // Read again when it's next drawn.
+                    view.stale = true;
+                    cx.notify();
+                }
+                let Ok(read) = result else {
+                    return;
+                };
+                view.reviewed = read.reviewed;
+                let same = view.files.len() == read.changes.len()
+                    && view.files.iter().zip(&read.diffs).all(|(file, diff)| {
+                        match (&file.diff, diff) {
+                            (Some(a), Ok(b)) => a == b,
+                            _ => false,
+                        }
+                    });
+                if same {
                     return;
                 }
-                view.reviewed = reviewed;
-                let same =
-                    view.files.len() == changes.len()
-                        && view.files.iter().zip(&diffs).all(|(file, diff)| {
-                            match (&file.diff, diff) {
-                                (Some(a), Ok(b)) => a == b,
-                                _ => false,
-                            }
-                        });
-                // While a comment is typed its row isn't rebuilt under it.
-                if !same && !view.is_composing() {
-                    view.merge(changes, diffs);
+                if view.is_composing() {
+                    view.stale = true;
+                } else {
+                    view.merge(read.changes, read.diffs);
                     view.rebuild_rows();
                     cx.notify();
                 }
