@@ -399,6 +399,77 @@ mod tests {
         assert_eq!(names("impulse-test-json", "[12]", &["12"]), ["constant"]);
     }
 
+    /// GPUI Kit keeps the trees of the macros and code blocks an edit didn't
+    /// reach (an Impulse patch). Whatever is edited, the colors are those of
+    /// the file opened afresh.
+    #[test]
+    fn edits_color_as_a_fresh_parse_does() {
+        use tree_sitter::{InputEdit, Point};
+        super::register();
+        let point = |text: &str, offset: usize| {
+            let before = &text[..offset];
+            let line = before.rfind('\n').map_or(0, |i| i + 1);
+            Point::new(before.matches('\n').count(), offset - line)
+        };
+        let rust = "fn a() {\n    let x = vec![1, 2];\n    println!(\"{}\", x); dbg!(x);\n}\n\
+                    fn b() {\n    assert_eq!(true, \"s\");\n}\n";
+        let markdown = "# T\n\n`a` *b*\n\n```rust\nfn a() { vec![1] }\n```\n\n\
+                        - x `y`\n\n```js\nconst b = 1;\n```\n";
+        for (grammar, text, edits) in [
+            (
+                "rust",
+                rust,
+                &[
+                    ("fn a", "// moved\nfn a"),     // every macro moves down
+                    ("let x", "let longer"),        // one moves sideways
+                    ("[1, 2]", "[1, \"two\"]"),     // inside one
+                    ("); dbg!", "); // dbg!"),      // the last of a line goes
+                    ("assert_eq!(", "fn c(); m!("), // another name, another start
+                    ("\"s\"", "\"s"),               // left open
+                ][..],
+            ),
+            (
+                "markdown",
+                markdown,
+                &[
+                    ("# T", "# Title"),
+                    ("```js", "```rust"),
+                    ("vec![1]", "\n  vec![1, 2]\n"),
+                    ("*b*", "**b** `c`"),
+                    ("```rust\nfn", "```\nfn"),
+                ][..],
+            ),
+        ] {
+            let mut text = text.to_string();
+            let mut edited = SyntaxHighlighter::new(grammar);
+            edited.update(None, &Rope::from(text.as_str()), None);
+            for (from, to) in edits {
+                let start = text.find(from).unwrap();
+                let (old_end, new_end) = (start + from.len(), start + to.len());
+                let (start_position, old_end_position) =
+                    (point(&text, start), point(&text, old_end));
+                text.replace_range(start..old_end, to);
+                let edit = InputEdit {
+                    start_byte: start,
+                    old_end_byte: old_end,
+                    new_end_byte: new_end,
+                    start_position,
+                    old_end_position,
+                    new_end_position: point(&text, new_end),
+                };
+                let rope = Rope::from(text.as_str());
+                edited.update(Some(edit), &rope, None);
+                let mut fresh = SyntaxHighlighter::new(grammar);
+                fresh.update(None, &rope, None);
+                assert_eq!(
+                    edited.captures(0..text.len()),
+                    fresh.captures(0..text.len()),
+                    "{grammar}: {from:?} became {to:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn sh_fences_in_the_editors_markdown_use_monacos_shell() {
         let code =

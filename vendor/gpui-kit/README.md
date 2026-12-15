@@ -268,6 +268,14 @@ because gpui-component builds that struct as a full literal.
   block, each side of a diff) and each injected language compiled its own.
   They're kept for the process and compiled again when a language is
   registered.
+- **Injected languages after an edit** (`highlighter/highlighter.rs`,
+  `highlighter/input_adapter.rs`): a macro, code block or script the edit
+  didn't reach keeps its tree instead of being parsed again (a file with a
+  hundred Rust macros took 13 ms a key), and once a pass over all of them
+  has taken over 2 ms (`INJECTION_SYNC_BUDGET`, most of it Markdown's inline
+  text in a long file) an editor's later ones run in the background
+  (`defer_injections`, `finish_injections`), the colors from before, moved
+  with the text, standing in for the frame or two it takes.
 - **View zone exports** (`input/mod.rs`): `ViewZone`, `ViewZoneContext`,
   `ViewZoneId` and `ViewZoneRenderer` from gpui-base's input.
 - **Scrollbar gutter** (`input/editor.rs`, `input/input.rs`):
