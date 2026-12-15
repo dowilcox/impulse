@@ -441,7 +441,8 @@ impl EditorTab {
             inlay: Default::default(),
         };
         tab.apply_settings(&settings, window, cx);
-        tab.refresh_git(cx);
+        // Read when it's first drawn (a restored tab may not be for long).
+        tab.git.stale = true;
         if crate::settings_json::is_settings_file(&tab.path) {
             tab.check_settings_file(cx);
         }
@@ -1821,6 +1822,7 @@ pub(crate) fn gutter_inset(
 
 impl Render for EditorTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_git_if_stale(cx);
         self.apply_inline_text(window, cx);
         self.sync_git_zones(cx);
         self.sync_diff_zones(window, cx);

@@ -7,7 +7,8 @@
 //! Swift app: operators and punctuation plain, a property read after `.`
 //! and a key before `:` in the attribute color, class names in the type
 //! color wherever they appear. Context lines take the new side's colors.
-//! Files past `MAX_LINES` of diff stay plain.
+//! Files past `MAX_LINES` of diff stay plain. `ensure_syntax` runs this off
+//! the main thread.
 
 use std::ops::Range;
 

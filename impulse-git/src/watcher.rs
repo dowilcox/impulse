@@ -20,6 +20,8 @@ use git2::Repository;
 use notify::event::{AccessKind, AccessMode};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::raw::index_entry;
+
 /// What changed, as a set of flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Change(u8);
@@ -435,7 +437,6 @@ impl IgnoreFilter {
             self.index_is_current = true;
         }
         let name = relative.strip_suffix('/').unwrap_or(relative);
-        index.get_path(Path::new(name), 0).is_some()
-            || index.find_prefix(format!("{name}/")).is_ok()
+        index_entry(&index, name).is_some() || index.find_prefix(format!("{name}/")).is_ok()
     }
 }

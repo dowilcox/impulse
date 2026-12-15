@@ -11,16 +11,18 @@
 
 mod comments;
 mod navigator;
+mod reads;
 mod selection;
 mod syntax;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     canvas, div, list, prelude::*, px, AnyElement, AnyView, App, Context, FocusHandle, FontWeight,
-    Hsla, KeyDownEvent, ListAlignment, ListState, Pixels, ScrollHandle, SharedString, TextRun,
-    Window,
+    Hsla, KeyDownEvent, ListAlignment, ListState, Pixels, SharedString, TextRun, Window,
 };
 use impulse_git::hunks::{DiffLine, DiffLineKind};
 use impulse_git::scoped_diff::{DiffOptions, FileDiff};
@@ -32,6 +34,7 @@ use crate::context_menu::{DropdownMenuButton as _, MenuSpec, RightClickMenu as _
 use crate::workbench_chrome::{hsla, icon};
 use comments::{action_button, ButtonKind};
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 /// More context than any file shown has lines: the whole file.
@@ -76,7 +79,9 @@ pub struct ReviewGit {
 /// One changed file and its view state.
 struct ReviewFile {
     change: FileChange,
-    diff: Option<FileDiff>,
+    diff: Option<Arc<FileDiff>>,
+    /// The diff's identity (`content_hash`), for "viewed".
+    hash: Option<String>,
     error: Option<String>,
     expanded: bool,
     viewed: bool,
@@ -89,8 +94,97 @@ struct ReviewFile {
     outdated: HashSet<String>,
     /// Lines picked in one of its hunks (`selection`).
     selection: Option<selection::LineSelection>,
-    /// Its lines' syntax colors, worked out when first shown (`syntax`).
-    syntax: Option<std::rc::Rc<syntax::FileSyntax>>,
+    /// Its lines' syntax colors (`syntax`), worked out in the background
+    /// when it's first drawn; its code is plain until they're there.
+    syntax: Option<Arc<syntax::FileSyntax>>,
+    /// The theme they're for, once they've been asked for.
+    syntax_theme: Option<Arc<HighlightTheme>>,
+}
+
+/// A file's diff as a read of the scope found it.
+#[derive(Clone)]
+struct Loaded {
+    diff: Arc<FileDiff>,
+    hash: String,
+    /// Its colors, when the diff it replaces had them.
+    syntax: Option<Arc<syntax::FileSyntax>>,
+}
+
+type LoadedDiff = Result<Loaded, String>;
+
+/// What a read starts from: the diffs shown, by path, the files whose code
+/// is colored, and the theme for it.
+struct Shown {
+    diffs: HashMap<String, Loaded>,
+    colored: HashSet<String>,
+    theme: Arc<HighlightTheme>,
+}
+
+impl Shown {
+    /// `diff` as it's loaded: the one already shown when it's equal, so
+    /// telling what changed takes no comparing. A changed one of a file that
+    /// had colors brings its own, or an edit would show its code plain for a
+    /// moment.
+    fn load(&self, diff: FileDiff) -> Loaded {
+        if let Some(shown) = self.diffs.get(&diff.path) {
+            if *shown.diff == diff {
+                return shown.clone();
+            }
+        }
+        Loaded {
+            hash: content_hash(&diff),
+            syntax: self
+                .colored
+                .contains(&diff.path)
+                .then(|| Arc::new(syntax::highlight(&diff, &self.theme))),
+            diff: Arc::new(diff),
+        }
+    }
+}
+
+/// What a read of the scope found since its last part: the file list (once,
+/// with the first part), and the next files' diffs.
+#[derive(Default)]
+struct ScopePart {
+    files: Option<Vec<FileChange>>,
+    diffs: Vec<LoadedDiff>,
+}
+
+/// While nothing is on screen yet, what's read so far shows this often.
+const PART_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Every file and diff in `scope`, read until `ticket` is superseded. With
+/// `parts`, what's been read goes there every `PART_INTERVAL`; the rest is
+/// returned. Blocking.
+fn read_scope(
+    root: &str,
+    scope: &DiffScope,
+    options: &DiffOptions,
+    shown: &Shown,
+    ticket: &reads::Ticket,
+    parts: Option<async_channel::Sender<ScopePart>>,
+) -> Result<ScopePart, String> {
+    use impulse_git::scoped_diff::ScopeDiff;
+    let mut part = ScopePart::default();
+    let mut sent = Instant::now();
+    impulse_git::scoped_diff::diffs_in_scope(root, scope, options, |found| {
+        match found {
+            ScopeDiff::Files(files) => part.files = Some(files),
+            ScopeDiff::Diff(diff) => part.diffs.push(match *diff {
+                Ok(diff) => Ok(shown.load(diff)),
+                Err(error) => Err(error.to_string()),
+            }),
+        }
+        if let Some(parts) = &parts {
+            if sent.elapsed() >= PART_INTERVAL {
+                let _ = parts.try_send(std::mem::take(&mut part));
+                sent = Instant::now();
+            }
+        }
+        !ticket.superseded()
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(part)
 }
 
 /// One row of the list.
@@ -225,6 +319,16 @@ fn content_hash(diff: &FileDiff) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+/// Review's syntax colors in the current theme.
+fn highlight_theme(cx: &App) -> Arc<HighlightTheme> {
+    match cx.try_global::<crate::kit_theme::ReviewHighlight>() {
+        Some(review) => review.0.clone(),
+        None => gpui_kit::component::ActiveTheme::theme(cx)
+            .highlight_theme
+            .clone(),
+    }
 }
 
 /// A tooltip of `text` (Swift's `.help`).
@@ -378,10 +482,7 @@ pub struct ReviewView {
     /// The navigator's filter field (`navigator`), made on first render.
     nav_filter: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
     _nav_filter_events: Option<gpui_kit::Subscription>,
-    /// The navigator's scroll, and the file it last scrolled to (the one
-    /// at the top of the diff).
-    nav_scroll: ScrollHandle,
-    nav_top: Option<usize>,
+    navigator: navigator::Navigator,
     /// The view's width in the last frame (whether the navigator fits).
     width: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     pub scope: DiffScope,
@@ -401,9 +502,13 @@ pub struct ReviewView {
     loading: bool,
     message: Option<String>,
     base_branch: Option<String>,
-    generation: u64,
+    reads: reads::Reads,
+    pace: crate::repository_state::Pace,
     /// A file to show once the list has it (absolute path).
     pending_reveal: Option<std::path::PathBuf>,
+    /// The scope changed but its files aren't here yet: the ones shown are
+    /// the last scope's (`show_scope`).
+    outgoing: bool,
     /// The repository's review comments, and when their file last changed.
     comments: impulse_kit::review_comments::CommentStore,
     comments_stamp: Option<std::time::SystemTime>,
@@ -484,15 +589,16 @@ impl ReviewView {
             loading: false,
             message: None,
             base_branch,
-            generation: 0,
+            reads: reads::Reads::default(),
+            pace: Default::default(),
             pending_reveal: None,
+            outgoing: false,
             comments: impulse_kit::review_comments::CommentStore::load(PathBuf::new()),
             comments_stamp: None,
             composer: None,
             nav_filter: None,
             _nav_filter_events: None,
-            nav_scroll: ScrollHandle::new(),
-            nav_top: None,
+            navigator: Default::default(),
             width: Default::default(),
             editing: None,
             stale: false,
@@ -550,59 +656,136 @@ impl ReviewView {
         format!("{}:{}", self.root, scope_title(&self.scope))
     }
 
-    /// Read the changed files and every diff again.
+    /// Read the changed files and every diff again. With nothing on screen
+    /// to keep (a new review, another scope) they show as they're read, the
+    /// file list first; else all at once, so the diff doesn't jump.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
-        let generation = self.generation;
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let ticket = self.reads.start();
         self.loading = true;
+        // This read sees every change so far.
+        self.stale = false;
         cx.notify();
-        let task = cx.background_spawn(async move {
-            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope)
-                .map_err(|e| e.to_string())?;
-            let diffs: Vec<Result<FileDiff, String>> = changes
-                .iter()
-                .map(|c| {
-                    impulse_git::scoped_diff::file_diff(
-                        &root,
-                        &c.path,
-                        c.old_path.as_deref(),
-                        &scope,
-                        &options,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .collect();
-            let reviewed = latest_reviewed(&root);
-            Ok::<_, String>((changes, diffs, reviewed))
-        });
+        let theme = highlight_theme(cx);
+        let (parts, received) = async_channel::unbounded();
+        let parts = (self.files.is_empty() || self.outgoing).then_some(parts);
+        let task = self.read(&ticket, &theme, parts, cx);
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            while let Ok(part) = received.recv().await {
+                let _ = this.update(cx, |view, cx| {
+                    if !ticket.superseded() {
+                        view.show_part(part, &theme, cx);
+                        cx.notify();
+                    }
+                });
+            }
+            let (result, cost) = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != generation {
+                let Some(again) = view.reads.finish(&ticket) else {
                     return;
-                }
+                };
+                view.pace.finished(cost);
+                view.stale |= again;
                 view.loading = false;
                 match result {
-                    Ok((changes, diffs, reviewed)) => {
-                        view.reviewed = reviewed;
-                        view.merge(changes, diffs);
-                        view.rebuild_rows();
-                        if let Some(path) = view.pending_reveal.take() {
-                            view.reveal_path(&path, cx);
-                        }
-                    }
+                    Ok(part) => view.show_part(part, &theme, cx),
                     Err(error) => {
                         view.files.clear();
+                        view.outgoing = false;
                         view.focused = None;
                         view.message = Some(error);
+                        view.rebuild_rows();
                     }
                 }
-                view.rebuild_rows();
+                if let Some(path) = view.pending_reveal.take() {
+                    view.reveal_path(&path, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
+        self.read_reviewed(cx);
+    }
+
+    /// `read_scope` in the background, and how long it took.
+    fn read(
+        &self,
+        ticket: &reads::Ticket,
+        theme: &Arc<HighlightTheme>,
+        parts: Option<async_channel::Sender<ScopePart>>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<(Result<ScopePart, String>, Duration)> {
+        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
+        let shown = self.shown(theme.clone());
+        let ticket = ticket.clone();
+        cx.background_spawn(async move {
+            let started = Instant::now();
+            let result = read_scope(&root, &scope, &options, &shown, &ticket, parts);
+            (result, started.elapsed())
+        })
+    }
+
+    /// What's shown now, for `read_scope`.
+    fn shown(&self, theme: Arc<HighlightTheme>) -> Shown {
+        let loaded = |file: &ReviewFile| {
+            Some(Loaded {
+                diff: file.diff.clone()?,
+                hash: file.hash.clone()?,
+                syntax: None,
+            })
+        };
+        Shown {
+            diffs: self
+                .files
+                .iter()
+                .filter_map(|f| Some((f.change.path.clone(), loaded(f)?)))
+                .collect(),
+            colored: self
+                .files
+                .iter()
+                .filter(|f| f.syntax.is_some())
+                .map(|f| f.change.path.clone())
+                .collect(),
+            theme,
+        }
+    }
+
+    /// The latest "reviewed" snapshot, for the scope menu.
+    fn read_reviewed(&self, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let task = cx.background_spawn(async move { latest_reviewed(&root) });
+        cx.spawn(async move |this, cx| {
+            let reviewed = task.await;
+            let _ = this.update(cx, |view, _| view.reviewed = reviewed);
+        })
+        .detach();
+    }
+
+    /// The next of what a read found, its colors (if any) `theme`'s.
+    fn show_part(&mut self, part: ScopePart, theme: &Arc<HighlightTheme>, cx: &mut Context<Self>) {
+        if let Some(files) = part.files {
+            if std::mem::take(&mut self.outgoing) {
+                self.files.clear();
+                self.focused = None;
+                self.list.scroll_to(Default::default());
+            }
+            self.merge(files, part.diffs, theme);
+        } else {
+            self.fill(part.diffs, theme);
+        }
+        self.rebuild_rows();
+        // The file waited for is there.
+        if let Some(path) = &self.pending_reveal {
+            let relative = path.strip_prefix(&self.root).unwrap_or(path);
+            let loaded = self.files.iter().any(|f| {
+                (f.diff.is_some() || f.error.is_some())
+                    && std::path::Path::new(&f.change.path) == relative
+            });
+            if loaded {
+                let path = path.clone();
+                self.pending_reveal = None;
+                self.reveal_path(&path, cx);
+            }
+        }
     }
 
     /// The review comments' file changed: read it again.
@@ -615,57 +798,72 @@ impl ReviewView {
     fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
         // "Last commit" follows HEAD as it moves.
         let follows_head = matches!(&self.scope, DiffScope::Commit { sha } if sha == "HEAD");
-        if self.stale
-            && !self.loading
-            && (self.scope.includes_working_tree() || self.scope.supports_staging() || follows_head)
-        {
+        let live = self.scope.includes_working_tree() || self.scope.supports_staging();
+        // While a comment is typed its row isn't rebuilt under it: the read
+        // waits until it's done.
+        if self.stale && (live || follows_head) && !self.is_composing() {
             self.stale = false;
             self.refresh_quietly(cx);
         }
     }
 
-    /// A refresh that only touches the rows when something changed.
+    /// A refresh that only touches the rows when something changed. One at
+    /// a time, and not back to back while files keep changing (`Pace`): a
+    /// change during one is read after it.
     fn refresh_quietly(&mut self, cx: &mut Context<Self>) {
-        let (root, scope, options) = (self.root.clone(), self.scope.clone(), self.options);
-        let generation = self.generation;
-        let task = cx.background_spawn(async move {
-            let changes = impulse_git::scoped_diff::changed_files_in_scope(&root, &scope).ok()?;
-            let diffs: Vec<Result<FileDiff, String>> = changes
-                .iter()
-                .map(|c| {
-                    impulse_git::scoped_diff::file_diff(
-                        &root,
-                        &c.path,
-                        c.old_path.as_deref(),
-                        &scope,
-                        &options,
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .collect();
-            let reviewed = latest_reviewed(&root);
-            Some((changes, diffs, reviewed))
-        });
+        let Some(ticket) = self.reads.start_quiet() else {
+            return;
+        };
+        let wait = self.pace.wait();
         cx.spawn(async move |this, cx| {
-            let Some((changes, diffs, reviewed)) = task.await else {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let Ok(Some((theme, task))) = this.update(cx, |view, cx| {
+                if ticket.superseded() {
+                    return None;
+                }
+                view.reads.begin(&ticket);
+                view.read_reviewed(cx);
+                let theme = highlight_theme(cx);
+                let task = view.read(&ticket, &theme, None, cx);
+                Some((theme, task))
+            }) else {
                 return;
             };
+            let (result, cost) = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != generation {
+                let Some(again) = view.reads.finish(&ticket) else {
                     return;
+                };
+                view.pace.finished(cost);
+                if again {
+                    // Read again when it's next drawn.
+                    view.stale = true;
+                    cx.notify();
                 }
-                view.reviewed = reviewed;
+                let Ok(ScopePart {
+                    files: Some(files),
+                    diffs,
+                }) = result
+                else {
+                    return;
+                };
                 let same =
-                    view.files.len() == changes.len()
+                    view.files.len() == files.len()
                         && view.files.iter().zip(&diffs).all(|(file, diff)| {
                             match (&file.diff, diff) {
-                                (Some(a), Ok(b)) => a == b,
+                                (Some(shown), Ok(loaded)) => Arc::ptr_eq(shown, &loaded.diff),
                                 _ => false,
                             }
                         });
-                // While a comment is typed its row isn't rebuilt under it.
-                if !same && !view.is_composing() {
-                    view.merge(changes, diffs);
+                if same {
+                    return;
+                }
+                if view.is_composing() {
+                    view.stale = true;
+                } else {
+                    view.merge(files, diffs, &theme);
                     view.rebuild_rows();
                     cx.notify();
                 }
@@ -674,13 +872,18 @@ impl ReviewView {
         .detach();
     }
 
-    /// New file list and diffs, keeping each file's view state.
-    fn merge(&mut self, changes: Vec<FileChange>, diffs: Vec<Result<FileDiff, String>>) {
-        let viewed = load_viewed(&self.scope_key());
-        let previous: HashMap<String, (bool, bool)> = self
+    /// A new file list with the first files' diffs (the rest follow with
+    /// `fill`), keeping each file's view state.
+    fn merge(
+        &mut self,
+        changes: Vec<FileChange>,
+        diffs: Vec<LoadedDiff>,
+        theme: &Arc<HighlightTheme>,
+    ) {
+        let previous: HashMap<String, bool> = self
             .files
             .iter()
-            .map(|f| (f.change.path.clone(), (f.expanded, f.viewed)))
+            .map(|f| (f.change.path.clone(), f.expanded))
             .collect();
         // A stage or revert still running stays guarded through a refresh.
         let busy: HashSet<String> = self
@@ -689,37 +892,49 @@ impl ReviewView {
             .filter(|f| f.busy)
             .map(|f| f.change.path.clone())
             .collect();
-        self.files = changes
-            .into_iter()
-            .zip(diffs)
-            .map(|(change, diff)| {
-                let (diff, error) = match diff {
-                    Ok(diff) => (Some(diff), None),
-                    Err(error) => (None, Some(error)),
-                };
-                let hash = diff.as_ref().map(content_hash);
-                let viewed_at = viewed.get(&change.path);
-                let is_viewed = viewed_at.is_some() && viewed_at == hash.as_ref();
-                let expanded = previous
-                    .get(&change.path)
-                    .map(|(e, _)| *e)
-                    .unwrap_or(!is_viewed);
-                ReviewFile {
-                    changed_since_viewed: viewed_at.is_some() && !is_viewed,
-                    viewed: is_viewed,
-                    expanded,
-                    busy: busy.contains(&change.path),
-                    error,
-                    diff,
-                    change,
-                    comments: Vec::new(),
-                    outdated: HashSet::new(),
-                    selection: None,
-                    syntax: None,
-                }
+        // A file whose diff didn't change keeps its colors.
+        let mut colors: HashMap<String, _> = self
+            .files
+            .iter_mut()
+            .filter_map(|f| {
+                let colors = (f.diff.clone()?, f.syntax.take(), f.syntax_theme.take()?);
+                Some((f.change.path.clone(), colors))
             })
             .collect();
-        self.assign_comments();
+        let viewed = load_viewed(&self.scope_key());
+        self.files = changes
+            .into_iter()
+            .map(|change| ReviewFile {
+                diff: None,
+                hash: None,
+                error: None,
+                viewed: false,
+                changed_since_viewed: false,
+                // Viewed before: folded until its diff says whether it
+                // changed since.
+                expanded: previous
+                    .get(&change.path)
+                    .copied()
+                    .unwrap_or(!viewed.contains_key(&change.path)),
+                busy: busy.contains(&change.path),
+                change,
+                comments: Vec::new(),
+                outdated: HashSet::new(),
+                selection: None,
+                syntax: None,
+                syntax_theme: None,
+            })
+            .collect();
+        self.set_diffs(0, diffs, &viewed, &previous, theme);
+        for file in &mut self.files {
+            let Some((diff, syntax, theme)) = colors.remove(&file.change.path) else {
+                continue;
+            };
+            if file.diff.as_ref().is_some_and(|d| Arc::ptr_eq(d, &diff)) {
+                file.syntax = syntax;
+                file.syntax_theme = Some(theme);
+            }
+        }
         self.message = self.files.is_empty().then(|| empty_message(&self.scope));
         if let Some((file, hunk)) = self.focused {
             let valid = self
@@ -746,7 +961,55 @@ impl ReviewView {
         }
     }
 
+    /// The next files' diffs, after those of the parts before.
+    fn fill(&mut self, diffs: Vec<LoadedDiff>, theme: &Arc<HighlightTheme>) {
+        let start = self
+            .files
+            .iter()
+            .position(|f| f.diff.is_none() && f.error.is_none())
+            .unwrap_or(self.files.len());
+        let viewed = load_viewed(&self.scope_key());
+        self.set_diffs(start, diffs, &viewed, &HashMap::new(), theme);
+    }
+
+    /// Gives the files from `start` their diffs. `viewed` is what's marked
+    /// viewed in this scope, `expanded` which files were open or folded
+    /// before (the others fold when they're viewed).
+    fn set_diffs(
+        &mut self,
+        start: usize,
+        diffs: Vec<LoadedDiff>,
+        viewed: &HashMap<String, String>,
+        expanded: &HashMap<String, bool>,
+        theme: &Arc<HighlightTheme>,
+    ) {
+        let count = diffs.len();
+        for (file, diff) in self.files.iter_mut().skip(start).zip(diffs) {
+            match diff {
+                Ok(Loaded { diff, hash, syntax }) => {
+                    let counted = !diff.is_binary && !diff.too_large;
+                    file.change.is_binary = diff.is_binary;
+                    file.change.added = counted.then_some(diff.added);
+                    file.change.removed = counted.then_some(diff.removed);
+                    file.diff = Some(diff);
+                    file.hash = Some(hash);
+                    file.syntax_theme = syntax.is_some().then(|| theme.clone());
+                    file.syntax = syntax;
+                }
+                Err(error) => file.error = Some(error),
+            }
+            let viewed_at = viewed.get(&file.change.path);
+            file.viewed = viewed_at.is_some() && viewed_at == file.hash.as_ref();
+            file.changed_since_viewed = viewed_at.is_some() && !file.viewed;
+            if file.changed_since_viewed && !expanded.contains_key(&file.change.path) {
+                file.expanded = true;
+            }
+        }
+        self.assign_comments_to(start..start + count);
+    }
+
     fn rebuild_rows(&mut self) {
+        self.navigator.files_changed();
         let mut rows = vec![Row::PageTop];
         for (index, file) in self.files.iter().enumerate() {
             rows.push(Row::FileHeader(index));
@@ -833,8 +1096,20 @@ impl ReviewView {
 
     pub fn set_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
         self.scope = scope;
+        self.outgoing = false;
         self.files.clear();
         self.focused = None;
+        self.rebuild_rows();
+        self.refresh(cx);
+    }
+
+    /// `set_scope`, with the diffs shown staying until the new ones are
+    /// there: History going from commit to commit doesn't flash.
+    pub fn show_scope(&mut self, scope: DiffScope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.outgoing = true;
+        self.composer = None;
+        self.editing = None;
         self.rebuild_rows();
         self.refresh(cx);
     }
@@ -842,7 +1117,13 @@ impl ReviewView {
     fn set_viewed(&mut self, index: usize, viewed: bool, cx: &mut Context<Self>) {
         let key = self.scope_key();
         let was_complete = !self.files.is_empty() && self.files.iter().all(|f| f.viewed);
-        let Some(file) = self.files.get_mut(index) else {
+        // Not the last scope's files still showing, nor one whose diff isn't
+        // here yet: what's marked is the diff.
+        let Some(file) = self
+            .files
+            .get_mut(index)
+            .filter(|f| !self.outgoing && (f.diff.is_some() || f.error.is_some()))
+        else {
             return;
         };
         file.viewed = viewed;
@@ -850,9 +1131,9 @@ impl ReviewView {
         // Viewed files fold, as on GitHub.
         file.expanded = !viewed;
         let mut map = load_viewed(&key);
-        match (viewed, file.diff.as_ref()) {
-            (true, Some(diff)) => {
-                map.insert(file.change.path.clone(), content_hash(diff));
+        match (viewed, file.hash.clone()) {
+            (true, Some(hash)) => {
+                map.insert(file.change.path.clone(), hash);
             }
             _ => {
                 map.remove(&file.change.path);
@@ -1660,10 +1941,14 @@ impl ReviewView {
             }
             Row::Line(f, h, l) => {
                 self.ensure_syntax(f, cx);
+                // The next file's too, so its colors are there when it's
+                // scrolled to.
+                self.ensure_syntax(f + 1, cx);
                 self.line_row(f, h, &[(Some(l), Side::Single)], cx)
             }
             Row::Split(f, h, old, new) => {
                 self.ensure_syntax(f, cx);
+                self.ensure_syntax(f + 1, cx);
                 self.line_row(f, h, &[(old, Side::Old), (new, Side::New)], cx)
             }
             Row::OutdatedTitle(_) => self.outdated_title_row(),
@@ -1672,24 +1957,42 @@ impl ReviewView {
         }
     }
 
-    /// File `f`'s syntax colors, worked out the first time it's drawn.
+    /// Has file `f`'s syntax colors worked out in the background, the first
+    /// time it's drawn and after the theme changed (the old ones stay until
+    /// the new are there).
     fn ensure_syntax(&mut self, f: usize, cx: &mut Context<Self>) {
+        let theme = highlight_theme(cx);
         let Some(file) = self.files.get_mut(f) else {
             return;
         };
-        if file.syntax.is_some() {
+        let asked = file.syntax_theme.as_ref();
+        if asked.is_some_and(|asked| Arc::ptr_eq(asked, &theme)) {
             return;
         }
-        let Some(diff) = &file.diff else {
+        let Some(diff) = file.diff.clone() else {
             return;
         };
-        let theme = match cx.try_global::<crate::kit_theme::ReviewHighlight>() {
-            Some(review) => review.0.clone(),
-            None => gpui_kit::component::ActiveTheme::theme(&**cx)
-                .highlight_theme
-                .clone(),
+        file.syntax_theme = Some(theme.clone());
+        let task = {
+            let (diff, theme) = (diff.clone(), theme.clone());
+            cx.background_spawn(async move { Arc::new(syntax::highlight(&diff, &theme)) })
         };
-        file.syntax = Some(std::rc::Rc::new(syntax::highlight(diff, &theme)));
+        cx.spawn(async move |this, cx| {
+            let colors = task.await;
+            let _ = this.update(cx, |view, cx| {
+                let same =
+                    |a: &Option<Arc<FileDiff>>| a.as_ref().is_some_and(|a| Arc::ptr_eq(a, &diff));
+                // The diff may have moved in the list, or changed since.
+                for file in view.files.iter_mut().filter(|f| same(&f.diff)) {
+                    let asked = file.syntax_theme.as_ref();
+                    if asked.is_some_and(|asked| Arc::ptr_eq(asked, &theme)) {
+                        file.syntax = Some(colors.clone());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn file_header(&self, f: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -2565,5 +2868,70 @@ impl Render for ReviewView {
 impl gpui_kit::Focusable for ReviewView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impulse_git::hunks::DiffHunk;
+
+    fn diff(path: &str, line: &str) -> FileDiff {
+        FileDiff {
+            path: path.into(),
+            old_path: None,
+            status: ChangeStatus::Modified,
+            language: "rust".into(),
+            is_binary: false,
+            too_large: false,
+            truncated: false,
+            added: 1,
+            removed: 0,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 1,
+                header: String::new(),
+                lines: vec![DiffLine {
+                    kind: DiffLineKind::Added,
+                    old_lineno: None,
+                    new_lineno: Some(1),
+                    content: line.into(),
+                    spans: Vec::new(),
+                }],
+            }],
+            hunk_ids: vec![String::new()],
+            old_missing_newline_at_end: false,
+            new_missing_newline_at_end: false,
+            content_id: String::new(),
+        }
+    }
+
+    /// An unchanged file's diff stays the one shown (and so keeps its
+    /// colors); a changed one brings its colors only when it had some.
+    #[test]
+    fn a_read_keeps_the_diffs_that_did_not_change() {
+        let nothing = Shown {
+            diffs: HashMap::new(),
+            colored: HashSet::new(),
+            theme: HighlightTheme::default_dark(),
+        };
+        let a = nothing.load(diff("a.rs", "let a = 1;"));
+        let b = nothing.load(diff("b.rs", "let b = 1;"));
+        assert!(a.syntax.is_none());
+        let shown = Shown {
+            diffs: [("a.rs".into(), a.clone()), ("b.rs".into(), b.clone())].into(),
+            colored: ["a.rs".to_string()].into(),
+            theme: HighlightTheme::default_dark(),
+        };
+        let same = shown.load(diff("a.rs", "let a = 1;"));
+        assert!(Arc::ptr_eq(&same.diff, &a.diff));
+        assert_eq!(same.hash, a.hash);
+        let changed = shown.load(diff("a.rs", "let a = 2;"));
+        assert!(!Arc::ptr_eq(&changed.diff, &a.diff));
+        assert_ne!(changed.hash, a.hash);
+        assert!(changed.syntax.is_some());
+        assert!(shown.load(diff("b.rs", "let b = 2;")).syntax.is_none());
     }
 }
