@@ -1453,6 +1453,7 @@ impl Workbench {
                     && workspace.custom_name.as_deref() == Some(agent_type.as_str())
                 {
                     workspace.custom_name = Some(label);
+                    changed = true;
                 }
                 continue;
             }

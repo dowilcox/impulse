@@ -65,6 +65,12 @@ pub fn is_active() -> bool {
     config().is_some()
 }
 
+/// `IMPULSE_SNAPSHOT_CHECK_KEPT` is set (`check_kept`).
+pub(crate) fn checks_kept() -> bool {
+    static CHECKS: OnceLock<bool> = OnceLock::new();
+    *CHECKS.get_or_init(|| is_active() && std::env::var_os("IMPULSE_SNAPSHOT_CHECK_KEPT").is_some())
+}
+
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => crate::workspace::home()
@@ -242,7 +248,7 @@ pub(crate) fn note_result(label: &str, value: String) {
 ///     run <command>   the command run, then one frame (the count is 1)
 ///
 /// Judge them in an optimized build (`--profile dev-app`).
-fn time_frames(spec: &str, cx: &mut App) {
+async fn time_frames(spec: &str, cx: &mut AsyncApp) {
     use gpui_kit::{
         point, px, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
         PlatformInput, Point, ScrollDelta, ScrollWheelEvent,
@@ -259,13 +265,17 @@ fn time_frames(spec: &str, cx: &mut App) {
             .unwrap_or(20)
             .max(1),
     };
-    let Some((workbench, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+    let Some((workbench, handle)) =
+        cx.update(|cx| crate::session::workbenches(cx).into_iter().next())
+    else {
         return fail(format!("frames={spec}: no window"));
     };
-    let draw = |cx: &mut App| {
+    // Each step an update of its own, as the app runs an event and then a
+    // frame: what it notified reaches its observers before the draw.
+    let draw = |cx: &mut AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.draw(cx).clear(cx));
     };
-    let send = |event: PlatformInput, cx: &mut App| {
+    let send = |event: PlatformInput, cx: &mut AsyncApp| {
         let _ = handle.update(cx, |_, window, cx| window.dispatch_event(event, cx));
     };
     let Ok(size) = handle.update(cx, |_, window, _| window.viewport_size()) else {
@@ -301,17 +311,29 @@ fn time_frames(spec: &str, cx: &mut App) {
         let started = Instant::now();
         match (command, kind) {
             (Some(id), _) => {
-                with_workbench(cx, |workbench, window, cx| {
-                    workbench.run_command(id, window, cx)
+                cx.update(|cx| {
+                    with_workbench(cx, |workbench, window, cx| {
+                        workbench.run_command(id, window, cx)
+                    })
                 });
             }
-            (_, "chrome") => workbench.update(cx, |_, cx| cx.notify()),
+            (_, "chrome") => cx.update(|cx| workbench.update(cx, |_, cx| cx.notify())),
             (_, "pane") => {
-                let surface = workbench.read(cx).focused_surface();
-                match surface.map(|s| (s.terminal().cloned(), s.editor().cloned())) {
-                    Some((Some(terminal), _)) => terminal.update(cx, |_, cx| cx.notify()),
-                    Some((_, Some(editor))) => editor.update(cx, |_, cx| cx.notify()),
-                    _ => return fail(format!("frames={spec}: no terminal or editor in front")),
+                let shown = cx.update(|cx| {
+                    let surface = workbench.read(cx).focused_surface();
+                    match surface.map(|s| (s.terminal().cloned(), s.editor().cloned())) {
+                        Some((Some(terminal), _)) => terminal.update(cx, |_, cx| cx.notify()),
+                        // Its text's own view, as the caret's blink does.
+                        Some((_, Some(editor))) => {
+                            let text = editor.read(cx).state.clone();
+                            text.update(cx, |_, cx| cx.notify())
+                        }
+                        _ => return false,
+                    }
+                    true
+                });
+                if !shown {
+                    return fail(format!("frames={spec}: no terminal or editor in front"));
                 }
             }
             (_, "scroll") => send(
@@ -400,6 +422,8 @@ pub fn run(cx: &mut App) {
             with_state(|s| s.current = action.chars().take(60).collect());
             perform(action, cx).await;
             sleep(cx, 0.6).await;
+            #[cfg(all(target_os = "macos", feature = "snapshot"))]
+            cx.update(check_kept);
         }
         sleep(cx, config.delay / 2.).await;
         cx.update(capture);
@@ -443,8 +467,7 @@ async fn perform(action: &str, cx: &mut AsyncApp) {
         }
     }
     if let Some(spec) = action.strip_prefix("frames=") {
-        cx.update(|cx| time_frames(spec, cx));
-        return;
+        return time_frames(spec, cx).await;
     }
     // `lsp=label:kind:line:character[:new name]` asks the selected editor's
     // server (EditorTab::debug_lsp) and reports the answer; `lsp-wait=` asks
@@ -1863,6 +1886,12 @@ pub(crate) fn overlay_probe() -> impl gpui_kit::IntoElement {
     .size_full()
 }
 
+/// The window's last frame drew an overlay with the probe in it.
+pub(crate) fn overlay_shown(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    OVERLAY.with(|o| o.borrow().contains_key(&id))
+}
+
 /// Painted first in a window's frame: forgets the overlay its last frame
 /// drew, so only one painted in this frame (after it) is reported.
 pub(crate) fn frame_start() -> impl gpui_kit::IntoElement {
@@ -1947,6 +1976,78 @@ fn capture(cx: &mut App) {
     }
     let report = format!("captured: {}\n{notes}{frames}", written.join(", "));
     let _ = std::fs::write(config.output.join("snapshot.log"), report);
+}
+
+/// With `IMPULSE_SNAPSHOT_CHECK_KEPT` set, after each action: a frame with
+/// the views kept as drawn (the chrome's parts, the panes) has to look like
+/// one with every view drawn again. Where it doesn't, something changed
+/// without notifying the view that shows it: both images are written, and
+/// it's reported as a failure. A terminal's pane is left out (its program
+/// may write in between), and the working rings stand still.
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+fn check_kept(cx: &mut App) {
+    let Some(config) = config().filter(|_| checks_kept()) else {
+        return;
+    };
+    let image = |handle: gpui_kit::AnyWindowHandle, cx: &mut App| {
+        draw_frame(handle, cx);
+        let image = handle.update(cx, |_, window, _| window.render_to_image().ok());
+        image.ok().flatten()
+    };
+    for (workbench, handle) in crate::session::workbenches(cx) {
+        // Settled first: what the last frames asked for is drawn.
+        draw_frame(handle, cx);
+        let kept = image(handle, cx);
+        let _ = handle.update(cx, |_, window, _| window.refresh());
+        let (Some(kept), Some(fresh)) = (kept, image(handle, cx)) else {
+            continue;
+        };
+        if kept.dimensions() != fresh.dimensions() || kept.as_raw() == fresh.as_raw() {
+            continue;
+        }
+        let (width, height) = kept.dimensions();
+        let scale = handle.update(cx, |_, window, _| window.scale_factor());
+        let scale = scale.unwrap_or(1.);
+        let view = workbench.read(cx);
+        let terminal = matches!(view.focused_surface(), Some(Surface::Terminal(_)));
+        let sidebar = if view.sidebar_shown {
+            view.sidebar_width(cx)
+        } else {
+            0.
+        };
+        let metrics = (
+            (impulse_kit::chrome::metrics::TITLEBAR_HEIGHT * scale) as u32,
+            height - (impulse_kit::chrome::metrics::STATUS_BAR_HEIGHT * scale) as u32,
+        );
+        let stride = kept.as_raw().len() / height as usize;
+        let mut stale: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..height {
+            let row = y as usize * stride..(y as usize + 1) * stride;
+            if kept.as_raw()[row.clone()] == fresh.as_raw()[row] {
+                continue;
+            }
+            let shown = if terminal && (metrics.0..metrics.1).contains(&y) {
+                (sidebar * scale) as u32
+            } else {
+                width
+            };
+            for x in (0..shown).filter(|&x| kept.get_pixel(x, y) != fresh.get_pixel(x, y)) {
+                let (l, t, r, b) = stale.unwrap_or((x, y, x, y));
+                stale = Some((l.min(x), t, r.max(x), b.max(y)));
+            }
+        }
+        let Some((left, top, right, bottom)) = stale else {
+            continue;
+        };
+        let count = with_state(|s| s.failures.len());
+        for (name, image) in [("kept", &kept), ("fresh", &fresh)] {
+            let _ = image.save(config.output.join(format!("stale-{count}-{name}.png")));
+        }
+        fail(format!(
+            "a kept view is stale: {left},{top} to {right},{bottom} (stale-{count}-kept.png), after “{}”",
+            with_state(|s| s.current.clone())
+        ));
+    }
 }
 
 /// The window's last drawn frame (`draw_frame`), rendered by its Metal

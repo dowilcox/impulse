@@ -17,6 +17,10 @@ use crate::tree_watch::file_tree::TreeRow;
 use crate::workbench::{SidebarPanel, Workbench};
 use crate::workspace::{Kind, Surface};
 
+use parts::Part;
+
+pub(crate) mod parts;
+
 pub(crate) fn hsla(color: KitRgba) -> Hsla {
     crate::terminal_view::rgba(color).into()
 }
@@ -55,6 +59,8 @@ pub(crate) const GIVES_WAY: f32 = 1e8;
 const WORKSPACE_ROW_HEIGHT: f32 = 26.;
 const WORKSPACE_TAB_ROW_HEIGHT: f32 = 24.;
 const WORKSPACES_GAP: f32 = 1.;
+/// The row over the sidebar's panel.
+const PANEL_HEADER_HEIGHT: f32 = metrics::PANE_HEADER_HEIGHT + 6.;
 const WORKSPACES_PADDING: f32 = 6.;
 
 /// How wide `text` is, shaped as the chrome draws it (no ligatures).
@@ -1235,14 +1241,9 @@ impl Workbench {
             .child(space("titlebar-end", 8.))
     }
 
-    /// A workspace's row, with its tabs under it while they're listed, and
-    /// the height of each of those rows (for `section_height`).
-    fn workspace_row(
-        &self,
-        index: usize,
-        indented: bool,
-        cx: &mut Context<Self>,
-    ) -> (AnyElement, Vec<f32>) {
+    /// A workspace's row, with its tabs under it while they're listed (their
+    /// heights: `workspace_row_heights`).
+    fn workspace_row(&self, index: usize, indented: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let workspace = &self.workspaces[index];
         let selected = index == self.active;
@@ -1259,7 +1260,6 @@ impl Workbench {
             .count();
         // Not shrunk when the section overflows (see `repository_header`).
         let mut column = div().flex().flex_col().flex_none();
-        let mut heights = vec![WORKSPACE_ROW_HEIGHT];
         let row = div()
             .id(("workspace", id))
             .role(gpui_kit::Role::ListItem)
@@ -1522,7 +1522,6 @@ impl Workbench {
                 let title = surface.title(cx);
                 let attention = !active_tab && Self::tab_needs_attention(tab, cx);
                 let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
-                heights.push(WORKSPACE_TAB_ROW_HEIGHT);
                 column = column.child(
                     div()
                         .id(("workspace-tab", tab.id))
@@ -1588,7 +1587,6 @@ impl Workbench {
                 );
             }
             if tabs_in_sidebar && selected {
-                heights.push(metrics::ROW_HEIGHT);
                 column = column.child(
                     div()
                         .id(("workspace-new-tab", id))
@@ -1611,7 +1609,7 @@ impl Workbench {
                 );
             }
         }
-        (column.into_any_element(), heights)
+        column.into_any_element()
     }
 
     /// One row of the file tree.
@@ -1775,19 +1773,59 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// The file tree's rows are on show: in its own panel, and under
+    /// Search's field until there's a query (Swift's LeftDockView).
+    fn tree_under_search(&self, cx: &gpui_kit::App) -> bool {
+        self.panel == SidebarPanel::Search && self.search.read(cx).query_is_empty(cx)
+    }
+
+    /// The sidebar, around the parts it keeps as drawn (`parts`).
     pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Search shows the tree under its field until there's a query
-        // (Swift's LeftDockView).
-        let tree_under_search =
-            self.panel == SidebarPanel::Search && self.search.read(cx).query_is_empty(cx);
-        let tree =
-            (self.panel == SidebarPanel::Files || tree_under_search).then(|| self.tree_rows(cx));
+        if self.panel == SidebarPanel::Search {
+            let root = self.tree_root(cx).to_string_lossy().into_owned();
+            self.search
+                .update(cx, |search, cx| search.set_root(root, cx));
+        }
+        let height = self.workspaces_section_height(window, cx);
+        let panel = self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window);
         let p = &self.palette;
-        let settings = SettingsStore::get(cx).clone();
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w(px(self.sidebar_width(cx)))
+            .h_full()
+            // The dock is the chrome's color (Swift's LeftDockView), and
+            // clipped to its width as Swift's DockContainer is.
+            .bg(hsla(p.chrome))
+            .overflow_hidden()
+            .border_r_1()
+            .border_color(hsla(p.hairline))
+            .child(self.sidebar_divider(cx))
+            .child(self.bar(Part::Workspaces, height, window))
+            .child(self.workspaces_handle(cx))
+            .child(self.bar(Part::PanelHeader, PANEL_HEADER_HEIGHT, window))
+            .child(match self.panel {
+                SidebarPanel::Search if self.tree_under_search(cx) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.search.clone())
+                    .child(panel)
+                    .into_any_element(),
+                SidebarPanel::Search => self.search.clone().into_any_element(),
+                SidebarPanel::Files | SidebarPanel::Changes => panel,
+            })
+    }
+
+    /// The file tree.
+    fn files_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.tree_rows(cx);
         let root = self.tree_root(cx);
-        let workspace = self.workspace();
-        let (root_drop, root_external) = (root.clone(), root.clone());
-        let mut files = div()
+        let (root_drop, root_external) = (root.clone(), root);
+        div()
             .id("files")
             .track_focus(&self.tree_focus)
             .on_key_down(cx.listener(Self::tree_key))
@@ -1805,34 +1843,35 @@ impl Workbench {
             .flex()
             .flex_col()
             .flex_1()
-            .min_h_0();
-        // Only the rows on screen are built (Swift's LazyVStack).
-        if let Some(rows) = tree {
-            files = files
-                .child(
-                    gpui_kit::uniform_list(
-                        "file-rows",
-                        rows.len(),
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let open_path = this.active_editor().map(|e| e.read(cx).path.clone());
-                            range
-                                .map(|index| {
-                                    this.tree_row(&rows[index], index, open_path.as_deref(), cx)
-                                })
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&self.tree_scroll)
-                    // Right under the header, as Swift's LazyVStack starts.
-                    .flex_1(),
+            .min_h_0()
+            // Only the rows on screen are built (Swift's LazyVStack).
+            .child(
+                gpui_kit::uniform_list(
+                    "file-rows",
+                    rows.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let open_path = this.active_editor().map(|e| e.read(cx).path.clone());
+                        range
+                            .map(|index| {
+                                this.tree_row(&rows[index], index, open_path.as_deref(), cx)
+                            })
+                            .collect::<Vec<_>>()
+                    }),
                 )
-                .vertical_scrollbar(&self.tree_scroll);
-        }
-        if self.panel == SidebarPanel::Search {
-            let root = root.to_string_lossy().into_owned();
-            self.search
-                .update(cx, |search, cx| search.set_root(root, cx));
-        }
+                .track_scroll(&self.tree_scroll)
+                // Right under the header, as Swift's LazyVStack starts.
+                .flex_1(),
+            )
+            .vertical_scrollbar(&self.tree_scroll)
+    }
+
+    /// The row over the sidebar's panel: its segments, and the file tree's
+    /// actions.
+    fn panel_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let settings = SettingsStore::get(cx).clone();
+        let root = self.tree_root(cx);
+        let workspace = self.workspace();
         let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
             .map_or(0, |r| r.changed);
         let changes_label = if changed > 0 {
@@ -1974,14 +2013,90 @@ impl Workbench {
             |id: &'static str, name: &'static str, help: &'static str, active: bool| {
                 icon_button(id, name, help, 22., 13., active, p)
             };
-        // Swift's WorkspacesSection: rows 1 pt apart, 6 pt above and below.
-        // A repository's workspaces (its tasks) under its name; each row's
-        // top and height kept to choose the section's height.
-        let mut children = Vec::new();
+        // Swift's LeftDockView.header: everything 2 apart.
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .h(px(PANEL_HEADER_HEIGHT))
+            .px(px(8.))
+            .child(segment_row)
+            .child(div().flex_1().min_w(px(4.)))
+            .when(self.panel == SidebarPanel::Files, |d| {
+                let (new_file_root, new_folder_root) = (root.clone(), root.clone());
+                d.child(
+                    tree_action("tree-new-file", "file-plus", "New File", false).on_click(
+                        cx.listener(move |w, _, window, cx| {
+                            w.tree_new(&new_file_root, false, window, cx)
+                        }),
+                    ),
+                )
+                .child(
+                    tree_action("tree-new-folder", "folder-plus", "New Folder", false).on_click(
+                        cx.listener(move |w, _, window, cx| {
+                            w.tree_new(&new_folder_root, true, window, cx)
+                        }),
+                    ),
+                )
+                .child(
+                    tree_action("tree-refresh", "refresh-cw", "Refresh File Tree", false)
+                        .on_click(cx.listener(|w, _, _, cx| w.reload_tree(cx))),
+                )
+                .child(
+                    tree_action(
+                        "tree-collapse",
+                        "chevrons-down-up",
+                        "Collapse All Folders",
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(|w, _, _, cx| w.change_open_folders(|open| open.clear(), cx)),
+                    ),
+                )
+                .child(
+                    tree_action(
+                        "tree-hidden",
+                        if show_hidden { "eye" } else { "eye-off" },
+                        if show_hidden {
+                            "Hide Hidden Files"
+                        } else {
+                            "Show Hidden Files"
+                        },
+                        show_hidden,
+                    )
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        SettingsStore::update(cx, |s| {
+                            s.sidebar_show_hidden = !s.sidebar_show_hidden
+                        });
+                        w.reload_tree(cx);
+                    })),
+                )
+            })
+    }
+
+    /// The heights of workspace `index`'s row and the rows of its listed
+    /// tabs.
+    fn workspace_row_heights(&self, index: usize, tabs_in_sidebar: bool) -> Vec<f32> {
+        let workspace = &self.workspaces[index];
+        let own_tabs = tabs_in_sidebar && index == self.active;
+        let mut heights = vec![WORKSPACE_ROW_HEIGHT];
+        if workspace.expanded || own_tabs {
+            heights.extend(workspace.tabs.iter().map(|_| WORKSPACE_TAB_ROW_HEIGHT));
+        }
+        if own_tabs {
+            heights.push(metrics::ROW_HEIGHT);
+        }
+        heights
+    }
+
+    /// How tall the Workspaces section is: as dragged, else to fit its
+    /// rows, each one's top and height taken to choose it.
+    fn workspaces_section_height(&self, window: &Window, cx: &gpui_kit::App) -> f32 {
+        let tabs_in_sidebar = self.tabs_in_sidebar(cx);
         let mut rows = Vec::new();
         let mut top = WORKSPACES_PADDING;
-        let mut add = |child: AnyElement, heights: &[f32]| {
-            children.push(child);
+        let mut add = |heights: &[f32]| {
             for height in heights {
                 rows.push((top, *height));
                 top += height;
@@ -1989,25 +2104,18 @@ impl Workbench {
             top += WORKSPACES_GAP;
         };
         for (name, group) in self.workspace_groups() {
-            let indented = name.is_some();
-            if let Some(name) = name {
-                let collapsed =
-                    self.repository_collapsed(&crate::tasks::group_key(&self.workspaces[group[0]]));
-                add(
-                    self.repository_header(name, &group, collapsed, cx),
-                    &[crate::task_sidebar::REPOSITORY_HEADER_HEIGHT],
-                );
-                if collapsed {
+            if name.is_some() {
+                add(&[crate::task_sidebar::REPOSITORY_HEADER_HEIGHT]);
+                if self.group_collapsed(&group) {
                     continue;
                 }
             }
             for index in group {
-                let (row, heights) = self.workspace_row(index, indented, cx);
-                add(row, &heights);
+                add(&self.workspace_row_heights(index, tabs_in_sidebar));
             }
         }
         let content = top - if rows.is_empty() { 0. } else { WORKSPACES_GAP } + WORKSPACES_PADDING;
-        let height = match self.workspaces_height {
+        match self.workspaces_height {
             Some(height) => impulse_kit::chrome::snapped_section_height(
                 content,
                 self.clamped_workspaces_height(height, window),
@@ -2018,109 +2126,41 @@ impl Workbench {
                 &rows,
                 self.fitted_workspaces_limit(window),
             ),
-        };
-        let workspaces = div()
+        }
+    }
+
+    fn group_collapsed(&self, group: &[usize]) -> bool {
+        self.repository_collapsed(&crate::tasks::group_key(&self.workspaces[group[0]]))
+    }
+
+    /// Swift's WorkspacesSection: rows 1 pt apart, 6 pt above and below, a
+    /// repository's workspaces (its tasks) under its name.
+    fn workspaces_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut children = Vec::new();
+        for (name, group) in self.workspace_groups() {
+            let indented = name.is_some();
+            if let Some(name) = name {
+                let collapsed = self.group_collapsed(&group);
+                children.push(self.repository_header(name, &group, collapsed, cx));
+                if collapsed {
+                    continue;
+                }
+            }
+            for index in group {
+                children.push(self.workspace_row(index, indented, cx));
+            }
+        }
+        div()
             .id("workspaces")
             .relative()
             .flex()
             .flex_col()
-            .flex_none()
-            .h(px(height))
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.workspaces_scroll)
             .py(px(WORKSPACES_PADDING))
             .gap(px(WORKSPACES_GAP))
-            .children(children);
-        div()
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(px(self.sidebar_width(cx)))
-            .h_full()
-            // The dock is the chrome's color (Swift's LeftDockView), and
-            // clipped to its width as Swift's DockContainer is.
-            .bg(hsla(p.chrome))
-            .overflow_hidden()
-            .border_r_1()
-            .border_color(hsla(p.hairline))
-            .child(self.sidebar_divider(cx))
-            .child(workspaces)
-            .child(self.workspaces_handle(cx))
-            .child(
-                // Swift's LeftDockView.header: everything 2 apart.
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.))
-                    .h(px(metrics::PANE_HEADER_HEIGHT + 6.))
-                    .px(px(8.))
-                    .child(segment_row)
-                    .child(div().flex_1().min_w(px(4.)))
-                    .when(self.panel == SidebarPanel::Files, |d| {
-                        let (new_file_root, new_folder_root) = (root.clone(), root.clone());
-                        d.child(
-                            tree_action("tree-new-file", "file-plus", "New File", false).on_click(
-                                cx.listener(move |w, _, window, cx| {
-                                    w.tree_new(&new_file_root, false, window, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            tree_action("tree-new-folder", "folder-plus", "New Folder", false)
-                                .on_click(cx.listener(move |w, _, window, cx| {
-                                    w.tree_new(&new_folder_root, true, window, cx)
-                                })),
-                        )
-                        .child(
-                            tree_action("tree-refresh", "refresh-cw", "Refresh File Tree", false)
-                                .on_click(cx.listener(|w, _, _, cx| w.reload_tree(cx))),
-                        )
-                        .child(
-                            tree_action(
-                                "tree-collapse",
-                                "chevrons-down-up",
-                                "Collapse All Folders",
-                                false,
-                            )
-                            .on_click(cx.listener(|w, _, _, cx| {
-                                w.change_open_folders(|open| open.clear(), cx)
-                            })),
-                        )
-                        .child(
-                            tree_action(
-                                "tree-hidden",
-                                if show_hidden { "eye" } else { "eye-off" },
-                                if show_hidden {
-                                    "Hide Hidden Files"
-                                } else {
-                                    "Show Hidden Files"
-                                },
-                                show_hidden,
-                            )
-                            .on_click(cx.listener(|w, _, _, cx| {
-                                SettingsStore::update(cx, |s| {
-                                    s.sidebar_show_hidden = !s.sidebar_show_hidden
-                                });
-                                w.reload_tree(cx);
-                            })),
-                        )
-                    }),
-            )
-            .child(match self.panel {
-                SidebarPanel::Changes => self.changes_panel(window, cx),
-                SidebarPanel::Search if tree_under_search => div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.search.clone())
-                    .child(files)
-                    .into_any_element(),
-                SidebarPanel::Search => self.search.clone().into_any_element(),
-                SidebarPanel::Files => files.into_any_element(),
-            })
+            .children(children)
     }
 
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

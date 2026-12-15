@@ -71,6 +71,10 @@ fn ago(since: Instant) -> String {
 pub(crate) const SPINNER_STEP: std::time::Duration = std::time::Duration::from_millis(75);
 
 pub(crate) fn spinner_turn() -> f32 {
+    #[cfg(debug_assertions)]
+    if crate::debug_snapshot::checks_kept() {
+        return 0.;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed = START
         .get_or_init(std::time::Instant::now)

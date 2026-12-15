@@ -102,7 +102,8 @@ def environment(shell: str = "/bin/zsh") -> dict:
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin" + ("" if MAC else ":/usr/local/bin"),
         "RUST_LOG": os.environ.get("RUST_LOG", "warn"),
     }
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "TMPDIR", "RUST_BACKTRACE"):
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "TMPDIR", "RUST_BACKTRACE",
+                "IMPULSE_SNAPSHOT_CHECK_KEPT"):
         if key in os.environ:
             env[key] = os.environ[key]
     return env

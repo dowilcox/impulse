@@ -11,7 +11,7 @@ use std::sync::Arc;
 use gpui_kit::{
     actions, div, prelude::*, px, App, Context, Entity, FocusHandle, KeyBinding, Window,
 };
-use impulse_kit::chrome::ChromePalette;
+use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::close_risk::CloseRiskAction;
 use impulse_kit::layout_tree::{PaneDirection, SplitAxis};
 use impulse_kit::theme::ResolvedTheme;
@@ -21,6 +21,7 @@ use crate::commands::RunCommand;
 use crate::editor_tab::{EditorTab, EditorTabChanged};
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
+use crate::workbench_chrome::parts::Part;
 use crate::workspace::{Kind, PaneId, Surface, Tab, Workspace};
 use crate::Args;
 
@@ -201,6 +202,8 @@ pub struct Workbench {
     pub(crate) tree_watch: crate::tree_watch::TreeWatch,
     /// The file tree's rows, kept until they change.
     pub(crate) file_tree: crate::tree_watch::file_tree::FileTree,
+    /// The titlebar, the sidebar's sections and the status bar.
+    pub(crate) parts: crate::workbench_chrome::parts::ChromeParts,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -285,6 +288,8 @@ impl Workbench {
         .detach();
         let search =
             cx.new(|cx| crate::search_panel::SearchPanel::new(palette.clone(), window, cx));
+        cx.observe_self(|workbench, cx| workbench.refresh_chrome(cx))
+            .detach();
         cx.subscribe_in(&search, window, |workbench, panel, event, window, cx| {
             workbench.search_event(panel.clone(), event, window, cx)
         })
@@ -351,6 +356,7 @@ impl Workbench {
             restricted_noted: Default::default(),
             tree_watch: crate::tree_watch::TreeWatch::new(),
             file_tree: Default::default(),
+            parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
             known_overlaps: Default::default(),
         }
     }
@@ -625,18 +631,21 @@ impl Workbench {
                 cx,
             )
         });
-        // A terminal on screen redraws the window itself (GPUI marks its
-        // ancestors dirty); one in a hidden tab or workspace only when what
-        // the chrome shows of it changed.
-        let mut shown_key = None;
-        cx.observe(&terminal, move |_, terminal, cx| {
-            let key = terminal.read(cx).chrome_key();
-            if shown_key != Some(key) {
-                shown_key = Some(key);
-                cx.notify();
-            }
-        })
-        .detach();
+        // Not for every line of output.
+        Self::follow(
+            &terminal,
+            |t, _| {
+                let subagents: Vec<(String, bool)> = t
+                    .agent
+                    .subagents
+                    .all()
+                    .iter()
+                    .map(|s| (s.id.clone(), s.is_running()))
+                    .collect();
+                (t.chrome_key(), t.agent.machine.since(), subagents)
+            },
+            cx,
+        );
         cx.subscribe_in(
             &terminal,
             window,
@@ -840,6 +849,7 @@ impl Workbench {
                 let index = self.active;
                 self.start_lsp(index, &editor, window, cx);
                 self.wire_editor_git(&editor, window, cx);
+                Self::follow_editor(&editor, cx);
                 cx.subscribe(&editor, |w, editor, _: &EditorTabChanged, cx| {
                     // An edit keeps a preview tab.
                     if editor.read(cx).dirty {
@@ -848,7 +858,6 @@ impl Workbench {
                     cx.notify()
                 })
                 .detach();
-                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
                 self.notice = None;
                 if preview && self.replace_preview(Surface::Editor(editor.clone()), window, cx) {
                     return;
@@ -1923,6 +1932,7 @@ impl Render for Workbench {
         self.sync_tree_watch(cx);
         self.follow_active_repository();
         self.note_viewed_editor();
+        self.sync_chrome(cx);
         let sidebar = self.sidebar_shown;
         let root = self.menu_actions(div().id("workbench"), cx);
         let p = &self.palette;
@@ -1949,7 +1959,7 @@ impl Render for Workbench {
             .font_features(gpui_kit::FontFeatures::disable_ligatures())
             .text_color(crate::workbench_chrome::hsla(p.text))
             .child(crate::overlays::frame_start())
-            .child(self.titlebar(window, cx))
+            .child(self.bar(Part::Titlebar, metrics::TITLEBAR_HEIGHT, window))
             .children(self.settings_banner(cx))
             .child(
                 div()
@@ -1959,7 +1969,7 @@ impl Render for Workbench {
                     .when(sidebar, |row| row.child(self.sidebar(window, cx)))
                     .child(self.content(window, cx)),
             )
-            .child(self.status_bar(cx))
+            .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window))
             .child(gpui_kit::deferred(self.command_palette.clone()).with_priority(1))
             .children(crate::toasts::layer(&self.palette, window, cx))
             .children(crate::window_frame::resize_edges(window))
