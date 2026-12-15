@@ -31,7 +31,7 @@ fn backend_running(script: &std::path::Path) -> TerminalBackend {
         shell_path: script.to_string_lossy().to_string(),
         ..TerminalConfig::default()
     };
-    TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend")
+    TerminalBackend::new(config, 80, 24, 8, 16)
 }
 
 /// Poll until the overlay reports at least `want` blocks, or time out.

@@ -27,6 +27,9 @@ pub enum TerminalEvent {
     CursorBlinkingChange,
     /// Terminal requested exit.
     Exit,
+    /// The shell couldn't be started: there's no PTY and never was. Why is
+    /// in the grid.
+    StartFailed,
     /// Working directory changed (OSC 7).
     CwdChanged(String),
     /// Shell prompt started (OSC 133;A).

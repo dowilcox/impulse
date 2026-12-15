@@ -22,7 +22,7 @@ fn queries_are_answered_without_the_main_thread() {
         shell_args: vec!["-c".into(), script.into()],
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 120, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 120, 24, 8, 16);
     let end = Instant::now() + Duration::from_secs(40);
     let text = loop {
         let text = backend.transcript(100, false);

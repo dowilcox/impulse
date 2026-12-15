@@ -16,7 +16,7 @@ fn the_shell_does_not_look_like_alacritty() {
         ],
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut text = String::new();
     while Instant::now() < deadline {

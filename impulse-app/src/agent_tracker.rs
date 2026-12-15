@@ -576,8 +576,11 @@ impl TerminalView {
         if self.agent.from_hooks && self.command_running {
             return;
         }
-        let shell = self.backend.child_pid() as i32;
-        let leader = self.backend.foreground_pid().filter(|pid| *pid != shell);
+        let shell = self.shell_pid();
+        let leader = self
+            .backend
+            .foreground_pid()
+            .filter(|pid| Some(*pid) != shell);
         let Some(leader) = leader.filter(|_| self.command_running) else {
             return self.end_agent(cx);
         };

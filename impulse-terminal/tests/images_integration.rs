@@ -80,7 +80,7 @@ fn a_program_shows_images_both_ways() {
         shell_path: script.to_string_lossy().to_string(),
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
 
     wait_for("the placement", || {
         !backend.image_layer().placements.is_empty()

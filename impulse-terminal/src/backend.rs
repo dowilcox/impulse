@@ -69,6 +69,7 @@ fn is_urgent(event: &TerminalEvent) -> bool {
             | E::CommandBlockEnded(_)
             | E::PasswordInputChanged(_)
             | E::ChildExited(_)
+            | E::StartFailed
             | E::Exit
     )
 }
@@ -1188,6 +1189,67 @@ fn pty_password_input(fd: std::os::unix::io::RawFd) -> bool {
     (lflag & libc::ECHO) == 0 && (lflag & libc::ICANON) != 0
 }
 
+/// Held while a shell is started, by each terminal's reader thread in turn.
+/// macOS can't open a PTY that's already closed on exec, so a shell started
+/// beside another could keep the other's PTY open past its end.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// The shell's process and its PTY, as the reader thread has them.
+struct ShellProcess {
+    /// 0 without one.
+    pid: AtomicU32,
+    /// The PTY master, -1 without one.
+    master_fd: AtomicI32,
+}
+
+impl ShellProcess {
+    fn new() -> Self {
+        Self {
+            pid: AtomicU32::new(0),
+            master_fd: AtomicI32::new(-1),
+        }
+    }
+
+    fn started(&self, pid: u32, master_fd: i32) {
+        self.pid.store(pid, Ordering::Release);
+        self.master_fd.store(master_fd, Ordering::Release);
+    }
+
+    fn gone(&self) {
+        self.master_fd.store(-1, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid.load(Ordering::Acquire)).filter(|pid| *pid != 0)
+    }
+
+    fn master_fd(&self) -> Option<i32> {
+        Some(self.master_fd.load(Ordering::Acquire)).filter(|fd| *fd >= 0)
+    }
+}
+
+/// Say in the grid why there's no shell, and that there won't be one.
+fn start_failed(
+    term: &FairMutex<Term<EventProxy>>,
+    changes: &GridChanges,
+    event_tx: &EventSink,
+    error: &str,
+) {
+    log::error!("the shell couldn't be started: {error}");
+    let text: String = error.chars().filter(|c| !c.is_control()).collect();
+    {
+        let mut term = term.lock();
+        let mut processor: Processor = Processor::new();
+        processor.advance(
+            &mut *term,
+            format!("The shell couldn't be started: {text}\r\n").as_bytes(),
+        );
+        changes.written();
+    }
+    let _ = event_tx.send(TerminalEvent::StartFailed);
+}
+
 fn spawn_pty(pty_options: &PtyOptions, window_size: WindowSize) -> io::Result<tty::Pty> {
     // The shell's environment is trimmed by `env -u` (see to_pty_options),
     // not by changing this process's environment.
@@ -1293,6 +1355,12 @@ enum BackendMsg {
         cell_height: u16,
     },
     Shutdown,
+}
+
+/// Where a resize goes: the shell's PTY, or the size to open it with.
+enum PtyWindow<'a> {
+    Open(&'a mut tty::Pty),
+    ToOpen(&'a mut WindowSize),
 }
 
 /// The next queued command. Of resizes one after another only the last
@@ -1427,7 +1495,8 @@ pub fn wait_for_closed_terminals() {
 pub struct TerminalBackend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     cmd_tx: Sender<BackendMsg>,
-    poller: Arc<Poller>,
+    /// None when the system had none to give, so there's no shell either.
+    poller: Option<Arc<Poller>>,
     event_rx: Receiver<TerminalEvent>,
     read_thread: Mutex<Option<JoinHandle<()>>>,
     reader_state: ReaderState,
@@ -1438,7 +1507,7 @@ pub struct TerminalBackend {
     colors: ConfiguredColors,
     /// Palette snapshot shared with the `EventProxy` for OSC color queries.
     query_colors: Arc<RwLock<[RgbColor; 269]>>,
-    child_pid: u32,
+    shell: Arc<ShellProcess>,
     search: Mutex<TerminalSearch>,
     blocks: Arc<Mutex<CommandBlockTracker>>,
     history: Arc<Mutex<CommandHistoryStore>>,
@@ -1458,8 +1527,6 @@ pub struct TerminalBackend {
     damage_version: AtomicU64,
     /// Wakes the frontend when events arrive (see `set_wakeup_callback`).
     notifier: Arc<WakeNotifier>,
-    /// The PTY master, or -1 after the reader thread has closed it.
-    master_fd: Arc<AtomicI32>,
     /// Images programs sent, shared with the reader thread.
     images: Arc<Mutex<ImageStore>>,
     images_enabled: Arc<AtomicBool>,
@@ -1568,14 +1635,17 @@ fn coalesce_events(events: Vec<TerminalEvent>) -> Vec<TerminalEvent> {
 }
 
 impl TerminalBackend {
-    /// Create a new terminal backend and spawn a shell process.
+    /// Create a new terminal backend. Its reader thread starts the shell,
+    /// so the caller doesn't wait for that; input, resizes and `close` work
+    /// meanwhile. If it can't be started, the grid says so
+    /// (`TerminalEvent::StartFailed`).
     pub fn new(
         config: TerminalConfig,
         cols: u16,
         rows: u16,
         cell_width: u16,
         cell_height: u16,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let (raw_event_tx, event_rx) = crossbeam_channel::unbounded();
         let notifier = Arc::new(WakeNotifier::new());
         let event_tx = EventSink {
@@ -1630,22 +1700,9 @@ impl TerminalBackend {
             cell_width,
             cell_height,
         };
-        let mut pty = spawn_pty(&pty_options, window_size)
-            .map_err(|e| format!("Failed to create PTY: {e}"))?;
-        let child_pid = pty.child().id();
-        let master_fd = {
-            use std::os::unix::io::AsRawFd;
-            Arc::new(AtomicI32::new(pty.reader().as_raw_fd()))
-        };
-        let master_fd_clone = Arc::clone(&master_fd);
-        let history_context = CommandHistoryContext {
-            session_id: Some(format!("terminal:{child_pid}")),
-            shell: shell_name_from_path(&config.shell_path),
-            git_branch: None,
-        };
-
-        let poller =
-            Arc::new(Poller::new().map_err(|e| format!("Failed to create PTY poller: {e}"))?);
+        let shell = Arc::new(ShellProcess::new());
+        let shell_clone = Arc::clone(&shell);
+        let shell_name = shell_name_from_path(&config.shell_path);
 
         let mut tracker = CommandBlockTracker::new();
         if let Some(row) = restored_end {
@@ -1672,23 +1729,27 @@ impl TerminalBackend {
         let changes_clone = Arc::clone(&changes);
         let wakeup_pending_clone = Arc::clone(&wakeup_pending);
         let password_input_clone = Arc::clone(&password_input);
-        let poller_clone = Arc::clone(&poller);
+        let failed_tx = event_tx.clone();
         let reader_state = ReaderState::default();
         let done = ReaderDone(reader_state.clone());
+        // Here rather than on the thread, so whatever is queued meanwhile
+        // can wake it.
+        let poller = Poller::new().map(Arc::new);
+        let shared_poller = poller.as_ref().ok().cloned();
         let read_thread = std::thread::Builder::new()
             .name("impulse-pty-reader".into())
             .spawn(move || {
                 let _done = done;
                 Self::read_loop(
-                    master_fd_clone,
-                    pty,
+                    shell_clone,
+                    (pty_options, window_size),
                     term_clone,
                     event_tx,
                     cmd_rx,
-                    poller_clone,
+                    poller,
                     blocks_clone,
                     history_clone,
-                    history_context,
+                    shell_name,
                     wakeup_pending_clone,
                     changes_clone,
                     password_input_clone,
@@ -1698,14 +1759,15 @@ impl TerminalBackend {
                     replies,
                 );
             })
-            .map_err(|e| format!("Failed to spawn read thread: {e}"))?;
+            .inspect_err(|error| start_failed(&term, &changes, &failed_tx, &error.to_string()))
+            .ok();
 
-        Ok(Self {
+        Self {
             term,
             cmd_tx,
-            poller,
+            poller: shared_poller,
             event_rx,
-            read_thread: Mutex::new(Some(read_thread)),
+            read_thread: Mutex::new(read_thread),
             reader_state,
             cols,
             rows,
@@ -1713,7 +1775,7 @@ impl TerminalBackend {
             cell_height,
             colors,
             query_colors,
-            child_pid,
+            shell,
             search: Mutex::new(TerminalSearch::new()),
             blocks,
             history,
@@ -1724,29 +1786,36 @@ impl TerminalBackend {
             changes,
             damage_version: AtomicU64::new(0),
             notifier,
-            master_fd,
             images,
             images_enabled,
             cell_pixels,
-        })
+        }
     }
 
-    /// The PTY read loop — runs on a dedicated thread.
+    /// Wake the reader thread for what was queued.
+    fn wake_reader(&self) {
+        if let Some(poller) = &self.poller {
+            let _ = poller.notify();
+        }
+    }
+
+    /// The PTY read loop — runs on a dedicated thread. Starts the shell
+    /// first, unless the terminal was closed by then.
     ///
     /// Reads bytes from the PTY, scans for OSC sequences, feeds data to
     /// alacritty's terminal state machine, and processes commands from the
     /// main thread (input, resize, shutdown).
     #[allow(clippy::too_many_arguments)]
     fn read_loop(
-        master_fd: Arc<AtomicI32>,
-        mut pty: tty::Pty,
+        shell: Arc<ShellProcess>,
+        (pty_options, mut window_size): (PtyOptions, WindowSize),
         term: Arc<FairMutex<Term<EventProxy>>>,
         event_tx: EventSink,
         cmd_rx: Receiver<BackendMsg>,
-        poller: Arc<Poller>,
+        poller: io::Result<Arc<Poller>>,
         blocks: Arc<Mutex<CommandBlockTracker>>,
         history: Arc<Mutex<CommandHistoryStore>>,
-        history_context: CommandHistoryContext,
+        shell_name: Option<String>,
         wakeup_pending: Arc<AtomicBool>,
         changes: Arc<GridChanges>,
         password_input: Arc<AtomicBool>,
@@ -1759,44 +1828,18 @@ impl TerminalBackend {
         ),
         replies: Replies,
     ) {
-        // Invalidate the shared master fd before `pty` (a parameter, dropped
-        // after every local) closes it, so it's never queried once reused.
-        struct ForgetFd(Arc<AtomicI32>);
-        impl Drop for ForgetFd {
-            fn drop(&mut self) {
-                self.0.store(-1, Ordering::Release);
-            }
-        }
-        let _forget_fd = ForgetFd(master_fd);
-        // Make sure the child is gone before `pty` waits for it on drop.
-        struct StopChild(u32, i32);
-        impl Drop for StopChild {
-            fn drop(&mut self) {
-                stop_child(self.0, self.1);
-            }
-        }
-        let _stop_child = {
-            use std::os::unix::io::AsRawFd;
-            StopChild(pty.child().id(), pty.reader().as_raw_fd())
-        };
-
         let mut buf = [0u8; 0x10000]; // 64KB read buffer
         let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback, replies)
             .with_images(Arc::clone(&images), images_enabled, cell_pixels)
             .with_changes(Arc::clone(&changes));
 
-        #[cfg(unix)]
-        let master_fd = {
-            use std::os::unix::io::AsRawFd;
-            pty.reader().as_raw_fd()
-        };
         let mut password_input_active = false;
 
         let mut pending_input: VecDeque<u8> = VecDeque::new();
 
         // Helper closure: process a single BackendMsg. Returns false on Shutdown.
         let handle_cmd =
-            |msg: BackendMsg, pty: &mut tty::Pty, pending_input: &mut VecDeque<u8>| -> bool {
+            |msg: BackendMsg, window: PtyWindow, pending_input: &mut VecDeque<u8>| -> bool {
                 match msg {
                     BackendMsg::Input(data) => {
                         queue_input(pending_input, data, false);
@@ -1818,7 +1861,10 @@ impl TerminalBackend {
                             cell_width,
                             cell_height,
                         };
-                        pty.on_resize(ws);
+                        match window {
+                            PtyWindow::Open(pty) => pty.on_resize(ws),
+                            PtyWindow::ToOpen(size) => *size = ws,
+                        }
                         let size = TermSize {
                             columns: cols as usize,
                             screen_lines: rows as usize,
@@ -1837,6 +1883,63 @@ impl TerminalBackend {
                 }
             };
 
+        let mut held = None;
+        let spawned = {
+            let _turn = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            // What was asked for while the thread started or waited its turn.
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
+                let window = PtyWindow::ToOpen(&mut window_size);
+                if !handle_cmd(msg, window, &mut pending_input) {
+                    return;
+                }
+            }
+            poller.and_then(|poller| Ok((spawn_pty(&pty_options, window_size)?, poller)))
+        };
+        let (mut pty, poller) = match spawned {
+            Ok(started) => started,
+            Err(error) => {
+                start_failed(&term, &changes, &event_tx, &error.to_string());
+                // What it says still follows the pane's size.
+                while let Some(msg) = held.take().or_else(|| cmd_rx.recv().ok()) {
+                    let window = PtyWindow::ToOpen(&mut window_size);
+                    if !handle_cmd(msg, window, &mut pending_input) {
+                        break;
+                    }
+                    pending_input.clear();
+                }
+                return;
+            }
+        };
+        let pid = pty.child().id();
+        let master_fd = {
+            use std::os::unix::io::AsRawFd;
+            pty.reader().as_raw_fd()
+        };
+        // Known before any output of the shell's is handled.
+        shell.started(pid, master_fd);
+        // Forgotten before `pty` (dropped after what's declared below it)
+        // closes the fd and reaps the shell, so neither is used once reused.
+        struct Forget(Arc<ShellProcess>);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                self.0.gone();
+            }
+        }
+        let _forget = Forget(shell);
+        // Make sure the child is gone before `pty` waits for it on drop.
+        struct StopChild(u32, i32);
+        impl Drop for StopChild {
+            fn drop(&mut self) {
+                stop_child(self.0, self.1);
+            }
+        }
+        let _stop_child = StopChild(pid, master_fd);
+        let history_context = CommandHistoryContext {
+            session_id: Some(format!("terminal:{pid}")),
+            shell: shell_name,
+            git_branch: None,
+        };
+
         let poll_opts = PollMode::Level;
         let mut interest = PollingEvent::readable(0);
         if let Err(err) = unsafe { pty.register(&poller, interest, poll_opts) } {
@@ -1847,13 +1950,12 @@ impl TerminalBackend {
 
         let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
         let mut writable_registered = false;
-        let mut held = None;
 
         'event_loop: loop {
             // Drain all pending commands first (non-blocking), among them
             // the answers to queries in the output just read.
             while let Some(msg) = next_command(&cmd_rx, &mut held) {
-                if !handle_cmd(msg, &mut pty, &mut pending_input) {
+                if !handle_cmd(msg, PtyWindow::Open(&mut pty), &mut pending_input) {
                     break 'event_loop;
                 }
             }
@@ -1907,7 +2009,7 @@ impl TerminalBackend {
             // A command-channel notify wakes the poller with no events. Drain
             // commands immediately instead of waiting for the next PTY event.
             while let Some(msg) = next_command(&cmd_rx, &mut held) {
-                if !handle_cmd(msg, &mut pty, &mut pending_input) {
+                if !handle_cmd(msg, PtyWindow::Open(&mut pty), &mut pending_input) {
                     break 'event_loop;
                 }
             }
@@ -2015,7 +2117,7 @@ impl TerminalBackend {
     pub fn write(&self, data: &[u8]) {
         if !data.is_empty() {
             let _ = self.cmd_tx.send(BackendMsg::Input(data.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -2025,7 +2127,7 @@ impl TerminalBackend {
     pub fn reply(&self, data: &[u8]) {
         if !data.is_empty() {
             let _ = self.cmd_tx.send(BackendMsg::Reply(data.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -2054,7 +2156,7 @@ impl TerminalBackend {
             cell_width,
             cell_height,
         });
-        let _ = self.poller.notify();
+        self.wake_reader();
     }
 
     /// Call `callback` (from the PTY reader thread) when events are waiting
@@ -2066,6 +2168,12 @@ impl TerminalBackend {
     pub fn set_wakeup_callback(&self, callback: Option<Box<dyn Fn(bool) + Send + Sync>>) {
         if let Ok(mut slot) = self.notifier.callback.lock() {
             *slot = callback;
+            // Events that came before it.
+            if let Some(callback) = slot.as_ref() {
+                if !self.notifier.armed.load(Ordering::Acquire) {
+                    callback(!self.notifier.urgent_armed.load(Ordering::Acquire));
+                }
+            }
         }
     }
 
@@ -2876,18 +2984,17 @@ impl TerminalBackend {
         (self.cols, self.rows)
     }
 
-    /// Get the PID of the child shell process.
-    pub fn child_pid(&self) -> u32 {
-        self.child_pid
+    /// The shell's process id: None until the reader thread has started it,
+    /// and once it's gone.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.shell.pid()
     }
 
     /// The process group in the foreground of the PTY (the shell itself, or
-    /// the program it's running), or None once the terminal has closed.
+    /// the program it's running), or None before the shell has started and
+    /// once the terminal has closed.
     pub fn foreground_pid(&self) -> Option<i32> {
-        let fd = self.master_fd.load(Ordering::Acquire);
-        if fd < 0 {
-            return None;
-        }
+        let fd = self.shell.master_fd()?;
         let pgid = unsafe { libc::tcgetpgrp(fd) };
         (pgid > 0).then_some(pgid)
     }
@@ -2914,7 +3021,7 @@ impl TerminalBackend {
         if emit {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             let _ = self.cmd_tx.send(BackendMsg::Input(seq.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -2924,7 +3031,7 @@ impl TerminalBackend {
     pub fn close(&self) {
         self.reader_state.closing();
         let _ = self.cmd_tx.send(BackendMsg::Shutdown);
-        let _ = self.poller.notify();
+        self.wake_reader();
         // Dropping the handle detaches the thread.
         drop(self.read_thread.lock().ok().and_then(|mut h| h.take()));
     }
@@ -2934,7 +3041,7 @@ impl TerminalBackend {
     /// process or PTY close hangs.
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(BackendMsg::Shutdown);
-        let _ = self.poller.notify();
+        self.wake_reader();
         let handle = self.read_thread.lock().ok().and_then(|mut h| h.take());
         if let Some(handle) = handle {
             let (done_tx, done_rx) = mpsc::channel();

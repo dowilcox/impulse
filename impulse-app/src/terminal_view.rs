@@ -896,8 +896,7 @@ impl TerminalView {
             size.1,
             f32::from(metrics.width) as u16,
             f32::from(metrics.height) as u16,
-        )
-        .expect("terminal backend");
+        );
         // Commands to start with wait for the shell's first prompt, so they
         // run as typed ones do (written before it, the tty echoes them and
         // their output can go missing); a shell without integration gets
@@ -955,6 +954,8 @@ impl TerminalView {
             }) else {
                 break;
             };
+            // Still starting, or on its way out.
+            let Some(pid) = pid else { continue };
             let dir = cx
                 .background_executor()
                 .spawn(async move { process_cwd(pid) })
@@ -1210,12 +1211,13 @@ impl TerminalView {
         }
         self.backend
             .foreground_pid()
-            .is_none_or(|foreground| foreground == self.shell_pid())
+            .is_none_or(|foreground| Some(foreground) == self.shell_pid())
     }
 
-    /// The shell's process id.
-    pub fn shell_pid(&self) -> i32 {
-        self.backend.child_pid() as i32
+    /// The shell's process id, while it runs (it's started in the
+    /// background, so a new terminal has none for a moment).
+    pub fn shell_pid(&self) -> Option<i32> {
+        i32::try_from(self.backend.child_pid()?).ok()
     }
 
     /// New theme or terminal settings.
@@ -1373,6 +1375,8 @@ impl TerminalView {
                     self.exited = Some(code);
                     cx.emit(TerminalViewEvent::Exited);
                 }
+                // The pane stays open: the grid says why.
+                TerminalEvent::StartFailed => self.exited = Some(-1),
                 _ => {}
             }
         }
@@ -4584,7 +4588,7 @@ mod pace_tests {
             shell_args: vec!["-c".into(), "printf done; sleep 60".into()],
             ..TerminalConfig::default()
         };
-        let backend = TerminalBackend::new(config, 20, 3, 8, 16).expect("a shell");
+        let backend = TerminalBackend::new(config, 20, 3, 8, 16);
         let end = Instant::now() + Duration::from_secs(20);
         while !backend.transcript(3, false).contains("done") {
             assert!(Instant::now() < end, "no output");

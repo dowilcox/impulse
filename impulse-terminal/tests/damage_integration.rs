@@ -12,7 +12,7 @@ fn backend(script: &str, rows: u16) -> TerminalBackend {
         shell_args: vec!["-c".into(), script.into()],
         ..TerminalConfig::default()
     };
-    TerminalBackend::new(config, 10, rows, 8, 16).expect("spawn backend")
+    TerminalBackend::new(config, 10, rows, 8, 16)
 }
 
 fn wait_for(backend: &TerminalBackend, text: &str) {

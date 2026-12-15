@@ -23,7 +23,7 @@ fn run(shell: &str, shell_args: Vec<String>) -> (Vec<TerminalEvent>, TerminalBac
         shell_args,
         ..TerminalConfig::default()
     };
-    let backend = TerminalBackend::new(config, 80, 24, 8, 16).expect("spawn backend");
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
     let mut events = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && !events.iter().any(|e| matches!(e, TerminalEvent::Exit)) {
