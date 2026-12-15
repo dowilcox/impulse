@@ -10,8 +10,8 @@
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::App;
@@ -254,19 +254,42 @@ fn serve(mut stream: UnixStream, tx: async_channel::Sender<Incoming>) {
     {
         return;
     }
-    // Until the answer comes, or the caller hangs up (its `impulse` was
-    // stopped): then the receiver goes, and requests that wait (`tasks
-    // wait`, an agent's Finish) see their reply closed and stop.
-    loop {
-        match reply_rx.try_recv() {
-            Ok(response) => return send(&mut writer, &response),
-            Err(async_channel::TryRecvError::Closed) => return,
-            Err(async_channel::TryRecvError::Empty) => {}
-        }
-        if hung_up(&writer, Duration::from_millis(250)) {
-            return;
-        }
+    if let Some(response) = wait_for_answer(&writer, reply_rx) {
+        send(&mut writer, &response);
     }
+    // Ends the connection now, not once the hang-up watcher, which holds it
+    // too, looks again.
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+}
+
+/// The answer, as soon as it comes, or `None` once the caller hangs up (its
+/// `impulse` was stopped): then the receiver closes, and requests that wait
+/// (`tasks wait`, an agent's Finish) see their reply closed and stop.
+///
+/// The hang-up is watched for on a thread of its own, so that the answer
+/// never waits for a look at the socket: agents' hooks wait for theirs on
+/// every edit and command.
+fn wait_for_answer(
+    stream: &UnixStream,
+    reply: async_channel::Receiver<ControlResponse>,
+) -> Option<ControlResponse> {
+    let answered = Arc::new(AtomicBool::new(false));
+    if let Ok(stream) = stream.try_clone() {
+        let (reply, answered) = (reply.clone(), answered.clone());
+        let _ = std::thread::Builder::new()
+            .name("impulse-control-hangup".into())
+            .spawn(move || {
+                while !answered.load(Ordering::Acquire) {
+                    if hung_up(&stream, Duration::from_millis(250)) {
+                        reply.close();
+                        return;
+                    }
+                }
+            });
+    }
+    let response = reply.recv_blocking().ok();
+    answered.store(true, Ordering::Release);
+    response
 }
 
 /// Wait up to `wait` for the peer to close its end (it sends nothing after
@@ -388,5 +411,39 @@ pub fn descends(caller: Option<i32>, ancestor: i32) -> bool {
 pub fn stop() {
     if let Some(path) = SOCKET.get() {
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_goes_out_as_soon_as_it_comes() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let sent = Instant::now();
+            tx.send_blocking(ControlResponse::failure("answer"))
+                .unwrap();
+            sent
+        });
+        assert!(wait_for_answer(&ours, rx).is_some());
+        let waited = sender.join().unwrap().elapsed();
+        // It used to wait for the next look at the socket, 250 ms apart.
+        assert!(waited < Duration::from_millis(100), "{waited:?}");
+    }
+
+    #[test]
+    fn a_caller_that_hangs_up_closes_the_reply() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (tx, rx) = async_channel::bounded::<ControlResponse>(1);
+        let waiting = std::thread::spawn(move || wait_for_answer(&ours, rx));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!tx.is_closed());
+        drop(theirs);
+        assert!(waiting.join().unwrap().is_none());
+        assert!(tx.is_closed());
     }
 }
