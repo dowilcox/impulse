@@ -654,6 +654,9 @@ pub struct TerminalView {
     marked: Option<String>,
     /// The grid's cursor.
     caret: Blink,
+    /// The parts drawn on their own.
+    grid: Entity<TerminalGrid>,
+    controls: Entity<TerminalControls>,
     /// `IMPULSE_PANE_TOKEN`: how `impulse` in this terminal names it.
     pub token: String,
     /// The id of the terminal whose agent opened this one (open_terminal):
@@ -919,6 +922,14 @@ impl TerminalView {
             });
         });
 
+        let terminal = cx.weak_entity();
+        let grid = cx.new(|_| TerminalGrid {
+            terminal: terminal.clone(),
+        });
+        let controls = cx.new(|_| TerminalControls { terminal });
+        cx.observe_self(|view, cx| view.grid.update(cx, |_, cx| cx.notify()))
+            .detach();
+
         let shell_path = impulse_kit::shell::login::default_shell_path();
         let lookup = CommandLookup::new();
         let editor = cx.new(|cx| {
@@ -979,6 +990,8 @@ impl TerminalView {
             window_handle: window.window_handle(),
             marked: None,
             caret: Blink::default(),
+            grid,
+            controls,
             editor,
             bar: InputBar::default(),
             shell: ShellType::detect(&shell_path),
@@ -3962,13 +3975,9 @@ impl TerminalView {
         self.editor.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
-}
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The window it's in now (the Quick Terminal's comes back in a new
-        // one; a tab can move): blinking and attention follow it.
-        self.window_handle = window.window_handle();
+    /// The grid and what's drawn over it, for `TerminalGrid`.
+    fn render_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.pace.drawn();
         let view = cx.entity();
         let focused = self.focus.is_focused(window);
@@ -3979,48 +3988,6 @@ impl Render for TerminalView {
             && !self.bar_shown(cx)
             && SettingsStore::get(cx).terminal_cursor_blink;
         self.caret.drawn(blinks, |view| &mut view.caret, cx);
-        let contains_focus = self.focus_handle().contains_focused(window, cx);
-        if contains_focus {
-            self.note_active();
-        }
-        self.agent_note_watched(window, cx);
-        // A program taking the grid (or giving it back) moves the keyboard
-        // between the grid and the bar.
-        let mode = self.backend.mode();
-        let raw = mode.intersects(
-            TerminalMode::BRACKETED_PASTE
-                | TerminalMode::MOUSE_REPORT_CLICK
-                | TerminalMode::MOUSE_MOTION
-                | TerminalMode::MOUSE_DRAG,
-        );
-        let direct = mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw;
-        if direct != self.direct {
-            self.direct = direct;
-            if direct {
-                self.close_menu(cx);
-            }
-            if contains_focus {
-                cx.defer_in(window, |view, window, cx| view.focus(window, cx));
-            }
-        }
-        // Back at the prompt after a command: the bar takes the keyboard.
-        if std::mem::take(&mut self.focus_bar_pending)
-            && focused
-            && self.find.is_none()
-            && self.bar_shown(cx)
-        {
-            cx.defer_in(window, |view, window, cx| view.focus(window, cx));
-        }
-        let bottom = if self.bar_shown(cx) {
-            Some(if self.has_live_bar() {
-                self.input_bar(window, cx)
-            } else {
-                let height = self.bar_height(window, cx);
-                self.bar_placeholder(height)
-            })
-        } else {
-            None
-        };
         let link_cursor = self.hover_link.is_some();
         let toolbar = self.block_toolbar(cx);
         let bounds_cell = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
@@ -4048,16 +4015,14 @@ impl Render for TerminalView {
                     (0..grid.rows).map(|row| grid.row_text(row).text).collect();
                 impulse_kit::accessible_text::AccessibleText::new(&lines).string
             });
-        let grid = div()
+        div()
             .id("terminal")
             .role(gpui_kit::Role::Terminal)
             .aria_label(format!("Terminal, {}", self.title))
             .when_some(screen_text, |d, text| d.aria_value(text))
             .track_focus(&self.focus)
             .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .when(link_cursor, |d| d.cursor_pointer())
             .when(!link_cursor, |d| d.cursor(gpui_kit::CursorStyle::IBeam))
             .on_key_down(cx.listener(Self::key_down))
@@ -4202,7 +4167,107 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .children(toolbar);
+            .children(toolbar)
+            .into_any_element()
+    }
+
+    /// The agent's toolbelt and the input bar, for `TerminalControls`.
+    fn render_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bottom = if self.bar_shown(cx) {
+            Some(if self.has_live_bar() {
+                self.input_bar(window, cx)
+            } else {
+                let height = self.bar_height(window, cx);
+                self.bar_placeholder(height)
+            })
+        } else {
+            None
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(self.agent_bar(window, cx))
+            .children(bottom)
+            .into_any_element()
+    }
+
+    /// Draw the input bar and the toolbelt again, and not the grid: for
+    /// what only they show. `cx.notify()` draws all of it.
+    pub(crate) fn notify_controls(&self, cx: &mut Context<Self>) {
+        self.controls.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// The grid as a view of its own, cached: a blink in the input bar, typing
+/// there, its spinner and the toolbelt's clock draw a frame in which the
+/// grid is the last one's. `TerminalView` itself can't be cached for that,
+/// as GPUI reuses nothing inside a cached view it draws again. Every
+/// `cx.notify()` of the terminal draws it (`TerminalView::new`).
+pub(crate) struct TerminalGrid {
+    terminal: gpui_kit::WeakEntity<TerminalView>,
+}
+
+impl Render for TerminalGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.terminal
+            .update(cx, |view, cx| view.render_grid(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+/// The toolbelt and the input bar: see `TerminalView::notify_controls`.
+pub(crate) struct TerminalControls {
+    terminal: gpui_kit::WeakEntity<TerminalView>,
+}
+
+impl Render for TerminalControls {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.terminal
+            .update(cx, |view, cx| view.render_controls(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window it's in now (the Quick Terminal's comes back in a new
+        // one; a tab can move): blinking and attention follow it.
+        self.window_handle = window.window_handle();
+        let focused = self.focus.is_focused(window);
+        let contains_focus = self.focus_handle().contains_focused(window, cx);
+        if contains_focus {
+            self.note_active();
+        }
+        self.agent_note_watched(window, cx);
+        // A program taking the grid (or giving it back) moves the keyboard
+        // between the grid and the bar.
+        let mode = self.backend.mode();
+        let raw = mode.intersects(
+            TerminalMode::BRACKETED_PASTE
+                | TerminalMode::MOUSE_REPORT_CLICK
+                | TerminalMode::MOUSE_MOTION
+                | TerminalMode::MOUSE_DRAG,
+        );
+        let direct = mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw;
+        if direct != self.direct {
+            self.direct = direct;
+            if direct {
+                self.close_menu(cx);
+            }
+            if contains_focus {
+                cx.defer_in(window, |view, window, cx| view.focus(window, cx));
+            }
+        }
+        // Back at the prompt after a command: the bar takes the keyboard.
+        if std::mem::take(&mut self.focus_bar_pending)
+            && focused
+            && self.find.is_none()
+            && self.bar_shown(cx)
+        {
+            cx.defer_in(window, |view, window, cx| view.focus(window, cx));
+        }
         div()
             .id("terminal-pane")
             .track_focus(&self.root_focus)
@@ -4226,11 +4291,18 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_top))
             .on_action(cx.listener(Self::scroll_bottom))
             .children(self.find_bar(cx))
-            .child(grid)
+            // Laid out by its style: a cached view isn't measured.
+            .child(
+                self.grid.clone().cached(
+                    gpui_kit::StyleRefinement::default()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
+                ),
+            )
             .children(self.link_tooltip())
             .children(self.image_peek_view())
-            .children(self.agent_bar(window, cx))
-            .children(bottom)
+            .child(self.controls.clone())
             .children(self.block_menu(cx))
     }
 }

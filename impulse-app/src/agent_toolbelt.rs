@@ -148,7 +148,7 @@ impl TerminalView {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let _ = this.update(cx, |view, cx| {
                     view.agent.toolbelt_tick = None;
-                    cx.notify();
+                    view.notify_controls(cx);
                 });
             }));
         }
