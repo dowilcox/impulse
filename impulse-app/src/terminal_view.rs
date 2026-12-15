@@ -2776,12 +2776,21 @@ impl Frame {
             paint_on_baseline(&line, point(x, baseline), window, cx);
         }
         let room = bounds.size.width - px(PADDING * 2.) - status_width - px(16.);
-        let full = format!("\u{276F} {command}");
-        let mut chars: Vec<char> = full.chars().collect();
+        // No more of the command is shaped than could fit, its characters
+        // half a cell wide; then it's cut where the shaped text runs out of
+        // room.
+        let most = (f32::from(room / m.width).max(1.) * 2.) as usize + 3;
+        let full: String = ['\u{276F}', ' ']
+            .into_iter()
+            .chain(command.chars())
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(most)
+            .collect();
+        let whole = full.chars().count() < most;
         let mut line = shape(full.clone(), m.font_size, rgba(muted).into(), window);
-        while line.width > room && chars.len() > 3 {
-            chars.pop();
-            let cut: String = chars.iter().collect::<String>() + "\u{2026}";
+        if !whole || line.width > room {
+            let end = header_cut(&full, room - m.width, |index| line.x_for_index(index));
+            let cut = format!("{}\u{2026}", &full[..end]);
             line = shape(cut, m.font_size, rgba(muted).into(), window);
         }
         paint_on_baseline(
@@ -3646,6 +3655,19 @@ fn chip_font_size(font_size: Pixels) -> Pixels {
     px((f32::from(font_size) * 0.85).round())
 }
 
+/// Where to cut the sticky header's `text` to fit in `room`, never before
+/// its third character: `x` is where the character starting at a byte does.
+fn header_cut(text: &str, room: Pixels, x: impl Fn(usize) -> Pixels) -> usize {
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .skip(1)
+        .chain([text.len()])
+        .collect();
+    let fit = ends.partition_point(|end| x(*end) <= room);
+    ends[fit.saturating_sub(1).max(2).min(ends.len() - 1)]
+}
+
 /// Paint `line` with its baseline at `at.y`: with a line height of just
 /// its ascent plus descent, GPUI puts the baseline `ascent` down.
 fn paint_on_baseline(line: &ShapedLine, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
@@ -4443,6 +4465,20 @@ mod pointer_tests {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn the_sticky_header_cuts_at_a_character_that_fits() {
+        // Ten wide each, the é two bytes long.
+        let text = "\u{276F} caf\u{e9} noir";
+        let x = |index: usize| px(text[..index].chars().count() as f32 * 10.);
+        let cut = |room: f32| &text[..header_cut(text, px(room), x)];
+        assert_eq!(cut(60.), "\u{276F} caf\u{e9}");
+        assert_eq!(cut(59.), "\u{276F} caf");
+        assert_eq!(cut(500.), text);
+        // Never less than its third character.
+        assert_eq!(cut(0.), "\u{276F} c");
+        assert_eq!(cut(-20.), "\u{276F} c");
+    }
 
     fn cell(ch: char, flags: CellFlags) -> Cell {
         Cell {
