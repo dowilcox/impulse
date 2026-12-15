@@ -147,19 +147,14 @@ pub fn diffs_in_scope(
     let mut changes = Vec::with_capacity(diff.deltas().len());
     let mut indices = Vec::with_capacity(diff.deltas().len());
     // A path listed twice (a file that became a symlink: deleted and added)
-    // shows its deletion both times, as `file_diff` does.
-    let mut deleted = HashMap::new();
+    // shows the first of the two both times, as `find_delta` has it for
+    // `file_diff`, and so for staging one of its hunks.
+    let mut first = HashMap::new();
     for (index, delta) in diff.deltas().enumerate() {
         if let Some(change) = file_change(&delta) {
-            if change.status == ChangeStatus::Deleted {
-                deleted.insert(change.path.clone(), index);
-            }
-            indices.push(index);
+            indices.push(*first.entry(change.path.clone()).or_insert(index));
             changes.push(change);
         }
-    }
-    for (change, index) in changes.iter().zip(&mut indices) {
-        *index = deleted.get(&change.path).copied().unwrap_or(*index);
     }
     if !report(ScopeDiff::Files(changes.clone())) {
         return Ok(());

@@ -13,14 +13,21 @@ fn lines(name: &str, count: usize) -> String {
     (0..count).map(|i| format!("{name} line {i}\n")).collect()
 }
 
+/// `path` as a symlink to `target`, in place of what's there.
+fn link(repo: &TempRepo, path: &str, target: &str) {
+    let path = format!("{}/{path}", repo.root);
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(target, &path).unwrap();
+}
+
 fn make_dir(repo: &TempRepo, path: &str) {
     std::fs::create_dir_all(std::path::Path::new(&repo.root).join(path)).unwrap();
 }
 
 /// Renames, binary, large, long and truncated files, files without a final
 /// newline, untracked and ignored files and folders (empty ones too), a
-/// nested repository, a symlink where a file was, odd names, and a merge
-/// conflict; staged, unstaged, committed and stashed.
+/// nested repository, symlinks where files were and a file where a symlink
+/// was, odd names, and a merge conflict; staged, unstaged, committed and stashed.
 pub fn build(repo: &TempRepo) -> Messy {
     let long = lines("long", 32_000);
     let wide = "x".repeat(25_000);
@@ -39,6 +46,8 @@ pub fn build(repo: &TempRepo) -> Messy {
             ("src/deleted_staged.rs", &lines("deleted staged", 20)),
             ("src/uncached/only.rs", &lines("uncached", 20)),
             ("src/link.txt", "soon a link\n"),
+            ("src/link_staged.txt", "soon a staged link\n"),
+            ("src/link_committed.txt", "soon a committed link\n"),
             ("src/no newline.txt", "one\ntwo"),
             ("src/spaces.txt", "a b\nc d\n"),
             ("src/été.txt", "un\n"),
@@ -72,6 +81,7 @@ pub fn build(repo: &TempRepo) -> Messy {
     repo.write("added_huge.txt", &huge.replace('c', "d"));
     repo.write("attributed.dat", "two\n");
     repo.write("new.dat", "new\n");
+    link(repo, "src/link_committed.txt", "edited.rs");
     repo.git(&["add", "."]).unwrap();
     repo.git(&["commit", "-qm", "large changes"]).unwrap();
 
@@ -115,8 +125,12 @@ pub fn build(repo: &TempRepo) -> Messy {
         .unwrap();
     // Where a renamed file was, an untracked one.
     repo.write("src/moved.rs", "something else\n");
-    std::fs::remove_file(format!("{}/src/link.txt", repo.root)).unwrap();
-    std::os::unix::fs::symlink("edited.rs", format!("{}/src/link.txt", repo.root)).unwrap();
+    link(repo, "src/link.txt", "edited.rs");
+    link(repo, "src/link_staged.txt", "both.rs");
+    repo.remove("src/link_committed.txt");
+    repo.write("src/link_committed.txt", "a file again\n");
+    repo.git(&["add", "src/link_staged.txt", "src/link_committed.txt"])
+        .unwrap();
     repo.write("src/no newline.txt", "one\ntwo\n");
     repo.write("src/spaces.txt", "a  b\nc d\n");
     repo.write("src/été.txt", "deux\n");

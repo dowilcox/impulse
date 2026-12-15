@@ -5,8 +5,10 @@ mod common;
 
 use common::messy::{self, Messy};
 use common::{setup, TempRepo};
+use impulse_git::operations::{self, PatchTarget};
+use impulse_git::patch::PatchSelection;
 use impulse_git::scoped_diff::{changed_files_in_scope, diffs_in_scope, file_diff, ScopeDiff};
-use impulse_git::{DiffOptions, DiffScope, FileChange, FileDiff, GitError};
+use impulse_git::{ChangeStatus, DiffOptions, DiffScope, FileChange, FileDiff, GitError};
 
 type Files = (Vec<FileChange>, Vec<Result<FileDiff, GitError>>);
 
@@ -121,6 +123,39 @@ fn copies_and_their_sources_keep_their_own_diffs() {
         .lines
         .iter()
         .any(|l| l.content == "line thirty"));
+}
+
+#[test]
+fn a_staged_link_in_a_file_s_place_is_shown_and_unstaged() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "a file\n"), ("b.txt", "b\n")], "one");
+    repo.remove("a.txt");
+    std::os::unix::fs::symlink("b.txt", format!("{}/a.txt", repo.root)).unwrap();
+    repo.git(&["add", "-A"]).unwrap();
+    let options = DiffOptions::default();
+    compare(&repo.root, &DiffScope::Staged, "a staged link");
+    compare(&repo.root, &DiffScope::Uncommitted, "a staged link");
+    let (_, diffs) = at_once(&repo.root, &DiffScope::Staged, &options).unwrap();
+    let link = diffs
+        .iter()
+        .flatten()
+        .find(|diff| diff.status == ChangeStatus::Added)
+        .expect("the link");
+    assert_eq!(link.hunks[0].lines[0].content, "b.txt");
+
+    // Its hunk is the one `apply` finds there.
+    let shown = [(0, link.hunk_ids[0].clone())].into();
+    operations::apply(
+        PatchTarget::Unstage,
+        &PatchSelection::whole_hunks(&[0]),
+        "a.txt",
+        None,
+        &shown,
+        &options,
+        &repo.root,
+    )
+    .unwrap();
 }
 
 #[test]
