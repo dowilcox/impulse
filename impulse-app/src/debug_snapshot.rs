@@ -71,6 +71,16 @@ pub(crate) fn checks_kept() -> bool {
     *CHECKS.get_or_init(|| is_active() && std::env::var_os("IMPULSE_SNAPSHOT_CHECK_KEPT").is_some())
 }
 
+thread_local! {
+    static DRAWING_AFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The frame being drawn is `check_kept`'s own, every view in it drawn
+/// again: not one to count.
+pub(crate) fn drawing_afresh() -> bool {
+    DRAWING_AFRESH.get()
+}
+
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
         Some(rest) => crate::workspace::home()
@@ -499,6 +509,13 @@ pub fn run(cx: &mut App) {
         cx.notify();
     });
     keep_hidden(cx);
+    if checks_kept() {
+        // One that fades out looks different a moment later.
+        gpui_kit::component::Theme::set_scrollbar_mode(
+            gpui_kit::component::scroll::ScrollbarMode::Always,
+            cx,
+        );
+    }
     #[cfg(target_os = "macos")]
     keep_drawing(cx);
     cx.spawn(async move |cx| {
@@ -2175,7 +2192,8 @@ async fn hold_still(cx: &mut AsyncApp) {
 /// one with every view drawn again. Where it doesn't, something changed
 /// without notifying the view that shows it: both images are written, and
 /// it's reported as a failure. A terminal's pane is left out (its program
-/// may write in between), and the working rings stand still.
+/// may write in between), the working rings stand still, and scrollbars
+/// don't fade out.
 #[cfg(all(target_os = "macos", feature = "snapshot"))]
 fn check_kept(cx: &mut App) {
     let Some(config) = config() else {
@@ -2186,7 +2204,10 @@ fn check_kept(cx: &mut App) {
         draw_frame(handle, cx);
         let kept = next_image(handle, cx);
         let _ = handle.update(cx, |_, window, _| window.refresh());
-        let (Some(kept), Some(fresh)) = (kept, next_image(handle, cx)) else {
+        DRAWING_AFRESH.set(true);
+        let fresh = next_image(handle, cx);
+        DRAWING_AFRESH.set(false);
+        let (Some(kept), Some(fresh)) = (kept, fresh) else {
             continue;
         };
         if kept.dimensions() != fresh.dimensions() || kept.as_raw() == fresh.as_raw() {

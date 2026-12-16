@@ -1700,7 +1700,7 @@ impl MarkdownPreview {
 impl Render for MarkdownPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(debug_assertions)]
-        {
+        if !crate::debug_snapshot::drawing_afresh() {
             self.renders += 1;
         }
         self.refresh_look(cx);
