@@ -297,9 +297,14 @@ fn time_frames(spec: &str, cx: &mut gpui_kit::AsyncApp) {
             modifiers: Modifiers::default(),
         })
     };
-    // Settled first, so only what each step changes is timed.
-    draw(cx);
-    draw(cx);
+    // Settled first, so only what each step changes is timed. The chrome is
+    // drawn afresh: kept as it was, it would have the first of the `chrome`
+    // frames take what drawing it costs after a pause, two or three times
+    // the others.
+    for _ in 0..2 {
+        workbench.update(cx, |_, cx| cx.notify());
+        draw(cx);
+    }
     if kind == "drag" {
         send(moved(middle, None), cx);
         send(
