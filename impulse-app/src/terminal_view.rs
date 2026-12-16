@@ -236,11 +236,12 @@ fn wheel_lines(delta: ScrollDelta, cell_height: Pixels) -> f32 {
 
 /// Where scrolling by `lines` takes a view at display offset `offset` with
 /// `part` of the row below showing, as another such pair, no further down
-/// than the offset `lowest`.
+/// than the offset `lowest`, or than it is if it's below that already (at
+/// the bottom, shown with Shift+End).
 fn scrolled(offset: usize, part: f32, lines: f32, lowest: usize) -> (usize, f32) {
     // Counted from the offset, as a long scrollback's has more digits than
     // an f32 keeps.
-    let by = (lines - part).max(lowest as f32 - offset as f32);
+    let by = (lines - part).max((lowest as f32 - offset as f32).min(-part));
     let whole = by.ceil();
     let part = whole - by;
     // Less than a pixel's worth is none, so the view can rest on a row.
@@ -4631,6 +4632,12 @@ mod pace_tests {
         near(scrolled(3, 0.75, -9.0, 0), 0, 0.0);
         near(scrolled(0, 0.0, -0.5, 0), 0, 0.0);
         near(scrolled(900_001, 0.5, 0.25, 0), 900_001, 0.25);
+        // From below the tucked prompt's start: up from where it is, and no
+        // further down.
+        near(scrolled(0, 0.0, 0.25, 3), 1, 0.75);
+        near(scrolled(0, 0.0, -0.25, 3), 0, 0.0);
+        near(scrolled(1, 0.75, -0.25, 3), 1, 0.75);
+        near(scrolled(1, 0.75, 4.0, 3), 5, 0.75);
     }
 
     #[test]
