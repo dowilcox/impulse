@@ -10,9 +10,11 @@
 mod display_map;
 mod inline_line;
 // Impulse: `InlayLabel`, an inlay hint's fragment.
-pub(crate) use inline_line::{InlayLabel, InlineFragment, InputLine, row_pieces};
+pub(crate) use inline_line::{InlayLabel, InlineFragment, InputLine, LONG_ROW, TabRun, row_pieces};
+pub(crate) use tabs::TabStops;
 mod fold_map;
 mod folding;
+mod tabs;
 mod text_wrapper;
 // Impulse: view zones (Monaco's `changeViewZones`).
 mod view_zones;
@@ -20,8 +22,8 @@ mod wrap_map;
 
 // Re-export public API
 pub use self::display_map::{DisplayMap, WrappingIndent};
-pub use self::view_zones::{ViewZone, ViewZoneContext, ViewZoneId, ViewZoneRenderer};
 pub(crate) use self::text_wrapper::LineLayout;
+pub use self::view_zones::{ViewZone, ViewZoneContext, ViewZoneId, ViewZoneRenderer};
 
 // Re-export FoldRange and extract_fold_ranges
 pub use folding::FoldRange;

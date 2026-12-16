@@ -704,7 +704,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
         let wrap_width = (width - RIGHT_MARGIN).max(px(1.));
-        self.display_map.set_font(font, font_size, cx);
+        let tab_size = self.mode.tab_size().tab_size;
+        self.display_map.set_font(font, font_size, tab_size, cx);
         self.display_map
             .on_layout_changed(self.soft_wrap.then_some(wrap_width), cx);
         self.display_map
