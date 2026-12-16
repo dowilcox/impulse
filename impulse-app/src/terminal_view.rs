@@ -821,6 +821,10 @@ pub struct TerminalView {
 
     // The prompt the bar stands in for.
     tuck: Tuck,
+    /// How often the prompt was tucked away, for the smoke checks: once or
+    /// so a command.
+    #[cfg(debug_assertions)]
+    pub(crate) tucks: usize,
     /// The last row drawn (`None`: every row). Rows below it are the
     /// shell's prompt, which the bar replaces.
     pub(crate) last_content_row: Option<usize>,
@@ -1114,6 +1118,8 @@ impl TerminalView {
             last_find: None,
             find_count: None,
             tuck: Tuck::default(),
+            #[cfg(debug_assertions)]
+            tucks: 0,
             last_content_row: None,
             y_offset: px(0.),
             row_layout: RowLayout::default(),
@@ -4059,6 +4065,10 @@ impl TerminalView {
                     } else if !self.tuck.pending {
                         self.tuck.pending = true;
                         self.tuck.scrolled = true;
+                        #[cfg(debug_assertions)]
+                        {
+                            self.tucks += 1;
+                        }
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |view, cx| {
                                 // Resized meanwhile: measured again then.

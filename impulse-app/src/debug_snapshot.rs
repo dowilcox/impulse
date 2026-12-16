@@ -885,6 +885,15 @@ fn perform_now(action: &str, cx: &mut App) {
                 workbench.sidebar_shown = name == "sidebar";
                 cx.notify();
             }
+            ("resize", Some(size)) => match size
+                .split_once('x')
+                .map(|(width, height)| (width.parse::<f32>(), height.parse::<f32>()))
+            {
+                Some((Ok(width), Ok(height))) => {
+                    window.resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(height)));
+                }
+                _ => fail(format!("resize: “{size}” isn't a size")),
+            },
             ("palette", None) => workbench.show_palette(">", window, cx),
             ("quickopen", None) => workbench.show_palette("", window, cx),
             ("quickopen-query", None) => workbench.show_palette("wbv", window, cx),
@@ -1790,6 +1799,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         "trustEnabled": workbench.trust.is_enabled(),
         "repository": workbench.git.active.as_ref().map(|r| r.read(cx).root.clone()),
         "tabs": tabs,
+        "activeTabInView": active_tab_in_view(workbench),
         "toasts": toasts,
         "sheets": sheets,
         "agentSheet": agent_sheet,
@@ -1801,6 +1811,18 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
     if let Err(error) = std::fs::write(config.output.join(format!("{name}.json")), text) {
         log::error!("snapshot: couldn't write {name}.json: {error}");
     }
+}
+
+/// Whether the titlebar's tab strip shows all of the active tab.
+fn active_tab_in_view(workbench: &Workbench) -> Option<bool> {
+    let scroll = &workbench.tab_scroll;
+    let tab = scroll.bounds_for_item(workbench.workspace().active)?;
+    let (strip, offset) = (scroll.bounds(), scroll.offset().x);
+    let slack = gpui_kit::px(1.);
+    Some(
+        tab.left() + offset >= strip.left() - slack
+            && tab.right() + offset <= strip.right() + slack,
+    )
 }
 
 fn describe(surface: &Surface, cx: &App) -> Value {
@@ -1854,6 +1876,8 @@ fn describe(surface: &Surface, cx: &App) -> Value {
                 "rejection": t.bar_rejection(),
                 "blocks": blocks,
                 "transcript": t.backend.transcript(400, false),
+                "scrolledUp": t.backend.display_offset(),
+                "tucks": t.tucks,
                 "images": images,
             })
         }

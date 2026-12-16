@@ -546,6 +546,59 @@ def check_exit(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# The window: a shorter one keeps showing the newest output; a command that
+# clears all it printed leaves nothing redrawing; the active tab stays in view
+# as titles arrive and the window narrows; and a dialog keeps the keyboard
+# from a file opened under it, which gets it when the dialog closes.
+
+IN_VIEW_FOLDER = HOME / "smoke-in-view"
+# Past the scrollback's limit in one command, which still has a row to show.
+IN_VIEW_CLEAR = "bash -c 'seq 1 30000; clear; echo cleared'"
+
+
+def setup_in_view() -> None:
+    write(IN_VIEW_FOLDER / "note.txt", "note\n")
+
+
+IN_VIEW_ACTIONS = [
+    "until=prompt",
+    "run=seq 1 200", "until=20:blocks:1", "sleep=1", "dump=tall",
+    "resize=1280x420", "sleep=2", "dump=short",
+    "resize=1280x800", "sleep=2", "dump=tall-again",
+    f"run={IN_VIEW_CLEAR}", "until=20:blocks:2", "sleep=2", "dump=cleared",
+    *["new-terminal", "until=prompt"] * 9, "sleep=2", "dump=tabs",
+    "resize=900x800", "sleep=2", "dump=narrow",
+    "trust-on", f"workspace={IN_VIEW_FOLDER}", "until=10:sheet",
+    f"open={IN_VIEW_FOLDER}/note.txt", "until=editor", "key=x", "sleep=1", "dump=under-dialog",
+    "sheet-button=Trust Folder", "until=no-sheet", "sleep=1", "key=y", "sleep=1", "dump=dialog-closed",
+]
+
+
+def check_in_view(run) -> None:
+    def terminal(name: str) -> dict:
+        return surfaces(run.dump(name), "terminal")[0]
+
+    # Scrolled up by the prompt tucked away, a few rows, and no more.
+    tucked = terminal("tall")["scrolledUp"]
+    run.expect(0 < tucked < 6, "the prompt is tucked away after a screenful", tucked)
+    for name, about in (("short", "a shorter window"), ("tall-again", "a taller one")):
+        up = terminal(name)["scrolledUp"]
+        run.expect(up == tucked, f"{about} shows the newest output", up)
+    # Tried at every frame, it would be a hundred or more by now.
+    tucks = terminal("cleared")["tucks"]
+    run.expect(tucks < 20, "a command that cleared its output leaves nothing redrawing", tucks)
+    run.expect(run.dump("tabs")["activeTabInView"] is True, "the active tab is in view once its title came")
+    run.expect(run.dump("narrow")["activeTabInView"] is True, "and in a narrower window")
+
+    under = editor(run.dump("under-dialog"), "smoke-in-view/note.txt")
+    run.expect(under is not None and text(under) == "note\n", "typing goes to the dialog, not the file under it",
+               under and text(under))
+    after = editor(run.dump("dialog-closed"), "smoke-in-view/note.txt")
+    run.expect(after is not None and text(after) == "ynote\n", "and to the file once the dialog closes",
+               after and text(after))
+
+
+# ---------------------------------------------------------------------------
 # fish's parse check: a bash script stays in the bar with fish's error
 # rather than in fish's command line, Run with bash runs it; a preview's Run
 # over a draft gives the draft back on dismiss; a plugin that closes brackets
@@ -2061,6 +2114,9 @@ SCENARIOS = [
     terminal_scenario("fish", "/opt/homebrew/bin/fish"),
     {"name": "shell-exit", "about": "a shell that ends closes its pane, whatever its status, and then its tab",
      "session": ONE, "actions": EXIT_ACTIONS, "check": check_exit},
+    {"name": "in-view", "about": "resizing, output cleared, the tab strip, and the keyboard while a dialog is open",
+     "session": ONE, "setup": setup_in_view, "settings": {"workspace_trust": True}, "actions": IN_VIEW_ACTIONS,
+     "check": check_in_view},
     {"name": "fish-check", "about": "commands fish can't parse stay in the bar: Run with bash, drafts, "
                                     "start commands",
      "session": ONE, "setup": setup_fish, "shell": "/opt/homebrew/bin/fish", "actions": FISH_ACTIONS, "check": check_fish_check},
