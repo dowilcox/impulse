@@ -1325,6 +1325,77 @@ fn spawn_pty(pty_options: &PtyOptions, window_size: WindowSize) -> io::Result<tt
     tty::new(pty_options, window_size, 0)
 }
 
+/// How a child stands (`child_state`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum ChildState {
+    Running,
+    /// With its exit code, None when a signal ended it.
+    Exited(Option<i32>),
+    /// Waited for already, or no child of ours.
+    Reaped,
+}
+
+/// Look at a child without reaping it (WNOWAIT), so its pid isn't freed, and
+/// perhaps reused, before alacritty signals and waits on it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn child_state(pid: libc::pid_t) -> ChildState {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return ChildState::Reaped;
+    }
+    #[cfg(target_os = "macos")]
+    let (exited_pid, status) = (info.si_pid, info.si_status);
+    #[cfg(target_os = "linux")]
+    let (exited_pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if exited_pid != pid {
+        return ChildState::Running;
+    }
+    ChildState::Exited((info.si_code == libc::CLD_EXITED).then_some(status))
+}
+
+/// How long a shell whose PTY has ended gets to finish exiting before it's
+/// hung up. The PTY's end is usually read first, the exit a moment later.
+const EXIT_AFTER_PTY_END: Duration = Duration::from_secs(1);
+
+/// The exit code of a shell whose PTY has ended, -1 for one that a signal
+/// ended. One that lives on without its terminal is hung up, as nothing can
+/// reach it any more. None when `closing` says the terminal was closed
+/// meanwhile, which hangs it up too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn exit_code_after_end(pid: u32, master_fd: i32, mut closing: impl FnMut() -> bool) -> Option<i32> {
+    let child = libc::pid_t::try_from(pid).ok()?;
+    let deadline = Instant::now() + EXIT_AFTER_PTY_END;
+    let mut pause = Duration::from_millis(1);
+    while matches!(child_state(child), ChildState::Running) {
+        if closing() {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            stop_child(pid, master_fd);
+            break;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    match child_state(child) {
+        ChildState::Exited(code) => Some(code.unwrap_or(-1)),
+        ChildState::Running | ChildState::Reaped => Some(-1),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exit_code_after_end(_: u32, _: i32, _: impl FnMut() -> bool) -> Option<i32> {
+    Some(-1)
+}
+
 /// How long a closing terminal's shell gets to exit after SIGHUP before it
 /// is killed.
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -1343,25 +1414,7 @@ fn stop_child(pid: u32, master_fd: i32) {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return;
     };
-    let exited = || {
-        // WNOWAIT looks without reaping, so the pid isn't freed (and
-        // perhaps reused) before alacritty signals and waits on it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        // An error means it's already been reaped.
-        #[cfg(target_os = "macos")]
-        let exited_pid = info.si_pid;
-        #[cfg(target_os = "linux")]
-        let exited_pid = unsafe { info.si_pid() };
-        result != 0 || exited_pid == pid
-    };
+    let exited = || !matches!(child_state(pid), ChildState::Running);
     // Waits up to `grace` for the child to exit, draining its output.
     let wait = |grace: Duration| {
         let mut buf = [0u8; 0x4000];
@@ -2019,6 +2072,8 @@ impl TerminalBackend {
 
         let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
         let mut writable_registered = false;
+        // The PTY ended before the shell was seen to exit.
+        let mut pty_ended = false;
 
         'event_loop: loop {
             // Drain all pending commands first (non-blocking), among them
@@ -2125,7 +2180,7 @@ impl TerminalBackend {
                     }
                     match pty.reader().read(&mut buf) {
                         Ok(0) => {
-                            let _ = event_tx.send(TerminalEvent::Exit);
+                            pty_ended = true;
                             break 'event_loop;
                         }
                         Ok(n) => {
@@ -2154,14 +2209,11 @@ impl TerminalBackend {
                         Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => {
-                            #[cfg(target_os = "linux")]
-                            if err.raw_os_error() == Some(libc::EIO) {
-                                let _ = event_tx.send(TerminalEvent::Exit);
-                                break 'event_loop;
+                            // How Linux says the PTY has ended.
+                            if !cfg!(target_os = "linux") || err.raw_os_error() != Some(libc::EIO) {
+                                log::warn!("failed to read PTY: {err}");
                             }
-
-                            log::warn!("failed to read PTY: {err}");
-                            let _ = event_tx.send(TerminalEvent::Exit);
+                            pty_ended = true;
                             break 'event_loop;
                         }
                     };
@@ -2180,6 +2232,18 @@ impl TerminalBackend {
         }
 
         let _ = pty.deregister(&poller);
+        if pty_ended {
+            // The frontend closes a terminal for its shell's exit, so that's
+            // reported here too, with its status.
+            let mut closing = || {
+                std::iter::from_fn(|| next_command(&cmd_rx, &mut held))
+                    .any(|msg| matches!(msg, BackendMsg::Shutdown))
+            };
+            if let Some(code) = exit_code_after_end(pid, master_fd, &mut closing) {
+                let _ = event_tx.send(TerminalEvent::ChildExited(code));
+            }
+            let _ = event_tx.send(TerminalEvent::Exit);
+        }
     }
 
     /// Send input bytes to the PTY.

@@ -504,6 +504,36 @@ def terminal_scenario(shell: str, path: str, cli: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# A shell that ends closes its pane, whatever its status, and the last one
+# its tab.
+
+EXIT_ACTIONS = ["until=prompt"]
+for shell in ("/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"):
+    name = Path(shell).name
+    # The new pane's shell is the one running (`exec`), so it's the pane's own.
+    EXIT_ACTIONS += [
+        "command=split_right", "until=panes:2", "until=prompt", f"dump={name}-split",
+        f"run=exec {shutil.which(name) or shell} -c 'exit 3'", "sleep=2", f"dump={name}-status",
+    ]
+EXIT_ACTIONS += [
+    "command=split_right", "until=panes:2", "until=prompt", "run=exit", "sleep=2", "dump=typed",
+    "new-terminal", "until=tabs:2", "until=prompt", "run=exit 4", "sleep=2", "dump=tab",
+]
+
+
+def check_exit(run) -> None:
+    def panes(name: str) -> list[int]:
+        return [len(tab["surfaces"]) for tab in run.dump(name)["tabs"]]
+
+    for shell in ("zsh", "bash", "fish"):
+        run.expect(panes(f"{shell}-split") == [2], f"a second pane for {shell}", panes(f"{shell}-split"))
+        run.expect(panes(f"{shell}-status") == [1], f"{shell} ending with a status closes its pane",
+                   panes(f"{shell}-status"))
+    run.expect(panes("typed") == [1], "a typed exit closes its pane", panes("typed"))
+    run.expect(panes("tab") == [1], "and a tab's only pane its tab", panes("tab"))
+
+
+# ---------------------------------------------------------------------------
 # fish's parse check: a bash script stays in the bar with fish's error
 # rather than in fish's command line, Run with bash runs it; a preview's Run
 # over a draft gives the draft back on dismiss; and a new terminal's start
@@ -1992,6 +2022,8 @@ SCENARIOS = [
     terminal_scenario("zsh", "/bin/zsh", cli=True),
     terminal_scenario("bash", "/bin/bash"),
     terminal_scenario("fish", "/opt/homebrew/bin/fish"),
+    {"name": "shell-exit", "about": "a shell that ends closes its pane, whatever its status, and then its tab",
+     "session": ONE, "actions": EXIT_ACTIONS, "check": check_exit},
     {"name": "fish-check", "about": "commands fish can't parse stay in the bar: Run with bash, drafts, "
                                     "start commands",
      "session": ONE, "shell": "/opt/homebrew/bin/fish", "actions": FISH_ACTIONS, "check": check_fish_check},
