@@ -334,7 +334,7 @@ impl Workbench {
         }
         // A terminal a program drives directly gets the filled glyph.
         if let Some(terminal) = surface.terminal() {
-            let name = if terminal.read(cx).direct {
+            let name = if terminal.read(cx).takes_grid() {
                 "square-terminal"
             } else {
                 "terminal"
