@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -14,15 +15,20 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, FontWeight, SharedString, Subscription, Window,
+    FocusHandle, FontWeight, ListAlignment, ListState, SharedString, Subscription, WeakEntity,
+    Window,
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 use impulse_kit::problems::{self, Problem, ProblemCounts, Severity};
 
 use crate::context_menu::{DropdownMenuButton as _, MenuSpec};
 use crate::workbench::Workbench;
+use crate::workbench_chrome::parts::Part;
 use crate::workbench_chrome::{abbreviate_home, hsla, icon};
 use crate::workspace::Surface;
+
+/// A problem's row whose message takes one line, about.
+const ROW_HEIGHT: gpui_kit::Pixels = px(23.);
 
 const MONO_FONT: &str = "JetBrains Mono";
 
@@ -31,37 +37,41 @@ const MONO_FONT: &str = "JetBrains Mono";
 #[derive(Default)]
 pub struct ProblemStore {
     by_path: HashMap<String, BTreeMap<String, Vec<Problem>>>,
-    /// Kept with each change: the status bar reads them every frame.
+    /// Kept with each change.
     counts: ProblemCounts,
+    /// A change waits to be shown (`Workbench::record_problems`).
+    waiting: bool,
 }
+
+/// How long changed problems wait to be shown: a server checking a project
+/// reports its files one after another.
+const SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl ProblemStore {
     /// One server's problems for `path`; false when nothing changed.
     pub fn set(&mut self, path: &str, server: &str, list: Vec<Problem>) -> bool {
         let servers = self.by_path.entry(path.to_string()).or_default();
-        let changed = if list.is_empty() {
-            servers.remove(server).is_some()
-        } else if servers.get(server) != Some(&list) {
-            servers.insert(server.to_string(), list);
-            true
+        if servers.get(server).map_or(&[][..], Vec::as_slice) == list {
+            if servers.is_empty() {
+                self.by_path.remove(path);
+            }
+            return false;
+        }
+        let count = |list: &[Problem]| problems::counts(list);
+        let now = count(&list);
+        let before = if list.is_empty() {
+            servers.remove(server)
         } else {
-            false
+            servers.insert(server.to_string(), list)
         };
         if servers.is_empty() {
             self.by_path.remove(path);
         }
-        if changed {
-            let mut counts = ProblemCounts::default();
-            for problem in self.by_path.values().flat_map(|s| s.values().flatten()) {
-                match problem.severity {
-                    Severity::Error => counts.errors += 1,
-                    Severity::Warning => counts.warnings += 1,
-                    Severity::Info | Severity::Hint => counts.others += 1,
-                }
-            }
-            self.counts = counts;
-        }
-        changed
+        let before = count(&before.unwrap_or_default());
+        self.counts.errors = self.counts.errors + now.errors - before.errors;
+        self.counts.warnings = self.counts.warnings + now.warnings - before.warnings;
+        self.counts.others = self.counts.others + now.others - before.others;
+        true
     }
 
     pub fn all(&self) -> Vec<Problem> {
@@ -135,6 +145,17 @@ pub enum ProblemsEvent {
     Open(Problem),
 }
 
+/// A row of the list.
+#[derive(Clone, PartialEq)]
+enum Row {
+    File {
+        path: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Problem(Problem),
+}
+
 pub struct ProblemsView {
     pub(crate) palette: ChromePalette,
     pub(crate) focus: FocusHandle,
@@ -144,6 +165,13 @@ pub struct ProblemsView {
     severities: HashSet<Severity>,
     filter: Entity<InputState>,
     collapsed: HashSet<String>,
+    /// The rows on show, by file, kept until the problems, the filter or
+    /// what's collapsed change (`changed`).
+    rows: Rc<Vec<Row>>,
+    list: ListState,
+    /// The list's width when `hint_heights` last gave its rows heights.
+    hinted: Option<gpui_kit::Pixels>,
+    changed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -165,10 +193,10 @@ impl ProblemsView {
                 .clean_on_escape()
         });
         let subscriptions = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
-            cx.subscribe(&filter, |_, _, event: &InputEvent, cx| {
+            cx.observe(&store, |view, _, cx| view.rows_changed(cx)),
+            cx.subscribe(&filter, |view, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    view.rows_changed(cx);
                 }
             }),
         ];
@@ -180,6 +208,10 @@ impl ProblemsView {
             severities: Severity::ALL.into_iter().collect(),
             filter,
             collapsed: HashSet::new(),
+            rows: Default::default(),
+            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            hinted: None,
+            changed: true,
             _subscriptions: subscriptions,
         }
     }
@@ -188,8 +220,59 @@ impl ProblemsView {
         window.focus(&self.focus, cx);
     }
 
-    fn visible(&self, all: &[Problem], cx: &App) -> Vec<Problem> {
-        problems::filter(all, &self.severities, &self.filter.read(cx).value())
+    /// The problems the toggles and the filter leave.
+    fn visible(&self, cx: &App) -> Vec<Problem> {
+        let all = self.store.read(cx).all();
+        problems::filter(&all, &self.severities, &self.filter.read(cx).value())
+    }
+
+    fn rows_changed(&mut self, cx: &mut Context<Self>) {
+        self.changed = true;
+        cx.notify();
+    }
+
+    /// Make the rows again if something changed. Only those that differ are
+    /// spliced, so the list stays where it was scrolled.
+    fn sync_rows(&mut self, cx: &App) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
+        let mut rows = Vec::new();
+        for (path, group) in problems::grouped(&self.visible(cx)) {
+            let collapsed = self.collapsed.contains(&path);
+            rows.push(Row::File {
+                path,
+                count: group.len(),
+                collapsed,
+            });
+            if !collapsed {
+                rows.extend(group.into_iter().map(Row::Problem));
+            }
+        }
+        let same = |a: &[Row], b: &[Row]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+        let prefix = same(&self.rows, &rows);
+        let suffix = self.rows[prefix..]
+            .iter()
+            .rev()
+            .zip(rows[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.list.splice(
+            prefix..self.rows.len() - suffix,
+            rows.len() - prefix - suffix,
+        );
+        self.hinted = None;
+        self.rows = Rc::new(rows);
+    }
+
+    /// Give the rows not drawn yet a height, so the scrollbar is sized for
+    /// all of them. The list forgets it when it's laid out at a new width.
+    fn hint_heights(&mut self) {
+        let width = self.list.viewport_bounds().size.width;
+        if self.hinted != Some(width) {
+            self.hinted = Some(width);
+            let _ = self.list.clone().with_uniform_item_height(ROW_HEIGHT);
+        }
     }
 
     /// Error, warning, and info (which takes hints along) on or off.
@@ -206,7 +289,7 @@ impl ProblemsView {
                 self.severities.insert(severity);
             }
         }
-        cx.notify();
+        self.rows_changed(cx);
     }
 
     fn severity_toggle(
@@ -244,13 +327,12 @@ impl ProblemsView {
 
     fn header(
         &self,
-        visible: &[Problem],
         counts: ProblemCounts,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = &self.palette;
-        let prompt = problems::prompt(visible, Some(&self.root), 100);
+        let view = cx.entity().downgrade();
         div()
             .flex()
             .flex_none()
@@ -302,14 +384,19 @@ impl ProblemsView {
                     .label("Fix with Agent")
                     .tooltip("Send to an agent or copy as a prompt")
                     .dropdown(move |window, cx| {
-                        let prompt = prompt.clone();
-                        let empty = prompt.is_empty();
-                        let sent = prompt.clone();
+                        // The prompt is only made when it's sent or copied.
+                        let empty = view.upgrade().is_none_or(|v| v.read(cx).rows.is_empty());
+                        let (sent, copied) = (view.clone(), view.clone());
+                        let prompt = |view: &WeakEntity<Self>, cx: &App| {
+                            let view = view.upgrade()?;
+                            let view = view.read(cx);
+                            Some(problems::prompt(&view.visible(cx), Some(&view.root), 100))
+                        };
                         crate::agent_send::agent_menu_spec(
                             MenuSpec::new(),
                             "Send to",
                             !empty,
-                            std::rc::Rc::new(move |_, _| Some(sent.clone())),
+                            Rc::new(move |_, cx| prompt(&sent, cx)),
                             None,
                             window,
                             cx,
@@ -318,16 +405,23 @@ impl ProblemsView {
                             "Copy as Prompt",
                             !empty,
                             move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()))
+                                if let Some(text) = prompt(&copied, cx) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                                }
                             },
                         )
                     }),
             )
     }
 
-    fn file_header(&self, path: &str, count: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn file_header(
+        &self,
+        path: &str,
+        count: usize,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = &self.palette;
-        let collapsed = self.collapsed.contains(path);
         let file = Path::new(path);
         let name = file
             .file_name()
@@ -343,6 +437,7 @@ impl ProblemsView {
         let key = path.to_string();
         div()
             .id(SharedString::from(format!("problems-file:{path}")))
+            .w_full()
             .flex()
             .flex_none()
             .items_center()
@@ -353,7 +448,7 @@ impl ProblemsView {
                 if !view.collapsed.remove(&key) {
                     view.collapsed.insert(key.clone());
                 }
-                cx.notify();
+                view.rows_changed(cx);
             }))
             .child(icon(
                 if collapsed {
@@ -411,6 +506,7 @@ impl ProblemsView {
         let open = problem.clone();
         div()
             .id(("problem", id))
+            .w_full()
             .flex()
             .flex_none()
             .items_start()
@@ -487,30 +583,37 @@ impl ProblemsView {
 
 impl Render for ProblemsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let all = self.store.read(cx).all();
-        let counts = problems::counts(&all);
-        let visible = self.visible(&all, cx);
-        let body = if visible.is_empty() {
-            self.empty(all.is_empty()).into_any_element()
+        self.sync_rows(cx);
+        self.hint_heights();
+        let counts = self.store.read(cx).counts();
+        let body = if self.rows.is_empty() {
+            self.empty(counts.total() == 0).into_any_element()
         } else {
-            let mut list = div().flex().flex_col().py(px(6.));
-            let mut id = 0;
-            for (path, group) in problems::grouped(&visible) {
-                list = list.child(self.file_header(&path, group.len(), cx));
-                if self.collapsed.contains(&path) {
-                    continue;
-                }
-                for problem in &group {
-                    list = list.child(self.problem_row(id, problem, cx));
-                    id += 1;
-                }
-            }
+            let rows = self.rows.clone();
             div()
                 .id("problems-list")
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .child(list)
+                .child(
+                    gpui_kit::list(
+                        self.list.clone(),
+                        cx.processor(move |view, index: usize, _, cx| match rows.get(index) {
+                            Some(Row::File {
+                                path,
+                                count,
+                                collapsed,
+                            }) => view.file_header(path, *count, *collapsed, cx),
+                            Some(Row::Problem(problem)) => view.problem_row(index, problem, cx),
+                            None => div().into_any_element(),
+                        }),
+                    )
+                    .flex_1()
+                    .py(px(6.)),
+                )
+                .vertical_scrollbar(&self.list)
                 .into_any_element()
         };
         div()
@@ -521,14 +624,14 @@ impl Render for ProblemsView {
             .flex_col()
             .size_full()
             .bg(hsla(self.palette.content))
-            .child(self.header(&visible, counts, window, cx))
+            .child(self.header(counts, window, cx))
             .child(body)
     }
 }
 
 impl Workbench {
     /// A language server's diagnostics for one file, kept for Problems and
-    /// the status bar.
+    /// the status bar, shown together with what comes right after it.
     pub(crate) fn record_problems(
         &mut self,
         server: &str,
@@ -537,16 +640,23 @@ impl Workbench {
     ) {
         let path = impulse_kit::uri::uri_to_file_path(params.uri.as_str());
         let list = problems_from_diagnostics(&path, &params.diagnostics);
-        let changed = self.problems.update(cx, |store, cx| {
-            let changed = store.set(&path, server, list);
-            if changed {
-                cx.notify();
-            }
-            changed
+        let waits = self.problems.update(cx, |store, _| {
+            store.set(&path, server, list) && !std::mem::replace(&mut store.waiting, true)
         });
-        if changed {
-            cx.notify();
+        if !waits {
+            return;
         }
+        cx.spawn(async move |workbench, cx| {
+            cx.background_executor().timer(SHOWN_AFTER).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.problems.update(cx, |store, cx| {
+                    store.waiting = false;
+                    cx.notify();
+                });
+                workbench.refresh_part(Part::StatusBar, cx);
+            });
+        })
+        .detach();
     }
 
     /// The window's language-server diagnostics as a tab (one per
@@ -711,7 +821,9 @@ mod tests {
         );
         assert!(store.set("/r/a.rs", "rust-analyzer", Vec::new()));
         assert_eq!(store.all().len(), 1);
+        assert_eq!((store.counts().errors, store.counts().warnings), (0, 1));
         assert!(store.set("/r/a.rs", "clippy", Vec::new()));
+        assert_eq!(store.counts(), ProblemCounts::default());
         assert_eq!(store.paths().count(), 0);
         assert!(!store.set("/r/b.rs", "clippy", Vec::new()));
     }

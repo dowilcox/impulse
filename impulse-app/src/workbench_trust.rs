@@ -24,6 +24,40 @@ fn offers_parent(parent: &str) -> bool {
     !["/", "/Users", "/Volumes", "/home", home.as_str()].contains(&normalized.as_str())
 }
 
+/// Whether folders are trusted, for what's asked on every frame:
+/// `WorkspaceTrust::is_trusted` resolves the path's symlinks each time.
+/// Asked again when the trusted folders change, and every 2 s in case the
+/// path leads elsewhere. What runs a project's code asks the store itself.
+#[derive(Default)]
+pub(crate) struct TrustAnswers(
+    std::cell::RefCell<std::collections::HashMap<String, (u64, std::time::Instant, bool)>>,
+);
+
+impl TrustAnswers {
+    const LAST: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(crate) fn is_trusted(
+        &self,
+        trust: &impulse_kit::trust::WorkspaceTrust,
+        path: &str,
+    ) -> bool {
+        let revision = trust.revision();
+        let mut answers = self.0.borrow_mut();
+        if let Some((asked, at, answer)) = answers.get(path) {
+            if *asked == revision && at.elapsed() < Self::LAST {
+                return *answer;
+            }
+        }
+        answers.retain(|_, (_, at, _)| at.elapsed() < Self::LAST);
+        let answer = trust.is_trusted(path);
+        answers.insert(
+            path.to_string(),
+            (revision, std::time::Instant::now(), answer),
+        );
+        answer
+    }
+}
+
 impl Workbench {
     fn is_trusted_folder(&self, index: usize, cx: &App) -> bool {
         let Some(workspace) = self.workspaces.get(index) else {
@@ -38,7 +72,9 @@ impl Workbench {
         let workspace = self.workspace();
         workspace.kind == Kind::Folder
             && workspace.lsp.is_none()
-            && !self.trust.is_trusted(&workspace.root.to_string_lossy())
+            && !self
+                .trust_answers
+                .is_trusted(&self.trust, &workspace.root.to_string_lossy())
     }
 
     /// The folder is trusted: run language servers for it, else ask once
@@ -537,33 +573,36 @@ impl Workbench {
     }
 
     /// Notice lsp.json edits (the global file and the projects' of open
-    /// files), checked every two seconds, as the Swift registry re-reads
-    /// it when its stamp changes.
+    /// files), checked every two seconds in the background, as the Swift
+    /// registry re-reads it when its stamp changes.
     pub(crate) fn start_lsp_config_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |workbench, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
-            let alive = workbench.update_in(cx, |w, window, cx| {
-                let folders: Vec<PathBuf> = w
-                    .workspaces
+            let folders = workbench.update(cx, |w, cx| {
+                w.workspaces
                     .iter()
                     .flat_map(|ws| ws.all_surfaces())
                     .filter_map(Surface::editor)
                     .filter_map(|e| e.read(cx).path.parent().map(Path::to_path_buf))
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
-                    .collect();
-                let stamp = crate::lsp_hub::config_stamp(&folders);
-                // The first look only records where things stand.
-                if w.lsp_config_stamp.as_ref().is_some_and(|s| *s != stamp) {
+                    .collect::<Vec<PathBuf>>()
+            });
+            let Ok(folders) = folders else {
+                break;
+            };
+            let stamp = cx
+                .background_spawn(async move { crate::lsp_hub::config_stamp(folders) })
+                .await;
+            // The first look only records where things stand.
+            let _ = workbench.update_in(cx, |w, window, cx| {
+                if crate::lsp_hub::config_changed(&w.lsp_config_stamp, &stamp) {
                     w.lsp_config_changed(window, cx);
                 }
-                w.lsp_config_stamp = Some(stamp);
+                w.lsp_config_stamp = stamp;
             });
-            if alive.is_err() {
-                break;
-            }
         })
         .detach();
     }
@@ -916,6 +955,19 @@ pub(crate) fn is_trusted(path: &str) -> bool {
 #[cfg(test)]
 mod revoke_tests {
     use super::*;
+
+    #[test]
+    fn a_kept_answer_follows_a_change_at_once() {
+        let trust = impulse_kit::trust::WorkspaceTrust::new(None);
+        let answers = TrustAnswers::default();
+        assert!(!answers.is_trusted(&trust, "/nowhere/app"));
+        trust.trust("/nowhere/app");
+        assert!(answers.is_trusted(&trust, "/nowhere/app"));
+        trust.restrict("/nowhere/app");
+        assert!(!answers.is_trusted(&trust, "/nowhere/app"));
+        trust.set_enabled(false);
+        assert!(answers.is_trusted(&trust, "/nowhere/app"));
+    }
 
     #[test]
     fn restricting_a_repository_restricts_its_tasks() {

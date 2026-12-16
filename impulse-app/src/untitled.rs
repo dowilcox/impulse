@@ -24,7 +24,7 @@ impl Workbench {
         let editor = cx.new(|cx| EditorTab::untitled(&dir, window, cx));
         cx.subscribe(&editor, |_, _, _: &EditorTabChanged, cx| cx.notify())
             .detach();
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        Self::follow_editor(&editor, cx);
         let index = self.active;
         self.add_tab(index, Surface::Editor(editor), window, cx);
     }

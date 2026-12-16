@@ -1,0 +1,209 @@
+//! A changing set of folders, watched with one `notify` watcher (FSEvents
+//! on macOS, inotify on Linux), each on its own rather than with what's
+//! under it. The file tree (`tree_watch.rs`) and the open editors
+//! (`editor_watch.rs`) each have one. On macOS a change to the set restarts
+//! the watcher's stream, so a new set is taken in one go, off the main
+//! thread.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gpui_kit::{App, AppContext as _};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+/// How long a folder that couldn't be watched waits to be tried again.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// What a watch reports.
+#[derive(Debug)]
+pub(crate) enum Seen {
+    /// Something at this path changed.
+    Changed(PathBuf),
+    /// This folder is watched from now on: what changed in it since it was
+    /// last read wasn't reported.
+    Watching(PathBuf),
+}
+
+/// The watcher and the folders it watches.
+struct Watched<W> {
+    watcher: Option<W>,
+    dirs: HashSet<PathBuf>,
+}
+
+impl<W: Watcher> Watched<W> {
+    /// Watch exactly `wanted`, as one change to the watcher. A folder that
+    /// can't be watched is left out and the others still are. Returns the
+    /// folders newly watched.
+    fn watch(&mut self, wanted: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return Vec::new();
+        };
+        let gone: Vec<&PathBuf> = self.dirs.difference(wanted).collect();
+        // One that isn't there would fail, after stopping the stream.
+        let new: Vec<&PathBuf> = wanted
+            .difference(&self.dirs)
+            .filter(|dir| dir.exists())
+            .collect();
+        if gone.is_empty() && new.is_empty() {
+            return Vec::new();
+        }
+        let mut paths = watcher.paths_mut();
+        for dir in gone {
+            let _ = paths.remove(dir);
+        }
+        let added: Vec<PathBuf> = new
+            .into_iter()
+            .filter(|dir| paths.add(dir, RecursiveMode::NonRecursive).is_ok())
+            .cloned()
+            .collect();
+        if let Err(error) = paths.commit() {
+            log::warn!("couldn't watch folders: {error}");
+        }
+        self.dirs.retain(|dir| wanted.contains(dir));
+        self.dirs.extend(added.iter().cloned());
+        added
+    }
+}
+
+pub(crate) struct FolderWatch {
+    watched: Arc<Mutex<Watched<RecommendedWatcher>>>,
+    wanted: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Some wanted folder isn't watched.
+    failed: Arc<AtomicBool>,
+    /// `paths_key` of what the set was last built from.
+    key: (u64, usize),
+    asked: Instant,
+    sender: async_channel::Sender<Seen>,
+    receiver: Option<async_channel::Receiver<Seen>>,
+}
+
+impl FolderWatch {
+    /// `what` names it in the log; `counts` says which events are reported.
+    pub(crate) fn new(what: &'static str, counts: fn(&EventKind) -> bool) -> Self {
+        let (sender, receiver) = async_channel::unbounded();
+        let events = sender.clone();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            let Ok(event) = event else {
+                return;
+            };
+            if counts(&event.kind) {
+                for path in event.paths {
+                    let _ = events.try_send(Seen::Changed(path));
+                }
+            }
+        })
+        .map_err(|error| log::warn!("couldn't watch {what}: {error}"))
+        .ok();
+        FolderWatch {
+            watched: Arc::new(Mutex::new(Watched {
+                watcher,
+                dirs: HashSet::new(),
+            })),
+            wanted: Default::default(),
+            failed: Default::default(),
+            key: (0, 0),
+            asked: Instant::now(),
+            sender,
+            receiver: Some(receiver),
+        }
+    }
+
+    /// What it sees, for the one task that follows it.
+    pub(crate) fn take_receiver(&mut self) -> Option<async_channel::Receiver<Seen>> {
+        self.receiver.take()
+    }
+
+    /// Whether the set has to be asked for again: `key` (`paths_key` of
+    /// what it's built from) changed, or a folder waits to be tried again.
+    /// Cheap, for every frame.
+    pub(crate) fn needs(&mut self, key: (u64, usize)) -> bool {
+        let retry = self.failed.load(Ordering::Relaxed) && self.asked.elapsed() >= RETRY;
+        if key == self.key && !retry {
+            return false;
+        }
+        self.key = key;
+        self.asked = Instant::now();
+        true
+    }
+
+    /// Watch exactly `wanted`, in the background.
+    pub(crate) fn watch(&self, wanted: HashSet<PathBuf>, cx: &App) {
+        *self.wanted.lock().unwrap() = wanted;
+        let (watched, wanted) = (self.watched.clone(), self.wanted.clone());
+        let (failed, sender) = (self.failed.clone(), self.sender.clone());
+        cx.background_spawn(async move {
+            // One change at a time, each to the set asked for last, so the
+            // order they run in doesn't matter.
+            let mut watched = watched.lock().unwrap();
+            let wanted = wanted.lock().unwrap().clone();
+            for dir in watched.watch(&wanted) {
+                let _ = sender.try_send(Seen::Watching(dir));
+            }
+            let all = watched.watcher.is_none() || watched.dirs.len() == wanted.len();
+            failed.store(!all, Ordering::Relaxed);
+        })
+        .detach();
+    }
+}
+
+/// An order-independent key for a set of folders (the sum of their
+/// hashes, and how many), so a frame can tell nothing changed without
+/// building the set.
+pub(crate) fn paths_key<'a>(paths: impl Iterator<Item = &'a Path>) -> (u64, usize) {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    let hasher = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+    paths.fold((0u64, 0usize), |(sum, count), path| {
+        (sum.wrapping_add(hasher.hash_one(path)), count + 1)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(dirs: &[&Path]) -> HashSet<PathBuf> {
+        dirs.iter().map(|d| d.to_path_buf()).collect()
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_watched_leaves_the_others_watched() {
+        let root = std::env::temp_dir().join(format!("impulse-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let (a, b, gone) = (root.join("a"), root.join("b"), root.join("gone"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut watched = Watched {
+            watcher: notify::recommended_watcher(sender).ok(),
+            dirs: HashSet::new(),
+        };
+        assert_eq!(watched.watch(&set(&[&a, &gone])), [a.clone()]);
+        assert_eq!(watched.dirs, set(&[&a]));
+        // It's there now, and `a` isn't wanted any more.
+        std::fs::create_dir(&gone).unwrap();
+        let mut added = watched.watch(&set(&[&b, &gone]));
+        added.sort();
+        assert_eq!(added, [b.clone(), gone.clone()]);
+        assert_eq!(watched.dirs, set(&[&b, &gone]));
+        assert!(watched.watch(&set(&[&b, &gone])).is_empty());
+
+        std::fs::write(b.join("new"), "").unwrap();
+        let seen = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(20)).ok())
+            .filter_map(Result::ok)
+            .any(|event| event.paths.contains(&b.join("new")));
+        assert!(seen, "a file made in a watched folder is reported");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_key_ignores_order() {
+        let (a, b) = (Path::new("/a"), Path::new("/b"));
+        assert_eq!(paths_key([a, b].into_iter()), paths_key([b, a].into_iter()));
+        assert_ne!(paths_key([a].into_iter()), paths_key([b].into_iter()));
+    }
+}

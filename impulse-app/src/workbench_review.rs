@@ -119,7 +119,7 @@ impl Workbench {
         let scope = scope.unwrap_or_else(|| crate::review_view::default_scope(&root, cx));
         let (theme, palette) = (self.theme.clone(), self.palette.clone());
         let review = cx.new(|cx| ReviewView::new(root, scope, &theme, &palette, cx));
-        cx.observe(&review, |_, _, cx| cx.notify()).detach();
+        Self::follow(&review, |r, _| (r.title(), r.root.clone()), cx);
         cx.subscribe_in(&review, window, |workbench, review, event, window, cx| {
             workbench.review_event(review, event, window, cx)
         })
@@ -209,7 +209,7 @@ impl Workbench {
         let trust = self.trust.clone();
         let history =
             cx.new(|cx| HistoryView::new(root, path, scope, trust, &theme, &palette, window, cx));
-        cx.observe(&history, |_, _, cx| cx.notify()).detach();
+        Self::follow(&history, |h, _| (h.title(), h.root.clone()), cx);
         cx.subscribe_in(&history, window, |workbench, history, event, window, cx| {
             let root = history.read(cx).root.clone();
             workbench.history_action(root, event, window, cx)

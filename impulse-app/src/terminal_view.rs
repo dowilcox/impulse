@@ -826,8 +826,6 @@ pub enum TerminalViewEvent {
     Notice(String),
     /// A command finished, with its exit status when the shell said.
     CommandEnded(Option<i32>),
-    /// The shell's directory changed (OSC 7).
-    DirectoryChanged(String),
 }
 
 impl gpui_kit::EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -963,9 +961,8 @@ impl TerminalView {
             let Some(dir) = dir else { continue };
             let _ = view.update(cx, |view, cx| {
                 if !view.osc7_seen && dir != view.cwd {
-                    view.cwd = dir.clone();
+                    view.cwd = dir;
                     view.refresh_branch(cx);
-                    cx.emit(TerminalViewEvent::DirectoryChanged(dir));
                     cx.notify();
                 }
             });
@@ -1189,7 +1186,7 @@ impl TerminalView {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.title.hash(&mut hasher);
         self.cwd.hash(&mut hasher);
-        self.direct.hash(&mut hasher);
+        self.takes_grid().hash(&mut hasher);
         self.command_running.hash(&mut hasher);
         self.at_prompt().hash(&mut hasher);
         format!("{:?}{:?}", self.progress, self.session_status).hash(&mut hasher);
@@ -1198,6 +1195,21 @@ impl TerminalView {
         self.agent.needs_attention.hash(&mut hasher);
         self.agent.status_message.hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// A program draws the grid itself (a full-screen one, or one that
+    /// reads the mouse or pastes while it runs). `direct` is this as of
+    /// the last frame, so too late for the chrome, which hears of a change
+    /// before the terminal is drawn.
+    pub(crate) fn takes_grid(&self) -> bool {
+        let mode = self.backend.mode();
+        let raw = mode.intersects(
+            TerminalMode::BRACKETED_PASTE
+                | TerminalMode::MOUSE_REPORT_CLICK
+                | TerminalMode::MOUSE_MOTION
+                | TerminalMode::MOUSE_DRAG,
+        );
+        mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw
     }
 
     pub(crate) fn at_prompt(&self) -> bool {
@@ -1262,9 +1274,8 @@ impl TerminalView {
                     self.osc7_seen = true;
                     self.cwd_poll = None;
                     if path != self.cwd {
-                        self.cwd = path.clone();
+                        self.cwd = path;
                         self.refresh_branch(cx);
-                        cx.emit(TerminalViewEvent::DirectoryChanged(path));
                     }
                 }
                 TerminalEvent::PromptStart => {
@@ -4401,14 +4412,7 @@ impl Render for TerminalView {
         self.agent_note_watched(window, cx);
         // A program taking the grid (or giving it back) moves the keyboard
         // between the grid and the bar.
-        let mode = self.backend.mode();
-        let raw = mode.intersects(
-            TerminalMode::BRACKETED_PASTE
-                | TerminalMode::MOUSE_REPORT_CLICK
-                | TerminalMode::MOUSE_MOTION
-                | TerminalMode::MOUSE_DRAG,
-        );
-        let direct = mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw;
+        let direct = self.takes_grid();
         if direct != self.direct {
             self.direct = direct;
             if direct {
@@ -4450,14 +4454,14 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_bottom))
             .children(self.find_bar(cx))
             // Laid out by its style: a cached view isn't measured.
-            .child(
-                self.grid.clone().cached(
-                    gpui_kit::StyleRefinement::default()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full(),
-                ),
-            )
+            .child(crate::workbench_chrome::parts::kept(
+                &self.grid,
+                gpui_kit::StyleRefinement::default()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                window,
+            ))
             .children(self.link_tooltip())
             .children(self.image_peek_view())
             .child(self.controls.clone())

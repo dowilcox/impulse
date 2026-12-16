@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use gpui_kit::{App, Global};
-use impulse_kit::settings::{LoadWarning, SaveOutcome, Settings, SettingsFile};
+use gpui_kit::{App, AppContext as _, Global};
+use impulse_kit::settings::{file_stamp, LoadWarning, SaveOutcome, Settings, SettingsFile};
 
 pub struct SettingsStore {
     pub settings: Settings,
@@ -24,8 +24,10 @@ impl Global for SettingsStore {}
 impl SettingsStore {
     /// Load settings.json (`impulse-dev` for debug builds) and watch it.
     pub fn init(cx: &mut App) {
-        let mut file =
-            SettingsFile::new(impulse_kit::settings::settings_path(cfg!(debug_assertions)));
+        let path = impulse_kit::settings::settings_path(cfg!(debug_assertions));
+        // As it is before it's read.
+        let mut seen = file_stamp(&path);
+        let mut file = SettingsFile::new(path.clone());
         if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
             file.persistence = false;
         }
@@ -43,13 +45,30 @@ impl SettingsStore {
             file,
             warning_serial,
         });
-        cx.spawn(async move |cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            cx.update(|cx| {
-                if cx.global::<SettingsStore>().file.changed_on_disk() {
-                    Self::reload(cx);
+        // Looked at once a second off the main thread, which only hears of a
+        // file that was written (by Impulse too: `changed_on_disk` tells).
+        let (written, writes) = async_channel::bounded::<()>(1);
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            while !written.is_closed() {
+                executor.timer(Duration::from_secs(1)).await;
+                let now = file_stamp(&path);
+                if now != seen {
+                    seen = now;
+                    // Full: it's about to look anyway.
+                    let _ = written.try_send(());
                 }
-            });
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while writes.recv().await.is_ok() {
+                cx.update(|cx| {
+                    if cx.global::<SettingsStore>().file.changed_on_disk() {
+                        Self::reload(cx);
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -77,8 +96,9 @@ impl SettingsStore {
         match store.file.load(true) {
             Some(settings) => {
                 store.base = settings.clone();
-                if settings != store.settings || had_warning {
-                    store.settings = settings;
+                let same = !had_warning && settings.looks_like(&store.settings);
+                store.settings = settings;
+                if !same {
                     cx.refresh_windows();
                 }
             }
@@ -91,7 +111,8 @@ impl SettingsStore {
         }
     }
 
-    /// Change settings and save them.
+    /// Change settings and save them. The windows draw again, unless only
+    /// state kept for new windows changed (`Settings::looks_like`).
     pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
         let store = cx.global_mut::<SettingsStore>();
         let mut settings = store.settings.clone();
@@ -100,11 +121,16 @@ impl SettingsStore {
         if settings == store.settings {
             return;
         }
-        store.settings = settings;
-        if store.save() {
+        let before = std::mem::replace(&mut store.settings, settings);
+        let merged = store.save();
+        // What was saved may hold changes made outside Impulse too.
+        let same = store.settings.looks_like(&before);
+        if merged {
             cx.defer(announce_merge);
         }
-        cx.refresh_windows();
+        if !same {
+            cx.refresh_windows();
+        }
     }
 
     /// Write the settings; true when the file had changed outside Impulse

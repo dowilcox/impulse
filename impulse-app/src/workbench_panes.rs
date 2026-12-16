@@ -17,7 +17,7 @@ use impulse_kit::layout_tree::{LayoutRect, LayoutTree, PaneDirection, SplitAxis}
 use crate::editor_tab::EditorTab;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
-use crate::workbench_chrome::hsla;
+use crate::workbench_chrome::{hsla, parts::kept};
 use crate::workspace::{PaneId, Surface, Tab};
 
 /// The 1pt gap between panes.
@@ -266,7 +266,7 @@ impl Workbench {
         tab: &Tab,
         id: PaneId,
         split: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(surface) = tab.panes.get(&id) else {
@@ -276,21 +276,28 @@ impl Workbench {
         let p = &self.palette;
         let dim = if p.is_light { 0.28 } else { 0.34 };
         let tab_id = tab.id;
-        // Editors are cached views, and so is a terminal's grid inside it:
-        // output in one terminal, or typing in one editor, redraws that
-        // pane, not every pane.
-        let fill = || gpui_kit::StyleRefinement::default().size_full();
+        // Kept as drawn, and so is a terminal's grid inside it: output in
+        // one terminal, or typing in one editor, redraws that pane, not
+        // every pane. So each view notifies for everything it shows; an
+        // image's loads while it's drawn.
+        fn fill<V: gpui_kit::Render>(view: &gpui_kit::Entity<V>, window: &Window) -> AnyElement {
+            kept(
+                view,
+                gpui_kit::StyleRefinement::default().size_full(),
+                window,
+            )
+        }
         let body: AnyElement = match surface {
             Surface::Terminal(t) => t.clone().into_any_element(),
-            Surface::Editor(e) => Self::editor_pane(e, cx),
-            Surface::Review(r) => r.clone().into_any_element(),
-            Surface::History(h) => h.clone().into_any_element(),
+            Surface::Editor(e) => Self::editor_pane(e, window, cx),
+            Surface::Review(r) => fill(r, window),
+            Surface::History(h) => fill(h, window),
             Surface::Image(i) => i.clone().into_any_element(),
-            Surface::Settings(s) => s.clone().into_any_element(),
-            Surface::Keybindings(k) => k.clone().into_any_element(),
-            Surface::TaskFinish(f) => f.clone().into_any_element(),
-            Surface::Problems(p) => p.clone().into_any_element(),
-            Surface::ProjectSetup(s) => s.clone().into_any_element(),
+            Surface::Settings(s) => fill(s, window),
+            Surface::Keybindings(k) => fill(k, window),
+            Surface::TaskFinish(f) => fill(f, window),
+            Surface::Problems(p) => fill(p, window),
+            Surface::ProjectSetup(s) => fill(s, window),
         };
         // Clipped: on the Mac a scroll's bounce moves the content past its
         // edges, over the tab strip.
@@ -324,34 +331,34 @@ impl Workbench {
     /// cached view of the pane's: GPUI draws whatever is inside a view that
     /// changed anew, so a preview inside the editor's would be drawn again
     /// at each blink of the caret.
-    fn editor_pane(editor: &Entity<EditorTab>, cx: &App) -> AnyElement {
+    fn editor_pane(editor: &Entity<EditorTab>, window: &Window, cx: &App) -> AnyElement {
         let fill = || gpui_kit::StyleRefinement::default().size_full();
         match editor.read(cx).shown_preview() {
-            None => editor.clone().cached(fill()).into_any_element(),
-            Some((preview, false)) => preview.cached(fill()).into_any_element(),
+            None => kept(editor, fill(), window),
+            Some((preview, false)) => kept(&preview, fill(), window),
             // The editor on the left half, the preview from 1 pt past the
             // middle, as the Swift tab lays them out (no rule between
             // them).
             Some((preview, true)) => div()
                 .flex()
                 .size_full()
-                .child(
-                    editor.clone().cached(
-                        gpui_kit::StyleRefinement::default()
-                            .flex_none()
-                            .w(relative(0.5))
-                            .h_full(),
-                    ),
-                )
+                .child(kept(
+                    editor,
+                    gpui_kit::StyleRefinement::default()
+                        .flex_none()
+                        .w(relative(0.5))
+                        .h_full(),
+                    window,
+                ))
                 .child(div().flex_none().w(px(1.)).h_full())
-                .child(
-                    preview.cached(
-                        gpui_kit::StyleRefinement::default()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full(),
-                    ),
-                )
+                .child(kept(
+                    &preview,
+                    gpui_kit::StyleRefinement::default()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full(),
+                    window,
+                ))
                 .into_any_element(),
         }
     }

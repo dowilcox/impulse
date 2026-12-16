@@ -297,12 +297,13 @@ impl Workbench {
 
     /// Show `dir` expanded in the tree (a new item made in it).
     fn expand_to(&mut self, dir: &Path, cx: &mut Context<Self>) {
-        let show_hidden = crate::settings_store::SettingsStore::get(cx).sidebar_show_hidden;
-        let workspace = self.workspace_mut();
-        if workspace.expanded_dirs.insert(dir.to_path_buf()) {
-            let entries = crate::workspace::list_dir(dir, show_hidden);
-            workspace.children.insert(dir.to_path_buf(), entries);
-            workspace.save_expanded();
+        if !self.workspace().expanded_dirs.contains(dir) {
+            self.change_open_folders(
+                |open| {
+                    open.insert(dir.to_path_buf());
+                },
+                cx,
+            );
         }
     }
 

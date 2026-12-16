@@ -11,7 +11,7 @@ use std::sync::Arc;
 use gpui_kit::{
     actions, div, prelude::*, px, App, Context, Entity, FocusHandle, KeyBinding, Window,
 };
-use impulse_kit::chrome::ChromePalette;
+use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::close_risk::CloseRiskAction;
 use impulse_kit::layout_tree::{PaneDirection, SplitAxis};
 use impulse_kit::theme::ResolvedTheme;
@@ -21,6 +21,7 @@ use crate::commands::RunCommand;
 use crate::editor_tab::{EditorTab, EditorTabChanged};
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
+use crate::workbench_chrome::parts::Part;
 use crate::workspace::{Kind, PaneId, Surface, Tab, Workspace};
 use crate::Args;
 
@@ -100,13 +101,15 @@ pub struct Workbench {
     pub(crate) notice: Option<String>,
     /// The trusted folders (shared by every window).
     pub(crate) trust: Arc<WorkspaceTrust>,
+    /// Its answers for what each frame asks.
+    pub(crate) trust_answers: crate::workbench_trust::TrustAnswers,
     pub(crate) panel: SidebarPanel,
     /// The file tree's keyboard focus, its selected row (the open file's
     /// until the keys move it) and its scrolling.
     pub(crate) tree_focus: gpui_kit::FocusHandle,
     pub(crate) tree_selection: Option<std::path::PathBuf>,
     /// The lsp.json files' stamp last seen (`start_lsp_config_watch`).
-    pub(crate) lsp_config_stamp: Option<String>,
+    pub(crate) lsp_config_stamp: crate::lsp_hub::ConfigStamp,
     /// The last close and when, for ⌘Z (`UndoClose`) within
     /// `UNDO_CLOSE_FOR`.
     undo_close: Option<(u64, std::time::Instant)>,
@@ -175,6 +178,8 @@ pub struct Workbench {
     theme_id: String,
     /// The Increase Contrast the palette was made with.
     contrast: bool,
+    /// The settings the tabs were last styled with (`apply_settings`).
+    styled: impulse_kit::settings::Settings,
     /// The command palette and quick open (`palette.rs`).
     pub(crate) command_palette: Entity<crate::palette::Palette>,
     _settings: gpui_kit::Subscription,
@@ -195,6 +200,14 @@ pub struct Workbench {
     pub(crate) known_overlaps: std::collections::HashMap<String, std::collections::HashSet<String>>,
     /// The folders the file tree has listed, watched (`tree_watch`).
     pub(crate) tree_watch: crate::tree_watch::TreeWatch,
+    /// The file tree's rows, kept until they change.
+    pub(crate) file_tree: crate::tree_watch::file_tree::FileTree,
+    /// The titlebar, the sidebar's sections and the status bar.
+    pub(crate) parts: crate::workbench_chrome::parts::ChromeParts,
+    /// Turning the working rings (`start_spinner`).
+    pub(crate) spinner: Option<gpui_kit::Task<()>>,
+    /// The titlebar's agents inbox is open, as last drawn.
+    pub(crate) inbox_shown: std::rc::Rc<std::cell::Cell<bool>>,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -224,7 +237,6 @@ impl Workbench {
         });
         workbench.start_task_monitor(window, cx);
         workbench.start_port_scan(window, cx);
-        workbench.start_spinner(window, cx);
         workbench.start_editor_watch(window, cx);
         workbench.start_tree_watch(window, cx);
         workbench.start_lsp_config_watch(window, cx);
@@ -275,6 +287,8 @@ impl Workbench {
         .detach();
         let search =
             cx.new(|cx| crate::search_panel::SearchPanel::new(palette.clone(), window, cx));
+        cx.observe_self(|workbench, cx| workbench.refresh_chrome(cx))
+            .detach();
         cx.subscribe_in(&search, window, |workbench, panel, event, window, cx| {
             workbench.search_event(panel.clone(), event, window, cx)
         })
@@ -290,6 +304,7 @@ impl Workbench {
             focus: cx.focus_handle(),
             notice: None,
             trust: args.trust_store.clone(),
+            trust_answers: Default::default(),
             panel: SidebarPanel::Files,
             tree_focus: cx.focus_handle(),
             tree_selection: None,
@@ -306,7 +321,7 @@ impl Workbench {
             tab_scrolled_to: Default::default(),
             dismissed_settings_warning: None,
             undo_close: None,
-            lsp_config_stamp: None,
+            lsp_config_stamp: Default::default(),
             closed: Vec::new(),
             last_closed: None,
             lsp_progress: Vec::new(),
@@ -324,6 +339,7 @@ impl Workbench {
             theme_override: args.theme.clone(),
             theme_id,
             contrast,
+            styled: settings.clone(),
             command_palette: {
                 let (workbench, colors) = (cx.weak_entity(), palette.clone());
                 cx.new(|cx| crate::palette::Palette::new(workbench, colors, window, cx))
@@ -338,6 +354,10 @@ impl Workbench {
             close_confirmed: false,
             restricted_noted: Default::default(),
             tree_watch: crate::tree_watch::TreeWatch::new(),
+            file_tree: Default::default(),
+            parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
+            spinner: None,
+            inbox_shown: Default::default(),
             known_overlaps: Default::default(),
         }
     }
@@ -475,6 +495,7 @@ impl Workbench {
             self.sidebar_seen = sidebar;
             self.sidebar_shown = sidebar.0;
             self.sidebar_px = sidebar.1 as f32;
+            cx.notify();
         }
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
         let theme_id = self
@@ -482,6 +503,16 @@ impl Workbench {
             .clone()
             .unwrap_or_else(|| settings.color_scheme.clone());
         let contrast = crate::display_options::increase_contrast(cx);
+        // Restyling every tab costs several milliseconds: not when only
+        // state kept for new windows changed (the open files, this
+        // window's size at quit).
+        let same_look = self.styled.looks_like(&settings)
+            && theme_id == self.theme_id
+            && contrast == self.contrast;
+        self.styled = settings.clone();
+        if same_look {
+            return;
+        }
         if theme_id != self.theme_id || contrast != self.contrast {
             if theme_id != self.theme_id && window.is_window_active() {
                 self.report_theme_problem(&theme_id, window, cx);
@@ -605,18 +636,21 @@ impl Workbench {
                 cx,
             )
         });
-        // A terminal on screen redraws the window itself (GPUI marks its
-        // ancestors dirty); one in a hidden tab or workspace only when what
-        // the chrome shows of it changed.
-        let mut shown_key = None;
-        cx.observe(&terminal, move |_, terminal, cx| {
-            let key = terminal.read(cx).chrome_key();
-            if shown_key != Some(key) {
-                shown_key = Some(key);
-                cx.notify();
-            }
-        })
-        .detach();
+        // Not for every line of output.
+        Self::follow(
+            &terminal,
+            |t, _| {
+                let subagents: Vec<(String, bool)> = t
+                    .agent
+                    .subagents
+                    .all()
+                    .iter()
+                    .map(|s| (s.id.clone(), s.is_running()))
+                    .collect();
+                (t.chrome_key(), t.agent.machine.since(), subagents)
+            },
+            cx,
+        );
         cx.subscribe_in(
             &terminal,
             window,
@@ -641,18 +675,6 @@ impl Workbench {
                     workbench.open_commit(sha.clone(), cwd, window, cx)
                 }
                 TerminalViewEvent::Notice(notice) => workbench.set_notice(notice.clone(), cx),
-                // Where the next launch starts (Swift's lastDirectory): the
-                // terminal in front, not one cd-ing in the background.
-                TerminalViewEvent::DirectoryChanged(dir) => {
-                    let in_front = matches!(
-                        workbench.focused_surface(),
-                        Some(Surface::Terminal(t)) if t == terminal
-                    );
-                    if in_front && SettingsStore::get(cx).last_directory != *dir {
-                        let dir = dir.clone();
-                        SettingsStore::update(cx, |s| s.last_directory = dir);
-                    }
-                }
                 _ => {}
             },
         )
@@ -832,6 +854,7 @@ impl Workbench {
                 let index = self.active;
                 self.start_lsp(index, &editor, window, cx);
                 self.wire_editor_git(&editor, window, cx);
+                Self::follow_editor(&editor, cx);
                 cx.subscribe(&editor, |w, editor, _: &EditorTabChanged, cx| {
                     // An edit keeps a preview tab.
                     if editor.read(cx).dirty {
@@ -840,7 +863,6 @@ impl Workbench {
                     cx.notify()
                 })
                 .detach();
-                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
                 self.notice = None;
                 if preview && self.replace_preview(Surface::Editor(editor.clone()), window, cx) {
                     return;
@@ -1447,15 +1469,6 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Read every listed folder again (files were created, moved or deleted).
-    pub(crate) fn reload_tree(&mut self, cx: &mut Context<Self>) {
-        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
-        for workspace in &mut self.workspaces {
-            workspace.reload_tree(show_hidden);
-        }
-        cx.notify();
-    }
-
     /// The folder new terminals and splits start in: the focused surface's.
     pub(crate) fn current_directory(&self, cx: &App) -> PathBuf {
         self.focused_surface()
@@ -1919,9 +1932,10 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_git(cx);
         self.sync_editor_watch(cx);
-        self.sync_tree_watch();
+        self.sync_tree_watch(cx);
         self.follow_active_repository();
         self.note_viewed_editor();
+        self.sync_chrome(window, cx);
         let sidebar = self.sidebar_shown;
         let root = self.menu_actions(div().id("workbench"), cx);
         let p = &self.palette;
@@ -1948,7 +1962,7 @@ impl Render for Workbench {
             .font_features(gpui_kit::FontFeatures::disable_ligatures())
             .text_color(crate::workbench_chrome::hsla(p.text))
             .child(crate::overlays::frame_start())
-            .child(self.titlebar(window, cx))
+            .child(self.bar(Part::Titlebar, metrics::TITLEBAR_HEIGHT, window))
             .children(self.settings_banner(cx))
             .child(
                 div()
@@ -1958,7 +1972,8 @@ impl Render for Workbench {
                     .when(sidebar, |row| row.child(self.sidebar(window, cx)))
                     .child(self.content(window, cx)),
             )
-            .child(self.status_bar(cx))
+            .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window))
+            .child(self.ring_layer(cx))
             .child(gpui_kit::deferred(self.command_palette.clone()).with_priority(1))
             .children(crate::toasts::layer(&self.palette, window, cx))
             .children(crate::window_frame::resize_edges(window))

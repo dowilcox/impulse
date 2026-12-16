@@ -7,29 +7,20 @@
 //! makes the app look for each folder's repository again.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::{Context, Task, Window};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
+use self::folder_watch::{paths_key, FolderWatch, Seen};
 use crate::repository_state::RepositoryStore;
-use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
+
+pub(crate) mod file_tree;
+pub(crate) mod folder_watch;
 
 /// Changes come in bursts (a checkout, a build): wait for the rest.
 const DEBOUNCE: Duration = Duration::from_millis(150);
-
-/// An order-independent key for a set of folders (the sum of their
-/// hashes, and how many), so a frame can tell nothing changed without
-/// building the set.
-pub(crate) fn paths_key<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> (u64, usize) {
-    use std::hash::{BuildHasher, BuildHasherDefault};
-    let hasher = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
-    paths.fold((0u64, 0usize), |(sum, count), path| {
-        (sum.wrapping_add(hasher.hash_one(path)), count + 1)
-    })
-}
 
 /// Whether a `.git` folder (or a worktree's `.git` file) came, went or
 /// was renamed among the changed paths.
@@ -40,43 +31,25 @@ fn touches_git_dir(changed: &HashSet<PathBuf>) -> bool {
 }
 
 pub(crate) struct TreeWatch {
-    watcher: Option<RecommendedWatcher>,
-    dirs: HashSet<PathBuf>,
-    /// `paths_key` of the folders last asked for.
-    key: (u64, usize),
-    receiver: Option<async_channel::Receiver<PathBuf>>,
+    folders: FolderWatch,
     _task: Option<Task<()>>,
 }
 
 impl TreeWatch {
     pub(crate) fn new() -> Self {
-        let (sender, receiver) = async_channel::unbounded();
-        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            let Ok(event) = event else {
-                return;
-            };
-            // Only entries coming and going (and renames) change a listing.
-            if !matches!(
-                event.kind,
+        // Only entries coming and going (and renames) change a listing.
+        let folders = FolderWatch::new("the file tree", |kind| {
+            matches!(
+                kind,
                 notify::EventKind::Create(_)
                     | notify::EventKind::Remove(_)
                     | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
                     | notify::EventKind::Any
                     | notify::EventKind::Other
-            ) {
-                return;
-            }
-            for path in event.paths {
-                let _ = sender.try_send(path);
-            }
-        })
-        .map_err(|error| log::warn!("couldn't watch the file tree: {error}"))
-        .ok();
+            )
+        });
         TreeWatch {
-            watcher,
-            dirs: HashSet::new(),
-            key: (0, 0),
-            receiver: Some(receiver),
+            folders,
             _task: None,
         }
     }
@@ -85,18 +58,31 @@ impl TreeWatch {
 impl Workbench {
     /// Start listing folders again when their entries change.
     pub(crate) fn start_tree_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(receiver) = self.tree_watch.receiver.take() else {
+        let Some(receiver) = self.tree_watch.folders.take_receiver() else {
             return;
         };
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(first) = receiver.recv().await {
                 cx.background_executor().timer(DEBOUNCE).await;
-                let mut changed = HashSet::from([first]);
-                while let Ok(path) = receiver.try_recv() {
-                    changed.insert(path);
+                let mut changed = HashSet::new();
+                // A folder is listed before it's watched: again now, for
+                // what changed in between.
+                let mut dirs = HashSet::new();
+                let mut next = Some(first);
+                while let Some(seen) = next {
+                    match seen {
+                        Seen::Changed(path) => {
+                            dirs.extend(path.parent().map(Path::to_path_buf));
+                            changed.insert(path);
+                        }
+                        Seen::Watching(dir) => {
+                            dirs.insert(dir);
+                        }
+                    }
+                    next = receiver.try_recv().ok();
                 }
                 let gone = this
-                    .update(cx, |w, cx| w.tree_entries_changed(&changed, cx))
+                    .update(cx, |w, cx| w.tree_entries_changed(&changed, dirs, cx))
                     .is_err();
                 if gone {
                     break;
@@ -106,66 +92,31 @@ impl Workbench {
         self.tree_watch._task = Some(task);
     }
 
-    fn tree_entries_changed(&mut self, changed: &HashSet<PathBuf>, cx: &mut Context<Self>) {
-        let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
-        let dirs: HashSet<PathBuf> = changed
-            .iter()
-            .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
-            .collect();
-        let mut any = false;
+    /// Entries of `dirs` came or went, `changed` among them.
+    fn tree_entries_changed(
+        &mut self,
+        changed: &HashSet<PathBuf>,
+        dirs: HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if touches_git_dir(changed) {
             // `sync_git` (every render) holds the new repository, or lets
             // go of the removed one.
             RepositoryStore::forget_roots(cx);
-            any = true;
-        }
-        for workspace in &mut self.workspaces {
-            // A folder that's gone takes its listing with it.
-            workspace.children.retain(|dir, _| dir.is_dir());
-            workspace.expanded_dirs.retain(|dir| dir.is_dir());
-            for dir in &dirs {
-                if workspace.children.contains_key(dir) {
-                    let entries = crate::workspace::list_dir(dir, show_hidden);
-                    workspace.children.insert(dir.clone(), entries);
-                    any = true;
-                }
-            }
-        }
-        if any {
             cx.notify();
         }
+        self.read_folders(dirs, cx);
     }
 
     /// Watch exactly the folders the tree has listed.
-    pub(crate) fn sync_tree_watch(&mut self) {
+    pub(crate) fn sync_tree_watch(&mut self, cx: &Context<Self>) {
         // Every frame: compare a key before building any set.
-        let key = paths_key(self.workspaces.iter().flat_map(|w| w.children.keys()));
-        if key == self.tree_watch.key && self.tree_watch.dirs.len() == key.1 {
-            return;
+        let listed = || self.workspaces.iter().flat_map(|w| w.children.keys());
+        let key = paths_key(listed().map(PathBuf::as_path));
+        if self.tree_watch.folders.needs(key) {
+            let wanted = listed().cloned().collect();
+            self.tree_watch.folders.watch(wanted, cx);
         }
-        self.tree_watch.key = key;
-        let wanted: HashSet<PathBuf> = self
-            .workspaces
-            .iter()
-            .flat_map(|w| w.children.keys().cloned())
-            .collect();
-        let watch = &mut self.tree_watch;
-        if wanted == watch.dirs {
-            return;
-        }
-        let Some(watcher) = watch.watcher.as_mut() else {
-            return;
-        };
-        for gone in watch.dirs.difference(&wanted) {
-            let _ = watcher.unwatch(gone);
-        }
-        let mut watching = HashSet::new();
-        for dir in &wanted {
-            if watch.dirs.contains(dir) || watcher.watch(dir, RecursiveMode::NonRecursive).is_ok() {
-                watching.insert(dir.clone());
-            }
-        }
-        watch.dirs = watching;
     }
 }
 

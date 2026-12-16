@@ -2,8 +2,10 @@
 //! seconds while the window is active, the TCP ports the processes under
 //! each workspace's terminals listen on, for the port chip on its sidebar
 //! row and the status bar's items (a click opens `http://localhost:<port>`).
-//! Linux reads `/proc`; macOS asks `lsof`. Parsing is
-//! `impulse_kit::listening_ports`.
+//! While nothing changes the scans slow down to one every 12 seconds; a
+//! command starting or ending brings them back (`Pace`). Linux reads
+//! `/proc`, macOS asks libproc, for every workspace in one go and in the
+//! background.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -13,8 +15,50 @@ use impulse_kit::listening_ports::{self, ListeningPort};
 
 use crate::workbench::Workbench;
 
-/// How often the ports are looked at.
+/// How often the ports are looked at, and how often whether to is asked.
 const INTERVAL: Duration = Duration::from_secs(3);
+
+/// The most intervals between scans while nothing changes.
+const SLOWEST: u32 = 4;
+
+/// Each terminal's shell and whether a command is running in it.
+type Commands = Vec<(i32, bool)>;
+
+/// What a scan saw: each workspace's processes, and its ports.
+type Scan = HashMap<u64, (Vec<i32>, Vec<ListeningPort>)>;
+
+/// When to scan: every interval while the terminals' commands, processes or
+/// ports change, and twice as seldom each time nothing has.
+#[derive(Default)]
+struct Pace {
+    commands: Commands,
+    seen: Scan,
+    /// Intervals between scans, and how many have passed since the last.
+    every: u32,
+    passed: u32,
+}
+
+impl Pace {
+    /// An interval passed: whether to scan now.
+    fn is_due(&mut self, commands: Commands) -> bool {
+        self.passed += 1;
+        if commands != self.commands {
+            self.commands = commands;
+            self.every = 1;
+        }
+        self.passed >= self.every
+    }
+
+    fn scanned(&mut self, scan: &Scan) {
+        self.passed = 0;
+        if *scan == self.seen {
+            self.every = (self.every.max(1) * 2).min(SLOWEST);
+        } else {
+            self.every = 1;
+            self.seen.clone_from(scan);
+        }
+    }
+}
 
 /// `pid` and every process under it.
 fn tree(pid: i32) -> Vec<i32> {
@@ -30,131 +74,257 @@ fn tree(pid: i32) -> Vec<i32> {
     all
 }
 
-/// The TCP ports `pids` listen on.
+/// Looks up the TCP ports processes listen on.
 #[cfg(target_os = "linux")]
-fn listening(pids: &[i32]) -> Vec<ListeningPort> {
-    let mut sockets: HashMap<u64, u16> = HashMap::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(text) = std::fs::read_to_string(table) {
-            sockets.extend(listening_ports::proc_net_listeners(&text));
+struct Listeners {
+    /// Every listening socket's port, by its inode.
+    sockets: HashMap<u64, u16>,
+}
+
+#[cfg(target_os = "linux")]
+impl Listeners {
+    fn new() -> Self {
+        let mut sockets = HashMap::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(text) = std::fs::read_to_string(table) {
+                sockets.extend(listening_ports::proc_net_listeners(&text));
+            }
         }
+        Listeners { sockets }
     }
-    if sockets.is_empty() {
-        return Vec::new();
-    }
-    let mut found = Vec::new();
-    for &pid in pids {
+
+    fn of(&self, pid: i32) -> Vec<ListeningPort> {
+        if self.sockets.is_empty() {
+            return Vec::new();
+        }
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            continue;
+            return Vec::new();
         };
-        let process = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-            .map(|c| c.trim().to_string())
-            .unwrap_or_default();
+        let mut found = Vec::new();
         for fd in fds.flatten() {
             let Ok(link) = std::fs::read_link(fd.path()) else {
                 continue;
             };
             let inode = listening_ports::socket_inode(&link.to_string_lossy());
-            if let Some(&port) = inode.and_then(|i| sockets.get(&i)) {
+            if let Some(&port) = inode.and_then(|i| self.sockets.get(&i)) {
                 found.push(ListeningPort {
                     port,
                     pid,
-                    process: process.clone(),
+                    process: String::new(),
                 });
             }
         }
+        if !found.is_empty() {
+            let process = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|c| c.trim().to_string())
+                .unwrap_or_default();
+            for port in &mut found {
+                port.process.clone_from(&process);
+            }
+        }
+        found
     }
-    listening_ports::merge(found)
 }
 
-/// The TCP ports `pids` listen on.
-#[cfg(not(target_os = "linux"))]
-fn listening(pids: &[i32]) -> Vec<ListeningPort> {
-    if pids.is_empty() {
-        return Vec::new();
+/// Looks up the TCP ports processes listen on.
+#[cfg(target_os = "macos")]
+struct Listeners;
+
+#[cfg(target_os = "macos")]
+impl Listeners {
+    fn new() -> Self {
+        Listeners
     }
-    let list = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let output = std::process::Command::new("lsof")
-        .args([
-            "-nP",
-            "-a",
-            "-iTCP",
-            "-sTCP:LISTEN",
-            "-F",
-            "pcn",
-            "-p",
-            &list,
-        ])
-        .output();
-    match output {
-        Ok(output) => listening_ports::lsof_listeners(&String::from_utf8_lossy(&output.stdout)),
-        Err(_) => Vec::new(),
+
+    fn of(&self, pid: i32) -> Vec<ListeningPort> {
+        let ports: Vec<u16> = libproc::sockets(pid)
+            .into_iter()
+            .filter_map(|fd| libproc::listening_port(pid, fd))
+            .collect();
+        if ports.is_empty() {
+            return Vec::new();
+        }
+        let process = libproc::name(pid);
+        ports
+            .into_iter()
+            .map(|port| ListeningPort {
+                port,
+                pid,
+                process: process.clone(),
+            })
+            .collect()
     }
+}
+
+/// What `lsof` reads too, without starting it.
+#[cfg(target_os = "macos")]
+mod libproc {
+    use std::ffi::c_void;
+
+    /// The descriptors of a process that are sockets.
+    pub fn sockets(pid: i32) -> Vec<i32> {
+        let size = std::mem::size_of::<libc::proc_fdinfo>();
+        // SAFETY: with no buffer it returns the size the list needs.
+        let needed =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return Vec::new();
+        }
+        let mut list: Vec<libc::proc_fdinfo> = Vec::with_capacity(needed as usize / size);
+        let room = (list.capacity() * size) as i32;
+        // SAFETY: `room` is the buffer's size in bytes, and what's returned
+        // how much of it was filled, with whole entries.
+        unsafe {
+            let filled = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                list.as_mut_ptr().cast::<c_void>(),
+                room,
+            );
+            list.set_len((filled.clamp(0, room) as usize) / size);
+        }
+        list.iter()
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .map(|fd| fd.proc_fd)
+            .collect()
+    }
+
+    /// `PROC_PIDFDSOCKETINFO`, its answer's size (`struct socket_fdinfo`),
+    /// and where in it are the kind of socket, a TCP one's local port and
+    /// its state, from `sys/proc_info.h`, which libc doesn't have.
+    const SOCKET_INFO: i32 = 3;
+    const INFO_SIZE: usize = 792;
+    const KIND: usize = 256;
+    const LOCAL_PORT: usize = 268;
+    const STATE: usize = 344;
+    const KIND_TCP: i32 = 2;
+    const STATE_LISTEN: i32 = 1;
+
+    /// The port a process's socket listens on over TCP, if it does.
+    pub fn listening_port(pid: i32, fd: i32) -> Option<u16> {
+        let mut info = [0u64; INFO_SIZE / 8];
+        // SAFETY: the buffer is as large as said and aligned for the struct.
+        let filled = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd,
+                SOCKET_INFO,
+                info.as_mut_ptr().cast::<c_void>(),
+                INFO_SIZE as i32,
+            )
+        };
+        if filled != INFO_SIZE as i32 {
+            return None;
+        }
+        // SAFETY: each is an aligned int inside the buffer.
+        let field = |at: usize| unsafe { *info.as_ptr().cast::<i32>().add(at / 4) };
+        if field(KIND) != KIND_TCP || field(STATE) != STATE_LISTEN {
+            return None;
+        }
+        // In network order, in the int's first two bytes.
+        let port = u16::from_be(field(LOCAL_PORT) as u16);
+        (port > 0).then_some(port)
+    }
+
+    /// The process's name ("node").
+    pub fn name(pid: i32) -> String {
+        let mut buffer = [0u8; 64];
+        // SAFETY: the buffer is as large as said.
+        let length = unsafe {
+            libc::proc_name(
+                pid,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                buffer.len() as u32,
+            )
+        };
+        let length = (length.max(0) as usize).min(buffer.len());
+        String::from_utf8_lossy(&buffer[..length]).into_owned()
+    }
+}
+
+/// The processes under each workspace's shells, and the ports they listen
+/// on.
+fn scan(shells: Vec<(u64, Vec<i32>)>) -> Scan {
+    let listeners = Listeners::new();
+    shells
+        .into_iter()
+        .map(|(id, shells)| {
+            let pids: Vec<i32> = shells.into_iter().flat_map(tree).collect();
+            let ports = listening_ports::merge(pids.iter().flat_map(|pid| listeners.of(*pid)));
+            (id, (pids, ports))
+        })
+        .collect()
 }
 
 impl Workbench {
     pub(crate) fn start_port_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |workbench, cx| loop {
-            let trees = workbench.update_in(cx, |workbench, window, cx| {
-                // Only while the window is in front (Swift: while visible;
-                // the headless snapshot's windows never are).
-                #[allow(unused_mut)]
-                let mut looking = window.is_window_active();
-                #[cfg(debug_assertions)]
-                {
-                    looking |= crate::debug_snapshot::config().is_some();
-                }
-                looking.then(|| workbench.process_trees(cx))
-            });
-            let Ok(trees) = trees else {
-                break;
-            };
-            if let Some(trees) = trees {
-                let ports = cx
-                    .background_executor()
-                    .spawn(async move {
-                        trees
-                            .into_iter()
-                            .map(|(id, pids)| (id, listening(&pids)))
-                            .collect::<HashMap<u64, Vec<ListeningPort>>>()
-                    })
-                    .await;
-                if workbench
-                    .update(cx, |workbench, cx| workbench.set_ports(ports, cx))
-                    .is_err()
-                {
+        cx.spawn_in(window, async move |workbench, cx| {
+            let mut pace = Pace::default();
+            loop {
+                let shells = workbench.update_in(cx, |workbench, window, cx| {
+                    // Only while the window is in front (Swift: while visible;
+                    // the headless snapshot's windows never are).
+                    #[allow(unused_mut)]
+                    let mut looking = window.is_window_active();
+                    #[cfg(debug_assertions)]
+                    {
+                        looking |= crate::debug_snapshot::config().is_some();
+                    }
+                    (looking && pace.is_due(workbench.commands(cx))).then(|| workbench.shells(cx))
+                });
+                let Ok(shells) = shells else {
                     break;
+                };
+                if let Some(shells) = shells {
+                    let found = cx
+                        .background_executor()
+                        .spawn(async move { scan(shells) })
+                        .await;
+                    pace.scanned(&found);
+                    if workbench
+                        .update(cx, |workbench, cx| workbench.set_ports(found, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
+                cx.background_executor().timer(INTERVAL).await;
             }
-            cx.background_executor().timer(INTERVAL).await;
         })
         .detach();
     }
 
-    /// Each workspace's terminal processes, by workspace id.
-    fn process_trees(&self, cx: &gpui_kit::App) -> Vec<(u64, Vec<i32>)> {
+    /// Each workspace's shells, by workspace id.
+    fn shells(&self, cx: &gpui_kit::App) -> Vec<(u64, Vec<i32>)> {
         self.workspaces
             .iter()
             .map(|workspace| {
-                let pids = workspace
+                let shells = workspace
                     .all_surfaces()
                     .filter_map(|s| s.terminal())
                     .filter_map(|t| t.read(cx).shell_pid())
-                    .flat_map(tree)
                     .collect();
-                (workspace.id, pids)
+                (workspace.id, shells)
             })
             .collect()
     }
 
-    fn set_ports(&mut self, mut ports: HashMap<u64, Vec<ListeningPort>>, cx: &mut Context<Self>) {
+    fn commands(&self, cx: &gpui_kit::App) -> Commands {
+        self.workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces())
+            .filter_map(|s| s.terminal())
+            .filter_map(|t| Some((t.read(cx).shell_pid()?, t.read(cx).command_running)))
+            .collect()
+    }
+
+    fn set_ports(&mut self, mut found: Scan, cx: &mut Context<Self>) {
         let mut changed = false;
         for workspace in &mut self.workspaces {
-            let next = ports.remove(&workspace.id).unwrap_or_default();
+            let next = found
+                .remove(&workspace.id)
+                .map_or_else(Vec::new, |(_, ports)| ports);
             if workspace.ports != next {
                 workspace.ports = next;
                 changed = true;
@@ -163,5 +333,47 @@ impl Workbench {
         if changed {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_ports_a_process_listens_on() {
+        let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        // A connection isn't a listener.
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let own = client.local_addr().unwrap().port();
+        let found = Listeners::new().of(std::process::id() as i32);
+        let listed = found.iter().find(|p| p.port == port).expect("the listener");
+        assert_eq!(listed.pid, std::process::id() as i32);
+        assert!(!listed.process.is_empty());
+        assert!(found.iter().all(|p| p.port != own));
+    }
+
+    #[test]
+    fn scans_slow_down_until_something_changes() {
+        let mut pace = Pace::default();
+        let idle = vec![(7, false)];
+        let mut run = |commands: &Commands, scan: &Scan, intervals: u32| -> Vec<u32> {
+            (0..intervals)
+                .filter(|_| {
+                    let due = pace.is_due(commands.clone());
+                    if due {
+                        pace.scanned(scan);
+                    }
+                    due
+                })
+                .collect()
+        };
+        let quiet = Scan::from([(1, (vec![7], Vec::new()))]);
+        assert_eq!(run(&idle, &quiet, 16), [0, 1, 3, 7, 11, 15]);
+        // A command starts: looked at once, and again as its processes come.
+        let running = vec![(7, true)];
+        let server = Scan::from([(1, (vec![7, 8], Vec::new()))]);
+        assert_eq!(run(&running, &server, 4), [0, 1, 3]);
     }
 }

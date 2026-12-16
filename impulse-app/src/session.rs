@@ -718,7 +718,7 @@ impl Workbench {
             |_, _, _: &crate::editor_tab::EditorTabChanged, cx| cx.notify(),
         )
         .detach();
-        cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        Self::follow_editor(&editor, cx);
         Some(Surface::Editor(editor))
     }
 }

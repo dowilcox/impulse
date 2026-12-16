@@ -1869,7 +1869,7 @@ impl Workbench {
             _ => {
                 let (palette, workbench) = (self.palette.clone(), cx.entity().downgrade());
                 let view = cx.new(|cx| ProjectSetupView::new(palette, workbench, cx));
-                cx.observe(&view, |_, _, cx| cx.notify()).detach();
+                Self::follow(&view, |v, _| (v.is_modified(), v.model.root.clone()), cx);
                 let index = self.active;
                 self.add_tab(index, Surface::ProjectSetup(view.clone()), window, cx);
                 view

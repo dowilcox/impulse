@@ -339,7 +339,7 @@ impl Workbench {
         }
         let ask = SettingsStore::get(cx).ask_to_trust_folders;
         for (root, held) in &self.git.held {
-            let trusted = !ask || self.trust.is_trusted(root);
+            let trusted = !ask || self.trust_answers.is_trusted(&self.trust, root);
             if held.state.read(cx).trusted != trusted {
                 held.state.update(cx, |state, cx| {
                     state.trusted = trusted;

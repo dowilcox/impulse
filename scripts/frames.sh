@@ -6,8 +6,8 @@
 #
 # The folder opens as the workspace; the actions are the snapshot mode's
 # (impulse-app/src/debug_snapshot.rs), `frames=<label>:<kind>[:<count>]`
-# among them (`time_frames`: chrome, scroll, drag, hover, terminal, caret,
-# typing, edit, wrap, run <command>).
+# among them (`time_frames`: chrome, spinner, scroll, drag, hover, terminal,
+# caret, typing, edit, wrap, run <command>).
 # For example, a Markdown preview opened, scrolled and selected in:
 #
 #   scripts/frames.sh docs preview=agents.md sleep=1 \

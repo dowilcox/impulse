@@ -411,7 +411,8 @@ The Advanced page links to the two places where you edit settings that don't fit
 | `commands_on_save`                                                                                  | See [Commands on save](#commands-on-save).                                                        |
 | `file_type_overrides`                                                                               | See [File types](#file-types).                                                                    |
 | `sidebar_visible`, `sidebar_width`                                                                  | Whether a new window shows the sidebar, and its width in points (default 260). Each window then keeps its own. |
-| `window_width`, `window_height`, `last_directory`, `open_files`                                     | Window and session details that Impulse records itself. You don't need to edit them.              |
+| `window_width`, `window_height`, `open_files`                                                       | Window and session details that Impulse records itself. You don't need to edit them.              |
+| `last_directory`                                                                                    | Written by older versions and no longer used.                                                     |
 
 ## Themes
 

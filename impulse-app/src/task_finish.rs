@@ -819,6 +819,7 @@ impl Workbench {
                 let workbench = cx.entity().downgrade();
                 let palette = self.palette.clone();
                 let view = cx.new_view_finish(palette, workbench, id, root.clone());
+                Self::follow(&view, |v, _| v.title(), cx);
                 self.add_tab(index, Surface::TaskFinish(view.clone()), window, cx);
                 view
             }

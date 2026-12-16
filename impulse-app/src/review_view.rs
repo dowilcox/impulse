@@ -2754,6 +2754,45 @@ impl ReviewView {
         }
     }
 
+    /// How far the next file's header has pushed the floating one up.
+    fn floating_shift(&self) -> Pixels {
+        let after = self.list.logical_scroll_top().item_ix + 1;
+        let viewport = self.list.viewport_bounds();
+        self.rows
+            .get(after..)
+            .unwrap_or_default()
+            .iter()
+            .position(|r| matches!(r, Row::FileHeader(_)))
+            .and_then(|n| self.list.bounds_for_item(after + n))
+            .map_or(px(0.), |next| {
+                (next.top() - viewport.top() - px(FILE_HEADER_HEIGHT)).min(px(0.))
+            })
+    }
+
+    /// Put after the list: the view is drawn once more when laying the list
+    /// out moved what's drawn from its scrolling (the floating header, the
+    /// navigator's file), which went by the frame before. The pane keeps the
+    /// view as drawn, so no later frame would put it right.
+    fn settle_scroll(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scrolled = |view: &Self| {
+            let top = view.list.logical_scroll_top();
+            let at = (top.item_ix, top.offset_in_item);
+            (at, view.top_file(), view.floating_shift())
+        };
+        let (drawn, view) = (scrolled(self), cx.entity());
+        canvas(
+            move |_, _, cx| {
+                if scrolled(view.read(cx)) != drawn {
+                    // A notify while drawing asks for no frame.
+                    App::defer(cx, move |cx| view.update(cx, |_, cx| cx.notify()));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+
     /// A copy of the header of the file scrolled into, pinned over the
     /// list's top, as Swift's table floats its group rows; the next file's
     /// header pushes it up as it arrives.
@@ -2763,14 +2802,7 @@ impl ReviewView {
             Row::FileHeader(_) if top.offset_in_item <= px(0.) => return None,
             row => row.file()?,
         };
-        let viewport = self.list.viewport_bounds();
-        let shift = self.rows[top.item_ix + 1..]
-            .iter()
-            .position(|r| matches!(r, Row::FileHeader(_)))
-            .and_then(|n| self.list.bounds_for_item(top.item_ix + 1 + n))
-            .map_or(px(0.), |next| {
-                (next.top() - viewport.top() - px(FILE_HEADER_HEIGHT)).min(px(0.))
-            });
+        let shift = self.floating_shift();
         Some(
             div()
                 .id("review-floating-header")
@@ -2824,6 +2856,7 @@ impl Render for ReviewView {
                 .overflow_hidden()
                 .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
                 .children(self.floating_header(cx))
+                .child(self.settle_scroll(cx))
                 .vertical_scrollbar(&self.list)
                 .into_any_element(),
         };
