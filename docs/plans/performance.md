@@ -40,7 +40,9 @@ Left out on purpose:
 - **The other five processes of a checkpoint (G10):** they record the files Undo and Restore need.
 - **Keeping the editor's bracket guides, linked tags and find matches between keys:** a key with everything it does is 2–5 ms, so there's little to win.
 
-Known costs: the slowest full redraw of the window's chrome got longer (5–6 ms against 3 ms, and 13–17 ms against 8 ms with 20 workspaces of 6 tabs), while the median fell. A single resize at 100,000 lines of scrollback still takes about 35 ms. Nothing here was run on Linux, only type-checked.
+Known costs: a single resize at 100,000 lines of scrollback still takes about 35 ms. Lining tabs up with the tab size, fixed afterwards, added about 2 ms to turning on word wrap in a 15,000-line file (15.7 ms against 13.7). On Linux only the folder watcher was run, in a container; the rest was type-checked.
+
+The slowest full redraw of the window's chrome first seemed to have got longer. It hadn't: the first redraw after a pause costs more, and only the newer build had that one timed. Timed alike, it's 1.4–1.9 ms against 1.8–2.1 ms, and 3.2–3.4 ms against 3.2–4.4 ms with 20 workspaces.
 
 ## How it was measured
 
