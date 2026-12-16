@@ -282,6 +282,10 @@ because gpui-component builds that struct as a full literal.
   text in a long file) an editor's later ones run in the background
   (`defer_injections`, `finish_injections`), the colors from before, moved
   with the text, standing in for the frame or two it takes.
+- **Focus under a dialog** (`window_ext.rs`, `root.rs`):
+  `WindowExt::focus_under_dialogs` moves the focus for content shown while a
+  dialog is open, which keeps the keyboard and gives it to that content when
+  it closes, rather than to what had it before.
 - **View zone exports** (`input/mod.rs`): `ViewZone`, `ViewZoneContext`,
   `ViewZoneId` and `ViewZoneRenderer` from gpui-base's input.
 - **Scrollbar gutter** (`input/editor.rs`, `input/input.rs`):

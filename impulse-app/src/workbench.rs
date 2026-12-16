@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     actions, div, prelude::*, px, App, Context, Entity, FocusHandle, KeyBinding, Window,
 };
@@ -728,13 +729,17 @@ impl Workbench {
         at
     }
 
-    /// Give the focused pane of the active tab the keyboard.
+    /// Give the focused pane of the active tab the keyboard; under an open
+    /// dialog, once that closes (a second launch or `impulse open` shows a
+    /// file while the trust prompt is up: typing mustn't go to the file).
     pub(crate) fn focus_active(&self, window: &mut Window, cx: &mut App) {
-        if let Some(surface) = self.focused_surface() {
-            surface.focus(window, cx);
-        } else {
-            window.focus(&self.focus, cx);
-        }
+        window.focus_under_dialogs(cx, |window, cx| {
+            if let Some(surface) = self.focused_surface() {
+                surface.focus(window, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
+        });
     }
 
     pub(crate) fn activate_tab(

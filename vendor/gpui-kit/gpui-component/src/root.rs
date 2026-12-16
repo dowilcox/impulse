@@ -277,6 +277,18 @@ impl WindowState {
         cx.notify();
     }
 
+    // Impulse: see `WindowExt::focus_under_dialogs`.
+    pub(crate) fn top_dialog_focus(&self) -> Option<FocusHandle> {
+        self.active_dialogs.last().map(|d| d.focus_handle.clone())
+    }
+
+    // Impulse: what gets the focus once every dialog has closed.
+    pub(crate) fn set_focus_under_dialogs(&mut self, handle: &FocusHandle) {
+        if let Some(dialog) = self.active_dialogs.first_mut() {
+            dialog.previous_focused_handle = Some(handle.downgrade());
+        }
+    }
+
     fn close_dialog_internal(&mut self) -> Option<FocusHandle> {
         self.focused_input = None;
         self.active_dialogs

@@ -54,6 +54,7 @@ This release is about speed.
 - In fish with a plugin that closes brackets and quotes as you type (CachyOS comes with one, fish-autopair), commands from the input bar run exactly as written. The plugin's brackets and quotes were added to some, such as `grep "foo\[" README.md`, and others, such as `echo "a[1"`, never ran, nor did anything after them.
 - Making the window shorter in one go, as tiling it does, no longer hides the newest output until you scroll.
 - A terminal no longer keeps using the CPU after a command that printed a lot and then cleared the screen.
+- What you type while a dialog is open no longer goes to a file opened behind it, as when `impulse-app --open` or `impulse open` shows one under the question whether to trust its folder. The file gets the keyboard once you've answered.
 
 ## 1.4.3
 

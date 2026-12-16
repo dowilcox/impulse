@@ -105,6 +105,12 @@ pub trait WindowExt: Sized {
     /// Return true, if there is an active Dialog.
     fn has_active_dialog(&mut self, cx: &mut App) -> bool;
 
+    // Impulse: content shown under an open dialog (a file another program
+    // opened) took the keyboard from it.
+    /// Moves the focus with `focus`. While a dialog is open it keeps the
+    /// focus, and what `focus` chose gets it once the dialogs have closed.
+    fn focus_under_dialogs(&mut self, cx: &mut App, focus: impl FnOnce(&mut Window, &mut App));
+
     /// Closes the last active Dialog.
     fn close_dialog(&mut self, cx: &mut App);
 
@@ -192,6 +198,25 @@ impl WindowExt for Window {
     #[inline]
     fn has_active_dialog(&mut self, cx: &mut App) -> bool {
         !WindowState::read(self, cx).active_dialogs.is_empty()
+    }
+
+    fn focus_under_dialogs(&mut self, cx: &mut App, focus: impl FnOnce(&mut Window, &mut App)) {
+        // No window state yet while the window is being made.
+        let dialog = WindowState::try_read(self, cx).and_then(|root| root.top_dialog_focus());
+        let Some(dialog) = dialog else {
+            return focus(self, cx);
+        };
+        // A field in the dialog, or the dialog itself.
+        let held = self
+            .focused(cx)
+            .filter(|_| dialog.contains_focused(self, cx))
+            .unwrap_or(dialog);
+        self.blur(cx);
+        focus(self, cx);
+        if let Some(chosen) = self.focused(cx) {
+            WindowState::update(self, cx, |root, _, _| root.set_focus_under_dialogs(&chosen));
+        }
+        self.focus(&held, cx);
     }
 
     #[inline]
