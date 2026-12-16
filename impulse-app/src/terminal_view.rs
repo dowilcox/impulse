@@ -4010,7 +4010,7 @@ impl TerminalView {
             // Before the first command, a restored session's output or a
             // long greeting fills the pane once scrollback lies above it.
             let fills = overlay.blocks.iter().any(|b| b.start_row < 0)
-                || (!overlay.has_blocks && overlay.history_above);
+                || (!overlay.has_blocks && overlay.rows_above > 0);
             let at_prompt = overlay.prompt_row.is_some();
             if suppress && at_prompt {
                 // Everything above the prompt: before the first command
@@ -4022,21 +4022,29 @@ impl TerminalView {
                 };
                 // Without the blank lines shells print before a prompt.
                 last = grid.last_non_blank_row(last, covered).max(below_images);
-                anchor = !fills;
+                let hidden = (screen - 1) - last;
+                // With less scrollback above than the prompt takes (output
+                // that only just fills the pane, or one command that printed
+                // a lot and then cleared it all), the rest is made up by
+                // drawing the rows lower.
+                anchor = !fills || hidden > overlay.rows_above;
                 // Not by a grid whose resize hasn't landed: the bar grows as
                 // a command ends, and the frame after that has the rows.
                 let fitted = (grid.cols, screen) == (self.size.0 as usize, self.size.1 as i32);
                 if fills && self.tuck.armed && fitted {
-                    let hidden = (screen - 1) - last;
-                    if hidden <= 0 {
+                    let by = hidden.min(overlay.rows_above);
+                    if by <= 0 {
                         self.tuck.armed = false;
+                        if self.tuck.scrolled {
+                            self.tuck.floor = Some(overlay.display_offset.max(0) as usize);
+                        }
                     } else if !self.tuck.pending {
                         self.tuck.pending = true;
                         self.tuck.scrolled = true;
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |view, cx| {
                                 view.part_row = 0.0;
-                                view.backend.scroll(hidden);
+                                view.backend.scroll(by);
                                 view.tuck.pending = false;
                                 view.tuck.output = view.backend.output_version();
                                 cx.notify();
