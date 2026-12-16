@@ -190,24 +190,39 @@ fn a_command_too_long_to_send_is_not_cut() {
 }
 
 #[test]
-fn fish_lists_names_again_only_when_they_may_have_changed() {
+fn fish_lists_names_again_when_they_change() {
     let Some(fish) = fish() else { return };
+    let functions = tempfile::tempdir().unwrap();
     let body = format!(
-        "source '{}'; emit fish_prompt; sleep 0.2; \
+        "source '{}'; set -p fish_function_path '{folder}'; emit fish_prompt; sleep 0.2; \
          emit fish_preexec 'echo function'; emit fish_prompt; sleep 0.2; \
-         emit fish_preexec 'ls -la | cat'; emit fish_prompt; sleep 0.2; \
-         function my_new_one; end; \
-         emit fish_preexec 'true; function my_new_one; end'; emit fish_prompt; sleep 1",
-        script("fish.sh").display()
+         function my_new_one; end; emit fish_preexec 'ls'; emit fish_prompt; sleep 0.2; \
+         echo 'function my_saved_one; end' >'{folder}/my_saved_one.fish'; \
+         emit fish_preexec 'ls'; emit fish_prompt; sleep 1",
+        script("fish.sh").display(),
+        folder = functions.path().display()
     );
     let (events, _) = run(fish, vec!["--no-config".into(), "-c".into(), body]);
-    let names: Vec<bool> = events
+    let names: Vec<Vec<&str>> = events
         .iter()
         .filter_map(|e| match e {
-            TerminalEvent::ShellNames(names) => Some(names.iter().any(|n| n == "my_new_one")),
+            TerminalEvent::ShellNames(names) => Some(
+                ["my_new_one", "my_saved_one"]
+                    .into_iter()
+                    .filter(|wanted| names.iter().any(|n| n == wanted))
+                    .collect(),
+            ),
             _ => None,
         })
         .collect();
-    // `echo function` may have, for all the script knows.
-    assert_eq!(names, [false, false, true]);
+    // However they came to be: defined by a plugin rather than at the
+    // prompt, or saved in a functions folder.
+    assert_eq!(
+        names,
+        [
+            vec![],
+            vec!["my_new_one"],
+            vec!["my_new_one", "my_saved_one"]
+        ]
+    );
 }
