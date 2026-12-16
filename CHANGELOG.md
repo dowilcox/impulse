@@ -42,6 +42,15 @@ This release is about speed.
 - Ahead and behind counts are right after a shallow clone is made deeper.
 - The shell's prompt no longer sometimes stays partly visible above the input bar after a command.
 - A shell that can't be started says why in its pane instead of closing Impulse.
+- Typing `exit` always closes the pane, whatever the shell or its exit status.
+- A password prompt is noticed even when the program turns echo off just after printing it, so the input bar doesn't show what you type.
+- Closing a terminal or archiving a task no longer leaves a suspended program behind. Programs you detached keep running.
+- Repositories with a sparse or split index show their changes.
+- Review shows a file replaced by a symlink as one file with both sides.
+- History no longer misses the newest commit, or lists one twice, when the repository changes while a page loads.
+- Tabs in the editor line up with the tab size at any depth. On macOS, text after twelve or more tabs ran together.
+- An image changed on disk is shown as it is now in the Markdown preview, image tabs and the terminal's ⌘ preview.
+- On Linux, the file tree and open editors keep following a folder that's deleted and made again.
 
 ## 1.4.3
 
