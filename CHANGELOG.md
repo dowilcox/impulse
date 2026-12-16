@@ -52,6 +52,8 @@ This release is about speed.
 - An image changed on disk is shown as it is now in the Markdown preview, image tabs and the terminal's ⌘ preview.
 - On Linux, the file tree and open editors keep following a folder that's deleted and made again.
 - In fish with a plugin that closes brackets and quotes as you type (CachyOS comes with one, fish-autopair), commands from the input bar run exactly as written. The plugin's brackets and quotes were added to some, such as `grep "foo\[" README.md`, and others, such as `echo "a[1"`, never ran, nor did anything after them.
+- Making the window shorter in one go, as tiling it does, no longer hides the newest output until you scroll.
+- A terminal no longer keeps using the CPU after a command that printed a lot and then cleared the screen.
 
 ## 1.4.3
 

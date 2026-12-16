@@ -588,6 +588,12 @@ struct Tuck {
 }
 
 impl Tuck {
+    /// Whether a view at `offset` shows the newest output: at the bottom, or
+    /// above it only by the prompt tucked away (or just being so).
+    fn at_newest(&self, offset: usize) -> bool {
+        offset <= self.floor.unwrap_or(0) || (self.armed && self.scrolled)
+    }
+
     /// Whether `output` shows the bottom again, with the view at `offset`.
     fn undone_by(&self, output: u64, offset: usize) -> bool {
         offset > 0 && output != self.output && self.floor.is_some_and(|floor| offset <= floor)
@@ -1459,6 +1465,18 @@ impl TerminalView {
         let (cols, rows) = grid_size(bounds.size, m);
         if (cols, rows) != self.size {
             self.size = (cols, rows);
+            // The grid keeps the text of a view that's scrolled up where it
+            // is, which with the prompt tucked away is the newest output: a
+            // shorter pane would leave that below the view. From the bottom
+            // it's followed, and the prompt tucked away again at the new size.
+            if self.tuck.at_newest(self.backend.display_offset()) {
+                self.backend.scroll_to_bottom();
+                self.part_row = 0.0;
+                self.tuck = Tuck {
+                    armed: !self.command_running,
+                    ..Tuck::default()
+                };
+            }
         }
         self.fitted = true;
         let cell = (
@@ -4043,6 +4061,10 @@ impl TerminalView {
                         self.tuck.scrolled = true;
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |view, cx| {
+                                // Resized meanwhile: measured again then.
+                                if !view.tuck.pending {
+                                    return;
+                                }
                                 view.part_row = 0.0;
                                 view.backend.scroll(by);
                                 view.tuck.pending = false;
@@ -4731,6 +4753,27 @@ mod pace_tests {
         assert!(!tuck.undone_by(8, 3));
         assert!(!tuck.undone_by(8, 0));
         assert!(!Tuck::default().undone_by(8, 1));
+    }
+
+    #[test]
+    fn a_view_with_the_prompt_tucked_away_is_at_the_newest_output() {
+        let tucked = Tuck {
+            floor: Some(2),
+            ..Tuck::default()
+        };
+        assert!(tucked.at_newest(0));
+        assert!(tucked.at_newest(2));
+        // Reading back.
+        assert!(!tucked.at_newest(3));
+        assert!(!Tuck::default().at_newest(1));
+        assert!(Tuck::default().at_newest(0));
+        // Scrolled to tuck the prompt away, not drawn yet.
+        let tucking = Tuck {
+            armed: true,
+            scrolled: true,
+            ..Tuck::default()
+        };
+        assert!(tucking.at_newest(3));
     }
 
     #[test]
