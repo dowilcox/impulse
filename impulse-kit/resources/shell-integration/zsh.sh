@@ -11,8 +11,8 @@ __impulse_path_sent=""
 __impulse_urlencode() {
     # Byte by byte, so non-ASCII text is sent as its UTF-8 bytes rather than
     # as code points, in pieces, as zsh takes longer for each byte of a long
-    # string. The terminal drops anything over 64 KB, so what's longer
-    # encoded is cut, before a character rather than inside it.
+    # string. The terminal drops anything over 64 KB: what's longer encoded
+    # fails instead, never cut, as part of a command is another command.
     emulate -L zsh
     setopt no_multibyte extended_glob
     local LC_ALL=C
@@ -22,15 +22,7 @@ __impulse_urlencode() {
         piece="${string[i,i+511]}"
         encoded+="${piece//(#m)[^a-zA-Z0-9._~\/-]/%${(l:2::0:)$(( [##16] #MATCH & 255 ))}}"
     done
-    if (( ${#encoded} > 60000 )); then
-        encoded="${encoded:0:60000}"
-        case "$encoded" in
-            *%) encoded="${encoded%?}" ;;
-            *%?) encoded="${encoded%??}" ;;
-        esac
-        while [[ "$encoded" == *%[89AB]? ]]; do encoded="${encoded%???}"; done
-        [[ "$encoded" == *%[C-F]? ]] && encoded="${encoded%???}"
-    fi
+    (( ${#encoded} > 60000 )) && return 1
     printf '%s' "$encoded"
 }
 # Commands that aren't files on PATH (aliases, functions, builtins, reserved
@@ -59,10 +51,15 @@ __impulse_precmd() {
     __impulse_report_names
     printf '\e]133;A;Nonce=%s\a' "$__impulse_nonce"
 }
+# The command about to run; nothing for one too long to send.
+__impulse_report_command() {
+    local encoded
+    encoded="$(__impulse_urlencode "$1")" || return 0
+    printf '\e]6973;Command=%s;Nonce=%s\a' "$encoded" "$__impulse_nonce"
+}
 __impulse_preexec() {
-    local command="$1"
     __impulse_command_started=1
-    printf '\e]6973;Command=%s;Nonce=%s\a' "$(__impulse_urlencode "$command")" "$__impulse_nonce"
+    __impulse_report_command "$1"
     printf '\e]133;C;Nonce=%s\a' "$__impulse_nonce"
 }
 autoload -Uz add-zsh-hook

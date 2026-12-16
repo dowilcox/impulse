@@ -124,7 +124,7 @@ fn fish() -> Option<&'static str> {
 
 /// The command each shell reports for the contents of a file, sent as a
 /// command typed: what the app's block and history keep.
-fn reported(command: &str) -> Vec<(&'static str, String)> {
+fn reported(command: &str) -> Vec<(&'static str, Option<String>)> {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("command");
     std::fs::write(&file, command).unwrap();
@@ -138,8 +138,7 @@ fn reported(command: &str) -> Vec<(&'static str, String)> {
         let name = shell.trim_start_matches("/bin/");
         let body = format!(
             "source '{}'; trap - DEBUG; IFS= read -r -d '' typed < '{file}'; \
-             printf '\\e]6973;Command=%s;Nonce=%s\\a' \"$(__impulse_urlencode \"$typed\")\" \
-             \"$__impulse_nonce\"; printf '\\e]133;C;Nonce=%s\\a' \"$__impulse_nonce\"; sleep 0.3",
+             __impulse_report_command \"$typed\"; printf '\\e]133;C;Nonce=%s\\a' \"$__impulse_nonce\"; sleep 0.3",
             source(&format!("{name}.sh"))
         );
         let no_startup = if name == "zsh" { "-f" } else { "--norc" };
@@ -157,8 +156,8 @@ fn reported(command: &str) -> Vec<(&'static str, String)> {
         .map(|(shell, args)| {
             let (_, backend) = run(shell, args);
             let blocks = backend.command_block_summaries();
-            let command = blocks.last().and_then(|block| block.command.clone());
-            (shell, command.unwrap_or_default())
+            let block = blocks.last().expect("a block");
+            (shell, block.command.clone())
         })
         .collect()
 }
@@ -170,18 +169,22 @@ fn commands_arrive_as_typed() {
     // Once on its own, once over several of the pieces it's encoded in.
     for command in [command.to_string(), [command; 12].join("\n")] {
         for (shell, reported) in reported(&command) {
-            assert_eq!(reported, command, "{shell}");
+            assert_eq!(reported.as_ref(), Some(&command), "{shell}");
         }
     }
 }
 
+/// Part of a command is another command: Re-run and history would run it.
 #[test]
-fn a_very_long_command_is_cut_between_characters() {
-    for start in ["", "x"] {
-        let command = format!("{start}{}", "a \u{e9}\u{65e5}\u{1f389}".repeat(6000));
+fn a_command_too_long_to_send_is_not_cut() {
+    let longest = "a".repeat(60_000);
+    for (shell, reported) in reported(&longest) {
+        assert_eq!(reported.as_ref(), Some(&longest), "{shell}");
+    }
+    let encoded_longer = "a \u{e9}\u{65e5}\u{1f389}".repeat(6000);
+    for command in [format!("{longest}a"), encoded_longer] {
         for (shell, reported) in reported(&command) {
-            assert!(reported.len() > 15_000, "{shell}: {}", reported.len());
-            assert!(command.starts_with(&reported), "{shell}");
+            assert_eq!(reported, None, "{shell}");
         }
     }
 }
