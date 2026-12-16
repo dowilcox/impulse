@@ -1176,17 +1176,86 @@ impl SelectionKind {
     }
 }
 
-/// Whether the PTY is in password-input mode: termios ECHO disabled with
-/// ICANON still on — the shape used by sudo, ssh, and `read -s`. Raw-mode
-/// programs (shell line editors, TUIs) clear ICANON too and are excluded.
-#[cfg(unix)]
-fn pty_password_input(fd: std::os::unix::io::RawFd) -> bool {
+/// How the program on the PTY reads its input, by its termios.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// A line at a time, echoed.
+    Line,
+    /// A line at a time with ECHO off: the shape used by sudo, ssh, and
+    /// `read -s`.
+    Password,
+    /// Key by key (shell line editors, full-screen programs), or unknown.
+    Raw,
+}
+
+fn pty_input_mode(fd: std::os::unix::io::RawFd) -> InputMode {
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
     if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
-        return false;
+        return InputMode::Raw;
     }
     let lflag = unsafe { termios.assume_init() }.c_lflag;
-    (lflag & libc::ECHO) == 0 && (lflag & libc::ICANON) != 0
+    if lflag & libc::ICANON == 0 {
+        InputMode::Raw
+    } else if lflag & libc::ECHO == 0 {
+        InputMode::Password
+    } else {
+        InputMode::Line
+    }
+}
+
+/// When to look at the input mode again after output or input. Nothing
+/// tells the reader that echo went off: a program that does it a moment
+/// after its prompt's text (`printf 'Password: '; read -s pw`) and then
+/// waits leaves nothing to read. A few looks, further and further apart,
+/// then none until the PTY is heard from again.
+const INPUT_MODE_LOOKS: [Duration; 5] = [
+    Duration::from_millis(10),
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(700),
+    Duration::from_millis(2000),
+];
+
+/// The PTY's input mode, as the reader thread last saw it.
+struct InputModeWatch {
+    mode: InputMode,
+    /// When the PTY was last heard from.
+    heard: Instant,
+    /// How many of `INPUT_MODE_LOOKS` have been taken since.
+    looks: usize,
+}
+
+impl InputModeWatch {
+    fn new() -> Self {
+        Self {
+            mode: InputMode::Raw,
+            heard: Instant::now(),
+            looks: INPUT_MODE_LOOKS.len(),
+        }
+    }
+
+    /// Output was read or input written: the mode may change just after.
+    fn heard(&mut self) {
+        self.heard = Instant::now();
+        self.looks = 0;
+    }
+
+    /// When to look again with nothing heard. Never while a program reads
+    /// by key: it draws what it does next.
+    fn next_look(&self) -> Option<Instant> {
+        let after = INPUT_MODE_LOOKS.get(self.looks)?;
+        (self.mode != InputMode::Raw).then(|| self.heard + *after)
+    }
+
+    /// Look now. Whether a password is being read, if that changed.
+    fn look(&mut self, fd: std::os::unix::io::RawFd) -> Option<bool> {
+        while (self.next_look()).is_some_and(|due| Instant::now() >= due) {
+            self.looks += 1;
+        }
+        let was = std::mem::replace(&mut self.mode, pty_input_mode(fd));
+        let active = self.mode == InputMode::Password;
+        (active != (was == InputMode::Password)).then_some(active)
+    }
 }
 
 /// Held while a shell is started, by each terminal's reader thread in turn.
@@ -1833,7 +1902,7 @@ impl TerminalBackend {
             .with_images(Arc::clone(&images), images_enabled, cell_pixels)
             .with_changes(Arc::clone(&changes));
 
-        let mut password_input_active = false;
+        let mut input_mode = InputModeWatch::new();
 
         let mut pending_input: VecDeque<u8> = VecDeque::new();
 
@@ -1961,6 +2030,7 @@ impl TerminalBackend {
             }
 
             if !pending_input.is_empty() {
+                input_mode.heard();
                 if let Err(err) = flush_pending_input(pty.writer(), &mut pending_input) {
                     log::warn!("failed to write PTY input: {err}");
                     pending_input.clear();
@@ -1982,8 +2052,11 @@ impl TerminalBackend {
             // the program dies mid-frame it never does, so wake at its
             // deadline and flush, as alacritty's own event loop does.
             let sync_deadline = pipeline.processor.sync_timeout().sync_timeout();
-            let timeout =
-                sync_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let timeout = sync_deadline
+                .into_iter()
+                .chain(input_mode.next_look())
+                .min()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
             if let Err(err) = poller.wait(&mut events, timeout) {
@@ -2039,6 +2112,7 @@ impl TerminalBackend {
             }
 
             if readable {
+                input_mode.heard();
                 let mut read_this_pass = 0usize;
                 loop {
                     // Read from PTY until it would block, or until a pass's
@@ -2095,18 +2169,13 @@ impl TerminalBackend {
             }
 
             // Password prompts (sudo, ssh, `read -s`) disable termios ECHO
-            // while keeping canonical mode. The prompt bytes that accompany
-            // the tcsetattr wake this loop, so checking once per wake flips
-            // the flag in the same frame the prompt appears.
-            #[cfg(unix)]
-            {
-                let active = pty_password_input(master_fd);
-                if active != password_input_active {
-                    password_input_active = active;
-                    password_input.store(active, Ordering::Release);
-                    let _ = event_tx.send(TerminalEvent::PasswordInputChanged(active));
-                    send_wakeup(&event_tx, &wakeup_pending);
-                }
+            // while keeping canonical mode. Mostly the prompt's bytes come
+            // with that, so looking once per wake flips the flag in the same
+            // frame the prompt appears; INPUT_MODE_LOOKS has the rest.
+            if let Some(active) = input_mode.look(master_fd) {
+                password_input.store(active, Ordering::Release);
+                let _ = event_tx.send(TerminalEvent::PasswordInputChanged(active));
+                send_wakeup(&event_tx, &wakeup_pending);
             }
         }
 
