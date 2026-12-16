@@ -1,6 +1,46 @@
 # Performance review
 
-Review of 1.4.3 (`0484ab58`), 15 Dec 2026. The Markdown preview's part is built; its section says what it came to. Not user documentation: this folder isn't published to the website (`scripts/build-site.py` only builds `docs/*.md`).
+Review of 1.4.3 (`0484ab58`), 15 Dec 2026. Everything in it is built; "Status" says what it came to, and the sections after it are the review as written. Not user documentation: this folder isn't published to the website (`scripts/build-site.py` only builds `docs/*.md`).
+
+## Status
+
+Built on 15 Dec 2026 and in `main`, not released yet. 1.4.3 and the finished `main` (`ad1a7d3c`), both `dev-app` builds timed with `scripts/frames.sh`, two runs each on a busy machine:
+
+| What                                  | 1.4.3      | Now         |
+| ------------------------------------- | ---------- | ----------- |
+| `docs/agents.md` preview: opening     | 106–117 ms | 12–13 ms    |
+| …each scrolled frame                  | 48 ms      | 0.8–0.9 ms  |
+| …drag-selecting, the slowest frame    | 241 ms     | 1.8–2.2 ms  |
+| `AGENTS.md` preview: opening          | 146–147 ms | 9–16 ms     |
+| …each scrolled frame                  | 79–82 ms   | 0.5–0.6 ms  |
+| …drag-selecting, the slowest frame    | 107–116 ms | 1.0–1.4 ms  |
+| Terminal full of text, scrolled frame | 1.0–1.1 ms | 0.2 ms      |
+| …hover                                | 0.7 ms     | 0.2 ms      |
+
+Timed while each part was built, before and after it alone:
+
+| What                                                    | Before       | After         |
+| ------------------------------------------------------- | ------------ | ------------- |
+| A hook, MCP call or `impulse` command (A1)              | 257 ms       | 5 ms          |
+| Review of 400 changed files in 50,000 (G2)              | 6.6 s        | 0.2–0.3 s     |
+| Repository refresh, 50,000 files (G5)                   | 313–351 ms   | 138 ms        |
+| Project search, 50,000 files (L5)                       | 3 s          | 0.6 s         |
+| Heavy terminal output (T2)                              | 77 MB/s      | 111–114 MB/s  |
+| Find next, 100,000 lines of scrollback (T6)             | 107–225 ms   | under 0.01 ms |
+| Starting a terminal, main thread (L2)                   | 1.5 ms       | 0.03 ms       |
+| fish's prompt hook (S1)                                 | 9.3 ms       | 0.85 ms       |
+| A key in a 100 KB line (E6)                             | 130 ms       | 14 ms         |
+| Turning on word wrap, 10,000 lines (E5)                 | 250 ms       | 16 ms         |
+| Terminal output with 20 workspaces of 6 tabs, a frame (W4) | 6.2 ms    | 0.5 ms        |
+| Problems with 2,000 problems, a redraw (E4)             | 64 ms        | 1 ms          |
+
+Left out on purpose:
+
+- **G5's status of only the changed paths:** renames, ignore files and dropped events make it too risky for the gain.
+- **The other five processes of a checkpoint (G10):** they record the files Undo and Restore need.
+- **Keeping the editor's bracket guides, linked tags and find matches between keys:** a key with everything it does is 2–5 ms, so there's little to win.
+
+Known costs: the slowest full redraw of the window's chrome got longer (5–6 ms against 3 ms, and 13–17 ms against 8 ms with 20 workspaces of 6 tabs), while the median fell. A single resize at 100,000 lines of scrollback still takes about 35 ms. Nothing here was run on Linux, only type-checked.
 
 ## How it was measured
 

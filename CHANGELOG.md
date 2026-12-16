@@ -8,6 +8,20 @@ This release is about speed.
 
 ### Improvements
 
+- Markdown preview: much faster. Long documents open, scroll and select smoothly, and typing beside a preview no longer lags.
+- The window is much cheaper to redraw: terminal output, a blinking cursor, hovering or a working agent no longer redraws the titlebar, sidebar and status bar, however many workspaces and tabs are open.
+- Terminals are faster: heavy output runs about a third to a half faster, and drawing takes about half the time. Programs that query the terminal get their answer at once, even while Impulse is drawing.
+- Terminals scroll smoothly with a trackpad, by the pixel instead of by whole rows.
+- New tabs and restored sessions no longer wait for their shells to start.
+- Find in a long scrollback shows the first match at once and counts the rest in the background; Next and Previous are instant. Resizing a window with a long scrollback settles sooner.
+- fish prompts appear faster, and very long commands no longer hang zsh or bash.
+- Review opens large changes far faster, showing the file list first and filling in the diffs, and scrolls smoothly with hundreds of files.
+- Git status costs less than half as much to refresh in large repositories, and no longer runs back to back during builds or agents' edits. Agents' edits no longer wait for a status of every task's folder.
+- History loads 4,000 commits at a time after the first page, and holding an arrow key loads only the commit you stop on.
+- The Problems tab stays fast with thousands of problems, and scrolling a file with a very large change is smooth.
+- Hidden History tabs and editors do no git work until you show them. The file tree, listening ports, `settings.json`, `lsp.json` and display options are checked in the background, and ports less often while nothing changes.
+- Cursors blink, and agents' spinners turn, only in the window in front.
+- Changing folder in a terminal or resizing the window no longer restyles every open tab.
 - Agents' hooks, MCP calls and `impulse` commands no longer wait up to a quarter of a second for an answer that was ready: each one answers as soon as it can.
 - The window opens sooner. It no longer waits for git, `dscl` or a second login shell, and the installed fonts are listed only when a font setting names several.
 - Project search reads files on several threads and shows results as it finds them. In a project of 50,000 files a search takes 0.6 seconds instead of 3, and one you type past is stopped. Long lists of results, in the panel and in the palette's `%`, build only the rows you see.
@@ -16,13 +30,18 @@ This release is about speed.
 - Opening a file, a Review or a Markdown preview no longer compiles its language's highlighting rules each time.
 - Minified files and other very long lines can be typed in: a key in a 100 KB line takes 14 ms instead of 130. Turning on word wrap, or resizing with it on, is 15 to 50 times faster in long files.
 - A language server is told to stop working on completions, hovers and highlights you've typed past, instead of finishing each one first.
-- An agent's checkpoints no longer make every checkout of the repository refresh.
+- An agent's checkpoints no longer make every checkout of the repository refresh, and old ones are cleaned up during long sessions, always keeping each terminal's latest turn.
 - Saving the session in the background no longer reads every terminal's scrollback in one go.
 
 ### Fixes
 
 - A workspace opened while hidden files are shown lists them at once.
 - A checkout on no branch shows its commit in the sidebar instead of "HEAD".
+- Review no longer shows an outdated diff after several quick changes, or the wrong diff for copied files with `diff.renames=copies`. A staged change that replaces a file with a symlink is shown, and can be unstaged.
+- The editor no longer shows a change mark on the top line when the change was above it.
+- Ahead and behind counts are right after a shallow clone is made deeper.
+- The shell's prompt no longer sometimes stays partly visible above the input bar after a command.
+- A shell that can't be started says why in its pane instead of closing Impulse.
 
 ## 1.4.3
 
