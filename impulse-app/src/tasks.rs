@@ -495,10 +495,18 @@ pub(crate) fn snapshots<'a>(
             None => {}
         }
     }
+    found.extend(read_snapshots(&unread));
+    found
+}
+
+/// The snapshot of each of `checkouts` (canonical paths) as it is now, a few
+/// read at a time. Off the main thread.
+pub(crate) fn read_snapshots(checkouts: &[String]) -> Snapshots {
+    let mut found = Snapshots::new();
     let next = AtomicUsize::new(0);
     let read = || {
         let mut read = Vec::new();
-        while let Some(path) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some(path) = checkouts.get(next.fetch_add(1, Ordering::Relaxed)) {
             if let Some(snapshot) = snapshot::snapshot(path, false) {
                 read.push((path.clone(), Arc::new(snapshot)));
             }
@@ -506,7 +514,7 @@ pub(crate) fn snapshots<'a>(
         read
     };
     std::thread::scope(|scope| {
-        let others: Vec<_> = (1..unread.len().min(PARALLEL_READS))
+        let others: Vec<_> = (1..checkouts.len().min(PARALLEL_READS))
             .map(|_| scope.spawn(read))
             .collect();
         found.extend(read());
@@ -2005,7 +2013,7 @@ pub(crate) fn confirm(
 }
 
 #[cfg(test)]
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .args([
             "-c",

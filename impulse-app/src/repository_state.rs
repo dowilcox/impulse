@@ -54,6 +54,15 @@ pub(crate) fn held_snapshot(root: &str) -> Option<Arc<RepoSnapshot>> {
     held.get(root).cloned()
 }
 
+/// Has `held_snapshot` give out `snapshot` for `root`, as an open workspace
+/// would.
+#[cfg(test)]
+pub(crate) fn hold_in_test(root: &str, snapshot: RepoSnapshot) {
+    HELD.lock()
+        .unwrap()
+        .insert(root.to_string(), Arc::new(snapshot));
+}
+
 pub enum RepositoryEvent {
     /// HEAD moved (a commit, pull, merge or checkout, from Impulse or a
     /// terminal) while no operation was in progress, from one commit to
