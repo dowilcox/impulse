@@ -29,6 +29,7 @@ use impulse_kit::completion::engine::{self, CompletionContext};
 use impulse_kit::completion::{
     input, shell_completions, CompletionCandidate, CompletionResult, TextSpan,
 };
+use impulse_kit::shell::integration;
 use impulse_kit::shell::quoting;
 use impulse_kit::shell::syntax::{self, Verdict};
 use impulse_kit::shell::ShellType;
@@ -509,8 +510,20 @@ impl TerminalView {
             self.backend
                 .write(format!("\x1b[200~{body}\x1b[201~\r").as_bytes());
         } else {
-            self.backend.write(format!("{command}\n").as_bytes());
+            let shell = ShellType::detect(&self.shell_path);
+            let before = integration::before_typing(shell, command);
+            self.backend
+                .write(format!("{before}{command}\n").as_bytes());
         }
+    }
+
+    /// Run a block's command again.
+    pub(crate) fn rerun_command(&mut self, command: &str) {
+        let shell = ShellType::detect(&self.shell_path);
+        self.backend.scroll_to_bottom();
+        self.backend
+            .write(integration::before_typing(shell, command).as_bytes());
+        self.backend.rerun_command(command);
     }
 
     /// A line for the running program, as the Return key would end it.

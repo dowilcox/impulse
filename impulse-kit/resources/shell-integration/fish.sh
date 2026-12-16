@@ -31,8 +31,44 @@ function __impulse_report_names
         printf '\e]6973;Path=%s;Nonce=%s\a' "$path" "$__impulse_nonce"
     end
 end
+# Auto-pairing plugins (fish-autopair comes with CachyOS's fish) bind brackets
+# and quotes to functions that add the closing one. The input bar sends whole
+# commands as typed text, which those would change: it sends this key before
+# one with such a character, and the characters' bindings are put aside until
+# the command runs.
+function __impulse_plain_pairs
+    __impulse_restore_pairs
+    for mode in default insert
+        for key in '(' ')' '[' ']' '{' '}' '"' "'"
+            set -l binding (bind --user -M $mode $key 2>/dev/null | string match -r '^bind .*'); or continue
+            set -ga __impulse_pairs $binding
+            bind --user --erase -M $mode $key
+        end
+    end
+end
+function __impulse_restore_pairs
+    set -q __impulse_pairs; or return 0
+    for binding in $__impulse_pairs
+        eval $binding
+    end
+    set -e __impulse_pairs
+end
+# Ctrl+Alt+Shift+F12, which fish ignores where it isn't bound. fish before 4
+# knows no such names, only what the terminal sends.
+function __impulse_bind_plain_pairs
+    for mode in default insert
+        if string match -qr '^[0-3]\.' -- $version
+            bind --user -M $mode \e\[24\;8~ __impulse_plain_pairs
+        else
+            bind --user -M $mode ctrl-alt-shift-f12 __impulse_plain_pairs
+        end
+    end
+end
+__impulse_bind_plain_pairs
+functions --erase __impulse_bind_plain_pairs
 function __impulse_prompt --on-event fish_prompt
     set -l exit_code $status
+    __impulse_restore_pairs
     if test -n "$__impulse_command_started"
         printf '\e]133;D;%d;Nonce=%s\a' $exit_code "$__impulse_nonce"
         set -g __impulse_command_started ""
@@ -48,6 +84,7 @@ function __impulse_report_command
 end
 function __impulse_preexec --on-event fish_preexec
     set -g __impulse_command_started 1
+    __impulse_restore_pairs
     __impulse_report_command $argv[1]
     printf '\e]133;C;Nonce=%s\a' "$__impulse_nonce"
 end

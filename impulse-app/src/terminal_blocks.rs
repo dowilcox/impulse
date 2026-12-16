@@ -559,8 +559,7 @@ impl TerminalView {
             .and_then(|b| b.command)
             .filter(|c| !c.trim().is_empty())
         {
-            self.backend.scroll_to_bottom();
-            self.backend.rerun_command(&command);
+            self.rerun_command(&command);
             cx.notify();
         }
     }
@@ -712,8 +711,7 @@ impl TerminalView {
             }
             ("rerun_last", _) => {
                 if let Some(command) = self.backend.latest_command() {
-                    self.backend.scroll_to_bottom();
-                    self.backend.rerun_command(&command);
+                    self.rerun_command(&command);
                 }
             }
             ("command_history", _) => {

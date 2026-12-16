@@ -226,3 +226,77 @@ fn fish_lists_names_again_when_they_change() {
         ]
     );
 }
+
+/// A command typed at fish's prompt after the key the app sends
+/// (`impulse_kit::shell::integration::before_typing`) runs as written, though
+/// a plugin closes brackets and quotes, and fish still expands abbreviations.
+#[test]
+fn fish_plugins_add_nothing_to_a_typed_command() {
+    let Some(fish) = fish() else { return };
+    let init = format!(
+        "source '{}'; \
+         function pair_up; commandline -i -- $argv[1]$argv[2]; commandline -f backward-char; end; \
+         bind '\"' 'pair_up \\\" \\\"'; bind '[' 'pair_up [ ]'; abbr -a ec 'echo expanded'",
+        script("fish.sh").display()
+    );
+    let config = TerminalConfig {
+        shell_path: fish.into(),
+        shell_args: vec![
+            "--no-config".into(),
+            "--private".into(),
+            "--interactive".into(),
+            "--init-command".into(),
+            init,
+        ],
+        ..TerminalConfig::default()
+    };
+    let backend = TerminalBackend::new(config, 80, 24, 8, 16);
+    // The command and output of each block so far, once `count` have ended.
+    let blocks = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            backend.poll_events();
+            let ended: Vec<_> = backend
+                .command_block_summaries()
+                .into_iter()
+                .filter(|block| block.exit_code.is_some())
+                .collect();
+            if ended.len() >= count || Instant::now() > deadline {
+                return ended
+                    .into_iter()
+                    .map(|b| (b.command.unwrap_or_default(), b.exit_code))
+                    .collect::<Vec<_>>();
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let prompts = std::cell::Cell::new(0);
+    let wait_for_prompt = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while prompts.get() < count && Instant::now() < deadline {
+            let seen = backend.poll_events();
+            let new = seen
+                .iter()
+                .filter(|e| matches!(e, TerminalEvent::PromptStart));
+            prompts.set(prompts.get() + new.count());
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(prompts.get() >= count, "prompt {count}");
+    };
+
+    wait_for_prompt(1);
+    backend.write(b"\x1b[24;8~ec \"a[31m\"\n");
+    wait_for_prompt(2);
+    // The plugin's bindings are back once the command runs.
+    backend.write(b"\x1b[24;8~bind '[' | string match -q '*pair_up*'\n");
+    assert_eq!(
+        blocks(2),
+        [
+            ("echo expanded \"a[31m\"".to_string(), Some(0)),
+            (
+                "bind '[' | string match -q '*pair_up*'".to_string(),
+                Some(0)
+            ),
+        ]
+    );
+}

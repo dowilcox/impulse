@@ -548,10 +548,27 @@ def check_exit(run) -> None:
 # ---------------------------------------------------------------------------
 # fish's parse check: a bash script stays in the bar with fish's error
 # rather than in fish's command line, Run with bash runs it; a preview's Run
-# over a draft gives the draft back on dismiss; and a new terminal's start
-# command is checked too.
+# over a draft gives the draft back on dismiss; a plugin that closes brackets
+# and quotes (as CachyOS's fish has) changes nothing the bar sends; and a new
+# terminal's start command is checked too.
 
 FISH_SCRIPT = "NAME=world\\necho hello-$NAME"
+FISH_PAIRS = 'echo "pairs[kept" (echo {one,two})'
+
+
+def setup_fish() -> None:
+    write(HOME / ".config" / "fish" / "conf.d" / "pair-up.fish", """
+function pair_up
+    commandline -i -- $argv[1]$argv[2]
+    commandline -f backward-char
+end
+bind '"' 'pair_up \\" \\"'
+bind '[' 'pair_up [ ]'
+bind '(' 'pair_up \\( \\)'
+bind '{' 'pair_up \\{ \\}'
+""")
+
+
 FISH_ACTIONS = [
     "until=prompt",
     "run=echo fish-ready", "until=20:blocks:1",
@@ -559,6 +576,7 @@ FISH_ACTIONS = [
     "run-with-bash", "until=20:blocks:2", "sleep=1", "dump=bash",
     "draft=echo draft-kept", "run-checked=if true\\necho x", "sleep=2", "dump=over-draft",
     "dismiss-rejection", "sleep=1", "dump=dismissed",
+    f"draft={FISH_PAIRS}", "submit", "until=20:blocks:3", "sleep=1", "dump=pairs",
     "start-terminal=NAME=started\\necho x", "until=tabs:2", "until=prompt", "sleep=3",
     "dump=started",
 ]
@@ -591,6 +609,13 @@ def check_fish_check(run) -> None:
     dismissed = fish_terminal(run.dump("dismissed"))
     run.expect(dismissed["input"] == "echo draft-kept" and dismissed["rejection"] is None,
                "dismissing gives the draft back", [dismissed["input"], dismissed["rejection"]])
+
+    pairs = fish_terminal(run.dump("pairs"))
+    last = pairs["blocks"][-1] if pairs["blocks"] else {}
+    run.expect(last.get("command") == FISH_PAIRS, "a plugin that closes brackets leaves the command as typed",
+               last.get("command"))
+    run.expect("pairs[kept one two" in plain(pairs["transcript"]), "and it ran",
+               plain(pairs["transcript"])[-200:])
 
     started_dump = run.dump("started")
     terminals = [t for t in surfaces(started_dump, "terminal")]
@@ -2038,7 +2063,7 @@ SCENARIOS = [
      "session": ONE, "actions": EXIT_ACTIONS, "check": check_exit},
     {"name": "fish-check", "about": "commands fish can't parse stay in the bar: Run with bash, drafts, "
                                     "start commands",
-     "session": ONE, "shell": "/opt/homebrew/bin/fish", "actions": FISH_ACTIONS, "check": check_fish_check},
+     "session": ONE, "setup": setup_fish, "shell": "/opt/homebrew/bin/fish", "actions": FISH_ACTIONS, "check": check_fish_check},
     {"name": "images", "about": "a PNG by the kitty graphics protocol, placed and by placeholders, then cleared",
      "session": ONE, "setup": setup_images, "actions": IMAGE_ACTIONS, "check": check_images},
     {"name": "scratch", "about": "Scratch Workspace, closing Scratch and bringing it back",

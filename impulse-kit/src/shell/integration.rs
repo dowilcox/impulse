@@ -30,6 +30,22 @@ pub fn script_for_shell(shell: &str) -> &'static str {
     script(ShellType::detect(shell))
 }
 
+/// The key `fish.sh` binds to put aside what auto-pairing plugins bind to
+/// brackets and quotes: Ctrl+Alt+Shift+F12, as xterm sends it.
+const PLAIN_PAIRS_KEY: &str = "\x1b[24;8~";
+
+/// What to send before `command`, typed at `shell`'s prompt, so it arrives as
+/// written: fish's plugins (fish-autopair) would add closing brackets and
+/// quotes to it. It isn't sent as a paste, as fish expands no abbreviations
+/// in those and drops a leading space, which keeps a command out of history.
+pub fn before_typing(shell: ShellType, command: &str) -> &'static str {
+    if shell == ShellType::Fish && command.contains(['(', ')', '[', ']', '{', '}', '"', '\'']) {
+        PLAIN_PAIRS_KEY
+    } else {
+        ""
+    }
+}
+
 /// Startup files (file name to contents) for a zsh started with ZDOTDIR
 /// pointing at a folder holding them. Each reads the user's own file from
 /// where zsh would have, their ZDOTDIR (`user_zdotdir`, from before Impulse
@@ -105,6 +121,17 @@ mod tests {
         }
         assert_eq!(script_for_shell("/usr/bin/fish"), FISH);
         assert_eq!(script_for_shell("sh"), BASH);
+    }
+
+    #[test]
+    fn brackets_and_quotes_are_typed_plainly_in_fish() {
+        for command in ["echo \"a[\"", "echo it\\'s", "echo (pwd)", "echo {a,b}"] {
+            assert_eq!(before_typing(ShellType::Fish, command), "\x1b[24;8~");
+            assert_eq!(before_typing(ShellType::Zsh, command), "");
+            assert_eq!(before_typing(ShellType::Bash, command), "");
+        }
+        assert_eq!(before_typing(ShellType::Fish, "git status"), "");
+        assert!(FISH.contains(r"\e\[24\;8~"), "the key fish.sh binds");
     }
 
     fn zsh() -> Option<&'static str> {

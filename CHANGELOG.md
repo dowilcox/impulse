@@ -51,6 +51,7 @@ This release is about speed.
 - Tabs in the editor line up with the tab size at any depth. On macOS, text after twelve or more tabs ran together.
 - An image changed on disk is shown as it is now in the Markdown preview, image tabs and the terminal's ⌘ preview.
 - On Linux, the file tree and open editors keep following a folder that's deleted and made again.
+- In fish with a plugin that closes brackets and quotes as you type (CachyOS comes with one, fish-autopair), commands from the input bar run exactly as written. The plugin's brackets and quotes were added to some, such as `grep "foo\[" README.md`, and others, such as `echo "a[1"`, never ran, nor did anything after them.
 
 ## 1.4.3
 
