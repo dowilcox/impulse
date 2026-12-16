@@ -303,7 +303,7 @@ impl Workbench {
                 let shells = workspace
                     .all_surfaces()
                     .filter_map(|s| s.terminal())
-                    .map(|t| t.read(cx).shell_pid())
+                    .filter_map(|t| t.read(cx).shell_pid())
                     .collect();
                 (workspace.id, shells)
             })
@@ -315,7 +315,7 @@ impl Workbench {
             .iter()
             .flat_map(|w| w.all_surfaces())
             .filter_map(|s| s.terminal())
-            .map(|t| (t.read(cx).shell_pid(), t.read(cx).command_running))
+            .filter_map(|t| Some((t.read(cx).shell_pid()?, t.read(cx).command_running)))
             .collect()
     }
 

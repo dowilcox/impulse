@@ -225,6 +225,19 @@ fn file_index_lists_tracked_and_untracked_but_not_ignored() {
     let mut files = file_index::files(&repo.root, DEFAULT_LIMIT, false);
     files.sort();
     assert_eq!(files, [".gitignore", "src/a.swift", "src/b.swift"]);
+
+    // The quick listing: only what git tracks, and only in a repository.
+    let tracked = |root: &str| file_index::tracked_files(root, DEFAULT_LIMIT, false);
+    assert_eq!(
+        tracked(&repo.root),
+        Some(vec![".gitignore".to_string(), "src/a.swift".to_string()])
+    );
+    // A folder of it: its own files, from there.
+    assert_eq!(
+        tracked(&format!("{}/src", repo.root)),
+        Some(vec!["a.swift".to_string()])
+    );
+    assert_eq!(tracked("/"), None);
 }
 
 #[test]

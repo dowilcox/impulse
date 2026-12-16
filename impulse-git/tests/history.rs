@@ -10,7 +10,7 @@ use common::{setup, unique, TempRepo};
 use impulse_git::git_blame::blame;
 use impulse_git::log::{self, LogScope};
 use impulse_git::safety::{self, OPLOG_PREFIX};
-use impulse_git::{base_content, operations, HistoryQuery};
+use impulse_git::{base_content, base_content_if_changed, operations, HistoryQuery};
 
 fn entries(root: &str) -> Vec<log::LogEntry> {
     log::entries(
@@ -80,6 +80,41 @@ fn base_content_is_the_index_version() {
     assert_eq!(base_content(&format!("{}/debug.log", repo.root)), None);
     let outside = std::env::temp_dir().join(format!("not-in-a-repo-{}.txt", unique()));
     assert_eq!(base_content(&outside.to_string_lossy()), None);
+}
+
+#[test]
+fn base_content_is_read_again_only_for_another_index_version() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n"), ("b.txt", "b\n")], "one");
+    let a = format!("{}/a.txt", repo.root);
+    let mut known = None;
+    let read = |known: &mut Option<_>| base_content_if_changed(&a, known);
+    let text = |text: &str| Some(Some(text.to_string()));
+    assert_eq!(read(&mut known), text("one\n"));
+    // Nothing staged, an edit, and another file staged: the same version.
+    assert_eq!(read(&mut known), None);
+    repo.write("a.txt", "two\n");
+    assert_eq!(read(&mut known), None);
+    repo.write("b.txt", "changed\n");
+    repo.git(&["add", "b.txt"]).unwrap();
+    assert_eq!(read(&mut known), None);
+    repo.git(&["add", "a.txt"]).unwrap();
+    assert_eq!(read(&mut known), text("two\n"));
+    assert_eq!(read(&mut known), None);
+    repo.git(&["reset", "-q", "--hard"]).unwrap();
+    assert_eq!(read(&mut known), text("one\n"));
+    // Out of the index, then ignored: read each time.
+    repo.git(&["rm", "-q", "--cached", "a.txt"]).unwrap();
+    assert_eq!(read(&mut known), text(""));
+    repo.write(".gitignore", "a.txt\n");
+    assert_eq!(read(&mut known), Some(None));
+    repo.git(&["add", "-f", "a.txt"]).unwrap();
+    assert_eq!(read(&mut known), text("one\n"));
+    // Another file's version says nothing of this one.
+    let b = format!("{}/b.txt", repo.root);
+    assert_eq!(base_content_if_changed(&b, &mut known), text("b\n"));
+    assert_eq!(read(&mut known), text("one\n"));
 }
 
 // MARK: History

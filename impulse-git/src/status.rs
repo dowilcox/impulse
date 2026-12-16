@@ -150,9 +150,17 @@ pub fn all_statuses(
         options.update_index(true);
     }
     let entries = collect_entries(&repo, &mut options)?;
+    Some(by_folder(entries, &repo_root, root))
+}
 
+/// `all_statuses`' map from each path's status letter.
+pub(crate) fn by_folder(
+    entries: impl IntoIterator<Item = (String, &'static str)>,
+    repo_root: &str,
+    root: &str,
+) -> HashMap<String, HashMap<String, String>> {
     let mut result: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let root_components = path_components(&repo_root);
+    let root_components = path_components(repo_root);
     for (rel_path, code) in entries {
         let trimmed = trim_trailing_slash(&rel_path);
         let rel_components = path_components(&trimmed);
@@ -193,20 +201,18 @@ pub fn all_statuses(
     }
 
     // Keys under the caller's spelling of the root.
-    let root_prefix = trim_trailing_slash(&repo_root);
+    let root_prefix = trim_trailing_slash(repo_root);
     let caller_prefix = trim_trailing_slash(root);
     if root_prefix != caller_prefix {
-        return Some(
-            result
-                .into_iter()
-                .map(|(key, value)| match key.strip_prefix(&root_prefix) {
-                    Some(rest) => (format!("{caller_prefix}{rest}"), value),
-                    None => (key, value),
-                })
-                .collect(),
-        );
+        return result
+            .into_iter()
+            .map(|(key, value)| match key.strip_prefix(&root_prefix) {
+                Some(rest) => (format!("{caller_prefix}{rest}"), value),
+                None => (key, value),
+            })
+            .collect();
     }
-    Some(result)
+    result
 }
 
 fn merge(map: &mut HashMap<String, String>, name: &str, code: &str) {

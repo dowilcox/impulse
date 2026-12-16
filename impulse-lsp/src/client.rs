@@ -285,14 +285,22 @@ impl LspClient {
             self.pending.lock().unwrap().remove(&id);
             return Err(error);
         }
+        // Dropped while it waits (another key asked for newer completions):
+        // the server needn't work on it any more.
+        let waiting = CancelOnDrop { client: self, id };
         let value = receiver
             .await
             .map_err(|_| "request dropped".to_string())??;
+        drop(waiting);
         serde_json::from_value(value).map_err(|e| format!("{}: {e}", R::METHOD))
     }
 
     pub fn notify<N: Notification>(&self, params: N::Params) -> Result<(), String> {
         self.send(&json!({ "jsonrpc": "2.0", "method": N::METHOD, "params": params }))
+    }
+
+    fn cancel(&self, id: i64) -> Result<(), String> {
+        self.send(&json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }))
     }
 
     fn send(&self, message: &Value) -> Result<(), String> {
@@ -322,6 +330,26 @@ impl LspClient {
     }
 }
 
+/// Tells the server to stop working on a request nobody waits for any more.
+/// One that was answered, or timed out, isn't pending and needs nothing.
+struct CancelOnDrop<'a> {
+    client: &'a LspClient,
+    id: i64,
+}
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        let pending = self
+            .client
+            .pending
+            .lock()
+            .is_ok_and(|mut pending| pending.remove(&self.id).is_some());
+        if pending {
+            let _ = self.client.cancel(self.id);
+        }
+    }
+}
+
 /// The client's timer thread: a request still unanswered at its deadline
 /// fails with "timed out", and the server is told to stop working on it
 /// (`$/cancelRequest`). Ends with the client.
@@ -344,8 +372,7 @@ fn watch_deadlines(client: &Arc<LspClient>) {
                     due = deadlines.changed.wait_timeout(due, wait).unwrap().0;
                 }
                 let now = std::time::Instant::now();
-                let (gone, kept): (Vec<_>, Vec<_>) =
-                    due.drain(..).partition(|(at, _)| *at <= now);
+                let (gone, kept): (Vec<_>, Vec<_>) = due.drain(..).partition(|(at, _)| *at <= now);
                 *due = kept;
                 gone.into_iter().map(|(_, id)| id).collect()
             };
@@ -357,9 +384,7 @@ fn watch_deadlines(client: &Arc<LspClient>) {
                     continue;
                 };
                 let _ = sender.send(Err("timed out".into()));
-                let _ = client.send(
-                    &json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }),
-                );
+                let _ = client.cancel(id);
             }
         });
 }
@@ -375,7 +400,7 @@ impl Drop for LspClient {
 
 fn dispatch(
     server: &str,
-    message: Value,
+    mut message: Value,
     pending: &Pending,
     client: &std::sync::Weak<LspClient>,
     events: &async_channel::Sender<ServerEvent>,
@@ -395,7 +420,11 @@ fn dispatch(
                     .and_then(Value::as_str)
                     .unwrap_or("error")
                     .to_string()),
-                None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+                // Taken, not copied: a long completion list is megabytes.
+                None => Ok(message
+                    .get_mut("result")
+                    .map(Value::take)
+                    .unwrap_or(Value::Null)),
             };
             let _ = sender.send(result);
         }

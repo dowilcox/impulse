@@ -266,7 +266,7 @@ impl CommandBlockTracker {
     }
 
     /// Iterate blocks oldest-first without cloning their captured output.
-    pub(crate) fn iter_blocks(&self) -> impl Iterator<Item = &TerminalCommandBlock> {
+    pub(crate) fn iter_blocks(&self) -> impl DoubleEndedIterator<Item = &TerminalCommandBlock> {
         self.completed.iter().chain(self.current.iter())
     }
 
@@ -276,6 +276,22 @@ impl CommandBlockTracker {
         self.iter_blocks()
             .find(|block| block.id == id)
             .and_then(|block| block.prompt_row.or(block.output_row))
+    }
+
+    /// The newest command, blank ones aside.
+    pub(crate) fn latest_command(&self) -> Option<&str> {
+        self.iter_blocks()
+            .rev()
+            .filter_map(|block| block.command.as_deref())
+            .find(|command| !command.trim().is_empty())
+    }
+
+    /// The newest output there is.
+    pub(crate) fn latest_output(&self) -> Option<&str> {
+        self.iter_blocks()
+            .rev()
+            .map(|block| block.output.as_str())
+            .find(|output| !output.is_empty())
     }
 
     pub(crate) fn has_command_text(&self) -> bool {
@@ -759,6 +775,13 @@ mod tests {
         let full = tracker.block(block.id).expect("block");
         assert_eq!(full.output, "a.txt\n");
         assert!(tracker.block(TerminalBlockId(99)).is_none());
+        // The newest of each, whichever blocks they're in.
+        tracker.set_pending_command(" ".into());
+        tracker.command_started_at(30, Some(4));
+        assert_eq!(tracker.latest_command(), Some("ls"));
+        assert_eq!(tracker.latest_output(), Some("a.txt\n"));
+        tracker.observe_output(b"b.txt\n");
+        assert_eq!(tracker.latest_output(), Some("b.txt\n"));
     }
 
     #[test]

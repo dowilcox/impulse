@@ -9,8 +9,15 @@
 //! Hidden entries, symbolic links, other filesystems and anything deeper than
 //! `MAX_DEPTH` are skipped, as are files over 1 MB or with a NUL byte in the
 //! first 8 KB when searching contents. Columns count characters.
+//!
+//! One thread walks and several read and search, as opening the files is
+//! most of the work; what's found comes in the walk's order all the same. A
+//! search nobody waits for any more is stopped (`Stop`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use git2::{Repository, RepositoryOpenFlags};
 use serde::{Deserialize, Serialize};
@@ -61,93 +68,281 @@ pub fn search_filenames(root: &str, query: &str, limit: usize) -> Vec<SearchResu
     results
 }
 
-/// The lines of a searchable file: `None` when it's too large, unreadable,
-/// binary or not a regular file (a FIFO would block the read forever; it's
-/// opened without waiting and looked at before anything is read). Lines
-/// that aren't UTF-8 are `None` (and skipped, as `BufRead::lines` skipped
-/// them).
-fn searchable_lines(path: &str) -> Option<Vec<Option<String>>> {
-    let data = crate::raw::read_git_file(Path::new(path), MAX_CONTENT_FILE_SIZE)?;
-    if data[..data.len().min(BINARY_SNIFF_BYTES)].contains(&0) {
-        return None;
+/// Stops a search from another thread, between two files. `StopOnDrop` does
+/// when it goes, with whatever was waiting for the results.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    Some(
-        data.split(|&b| b == b'\n')
-            .map(|line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                String::from_utf8(line.to_vec()).ok()
-            })
-            .collect(),
-    )
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
-/// Lines containing `query`, one result per match.
+/// Stops its search when dropped.
+#[derive(Debug, Default)]
+pub struct StopOnDrop(pub Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// What to look for in a file's contents.
+struct Needle {
+    /// The query, lowercased unless case counts.
+    text: String,
+    case_sensitive: bool,
+    /// The query's length in characters.
+    length: usize,
+    finder: memchr::memmem::Finder<'static>,
+}
+
+impl Needle {
+    fn new(query: &str, case_sensitive: bool) -> Self {
+        let text = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+        Needle {
+            finder: memchr::memmem::Finder::new(text.as_bytes()).into_owned(),
+            length: query.chars().count(),
+            case_sensitive,
+            text,
+        }
+    }
+
+    /// Whether a line of `data` can hold the query, looking at the file as
+    /// a whole. Most files don't, and end here; a yes is settled line by
+    /// line. Ignoring case, only plain ASCII can be told this way: other
+    /// characters can become ASCII in lowercase (the Kelvin sign is a `k`).
+    fn may_be_in(&self, data: &[u8], copy: &mut Vec<u8>) -> bool {
+        if self.case_sensitive {
+            return self.finder.find(data).is_some();
+        }
+        if !data.is_ascii() {
+            return true;
+        }
+        copy.clear();
+        copy.extend_from_slice(data);
+        copy.make_ascii_lowercase();
+        self.finder.find(copy).is_some()
+    }
+
+    /// Adds the matches in `line` to `found`, until it holds `limit`.
+    fn search_line(
+        &self,
+        line: &str,
+        number: u32,
+        path: &str,
+        name: &str,
+        limit: usize,
+        found: &mut Vec<SearchResult>,
+    ) {
+        let lowered;
+        let haystack = if self.case_sensitive {
+            line
+        } else {
+            lowered = line.to_lowercase();
+            &lowered
+        };
+        let mut content: Option<String> = None;
+        let mut search_from = 0;
+        let mut previous_byte = 0;
+        let mut previous_column = 0;
+        while found.len() < limit {
+            let Some(at) = haystack[search_from..].find(&self.text) else {
+                break;
+            };
+            let start = search_from + at;
+            // Character offsets, counted on from the previous match.
+            let column = previous_column + haystack[previous_byte..start].chars().count();
+            previous_byte = start;
+            previous_column = column;
+            let text = content
+                .get_or_insert_with(|| line.chars().take(MAX_LINE_CONTENT_CHARS).collect())
+                .clone();
+            found.push(SearchResult {
+                path: path.into(),
+                name: name.into(),
+                line_number: Some(number),
+                line_content: Some(text),
+                column_start: Some(column as u32),
+                column_end: Some((column + self.length) as u32),
+                match_type: "content".into(),
+            });
+            search_from = start + self.text.len();
+        }
+    }
+
+    /// The matches in the file at `path`, at most `limit`. None when it's
+    /// too large, unreadable, binary or not a regular file (a FIFO would
+    /// block the read forever; it's opened without waiting and looked at
+    /// before anything is read). Lines that aren't UTF-8 are skipped, as
+    /// `BufRead::lines` skipped them.
+    fn search_file(
+        &self,
+        path: &str,
+        name: &str,
+        limit: usize,
+        copy: &mut Vec<u8>,
+    ) -> Vec<SearchResult> {
+        let mut found = Vec::new();
+        let Some(data) = crate::raw::read_git_file(Path::new(path), MAX_CONTENT_FILE_SIZE) else {
+            return found;
+        };
+        if data[..data.len().min(BINARY_SNIFF_BYTES)].contains(&0) || !self.may_be_in(&data, copy) {
+            return found;
+        }
+        for (index, line) in data.split(|&b| b == b'\n').enumerate() {
+            if found.len() >= limit {
+                break;
+            }
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if let Ok(line) = std::str::from_utf8(line) {
+                self.search_line(line, index as u32 + 1, path, name, limit, &mut found);
+            }
+        }
+        found
+    }
+}
+
+/// Files searched by one thread at a time: enough that handing them out
+/// costs nothing beside opening them.
+const FILES_PER_BATCH: usize = 16;
+
+/// Run `search` on every file `walk` finds under `root`, on several threads,
+/// and hand what it returns for each batch of files to `found` in the walk's
+/// order, on this thread. Ends early once `found` returns false or `stop`
+/// says so.
+fn search_files<T: Send>(
+    root: &str,
+    stop: &Stop,
+    search: impl Fn(&str, &str, &mut Vec<u8>) -> Vec<T> + Sync,
+    mut found: impl FnMut(Vec<T>) -> bool,
+) {
+    type Batch = (usize, Vec<(String, String)>);
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    // Set when enough was found; `stop` is the caller's.
+    let enough = AtomicBool::new(false);
+    let done = || enough.load(Ordering::Relaxed) || stop.is_stopped();
+    // Short, so a search with its results in the first files doesn't walk
+    // far past them.
+    let (batches, queue) = mpsc::sync_channel::<Batch>(threads * 2);
+    let queue = Mutex::new(queue);
+    let (answers, answered) = mpsc::channel::<(usize, Vec<T>)>();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, answers, search, done) = (&queue, answers.clone(), &search, &done);
+            scope.spawn(move || {
+                let mut copy = Vec::new();
+                loop {
+                    // Until the walk is over, also when done: it may be
+                    // waiting for room in the queue.
+                    let batch = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok((index, files)) = batch else {
+                        break;
+                    };
+                    let mut all = Vec::new();
+                    for (path, name) in files {
+                        if done() {
+                            break;
+                        }
+                        all.append(&mut search(&path, &name, &mut copy));
+                    }
+                    let _ = answers.send((index, all));
+                }
+            });
+        }
+        drop(answers);
+        let done = &done;
+        scope.spawn(move || {
+            let (mut index, mut files) = (0, Vec::with_capacity(FILES_PER_BATCH));
+            walk(root, &mut |path, name, is_directory| {
+                if !is_directory {
+                    files.push((path.to_string(), name.to_string()));
+                    if files.len() == FILES_PER_BATCH {
+                        let full =
+                            std::mem::replace(&mut files, Vec::with_capacity(FILES_PER_BATCH));
+                        let _ = batches.send((index, full));
+                        index += 1;
+                    }
+                }
+                !done()
+            });
+            if !files.is_empty() {
+                let _ = batches.send((index, files));
+            }
+        });
+        // Batches finish in any order; each waits for the ones before it.
+        let mut waiting: BTreeMap<usize, Vec<T>> = BTreeMap::new();
+        let mut next = 0;
+        for (index, answer) in answered {
+            waiting.insert(index, answer);
+            while let Some(answer) = waiting.remove(&next) {
+                next += 1;
+                if !answer.is_empty() && !done() && !found(answer) {
+                    enough.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+}
+
+/// Lines containing `query`, one result per match: the first `limit` in the
+/// walk's order.
 pub fn search_contents(
     root: &str,
     query: &str,
     limit: usize,
     case_sensitive: bool,
 ) -> Vec<SearchResult> {
-    let needle = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
-    let match_length = query.chars().count();
     let mut results = Vec::new();
-    walk(root, &mut |path, name, is_directory| {
-        if results.len() >= limit {
-            return false;
-        }
-        if is_directory || needle.is_empty() {
-            return true;
-        }
-        let Some(lines) = searchable_lines(path) else {
-            return true;
-        };
-        for (index, line) in lines.into_iter().enumerate() {
-            if results.len() >= limit {
-                break;
-            }
-            let Some(line) = line else {
-                continue;
-            };
-            let haystack = if case_sensitive {
-                line.clone()
-            } else {
-                line.to_lowercase()
-            };
-            let mut content: Option<String> = None;
-            let mut search_from = 0;
-            let mut previous_byte = 0;
-            let mut previous_column = 0;
-            while results.len() < limit {
-                let Some(found) = haystack[search_from..].find(&needle) else {
-                    break;
-                };
-                let start = search_from + found;
-                // Character offsets, counted on from the previous match.
-                let column = previous_column + haystack[previous_byte..start].chars().count();
-                previous_byte = start;
-                previous_column = column;
-                let text = content
-                    .get_or_insert_with(|| line.chars().take(MAX_LINE_CONTENT_CHARS).collect())
-                    .clone();
-                results.push(SearchResult {
-                    path: path.into(),
-                    name: name.into(),
-                    line_number: Some(index as u32 + 1),
-                    line_content: Some(text),
-                    column_start: Some(column as u32),
-                    column_end: Some((column + match_length) as u32),
-                    match_type: "content".into(),
-                });
-                search_from = start + needle.len();
-            }
-        }
-        true
-    });
+    search_contents_until(
+        root,
+        query,
+        limit,
+        case_sensitive,
+        &Stop::default(),
+        &mut |mut found| results.append(&mut found),
+    );
     results
+}
+
+/// `search_contents`, its results handed to `found` as they come (in the
+/// same order) until `stop` ends it.
+pub fn search_contents_until(
+    root: &str,
+    query: &str,
+    limit: usize,
+    case_sensitive: bool,
+    stop: &Stop,
+    found: &mut dyn FnMut(Vec<SearchResult>),
+) {
+    if query.is_empty() || limit == 0 {
+        return;
+    }
+    let needle = Needle::new(query, case_sensitive);
+    let mut left = limit;
+    search_files(
+        root,
+        stop,
+        |path, name, copy| needle.search_file(path, name, limit, copy),
+        |mut results| {
+            results.truncate(left);
+            left -= results.len();
+            found(results);
+            left > 0
+        },
+    );
 }
 
 /// Every file `search_contents` would report at least one match in, with no
@@ -157,31 +352,23 @@ pub fn files_containing(root: &str, query: &str, case_sensitive: bool) -> Vec<St
     if query.is_empty() {
         return Vec::new();
     }
-    let needle = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
+    let needle = Needle::new(query, case_sensitive);
     let mut paths = Vec::new();
-    walk(root, &mut |path, _, is_directory| {
-        if is_directory {
-            return true;
-        }
-        let Some(lines) = searchable_lines(path) else {
-            return true;
-        };
-        let found = lines.into_iter().flatten().any(|line| {
-            if case_sensitive {
-                line.contains(&needle)
-            } else {
-                line.to_lowercase().contains(&needle)
-            }
-        });
-        if found {
-            paths.push(path.to_string());
-        }
-        true
-    });
+    search_files(
+        root,
+        &Stop::default(),
+        |path, name, copy| {
+            needle
+                .search_file(path, name, 1, copy)
+                .into_iter()
+                .map(|result| result.path)
+                .collect()
+        },
+        |mut found| {
+            paths.append(&mut found);
+            true
+        },
+    );
     paths
 }
 
@@ -220,30 +407,32 @@ fn descend(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut names: Vec<String> = entries
+    // Names that aren't UTF-8 are passed over. The folder says what each
+    // entry is, so only folders are looked at on disk (for their device).
+    let mut names: Vec<(String, std::fs::FileType)> = entries
         .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?)))
+        .filter(|(name, _)| !name.starts_with('.'))
         .collect();
-    names.sort();
-    for name in names {
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, kind) in names {
         if *stopped {
             return;
         }
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = dir.join(&name);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
         // Symlinks, and anything that's neither a folder nor a file (a
         // FIFO, a socket, a device), are passed over.
-        if !meta.is_dir() && !meta.is_file() {
+        if !kind.is_dir() && !kind.is_file() {
             continue;
         }
-        let is_directory = meta.is_dir();
-        if is_directory && device.is_some() && device_of(&meta) != device {
-            continue;
+        let is_directory = kind.is_dir();
+        let path = dir.join(&name);
+        if is_directory && device.is_some() {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() || device_of(&meta) != device {
+                continue;
+            }
         }
         let path = path.to_string_lossy().into_owned();
         if ignore.is_ignored(&path, is_directory) {

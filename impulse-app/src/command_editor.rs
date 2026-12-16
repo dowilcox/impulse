@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     actions, canvas, div, fill, point, prelude::*, px, size, App, Bounds, ClipboardItem, Context,
@@ -158,6 +158,96 @@ struct Layout {
     followed: Option<(usize, usize)>,
 }
 
+/// How long a caret is on, then off.
+const BLINK: Duration = Duration::from_millis(530);
+/// A caret stays on this long after typing, as macOS text cursors do.
+const SOLID_AFTER_INPUT: Duration = Duration::from_millis(600);
+
+/// A text cursor's blinking. Its timer runs only while the view draws it
+/// and says it blinks (each blink draws the window): `drawn`, called for
+/// every frame, starts it again after a change of focus, the window's
+/// activation or the view coming back, all of which draw a frame.
+pub(crate) struct Blink {
+    on: bool,
+    /// A frame has shown the last change.
+    seen: bool,
+    last_input: Option<Instant>,
+    timer: Option<gpui_kit::Task<()>>,
+}
+
+impl Default for Blink {
+    fn default() -> Self {
+        Blink {
+            on: true,
+            seen: true,
+            last_input: None,
+            timer: None,
+        }
+    }
+}
+
+impl Blink {
+    /// Whether to draw the cursor now.
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// On for a while, as after typing.
+    pub fn show(&mut self) {
+        self.on = true;
+        self.last_input = Some(Instant::now());
+    }
+
+    /// A frame is about to draw `of`'s cursor, which blinks or stays on.
+    pub fn drawn<V: 'static>(
+        &mut self,
+        blinks: bool,
+        of: fn(&mut V) -> &mut Blink,
+        cx: &mut Context<V>,
+    ) {
+        self.seen = true;
+        if !blinks {
+            self.on = true;
+            self.timer = None;
+        } else if self.timer.is_none() {
+            self.timer = Some(cx.spawn(async move |view, cx| loop {
+                cx.background_executor().timer(BLINK).await;
+                let goes_on = view.update(cx, |view, cx| {
+                    let blink = of(view);
+                    let was_on = blink.on;
+                    let goes_on = blink.tick(Instant::now());
+                    if !goes_on {
+                        blink.timer = None;
+                    } else if blink.on != was_on {
+                        cx.notify();
+                    }
+                    goes_on
+                });
+                if !goes_on.unwrap_or(false) {
+                    break;
+                }
+            }));
+        }
+    }
+
+    /// Half a blink has passed. False when no frame showed the last change:
+    /// the view is in another tab or a covered window, and its next frame
+    /// starts over.
+    fn tick(&mut self, now: Instant) -> bool {
+        if !self.seen {
+            self.on = true;
+            return false;
+        }
+        let typing = self
+            .last_input
+            .is_some_and(|at| now.saturating_duration_since(at) <= SOLID_AFTER_INPUT);
+        let on = typing || !self.on;
+        self.seen = on == self.on;
+        self.on = on;
+        true
+    }
+}
+
 pub struct CommandEditor {
     focus: FocusHandle,
     text: String,
@@ -192,35 +282,14 @@ pub struct CommandEditor {
     /// before it.
     typing: bool,
     selecting: bool,
-    caret_on: bool,
-    /// Whether it had the focus when last drawn: only then does the caret
-    /// blink (each blink redraws the window).
-    shown_focused: bool,
+    caret: Blink,
     layout: Rc<RefCell<Layout>>,
     /// The width the text wrapped to in the last paint.
     width: Rc<Cell<Pixels>>,
-    _blink: gpui_kit::Task<()>,
 }
 
 impl CommandEditor {
     pub fn new(single_line: bool, theme: &ResolvedTheme, cx: &mut Context<Self>) -> Self {
-        let blink = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(530))
-                .await;
-            if this
-                .update(cx, |editor, cx| {
-                    let on = !editor.shown_focused || !editor.caret_on;
-                    if on != editor.caret_on {
-                        editor.caret_on = on;
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
-                break;
-            }
-        });
         CommandEditor {
             focus: cx.focus_handle(),
             text: String::new(),
@@ -243,11 +312,9 @@ impl CommandEditor {
             redo: Vec::new(),
             typing: false,
             selecting: false,
-            caret_on: true,
-            shown_focused: false,
+            caret: Blink::default(),
             layout: Rc::default(),
             width: Rc::new(Cell::new(px(0.))),
-            _blink: blink,
         }
     }
 
@@ -462,7 +529,7 @@ impl CommandEditor {
     }
 
     fn show_caret(&mut self) {
-        self.caret_on = true;
+        self.caret.show();
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -1154,7 +1221,8 @@ struct Frame {
 impl Render for CommandEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        self.shown_focused = focused;
+        let blinks = focused && window.is_window_active();
+        self.caret.drawn(blinks, |editor| &mut editor.caret, cx);
         let display = self.display_text();
         let runs = self.runs(display.len());
         let frame = Frame {
@@ -1164,7 +1232,7 @@ impl Render for CommandEditor {
             selection: (!self.selected.is_empty()).then(|| {
                 self.text_to_display(self.selected.start)..self.text_to_display(self.selected.end)
             }),
-            caret: (focused && self.caret_on && self.selected.is_empty())
+            caret: (focused && self.caret.on() && self.selected.is_empty())
                 .then(|| self.text_to_display(self.cursor())),
             cursor: self.text_to_display(self.cursor()),
             display,
@@ -1407,4 +1475,27 @@ fn position(layout: &Layout, offset: usize) -> Option<Point<Pixels>> {
         .find(|(_, start, _)| *start <= offset)?;
     line.position_for_index(offset - start, layout.line_height)
         .map(|p| point(p.x, p.y + *top))
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use super::*;
+
+    #[test]
+    fn a_caret_blinks_while_its_frames_are_drawn() {
+        let now = Instant::now();
+        let mut blink = Blink::default();
+        assert!(blink.tick(now) && !blink.on());
+        blink.seen = true;
+        assert!(blink.tick(now) && blink.on());
+        // Solid while typing, with nothing to draw for it.
+        blink.seen = true;
+        blink.show();
+        let typed = blink.last_input.unwrap();
+        assert!(blink.tick(typed + Duration::from_millis(500)) && blink.on());
+        assert!(blink.tick(typed + Duration::from_millis(700)) && !blink.on());
+        // No frame drew that: hidden. It stops, on for the next frame.
+        assert!(!blink.tick(typed + Duration::from_millis(1200)));
+        assert!(blink.on());
+    }
 }

@@ -38,7 +38,7 @@ pub(crate) struct Answered {
 impl TerminalView {
     /// Processes running under the shell (none for an idle prompt).
     pub(crate) fn running_processes(&self) -> usize {
-        let mut pending = vec![self.shell_pid()];
+        let mut pending = Vec::from_iter(self.shell_pid());
         let mut count = 0;
         while let Some(pid) = pending.pop() {
             if pid <= 0 {

@@ -6,7 +6,7 @@ mod common;
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::{setup, TempRepo};
+use common::{setup, RemoveOnDrop, TempRepo};
 use impulse_git::operations;
 use impulse_git::safety::{self, CHECKPOINT_PREFIX, DEFAULT_MAX_AGE, OPLOG_PREFIX};
 
@@ -123,6 +123,59 @@ fn pruning_deletes_old_and_excess_snapshots_in_one_batch() {
         .collect();
     assert_eq!(left, kept);
     assert!(safety::prune(&repo.root, OPLOG_PREFIX, 10, DEFAULT_MAX_AGE, true).is_empty());
+}
+
+#[test]
+fn pruning_leaves_what_is_still_needed() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n")], "commit");
+    let made: Vec<String> = (0..4)
+        .map(|_| {
+            // Refs are named by the millisecond.
+            std::thread::sleep(Duration::from_millis(5));
+            let made = safety::create("turn start", &repo.root, CHECKPOINT_PREFIX);
+            made.unwrap().ref_name
+        })
+        .collect();
+    let needed = |name: &str| name == made[0];
+    let deleted = safety::prune_except(
+        &repo.root,
+        CHECKPOINT_PREFIX,
+        1,
+        DEFAULT_MAX_AGE,
+        true,
+        needed,
+    );
+    assert_eq!(deleted, [made[2].clone(), made[1].clone()]);
+}
+
+#[test]
+fn a_snapshot_s_parent_is_the_head_git_sees() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n")], "one");
+    repo.commit(&[("a.txt", "two\n")], "two");
+    let parent = |repo: &TempRepo| {
+        let made = safety::create("turn start", &repo.root, CHECKPOINT_PREFIX).unwrap();
+        repo.git(&["rev-parse", &format!("{}^", made.commit)])
+            .unwrap()
+    };
+    let head = |repo: &TempRepo| repo.git(&["rev-parse", "HEAD"]).unwrap();
+    assert_eq!(parent(&repo), head(&repo));
+    repo.commit(&[("a.txt", "three\n")], "three");
+    assert_eq!(parent(&repo), head(&repo), "a commit made since");
+    repo.git(&["pack-refs", "--all"]).unwrap();
+    assert_eq!(parent(&repo), head(&repo), "packed");
+    repo.git(&["checkout", "-q", "--detach", "HEAD~2"]).unwrap();
+    assert_eq!(parent(&repo), head(&repo), "detached");
+    let other = format!("{}-worktree", repo.root);
+    let _remove = RemoveOnDrop(other.clone());
+    repo.git(&["worktree", "add", "-q", "-b", "task", &other, "main"])
+        .unwrap();
+    let other = TempRepo::at(&other);
+    assert_eq!(parent(&other), head(&other), "a worktree");
+    assert_ne!(parent(&other), head(&repo));
 }
 
 #[test]

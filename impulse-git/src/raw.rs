@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use git2::{ObjectType, Repository};
+use git2::{Index, IndexEntry, ObjectType, Repository};
 
 use crate::repo_cache::REPO_CACHE;
 use crate::GitError;
@@ -62,6 +62,23 @@ pub(crate) fn with_repo<R>(path: &str, body: impl FnOnce(&Repository) -> R) -> R
     let result = body(&repo);
     HANDLES.put(repo);
     Ok(result)
+}
+
+/// Which file a path is and when it was last written; `None` for none.
+pub(crate) type Stamp = Option<(u64, SystemTime, u64)>;
+
+pub(crate) fn stamp(path: &Path) -> Stamp {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let id = 0;
+    // A folder's time changes with every file written in it: only which
+    // folder it is counts.
+    if meta.is_dir() {
+        return Some((id, SystemTime::UNIX_EPOCH, 0));
+    }
+    Some((id, meta.modified().ok()?, meta.len()))
 }
 
 /// How many repositories short reads have left open; for tests.
@@ -167,6 +184,16 @@ pub(crate) fn head_tree(repo: &Repository) -> Option<git2::Tree<'_>> {
         .ok()
 }
 
+/// The index's entry for `path`, unless it's conflicted. git2's own `get_path`
+/// panics on a path no entry can have, such as the empty ones of an index
+/// libgit2 couldn't read to its end.
+pub(crate) fn index_entry(index: &Index, path: &str) -> Option<IndexEntry> {
+    let is_entry = path.split('/').all(|part| !matches!(part, "" | "." | ".."));
+    (is_entry && !path.contains('\0'))
+        .then(|| index.get_path(Path::new(path), 0))
+        .flatten()
+}
+
 /// A path as libgit2 gave it, decoded the way Swift's `String(cString:)`
 /// does (invalid UTF-8 replaced).
 pub(crate) fn lossy(bytes: &[u8]) -> String {
@@ -207,7 +234,8 @@ pub(crate) fn read_git_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     if !meta.is_file() || meta.len() > limit {
         return None;
     }
-    let mut bytes = Vec::new();
+    // Room for one byte more, so a file that isn't growing is read at once.
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
 }

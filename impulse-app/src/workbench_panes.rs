@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use impulse_kit::layout_tree::{LayoutRect, LayoutTree, PaneDirection, SplitAxis};
 
+use crate::editor_tab::EditorTab;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::{hsla, parts::kept};
@@ -275,9 +276,10 @@ impl Workbench {
         let p = &self.palette;
         let dim = if p.is_light { 0.28 } else { 0.34 };
         let tab_id = tab.id;
-        // Kept as drawn: output in one terminal, or typing in one editor,
-        // redraws that pane, not every pane. So each view notifies for
-        // everything it shows; an image's loads while it's drawn.
+        // Kept as drawn, and so is a terminal's grid inside it: output in
+        // one terminal, or typing in one editor, redraws that pane, not
+        // every pane. So each view notifies for everything it shows; an
+        // image's loads while it's drawn.
         fn fill<V: gpui_kit::Render>(view: &gpui_kit::Entity<V>, window: &Window) -> AnyElement {
             kept(
                 view,
@@ -286,8 +288,8 @@ impl Workbench {
             )
         }
         let body: AnyElement = match surface {
-            Surface::Terminal(t) => fill(t, window),
-            Surface::Editor(e) => fill(e, window),
+            Surface::Terminal(t) => t.clone().into_any_element(),
+            Surface::Editor(e) => Self::editor_pane(e, window, cx),
             Surface::Review(r) => fill(r, window),
             Surface::History(h) => fill(h, window),
             Surface::Image(i) => i.clone().into_any_element(),
@@ -323,6 +325,42 @@ impl Workbench {
                 )
             })
             .into_any_element()
+    }
+
+    /// An editor, with its preview beside it or in its place. Each is a
+    /// cached view of the pane's: GPUI draws whatever is inside a view that
+    /// changed anew, so a preview inside the editor's would be drawn again
+    /// at each blink of the caret.
+    fn editor_pane(editor: &Entity<EditorTab>, window: &Window, cx: &App) -> AnyElement {
+        let fill = || gpui_kit::StyleRefinement::default().size_full();
+        match editor.read(cx).shown_preview() {
+            None => kept(editor, fill(), window),
+            Some((preview, false)) => kept(&preview, fill(), window),
+            // The editor on the left half, the preview from 1 pt past the
+            // middle, as the Swift tab lays them out (no rule between
+            // them).
+            Some((preview, true)) => div()
+                .flex()
+                .size_full()
+                .child(kept(
+                    editor,
+                    gpui_kit::StyleRefinement::default()
+                        .flex_none()
+                        .w(relative(0.5))
+                        .h_full(),
+                    window,
+                ))
+                .child(div().flex_none().w(px(1.)).h_full())
+                .child(kept(
+                    &preview,
+                    gpui_kit::StyleRefinement::default()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full(),
+                    window,
+                ))
+                .into_any_element(),
+        }
     }
 
     /// A click landed in pane `id` of tab `tab`.

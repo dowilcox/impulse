@@ -19,43 +19,15 @@ pub const DEFAULT_LIMIT: usize = 200_000;
 /// folder is walked instead.
 pub fn files(root: &str, limit: usize, trusted: bool) -> Vec<String> {
     if repo_root(root).is_some() {
-        let environment = if trusted {
-            Some(HashMap::new())
-        } else {
-            cli::restricted_environment(root, &HashMap::new())
-        };
-        if let Some(environment) = environment {
-            let listed = cli::run(
-                &[
-                    "ls-files",
-                    "--cached",
-                    "--others",
-                    "--exclude-standard",
-                    "-z",
-                ],
-                root,
-                RunOptions {
-                    environment: Some(&environment),
-                    timeout: Some(Duration::from_secs(15)),
-                    ..Default::default()
-                },
-            );
-            if let Ok(result) = listed {
-                let mut seen = HashSet::new();
-                let mut paths = Vec::new();
-                for entry in result.stdout.split('\0').filter(|e| !e.is_empty()) {
-                    // ls-files lists a file twice while it has unresolved
-                    // conflicts.
-                    if !seen.insert(entry) {
-                        continue;
-                    }
-                    paths.push(entry.to_string());
-                    if paths.len() >= limit {
-                        break;
-                    }
-                }
-                return paths;
-            }
+        let arguments = [
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ];
+        if let Some(listed) = list(root, &arguments, limit, trusted) {
+            return listed;
         }
     }
 
@@ -79,4 +51,43 @@ pub fn files(root: &str, limit: usize, trusted: bool) -> Vec<String> {
     });
     paths.sort();
     paths
+}
+
+/// The files under `root` git tracks, relative to it: at most `limit`. They
+/// come from the index, without a look at the folders, so a project of 50,000
+/// files is listed in some 20 ms where `files` takes over a second: what
+/// quick open has to show until then. None outside a repository.
+pub fn tracked_files(root: &str, limit: usize, trusted: bool) -> Option<Vec<String>> {
+    repo_root(root)?;
+    list(root, &["ls-files", "--cached", "-z"], limit, trusted)
+}
+
+/// The paths an `ls-files` in `root` prints, each once.
+fn list(root: &str, arguments: &[&str], limit: usize, trusted: bool) -> Option<Vec<String>> {
+    let environment = if trusted {
+        HashMap::new()
+    } else {
+        cli::restricted_environment(root, &HashMap::new())?
+    };
+    let listed = cli::run(
+        arguments,
+        root,
+        RunOptions {
+            environment: Some(&environment),
+            timeout: Some(Duration::from_secs(15)),
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    // ls-files lists a file twice while it has unresolved conflicts.
+    let mut seen = HashSet::new();
+    Some(
+        listed
+            .stdout
+            .split('\0')
+            .filter(|entry| !entry.is_empty() && seen.insert(*entry))
+            .take(limit)
+            .map(str::to_string)
+            .collect(),
+    )
 }

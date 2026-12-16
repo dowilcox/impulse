@@ -41,7 +41,7 @@ use impulse_terminal::{
     EXTRA_UNDERLINE_COLOR, EXTRA_ZERO_WIDTH, FIXED_HEADER_SIZE, RANGE_ENTRY_SIZE,
 };
 
-use crate::command_editor::{CommandEditor, EditorColors};
+use crate::command_editor::{Blink, CommandEditor, EditorColors};
 use crate::command_history::CommandHistory;
 use crate::find_bar::FindBar;
 use crate::repository_state::RepositoryStore;
@@ -234,6 +234,20 @@ fn wheel_lines(delta: ScrollDelta, cell_height: Pixels) -> f32 {
     }
 }
 
+/// Where scrolling by `lines` takes a view at display offset `offset` with
+/// `part` of the row below showing, as another such pair, no further down
+/// than the offset `lowest`.
+fn scrolled(offset: usize, part: f32, lines: f32, lowest: usize) -> (usize, f32) {
+    // Counted from the offset, as a long scrollback's has more digits than
+    // an f32 keeps.
+    let by = (lines - part).max(lowest as f32 - offset as f32);
+    let whole = by.ceil();
+    let part = whole - by;
+    // Less than a pixel's worth is none, so the view can rest on a row.
+    let part = if part < 0.01 { 0.0 } else { part };
+    ((offset as f32 + whole).max(0.0) as usize, part)
+}
+
 fn mouse_report(button: u8, col: usize, row: usize, release: bool, sgr: bool) -> Vec<u8> {
     if sgr {
         let end = if release { 'm' } else { 'M' };
@@ -251,7 +265,7 @@ fn mouse_report(button: u8, col: usize, row: usize, release: bool, sgr: bool) ->
 }
 
 /// What a grid snapshot was read at: the scroll place and the size.
-type GridKey = (usize, (u16, u16));
+type GridKey = (usize, (u16, u16), bool);
 
 pub fn rgba(c: KitRgba) -> Rgba {
     Rgba {
@@ -534,6 +548,91 @@ struct Tuck {
     scrolled: bool,
     /// The display offset scrolling down stops at, at an idle prompt.
     floor: Option<usize>,
+    /// The output there was when the grid scrolled: a drain coming after
+    /// that for what came before doesn't bring the prompt back.
+    output: u64,
+}
+
+impl Tuck {
+    /// Whether `output` shows the bottom again, with the view at `offset`.
+    fn undone_by(&self, output: u64, offset: usize) -> bool {
+        offset > 0 && output != self.output && self.floor.is_some_and(|floor| offset <= floor)
+    }
+}
+
+/// Between two drains of a terminal on screen. Each one takes the grid's
+/// lock from the thread reading the program's output, so a flood of it read
+/// wake by wake is slowed by the very drains, while a frame shows at most
+/// one of them.
+const DRAIN_GAP: Duration = Duration::from_millis(4);
+/// Between two drains of a terminal nobody sees.
+const HIDDEN_DRAIN_GAP: Duration = Duration::from_millis(40);
+/// A change not drawn for this long is in a terminal nobody sees: in
+/// another tab or workspace, or a window that's covered.
+const HIDDEN_AFTER: Duration = Duration::from_millis(50);
+
+/// How soon after the last drain the next may come.
+#[derive(Default)]
+struct DrainPace {
+    last: Option<Instant>,
+    /// Since when a change has waited for a frame.
+    undrawn: Option<Instant>,
+}
+
+impl DrainPace {
+    /// How long the next drain waits, and how much longer one that isn't
+    /// urgent does. Nothing after a quiet spell.
+    fn wait(&self, now: Instant) -> (Duration, Duration) {
+        let Some(last) = self.last else {
+            return Default::default();
+        };
+        let left = |gap| (last + gap).saturating_duration_since(now);
+        let hidden = self.undrawn.is_some_and(|at| now >= at + HIDDEN_AFTER);
+        let soon = left(DRAIN_GAP);
+        let later = if hidden { left(HIDDEN_DRAIN_GAP) } else { soon };
+        (soon, later - soon)
+    }
+
+    fn drained(&mut self, now: Instant, changed: bool) {
+        self.last = Some(now);
+        if changed {
+            self.undrawn.get_or_insert(now);
+        }
+    }
+
+    fn drawn(&mut self) {
+        self.undrawn = None;
+    }
+}
+
+/// Damage taken from the backend, which reports it once, for the two who
+/// want it: the grid is read again, and the view is told to draw itself.
+struct GridDamage {
+    /// The grid read last is from before it.
+    unread: bool,
+    /// No drain has asked for a frame for it. One that finds nothing new
+    /// asks for what was taken before it, which a frame needn't have shown:
+    /// a pointer moving reads the grid outside of one, and a frame takes it
+    /// after laying out the bar by the mode before.
+    untold: bool,
+}
+
+impl Default for GridDamage {
+    fn default() -> Self {
+        Self {
+            unread: true,
+            untold: false,
+        }
+    }
+}
+
+impl GridDamage {
+    fn take(&mut self, backend: &TerminalBackend) {
+        if !matches!(backend.take_damage(), Some(rows) if rows.is_empty()) {
+            self.unread = true;
+            self.untold = true;
+        }
+    }
 }
 
 pub struct TerminalView {
@@ -554,11 +653,12 @@ pub struct TerminalView {
     /// The last grid snapshot, with the scroll place and size it was read
     /// at; read again only after damage (output, selection, search).
     grid_cache: Option<(Rc<Grid>, GridKey)>,
-    grid_dirty: bool,
+    damage: GridDamage,
     /// The images programs show, as GPU textures.
     textures: Textures,
-    /// Damage a snapshot took before the wake handler saw it.
-    damage_seen: bool,
+    /// The output the last drain saw (`TerminalBackend::output_version`).
+    output_seen: u64,
+    pace: DrainPace,
     /// The block overlay by `block_overlay_key`.
     overlay_cache: RefCell<Option<(u64, BlockOverlay)>>,
     pub title: String,
@@ -581,6 +681,10 @@ pub struct TerminalView {
     /// Lines of wheel scroll toward the next page key in a full-screen
     /// program without mouse reporting.
     page_scroll: f32,
+    /// How much of the row below the screen's shows, as a trackpad scrolls
+    /// by less than a row: the view is this part of a row further down than
+    /// the grid's display offset.
+    pub(crate) part_row: f32,
     /// Where the pointer last moved over the grid.
     pointer: Point<Pixels>,
     /// The hovered web link's target, shown after `LINK_TIP_DELAY`.
@@ -596,11 +700,11 @@ pub struct TerminalView {
     pub(crate) window_handle: gpui_kit::AnyWindowHandle,
     /// Text being composed by an input method, shown at the cursor.
     marked: Option<String>,
-    blink_on: bool,
-    /// Whether the grid had the focus when last drawn: only then does its
-    /// cursor blink (each blink redraws the window).
-    shown_focused: bool,
-    last_input: Instant,
+    /// The grid's cursor.
+    caret: Blink,
+    /// The parts drawn on their own.
+    grid: Entity<TerminalGrid>,
+    controls: Entity<TerminalControls>,
     /// `IMPULSE_PANE_TOKEN`: how `impulse` in this terminal names it.
     pub token: String,
     /// The id of the terminal whose agent opened this one (open_terminal):
@@ -672,6 +776,8 @@ pub struct TerminalView {
     // Find.
     pub(crate) find: Option<FindBar>,
     pub(crate) last_find: Option<TerminalFindQuery>,
+    /// The rest of the current search, while it runs (`follow_search`).
+    pub(crate) find_count: Option<gpui_kit::Task<()>>,
 
     // The prompt the bar stands in for.
     tuck: Tuck,
@@ -688,10 +794,9 @@ pub struct TerminalView {
     /// The agent running in it, and its attention mark (`agent_tracker`).
     pub(crate) agent: crate::agent_tracker::AgentTracker,
     _wake: gpui_kit::Task<()>,
-    _blink: gpui_kit::Task<()>,
-    /// The shell's own folder, read every few seconds while it sends no
+    /// The shell's own folder, read every few seconds until it sends an
     /// OSC 7 (Swift's `startCwdPolling`).
-    _cwd_poll: gpui_kit::Task<()>,
+    cwd_poll: Option<gpui_kit::Task<()>>,
     /// The shell has told its folder with OSC 7 (then it's trusted alone:
     /// over ssh it names a remote folder).
     osc7_seen: bool,
@@ -789,8 +894,7 @@ impl TerminalView {
             size.1,
             f32::from(metrics.width) as u16,
             f32::from(metrics.height) as u16,
-        )
-        .expect("terminal backend");
+        );
         // Commands to start with wait for the shell's first prompt, so they
         // run as typed ones do (written before it, the tty echoes them and
         // their output can go missing); a shell without integration gets
@@ -810,13 +914,32 @@ impl TerminalView {
         }
 
         // Sleep until the backend says there's output (the Swift renderer's
-        // wake callback), then take events and damage on the main thread.
+        // wake callback), then take events and damage on the main thread:
+        // at once after a quiet spell, paced while output keeps coming
+        // (`DrainPace`). Whatever arrives during a wait is in its drain.
         let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-        backend.set_wakeup_callback(Some(Box::new(move || {
+        let (urgent_tx, urgent_rx) = async_channel::bounded::<()>(1);
+        backend.set_wakeup_callback(Some(Box::new(move |urgent| {
+            if urgent {
+                let _ = urgent_tx.try_send(());
+            }
             let _ = wake_tx.try_send(());
         })));
         let wake = cx.spawn(async move |this, cx| {
             while wake_rx.recv().await.is_ok() {
+                let Ok((soon, later)) = this.update(cx, |view, _| view.pace.wait(Instant::now()))
+                else {
+                    break;
+                };
+                if !soon.is_zero() {
+                    cx.background_executor().timer(soon).await;
+                }
+                if !later.is_zero() {
+                    let timer = std::pin::pin!(cx.background_executor().timer(later));
+                    let urgent = std::pin::pin!(urgent_rx.recv());
+                    futures::future::select(timer, urgent).await;
+                }
+                let _ = urgent_rx.try_recv();
                 if this.update(cx, |view, cx| view.drain(cx)).is_err() {
                     break;
                 }
@@ -827,11 +950,10 @@ impl TerminalView {
             let Ok(Some(pid)) = view.update(cx, |view, _| {
                 (!view.osc7_seen && view.exited.is_none()).then(|| view.backend.child_pid())
             }) else {
-                if view.upgrade().is_none() {
-                    break;
-                }
-                continue;
+                break;
             };
+            // Still starting, or on its way out.
+            let Some(pid) = pid else { continue };
             let dir = cx
                 .background_executor()
                 .spawn(async move { process_cwd(pid) })
@@ -845,30 +967,14 @@ impl TerminalView {
                 }
             });
         });
-        let blink = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(530))
-                .await;
-            let alive = this.update(cx, |view, cx| {
-                // Solid while typing, as macOS text cursors are, and not
-                // blinking at all without the focus, in a window that isn't
-                // the active one (Swift's `shouldBlink`), or while the input
-                // bar has the caret.
-                let blinks = view.shown_focused
-                    && cx.active_window() == Some(view.window_handle)
-                    && !view.bar_shown(cx)
-                    && SettingsStore::get(cx).terminal_cursor_blink
-                    && view.last_input.elapsed() > Duration::from_millis(600);
-                let on = !blinks || !view.blink_on;
-                if on != view.blink_on {
-                    view.blink_on = on;
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
+
+        let terminal = cx.weak_entity();
+        let grid = cx.new(|_| TerminalGrid {
+            terminal: terminal.clone(),
         });
+        let controls = cx.new(|_| TerminalControls { terminal });
+        cx.observe_self(|view, cx| view.grid.update(cx, |_, cx| cx.notify()))
+            .detach();
 
         let shell_path = impulse_kit::shell::login::default_shell_path();
         let lookup = CommandLookup::new();
@@ -903,9 +1009,10 @@ impl TerminalView {
             fitted: false,
             buffer: Vec::new(),
             grid_cache: None,
-            grid_dirty: true,
+            damage: GridDamage::default(),
             textures: Textures::default(),
-            damage_seen: false,
+            output_seen: 0,
+            pace: DrainPace::default(),
             overlay_cache: RefCell::default(),
             title: String::new(),
             temp_paths: launch.temp_paths,
@@ -920,6 +1027,7 @@ impl TerminalView {
             motion_cell: None,
             scroll_remainder: 0.0,
             page_scroll: 0.0,
+            part_row: 0.0,
             pointer: Point::default(),
             link_tip: None,
             _link_tip_timer: None,
@@ -928,9 +1036,9 @@ impl TerminalView {
             secondary_held: false,
             window_handle: window.window_handle(),
             marked: None,
-            blink_on: true,
-            shown_focused: false,
-            last_input: Instant::now(),
+            caret: Blink::default(),
+            grid,
+            controls,
             editor,
             bar: InputBar::default(),
             shell: ShellType::detect(&shell_path),
@@ -964,6 +1072,7 @@ impl TerminalView {
             _file_check_retry: None,
             find: None,
             last_find: None,
+            find_count: None,
             tuck: Tuck::default(),
             last_content_row: None,
             y_offset: px(0.),
@@ -971,8 +1080,7 @@ impl TerminalView {
             draw_rows: usize::MAX,
             agent: Default::default(),
             _wake: wake,
-            _blink: blink,
-            _cwd_poll: cwd_poll,
+            cwd_poll: Some(cwd_poll),
             osc7_seen: false,
         };
         view.refresh_branch(cx);
@@ -1038,10 +1146,10 @@ impl TerminalView {
             return;
         }
         let dir = self.cwd.clone();
-        let task = cx.background_spawn(async move {
-            let branch = crate::workspace::git_branch(std::path::Path::new(&dir));
-            (!branch.is_empty()).then_some(branch)
-        });
+        let task =
+            cx.background_spawn(
+                async move { crate::workspace::git_branch(std::path::Path::new(&dir)) },
+            );
         cx.spawn(async move |this, cx| {
             let branch = task.await;
             let _ = this.update(cx, |view, cx| {
@@ -1100,12 +1208,13 @@ impl TerminalView {
         }
         self.backend
             .foreground_pid()
-            .is_none_or(|foreground| foreground == self.shell_pid())
+            .is_none_or(|foreground| Some(foreground) == self.shell_pid())
     }
 
-    /// The shell's process id.
-    pub fn shell_pid(&self) -> i32 {
-        self.backend.child_pid() as i32
+    /// The shell's process id, while it runs (it's started in the
+    /// background, so a new terminal has none for a moment).
+    pub fn shell_pid(&self) -> Option<i32> {
+        i32::try_from(self.backend.child_pid()?).ok()
     }
 
     /// New theme or terminal settings.
@@ -1142,11 +1251,13 @@ impl TerminalView {
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for event in self.backend.poll_events() {
-            changed = true;
+            // Output alone is damage below, or a frame has drawn it.
+            changed |= !matches!(event, TerminalEvent::Wakeup);
             self.agent_observe(&event, cx);
             match event {
                 TerminalEvent::CwdChanged(path) => {
                     self.osc7_seen = true;
+                    self.cwd_poll = None;
                     if path != self.cwd {
                         self.cwd = path;
                         self.refresh_branch(cx);
@@ -1260,24 +1371,33 @@ impl TerminalView {
                     self.exited = Some(code);
                     cx.emit(TerminalViewEvent::Exited);
                 }
+                // The pane stays open: the grid says why.
+                TerminalEvent::StartFailed => self.exited = Some(-1),
                 _ => {}
             }
         }
-        let damaged = !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty());
-        if damaged || std::mem::take(&mut self.damage_seen) {
-            self.grid_dirty = true;
-            changed = true;
+        self.damage.take(&self.backend);
+        changed |= std::mem::take(&mut self.damage.untold);
+        let output = self.backend.output_version();
+        if output != self.output_seen {
+            self.output_seen = output;
             self.agent_output(cx);
             // Output brings the view to the bottom unless the user is
             // reading back past where the prompt was tucked away.
-            let offset = self.backend.display_offset();
-            if offset > 0
-                && self.tuck.floor.is_some_and(|floor| offset <= floor)
+            if self.tuck.undone_by(output, self.backend.display_offset())
                 && SettingsStore::get(cx).terminal_scroll_on_output
             {
                 self.backend.scroll_to_bottom();
+                // The shell drawing its prompt again (after a resize) has it
+                // tucked away again.
+                self.tuck = Tuck {
+                    armed: !self.command_running,
+                    ..Tuck::default()
+                };
+                changed = true;
             }
         }
+        self.pace.drained(Instant::now(), changed);
         if changed {
             cx.notify();
         }
@@ -1314,13 +1434,19 @@ impl TerminalView {
     /// The grid, the block overlay and the modes, read again only when
     /// they changed (a blink or a hover reuses the last ones).
     fn snapshot(&mut self) -> (Option<Rc<Grid>>, BlockOverlay, TerminalMode) {
-        if !matches!(self.backend.take_damage(), Some(rows) if rows.is_empty()) {
-            self.grid_dirty = true;
-            self.damage_seen = true;
+        // Whole rows at the bottom, and for programs that own the grid.
+        if self.part_row > 0.0 && (self.backend.display_offset() == 0 || !self.scrolls_smoothly()) {
+            self.part_row = 0.0;
         }
-        let key = (self.backend.display_offset(), self.backend.dimensions());
+        self.backend.set_extra_row(self.part_row > 0.0);
+        self.damage.take(&self.backend);
+        let key = (
+            self.backend.display_offset(),
+            self.backend.dimensions(),
+            self.part_row > 0.0,
+        );
         let grid = match &self.grid_cache {
-            Some((grid, at)) if !self.grid_dirty && *at == key => Some(grid.clone()),
+            Some((grid, at)) if !self.damage.unread && *at == key => Some(grid.clone()),
             _ => {
                 let needed = self.backend.grid_buffer_size();
                 if self.buffer.len() < needed {
@@ -1329,7 +1455,7 @@ impl TerminalView {
                 let written = self.backend.write_grid_to_buffer(&mut self.buffer);
                 let grid = Grid::read(&self.buffer[..written]).map(Rc::new);
                 self.grid_cache = grid.clone().map(|grid| (grid, key));
-                self.grid_dirty = false;
+                self.damage.unread = false;
                 grid
             }
         };
@@ -1377,8 +1503,7 @@ impl TerminalView {
 
     /// Typing goes to the bottom of the output, as in other terminals.
     fn typed(&mut self) {
-        self.last_input = Instant::now();
-        self.blink_on = true;
+        self.caret.show();
         if self.backend.display_offset() > 0 {
             self.backend.scroll_to_bottom();
         }
@@ -1511,8 +1636,19 @@ impl TerminalView {
         let row = self.row_layout.row_at(y.max(px(0.)));
         (
             col.min(self.size.0.saturating_sub(1) as usize),
-            row.min(self.size.1.saturating_sub(1) as usize),
+            row.min((self.size.1 as usize + self.extra_rows()).saturating_sub(1)),
         )
+    }
+
+    /// 1 while a part of the row below the screen's shows.
+    fn extra_rows(&self) -> usize {
+        usize::from(self.part_row > 0.0)
+    }
+
+    /// A trackpad moves the view by the pixel, not by the row: not in a
+    /// program that draws the whole screen or is told of the wheel.
+    fn scrolls_smoothly(&self) -> bool {
+        !self.backend.mode().contains(TerminalMode::ALT_SCREEN) && !self.mouse_reporting()
     }
 
     /// Right-click: the terminal's menu, with the clicked block's actions
@@ -1973,7 +2109,12 @@ impl TerminalView {
         bounds: Bounds<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let lines = wheel_lines(event.delta, self.metrics.height) + self.scroll_remainder;
+        let lines = wheel_lines(event.delta, self.metrics.height);
+        if matches!(event.delta, ScrollDelta::Pixels(_)) && self.scrolls_smoothly() {
+            self.scroll_remainder = 0.0;
+            return self.scroll_smoothly(lines, cx);
+        }
+        let lines = lines + self.scroll_remainder;
         let whole = lines.trunc();
         self.scroll_remainder = lines - whole;
         if whole == 0.0 {
@@ -2005,13 +2146,42 @@ impl TerminalView {
             }
         } else {
             let mut delta = whole as i32;
-            // Scrolling down stops where the tucked-away prompt begins.
-            if let (true, Some(floor), false) = (delta < 0, self.tuck.floor, self.command_running) {
+            if delta < 0 {
                 let offset = self.backend.display_offset() as i32;
-                delta = delta.max(floor as i32 - offset).min(0);
+                delta = delta.max(self.lowest_offset() as i32 - offset).min(0);
             }
+            self.part_row = 0.0;
             if delta != 0 {
                 self.backend.scroll(delta);
+            }
+        }
+        self.hover_cell = None;
+        cx.notify();
+    }
+
+    /// The display offset scrolling down stops at: where the tucked-away
+    /// prompt begins.
+    fn lowest_offset(&self) -> usize {
+        self.tuck
+            .floor
+            .filter(|_| !self.command_running)
+            .unwrap_or(0)
+    }
+
+    /// Move the view by `lines`, whole or not, up into the scrollback when
+    /// positive.
+    fn scroll_smoothly(&mut self, lines: f32, cx: &mut Context<Self>) {
+        let offset = self.backend.display_offset();
+        let (to, part) = scrolled(offset, self.part_row, lines, self.lowest_offset());
+        if (to, part) == (offset, self.part_row) {
+            return;
+        }
+        self.part_row = part;
+        if to != offset {
+            self.backend.scroll(to as i32 - offset as i32);
+            if self.backend.display_offset() < to {
+                // The scrollback's top.
+                self.part_row = 0.0;
             }
         }
         self.hover_cell = None;
@@ -2181,6 +2351,7 @@ impl TerminalView {
 
     fn page_up(&mut self, _: &ScrollPageUp, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-pageup", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(self.size.1 as i32 - 1);
         }
         cx.notify();
@@ -2188,6 +2359,7 @@ impl TerminalView {
 
     fn page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-pagedown", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(-(self.size.1 as i32 - 1));
         }
         cx.notify();
@@ -2195,6 +2367,7 @@ impl TerminalView {
 
     fn scroll_top(&mut self, _: &ScrollToTop, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-home", cx) {
+            self.part_row = 0.0;
             self.backend.scroll(i32::MAX / 2);
         }
         cx.notify();
@@ -2556,6 +2729,11 @@ impl RowLayout {
         }
     }
 
+    /// What row `row` takes: nothing, or a run's one gap, when collapsed.
+    fn height_of(&self, row: usize) -> Pixels {
+        self.top(row + 1) - self.top(row)
+    }
+
     /// A block's top edge, where its separator goes: in the middle of the
     /// collapsed gap above it, if there is one.
     fn border(&self, row: usize) -> Pixels {
@@ -2618,6 +2796,8 @@ struct Frame {
     /// Rows drawn: those above the prompt the input bar stands in for.
     draw_rows: usize,
     y_offset: Pixels,
+    /// The screen's rows, when the view is scrolled by a part of one.
+    cut_to: Option<usize>,
     layout: RowLayout,
     /// Blocks moved to or selected (accent wash and stripe).
     emphasized: HashSet<u64>,
@@ -2636,6 +2816,11 @@ struct Frame {
 }
 
 impl Frame {
+    /// Whether blocks are marked out.
+    fn decorates(&self) -> bool {
+        self.decorate && !self.overlay.alt_screen && !self.mode.contains(TerminalMode::ALT_SCREEN)
+    }
+
     /// The sticky header: "❯ command" (cut to fit) and the block's status
     /// on a bar over the top row, with the failed or running stripe.
     fn paint_sticky_header(
@@ -2701,12 +2886,21 @@ impl Frame {
             paint_on_baseline(&line, point(x, baseline), window, cx);
         }
         let room = bounds.size.width - px(PADDING * 2.) - status_width - px(16.);
-        let full = format!("\u{276F} {command}");
-        let mut chars: Vec<char> = full.chars().collect();
+        // No more of the command is shaped than could fit, its characters
+        // half a cell wide; then it's cut where the shaped text runs out of
+        // room.
+        let most = ((room / m.width).max(1.) * 2.) as usize + 3;
+        let full: String = ['\u{276F}', ' ']
+            .into_iter()
+            .chain(command.chars())
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(most)
+            .collect();
+        let whole = full.chars().count() < most;
         let mut line = shape(full.clone(), m.font_size, rgba(muted).into(), window);
-        while line.width > room && chars.len() > 3 {
-            chars.pop();
-            let cut: String = chars.iter().collect::<String>() + "\u{2026}";
+        if !whole || line.width > room {
+            let end = header_cut(&full, room - m.width, |index| line.x_for_index(index));
+            let cut = format!("{}\u{2026}", &full[..end]);
             line = shape(cut, m.font_size, rgba(muted).into(), window);
         }
         paint_on_baseline(
@@ -2717,10 +2911,40 @@ impl Frame {
         );
     }
 
+    /// Painted in layers, one over the other: backgrounds, images under the
+    /// text, matches and the selection, the text, its underlines, images
+    /// over it, then the cursor, chips, the sticky header and hints. Outside
+    /// a layer GPUI looks up what each glyph overlaps on its own, which
+    /// costs a full grid several milliseconds. In one it draws quads, then
+    /// paths, then glyphs, then images, whatever order they were painted
+    /// in, so what must cover text needs a layer after the text's.
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let bg = rgb_color(&self.theme.terminal_bg);
+        let Some(grid) = &self.grid else {
+            window.paint_quad(fill(bounds, cell_hsla(bg)));
+            return;
+        };
+        // Scrolled by a part of a row, the first and last rows are cut off
+        // where whole ones end.
+        let Some(screen) = self.cut_to else {
+            self.paint_rows(grid, bounds, window, cx);
+            return self.paint_pinned(grid, bounds, window, cx);
+        };
         window.paint_quad(fill(bounds, cell_hsla(bg)));
-        let Some(grid) = &self.grid else { return };
+        let rows = gpui_kit::ContentMask {
+            bounds: Bounds::new(
+                bounds.origin + point(px(0.), px(PADDING)),
+                size(bounds.size.width, self.metrics.height * screen as f32),
+            ),
+        };
+        window.with_content_mask(Some(rows), |window| {
+            self.paint_rows(grid, bounds, window, cx)
+        });
+        self.paint_pinned(grid, bounds, window, cx)
+    }
+
+    fn paint_rows(&self, grid: &Grid, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let bg = rgb_color(&self.theme.terminal_bg);
         let rows = self.draw_rows.min(grid.rows);
         let m = self.metrics;
         let origin = bounds.origin + point(px(PADDING), px(PADDING) + self.y_offset);
@@ -2738,84 +2962,86 @@ impl Frame {
         let muted = KitRgba::from_hex(&self.theme.fg_muted);
         let red = KitRgba::from_hex(&self.theme.red);
         let fg = KitRgba::from_hex(&self.theme.fg);
-        let decorate = self.decorate
-            && !self.overlay.alt_screen
-            && !self.mode.contains(TerminalMode::ALT_SCREEN);
+        let decorate = self.decorates();
         let block_rows = |start: i32, end: i32| {
             let start = start.max(0) as usize;
             let end = (end.max(0) as usize).min(rows.saturating_sub(1));
             (start < rows).then_some(start..=end)
         };
 
-        // Block washes under everything: the hovered block, the one moved
-        // to or selected, failed ones.
-        if decorate {
-            for block in &self.overlay.blocks {
-                let emphasized = self.emphasized.contains(&block.id);
-                let color = if emphasized {
-                    self.accent.opacity(0.09)
-                } else if block.failed {
-                    red.opacity(0.07)
-                } else if self.hovered == Some(block.id) {
-                    fg.opacity(0.05)
-                } else {
-                    continue;
-                };
-                if let Some(range) = block_rows(block.start_row, block.end_row) {
-                    let (start, end) = (*range.start(), *range.end());
+        window.paint_layer(bounds, |window| {
+            window.paint_quad(fill(bounds, cell_hsla(bg)));
+
+            // Block washes under everything: the hovered block, the one moved
+            // to or selected, failed ones.
+            if decorate {
+                for block in &self.overlay.blocks {
+                    let emphasized = self.emphasized.contains(&block.id);
+                    let color = if emphasized {
+                        self.accent.opacity(0.09)
+                    } else if block.failed {
+                        red.opacity(0.07)
+                    } else if self.hovered == Some(block.id) {
+                        fg.opacity(0.05)
+                    } else {
+                        continue;
+                    };
+                    if let Some(range) = block_rows(block.start_row, block.end_row) {
+                        let (start, end) = (*range.start(), *range.end());
+                        window.paint_quad(fill(
+                            block_bounds(
+                                layout.first_shown(start, end),
+                                layout.last_shown(start, end),
+                            ),
+                            rgba(color),
+                        ));
+                    }
+                }
+            }
+
+            // Cell backgrounds, in runs.
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                let mut col = 0;
+                while col < grid.cols {
+                    let cell = grid.cell(row, col);
+                    let span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                        2
+                    } else {
+                        1
+                    };
+                    let cell_bg = if cell.flags.contains(CellFlags::INVERSE) {
+                        cell.fg
+                    } else {
+                        cell.bg
+                    };
+                    if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) || cell_bg == bg {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    col += span;
+                    while col < grid.cols {
+                        let next = grid.cell(row, col);
+                        let next_bg = if next.flags.contains(CellFlags::INVERSE) {
+                            next.fg
+                        } else {
+                            next.bg
+                        };
+                        if next_bg != cell_bg {
+                            break;
+                        }
+                        col += 1;
+                    }
                     window.paint_quad(fill(
-                        block_bounds(
-                            layout.first_shown(start, end),
-                            layout.last_shown(start, end),
+                        Bounds::new(
+                            cell_origin(row, start),
+                            size(m.width * (col - start) as f32, m.height),
                         ),
-                        rgba(color),
+                        cell_hsla(cell_bg),
                     ));
                 }
             }
-        }
-
-        // Cell backgrounds, in runs.
-        for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-            let mut col = 0;
-            while col < grid.cols {
-                let cell = grid.cell(row, col);
-                let span = if cell.flags.contains(CellFlags::WIDE_CHAR) {
-                    2
-                } else {
-                    1
-                };
-                let cell_bg = if cell.flags.contains(CellFlags::INVERSE) {
-                    cell.fg
-                } else {
-                    cell.bg
-                };
-                if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) || cell_bg == bg {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                col += span;
-                while col < grid.cols {
-                    let next = grid.cell(row, col);
-                    let next_bg = if next.flags.contains(CellFlags::INVERSE) {
-                        next.fg
-                    } else {
-                        next.bg
-                    };
-                    if next_bg != cell_bg {
-                        break;
-                    }
-                    col += 1;
-                }
-                window.paint_quad(fill(
-                    Bounds::new(
-                        cell_origin(row, start),
-                        size(m.width * (col - start) as f32, m.height),
-                    ),
-                    cell_hsla(cell_bg),
-                ));
-            }
-        }
+        });
 
         // Images under the text (a negative z-index).
         let cell = (f32::from(m.width), f32::from(m.height));
@@ -2845,7 +3071,11 @@ impl Frame {
                 .filter(|p| (p.z < 0) == under)
             {
                 let at = point(origin.x + m.width * p.col as f32, row_top(p.row));
-                terminal_images::paint_placement(p, images, at, cell, image_clip, window);
+                // A layer each: in one, overlapping images are drawn in
+                // the order of their textures, not their z-index.
+                window.paint_layer(bounds, |window| {
+                    terminal_images::paint_placement(p, images, at, cell, image_clip, window)
+                });
             }
         };
         paint_placements(true, window);
@@ -2870,171 +3100,183 @@ impl Frame {
             }
         };
         let yellow = KitRgba::from_hex(&self.theme.yellow);
-        paint_spans(&grid.matches, rgba(yellow.opacity(0.35)).into(), window);
-        paint_spans(&grid.selection, rgba(self.selection).into(), window);
+        window.paint_layer(bounds, |window| {
+            paint_spans(&grid.matches, rgba(yellow.opacity(0.35)).into(), window);
+            paint_spans(&grid.selection, rgba(self.selection).into(), window);
 
-        // Block separators, stripes and bookmark ribbons.
-        if decorate {
-            for block in &self.overlay.blocks {
-                if let Some(range) =
-                    block_rows(block.start_row, block.end_row).filter(|_| block.start_row > 0)
-                {
-                    // A hairline just above the block's top edge.
-                    let row = layout.first_shown(*range.start(), *range.end());
-                    let y = px(f32::from(origin.y + layout.border(row)).round()) - px(1.);
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(1.))),
-                        rgba(muted.opacity(0.28)),
-                    ));
-                }
-                let emphasized = self.emphasized.contains(&block.id);
-                if block.failed || block.is_running || emphasized {
-                    let color = if block.failed { red } else { self.accent };
-                    if let Some(range) = block_rows(block.start_row, block.end_row) {
-                        let (start, end) = (
-                            layout.first_shown(*range.start(), *range.end()),
-                            layout.last_shown(*range.start(), *range.end()),
-                        );
+            // Block separators, stripes and bookmark ribbons.
+            if decorate {
+                for block in &self.overlay.blocks {
+                    if let Some(range) =
+                        block_rows(block.start_row, block.end_row).filter(|_| block.start_row > 0)
+                    {
+                        // A hairline just above the block's top edge.
+                        let row = layout.first_shown(*range.start(), *range.end());
+                        let y = px(f32::from(origin.y + layout.border(row)).round()) - px(1.);
                         window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(3.), origin.y + layout.top(start)),
-                                size(px(3.), layout.top(end) + m.height - layout.top(start)),
-                            ),
-                            rgba(color),
+                            Bounds::new(point(bounds.origin.x, y), size(bounds.size.width, px(1.))),
+                            rgba(muted.opacity(0.28)),
                         ));
                     }
-                }
-                if self.bookmarks.contains(&block.id)
-                    && block.start_row >= 0
-                    && (block.start_row as usize) < rows
-                {
-                    // A ribbon hanging from the block's top edge in the
-                    // right margin.
-                    let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
-                    let row = layout.first_shown(block.start_row as usize, end);
-                    let top = origin.y + layout.border(row);
-                    let width = px(7.0f32.min((PADDING - 2.).max(4.)));
-                    let left = bounds.origin.x + bounds.size.width - (px(PADDING) + width) / 2.;
-                    let mut ribbon = gpui_kit::PathBuilder::fill();
-                    ribbon.move_to(point(left, top));
-                    ribbon.line_to(point(left + width, top));
-                    ribbon.line_to(point(left + width, top + m.height));
-                    ribbon.line_to(point(left + width / 2., top + m.height - px(4.)));
-                    ribbon.line_to(point(left, top + m.height));
-                    ribbon.close();
-                    if let Ok(path) = ribbon.build() {
-                        window.paint_path(path, rgba(self.accent));
+                    let emphasized = self.emphasized.contains(&block.id);
+                    if block.failed || block.is_running || emphasized {
+                        let color = if block.failed { red } else { self.accent };
+                        if let Some(range) = block_rows(block.start_row, block.end_row) {
+                            let (start, end) = (
+                                layout.first_shown(*range.start(), *range.end()),
+                                layout.last_shown(*range.start(), *range.end()),
+                            );
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x + px(3.), origin.y + layout.top(start)),
+                                    size(px(3.), layout.top(end) + m.height - layout.top(start)),
+                                ),
+                                rgba(color),
+                            ));
+                        }
+                    }
+                    if self.bookmarks.contains(&block.id)
+                        && block.start_row >= 0
+                        && (block.start_row as usize) < rows
+                    {
+                        // A ribbon hanging from the block's top edge in the
+                        // right margin.
+                        let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
+                        let row = layout.first_shown(block.start_row as usize, end);
+                        let top = origin.y + layout.border(row);
+                        let width = px(7.0f32.min((PADDING - 2.).max(4.)));
+                        let left = bounds.origin.x + bounds.size.width - (px(PADDING) + width) / 2.;
+                        let mut ribbon = gpui_kit::PathBuilder::fill();
+                        ribbon.move_to(point(left, top));
+                        ribbon.line_to(point(left + width, top));
+                        ribbon.line_to(point(left + width, top + m.height));
+                        ribbon.line_to(point(left + width / 2., top + m.height - px(4.)));
+                        ribbon.line_to(point(left, top + m.height));
+                        ribbon.close();
+                        if let Ok(path) = ribbon.build() {
+                            window.paint_path(path, rgba(self.accent));
+                        }
                     }
                 }
             }
-        }
+        });
 
         // Text: each row shaped once, each glyph painted at its own cell
         // on the row's baseline (Swift's `drawTextRun`), whatever the
         // font's advances; then underlines and strikethroughs, cell by
         // cell. Lines and blocks are drawn, so neighbouring cells meet.
-        let mut shaped = ShapedRow::default();
-        for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-            for col in 0..grid.cols {
-                let cell = grid.cell(row, col);
-                if crate::terminal_glyphs::is_geometric(cell.ch) {
-                    crate::terminal_glyphs::paint(
-                        cell.ch,
-                        Bounds::new(cell_origin(row, col), size(m.width, m.height)),
-                        cell_color(cell, self.bright_bold.as_ref()),
-                        window,
-                    );
+        window.paint_layer(bounds, |window| {
+            let mut shaped = ShapedRow::default();
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                for col in 0..grid.cols {
+                    let cell = grid.cell(row, col);
+                    if crate::terminal_glyphs::is_geometric(cell.ch) {
+                        crate::terminal_glyphs::paint(
+                            cell.ch,
+                            Bounds::new(cell_origin(row, col), size(m.width, m.height)),
+                            cell_color(cell, self.bright_bold.as_ref()),
+                            window,
+                        );
+                    }
                 }
+                self.paint_text(&mut shaped, grid, row, 0..grid.cols, None, origin, window);
             }
-            self.paint_text(&mut shaped, grid, row, 0..grid.cols, None, origin, window);
-            self.paint_decorations(grid, row, origin, bounds, window);
-        }
+        });
+        window.paint_layer(bounds, |window| {
+            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                self.paint_decorations(grid, row, origin, bounds, window);
+            }
+        });
 
         // Images over the text: placeholder cells' parts of them, then the
         // direct placements.
         if let Some(images) = self.images.as_ref().filter(|_| !grid.images.is_empty()) {
-            let mut cells = Vec::with_capacity(grid.cols);
-            for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
-                cells.clear();
-                cells.extend((0..grid.cols).map(|col| grid.image_cell(row, col)));
-                for (col, len, first) in terminal_images::placeholder_runs(&cells) {
-                    let at = cell_origin(row, col);
-                    terminal_images::paint_placeholders(
-                        &first, len, images, at, cell, image_clip, window,
-                    );
+            window.paint_layer(bounds, |window| {
+                let mut cells = Vec::with_capacity(grid.cols);
+                for row in (0..rows).filter(|r| !layout.is_collapsed(*r)) {
+                    cells.clear();
+                    cells.extend((0..grid.cols).map(|col| grid.image_cell(row, col)));
+                    for (col, len, first) in terminal_images::placeholder_runs(&cells) {
+                        let at = cell_origin(row, col);
+                        terminal_images::paint_placeholders(
+                            &first, len, images, at, cell, image_clip, window,
+                        );
+                    }
                 }
-            }
+            });
         }
         paint_placements(false, window);
 
-        // The link under the pointer, underlined in the cursor color.
-        if let Some(link) = self.hover_link.as_ref().filter(|l| l.row < rows) {
-            let at = cell_origin(link.row, link.start_col) + point(px(0.), m.height - px(1.));
-            window.paint_quad(fill(
-                Bounds::new(
-                    at,
-                    size(m.width * (link.end_col - link.start_col) as f32, px(1.)),
-                ),
-                cell_hsla(rgb_color(&self.theme.cursor)),
-            ));
-        }
+        window.paint_layer(bounds, |window| {
+            // The link under the pointer, underlined in the cursor color.
+            if let Some(link) = self.hover_link.as_ref().filter(|l| l.row < rows) {
+                let at = cell_origin(link.row, link.start_col) + point(px(0.), m.height - px(1.));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        at,
+                        size(m.width * (link.end_col - link.start_col) as f32, px(1.)),
+                    ),
+                    cell_hsla(rgb_color(&self.theme.cursor)),
+                ));
+            }
 
-        // The cursor: a block behind its character (drawn above as the
-        // background color), a beam or underline, as the settings say,
-        // focused or not (Swift's renderer has no hollow cursor); it blinks
-        // only where typing goes. None while the input bar stands in for
-        // the prompt.
-        if let Some((row, col, _)) = grid
-            .cursor
-            .filter(|(r, c, _)| !self.hide_cursor && *r < rows && *c < grid.cols)
-        {
-            let cursor = cell_hsla(rgb_color(&self.theme.cursor));
-            let at = cell_origin(row, col);
-            let wide = grid.cell(row, col).flags.contains(CellFlags::WIDE_CHAR);
-            let width = if wide { m.width * 2. } else { m.width };
-            if self.blink_on || !self.focused {
-                match self.cursor_shape.as_str() {
-                    "beam" => {
-                        window.paint_quad(fill(Bounds::new(at, size(px(2.), m.height)), cursor))
-                    }
-                    "underline" => window.paint_quad(fill(
-                        Bounds::new(at + point(px(0.), m.height - px(2.)), size(width, px(2.))),
-                        cursor,
-                    )),
-                    _ => {
-                        window.paint_quad(fill(Bounds::new(at, size(width, m.height)), cursor));
-                        // The character under it in its own weight and
-                        // slant, in its cell's background color (the
-                        // foreground when it's inverse).
-                        let cell = grid.cell(row, col);
-                        let color = cell_hsla(if cell.flags.contains(CellFlags::INVERSE) {
-                            cell.fg
-                        } else {
-                            cell.bg
-                        });
-                        if crate::terminal_glyphs::is_geometric(cell.ch) {
-                            crate::terminal_glyphs::paint(
-                                cell.ch,
-                                Bounds::new(at, size(m.width, m.height)),
-                                color,
-                                window,
-                            );
-                        } else {
-                            let mut shaped = ShapedRow::default();
-                            self.paint_text(
-                                &mut shaped,
-                                grid,
-                                row,
-                                col..col + 1,
-                                Some(color),
-                                origin,
-                                window,
-                            );
+            // The cursor: a block behind its character (drawn above as the
+            // background color), a beam or underline, as the settings say,
+            // focused or not (Swift's renderer has no hollow cursor); it blinks
+            // only where typing goes. None while the input bar stands in for
+            // the prompt.
+            if let Some((row, col, _)) = grid
+                .cursor
+                .filter(|(r, c, _)| !self.hide_cursor && *r < rows && *c < grid.cols)
+            {
+                let cursor = cell_hsla(rgb_color(&self.theme.cursor));
+                let at = cell_origin(row, col);
+                let wide = grid.cell(row, col).flags.contains(CellFlags::WIDE_CHAR);
+                let width = if wide { m.width * 2. } else { m.width };
+                if self.blink_on || !self.focused {
+                    match self.cursor_shape.as_str() {
+                        "beam" => {
+                            window.paint_quad(fill(Bounds::new(at, size(px(2.), m.height)), cursor))
+                        }
+                        "underline" => window.paint_quad(fill(
+                            Bounds::new(at + point(px(0.), m.height - px(2.)), size(width, px(2.))),
+                            cursor,
+                        )),
+                        _ => {
+                            window.paint_quad(fill(Bounds::new(at, size(width, m.height)), cursor));
+                            // The character under it in its own weight and
+                            // slant, in its cell's background color (the
+                            // foreground when it's inverse).
+                            let cell = grid.cell(row, col);
+                            let color = cell_hsla(if cell.flags.contains(CellFlags::INVERSE) {
+                                cell.fg
+                            } else {
+                                cell.bg
+                            });
+                            if crate::terminal_glyphs::is_geometric(cell.ch) {
+                                crate::terminal_glyphs::paint(
+                                    cell.ch,
+                                    Bounds::new(at, size(m.width, m.height)),
+                                    color,
+                                    window,
+                                );
+                            } else {
+                                let mut shaped = ShapedRow::default();
+                                self.paint_text(
+                                    &mut shaped,
+                                    grid,
+                                    row,
+                                    col..col + 1,
+                                    Some(color),
+                                    origin,
+                                    window,
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
+        });
 
         // Text an input method is composing, underlined at the cursor, even
         // where the program hides it (TUIs such as Claude Code do).
@@ -3062,60 +3304,75 @@ impl Frame {
             let line = window
                 .text_system()
                 .shape_line(text, m.font_size, &[run], None);
-            let _ = line.paint(at, m.height, TextAlign::Left, None, window, cx);
+            window.paint_layer(bounds, |window| {
+                let _ = line.paint(at, m.height, TextAlign::Left, None, window, cx);
+            });
         }
 
         // Exit status and duration at the right of each block's first row
         // (the hovered block shows its toolbar there instead), unless
         // glyphs are already there.
         if decorate {
-            for block in &self.overlay.blocks {
-                if block.start_row < 0
-                    || block.start_row as usize >= rows
-                    || self.hovered == Some(block.id)
-                {
-                    continue;
+            window.paint_layer(bounds, |window| {
+                for block in &self.overlay.blocks {
+                    if block.start_row < 0
+                        || block.start_row as usize >= rows
+                        || self.hovered == Some(block.id)
+                    {
+                        continue;
+                    }
+                    let Some(chip) = block_chip_text(block.exit_code, block.duration_ms) else {
+                        continue;
+                    };
+                    let color: Hsla = if block.failed {
+                        rgba(red).into()
+                    } else {
+                        rgba(muted.opacity(0.75)).into()
+                    };
+                    let text: SharedString = chip.into();
+                    let run = TextRun {
+                        len: text.len(),
+                        font: self.font.clone(),
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        text,
+                        chip_font_size(m.font_size),
+                        &[run],
+                        None,
+                    );
+                    let span = (f32::from(line.width) / f32::from(m.width)).ceil() as usize + 2;
+                    let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
+                    let row = layout.first_shown(block.start_row as usize, end);
+                    if span >= grid.cols / 2
+                        || (grid.cols - span..grid.cols).any(|col| {
+                            let ch = grid.cell(row, col).ch;
+                            ch != ' ' && ch != '\0'
+                        })
+                    {
+                        continue;
+                    }
+                    let x = bounds.origin.x + bounds.size.width - px(PADDING) - line.width;
+                    let baseline = origin.y + layout.top(row) + m.ascent;
+                    paint_on_baseline(&line, point(x, baseline), window, cx);
                 }
-                let Some(chip) = block_chip_text(block.exit_code, block.duration_ms) else {
-                    continue;
-                };
-                let color: Hsla = if block.failed {
-                    rgba(red).into()
-                } else {
-                    rgba(muted.opacity(0.75)).into()
-                };
-                let text: SharedString = chip.into();
-                let run = TextRun {
-                    len: text.len(),
-                    font: self.font.clone(),
-                    color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(
-                    text,
-                    chip_font_size(m.font_size),
-                    &[run],
-                    None,
-                );
-                let span = (f32::from(line.width) / f32::from(m.width)).ceil() as usize + 2;
-                let end = (block.end_row.max(0) as usize).min(rows.saturating_sub(1));
-                let row = layout.first_shown(block.start_row as usize, end);
-                if span >= grid.cols / 2
-                    || (grid.cols - span..grid.cols).any(|col| {
-                        let ch = grid.cell(row, col).ch;
-                        ch != ' ' && ch != '\0'
-                    })
-                {
-                    continue;
-                }
-                let x = bounds.origin.x + bounds.size.width - px(PADDING) - line.width;
-                let baseline = origin.y + layout.top(row) + m.ascent;
-                paint_on_baseline(&line, point(x, baseline), window, cx);
-            }
+            });
         }
+    }
 
+    /// What lies over the rows where they are: the sticky header, hints.
+    fn paint_pinned(&self, grid: &Grid, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let bg = rgb_color(&self.theme.terminal_bg);
+        let rows = self.draw_rows.min(grid.rows);
+        let m = self.metrics;
+        let origin = bounds.origin + point(px(PADDING), px(PADDING) + self.y_offset);
+        let layout = &self.layout;
+        let muted = KitRgba::from_hex(&self.theme.fg_muted);
+        let red = KitRgba::from_hex(&self.theme.red);
+        let decorate = self.decorates();
         // Warp-style sticky header: when a block starts above the viewport,
         // its command stays along the top edge so you know whose output
         // you're reading.
@@ -3129,55 +3386,60 @@ impl Frame {
                 let command = b.command.as_deref().filter(|c| !c.is_empty())?;
                 Some((b, command))
             }) {
-                self.paint_sticky_header(block, command, bounds, (muted, red), window, cx);
+                window.paint_layer(bounds, |window| {
+                    self.paint_sticky_header(block, command, bounds, (muted, red), window, cx)
+                });
             }
         }
 
-        // Hints: each target underlined, its label in a pill over its start.
+        // Hints: each target underlined, its label in a pill over its start
+        // and over the hint before it, so a layer each.
         for (row, start, end, label, fits) in &self.hints {
             if *row >= rows {
                 continue;
             }
-            let top = origin.y + layout.top(*row);
-            let x = origin.x + m.width * *start as f32;
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(x, top + m.height - px(1.5)),
-                    size(m.width * (end - start) as f32, px(1.5)),
-                ),
-                rgba(self.accent.opacity(if *fits { 0.9 } else { 0.25 })),
-            ));
-            if !fits {
-                continue;
-            }
-            let text: SharedString = label.to_uppercase().into();
-            let run = TextRun {
-                len: text.len(),
-                font: Font {
-                    weight: FontWeight::BOLD,
-                    ..self.font.clone()
-                },
-                color: cell_hsla(bg),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(text, m.font_size * 0.85, &[run], None);
-            let pill = Bounds::new(
-                point(x - px(1.), top + px(1.)),
-                size(line.width + px(8.), m.height - px(2.)),
-            );
-            window.paint_quad(fill(pill, rgba(self.accent)).corner_radii(px(3.)));
-            let _ = line.paint(
-                point(pill.origin.x + px(4.), top),
-                m.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            window.paint_layer(bounds, |window| {
+                let top = origin.y + layout.top(*row);
+                let x = origin.x + m.width * *start as f32;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, top + m.height - px(1.5)),
+                        size(m.width * (end - start) as f32, px(1.5)),
+                    ),
+                    rgba(self.accent.opacity(if *fits { 0.9 } else { 0.25 })),
+                ));
+                if !fits {
+                    return;
+                }
+                let text: SharedString = label.to_uppercase().into();
+                let run = TextRun {
+                    len: text.len(),
+                    font: Font {
+                        weight: FontWeight::BOLD,
+                        ..self.font.clone()
+                    },
+                    color: cell_hsla(bg),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(text, m.font_size * 0.85, &[run], None);
+                let pill = Bounds::new(
+                    point(x - px(1.), top + px(1.)),
+                    size(line.width + px(8.), m.height - px(2.)),
+                );
+                window.paint_quad(fill(pill, rgba(self.accent)).corner_radii(px(3.)));
+                let _ = line.paint(
+                    point(pill.origin.x + px(4.), top),
+                    m.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            });
         }
     }
 }
@@ -3533,6 +3795,19 @@ fn chip_font_size(font_size: Pixels) -> Pixels {
     px((f32::from(font_size) * 0.85).round())
 }
 
+/// Where to cut the sticky header's `text` to fit in `room`, never before
+/// its third character: `x` is where the character starting at a byte does.
+fn header_cut(text: &str, room: Pixels, x: impl Fn(usize) -> Pixels) -> usize {
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .skip(1)
+        .chain([text.len()])
+        .collect();
+    let fit = ends.partition_point(|end| x(*end) <= room);
+    ends[fit.saturating_sub(1).max(2).min(ends.len() - 1)]
+}
+
 /// Paint `line` with its baseline at `at.y`: with a line height of just
 /// its ascent plus descent, GPUI puts the baseline `ascent` down.
 fn paint_on_baseline(line: &ShapedLine, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
@@ -3676,6 +3951,8 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let rows = grid.rows as i32;
+        // The screen's rows, without the one scrolled partly into view.
+        let screen = rows - self.extra_rows() as i32;
         let mut last = rows - 1;
         let mut anchor = false;
         // An image hanging below the last output is content too: one placed
@@ -3702,8 +3979,11 @@ impl TerminalView {
                 // Without the blank lines shells print before a prompt.
                 last = grid.last_non_blank_row(last, covered).max(below_images);
                 anchor = !fills;
-                if fills && self.tuck.armed {
-                    let hidden = (rows - 1) - last;
+                // Not by a grid whose resize hasn't landed: the bar grows as
+                // a command ends, and the frame after that has the rows.
+                let fitted = (grid.cols, screen) == (self.size.0 as usize, self.size.1 as i32);
+                if fills && self.tuck.armed && fitted {
+                    let hidden = (screen - 1) - last;
                     if hidden <= 0 {
                         self.tuck.armed = false;
                     } else if !self.tuck.pending {
@@ -3711,8 +3991,10 @@ impl TerminalView {
                         self.tuck.scrolled = true;
                         cx.spawn(async move |this, cx| {
                             let _ = this.update(cx, |view, cx| {
+                                view.part_row = 0.0;
                                 view.backend.scroll(hidden);
                                 view.tuck.pending = false;
+                                view.tuck.output = view.backend.output_version();
                                 cx.notify();
                             });
                         })
@@ -3742,10 +4024,17 @@ impl TerminalView {
         let ch = self.metrics.height;
         self.row_layout = RowLayout::new(ch, collapsed);
         // The last row meets the bar; collapsed rows free space at the top.
-        self.y_offset = if (anchor || collapsing) && last >= 0 {
-            (ch * rows as f32 - (self.row_layout.top(last as usize) + ch)).max(px(0.))
+        let part = self.part_row;
+        let hidden = if last == screen {
+            // What's still to come of the row scrolled partly into view.
+            self.row_layout.height_of(last as usize) * (1.0 - part)
         } else {
             px(0.)
+        };
+        self.y_offset = if (anchor || collapsing) && last >= 0 {
+            (ch * screen as f32 + hidden - self.row_layout.top(last as usize + 1)).max(-ch)
+        } else {
+            ch * -part
         };
         self.draw_rows = draw_rows;
     }
@@ -3831,56 +4120,27 @@ impl TerminalView {
     }
 }
 
-impl Render for TerminalView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The window it's in now (the Quick Terminal's comes back in a new
-        // one; a tab can move): blinking and attention follow it.
-        self.window_handle = window.window_handle();
+impl TerminalView {
+    /// Its window became the active one, or no longer is.
+    pub(crate) fn window_activated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_note_watched(window, cx);
+        // Its cursors blink only in the active one.
+        self.editor.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// The grid and what's drawn over it, for `TerminalGrid`.
+    fn render_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.pace.drawn();
         let view = cx.entity();
         let focused = self.focus.is_focused(window);
-        self.shown_focused = focused;
-        let contains_focus = self.focus_handle().contains_focused(window, cx);
-        if contains_focus {
-            self.note_active();
-        }
-        self.agent_note_watched(window, cx);
-        // A program taking the grid (or giving it back) moves the keyboard
-        // between the grid and the bar.
-        let mode = self.backend.mode();
-        let raw = mode.intersects(
-            TerminalMode::BRACKETED_PASTE
-                | TerminalMode::MOUSE_REPORT_CLICK
-                | TerminalMode::MOUSE_MOTION
-                | TerminalMode::MOUSE_DRAG,
-        );
-        let direct = mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw;
-        if direct != self.direct {
-            self.direct = direct;
-            if direct {
-                self.close_menu(cx);
-            }
-            if contains_focus {
-                cx.defer_in(window, |view, window, cx| view.focus(window, cx));
-            }
-        }
-        // Back at the prompt after a command: the bar takes the keyboard.
-        if std::mem::take(&mut self.focus_bar_pending)
-            && focused
-            && self.find.is_none()
-            && self.bar_shown(cx)
-        {
-            cx.defer_in(window, |view, window, cx| view.focus(window, cx));
-        }
-        let bottom = if self.bar_shown(cx) {
-            Some(if self.has_live_bar() {
-                self.input_bar(window, cx)
-            } else {
-                let height = self.bar_height(window, cx);
-                self.bar_placeholder(height)
-            })
-        } else {
-            None
-        };
+        // Not without the focus, in a window that isn't the active one, or
+        // while the input bar has the caret.
+        let blinks = focused
+            && window.is_window_active()
+            && !self.bar_shown(cx)
+            && SettingsStore::get(cx).terminal_cursor_blink;
+        self.caret.drawn(blinks, |view| &mut view.caret, cx);
         let link_cursor = self.hover_link.is_some();
         let toolbar = self.block_toolbar(cx);
         let bounds_cell = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
@@ -3908,16 +4168,14 @@ impl Render for TerminalView {
                     (0..grid.rows).map(|row| grid.row_text(row).text).collect();
                 impulse_kit::accessible_text::AccessibleText::new(&lines).string
             });
-        let grid = div()
+        div()
             .id("terminal")
             .role(gpui_kit::Role::Terminal)
             .aria_label(format!("Terminal, {}", self.title))
             .when_some(screen_text, |d, text| d.aria_value(text))
             .track_focus(&self.focus)
             .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .when(link_cursor, |d| d.cursor_pointer())
             .when(!link_cursor, |d| d.cursor(gpui_kit::CursorStyle::IBeam))
             .on_key_down(cx.listener(Self::key_down))
@@ -4009,7 +4267,7 @@ impl Render for TerminalView {
                                     // The input bar owns the caret while
                                     // it stands in for the prompt.
                                     hide_cursor: view.bar_shown(cx),
-                                    blink_on: view.blink_on,
+                                    blink_on: view.caret.on(),
                                     cursor_shape: settings.terminal_cursor_shape.clone(),
                                     marked: view.marked.clone(),
                                     decorate: settings.terminal_blocks && !view.direct,
@@ -4018,6 +4276,7 @@ impl Render for TerminalView {
                                         .then(|| colors(&view.theme).palette),
                                     draw_rows: view.draw_rows,
                                     y_offset: view.y_offset,
+                                    cut_to: (view.part_row > 0.0).then_some(view.size.1 as usize),
                                     layout: view.row_layout.clone(),
                                     emphasized,
                                     bookmarks: view.blocks.bookmarks.clone(),
@@ -4062,7 +4321,107 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .children(toolbar);
+            .children(toolbar)
+            .into_any_element()
+    }
+
+    /// The agent's toolbelt and the input bar, for `TerminalControls`.
+    fn render_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bottom = if self.bar_shown(cx) {
+            Some(if self.has_live_bar() {
+                self.input_bar(window, cx)
+            } else {
+                let height = self.bar_height(window, cx);
+                self.bar_placeholder(height)
+            })
+        } else {
+            None
+        };
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_col()
+            .children(self.agent_bar(window, cx))
+            .children(bottom)
+            .into_any_element()
+    }
+
+    /// Draw the input bar and the toolbelt again, and not the grid: for
+    /// what only they show. `cx.notify()` draws all of it.
+    pub(crate) fn notify_controls(&self, cx: &mut Context<Self>) {
+        self.controls.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// The grid as a view of its own, cached: a blink in the input bar, typing
+/// there, its spinner and the toolbelt's clock draw a frame in which the
+/// grid is the last one's. `TerminalView` itself can't be cached for that,
+/// as GPUI reuses nothing inside a cached view it draws again. Every
+/// `cx.notify()` of the terminal draws it (`TerminalView::new`).
+pub(crate) struct TerminalGrid {
+    terminal: gpui_kit::WeakEntity<TerminalView>,
+}
+
+impl Render for TerminalGrid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.terminal
+            .update(cx, |view, cx| view.render_grid(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+/// The toolbelt and the input bar: see `TerminalView::notify_controls`.
+pub(crate) struct TerminalControls {
+    terminal: gpui_kit::WeakEntity<TerminalView>,
+}
+
+impl Render for TerminalControls {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.terminal
+            .update(cx, |view, cx| view.render_controls(window, cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The window it's in now (the Quick Terminal's comes back in a new
+        // one; a tab can move): blinking and attention follow it.
+        self.window_handle = window.window_handle();
+        let focused = self.focus.is_focused(window);
+        let contains_focus = self.focus_handle().contains_focused(window, cx);
+        if contains_focus {
+            self.note_active();
+        }
+        self.agent_note_watched(window, cx);
+        // A program taking the grid (or giving it back) moves the keyboard
+        // between the grid and the bar.
+        let mode = self.backend.mode();
+        let raw = mode.intersects(
+            TerminalMode::BRACKETED_PASTE
+                | TerminalMode::MOUSE_REPORT_CLICK
+                | TerminalMode::MOUSE_MOTION
+                | TerminalMode::MOUSE_DRAG,
+        );
+        let direct = mode.contains(TerminalMode::ALT_SCREEN) || self.command_running && raw;
+        if direct != self.direct {
+            self.direct = direct;
+            if direct {
+                self.close_menu(cx);
+            }
+            if contains_focus {
+                cx.defer_in(window, |view, window, cx| view.focus(window, cx));
+            }
+        }
+        // Back at the prompt after a command: the bar takes the keyboard.
+        if std::mem::take(&mut self.focus_bar_pending)
+            && focused
+            && self.find.is_none()
+            && self.bar_shown(cx)
+        {
+            cx.defer_in(window, |view, window, cx| view.focus(window, cx));
+        }
         div()
             .id("terminal-pane")
             .track_focus(&self.root_focus)
@@ -4086,11 +4445,18 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_top))
             .on_action(cx.listener(Self::scroll_bottom))
             .children(self.find_bar(cx))
-            .child(grid)
+            // Laid out by its style: a cached view isn't measured.
+            .child(crate::workbench_chrome::parts::kept(
+                &self.grid,
+                gpui_kit::StyleRefinement::default()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                window,
+            ))
             .children(self.link_tooltip())
             .children(self.image_peek_view())
-            .children(self.agent_bar(window, cx))
-            .children(bottom)
+            .child(self.controls.clone())
             .children(self.block_menu(cx))
     }
 }
@@ -4205,6 +4571,115 @@ mod session_status_tests {
 }
 
 #[cfg(test)]
+mod pace_tests {
+    use super::*;
+
+    const NONE: Duration = Duration::ZERO;
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    #[test]
+    fn damage_a_reader_took_still_asks_for_a_frame() {
+        let config = TerminalConfig {
+            shell_path: "/bin/sh".into(),
+            shell_args: vec!["-c".into(), "printf done; sleep 60".into()],
+            ..TerminalConfig::default()
+        };
+        let backend = TerminalBackend::new(config, 20, 3, 8, 16);
+        let end = Instant::now() + Duration::from_secs(20);
+        while !backend.transcript(3, false).contains("done") {
+            assert!(Instant::now() < end, "no output");
+            std::thread::sleep(MS(5));
+        }
+        let mut damage = GridDamage::default();
+        // The pointer moves: the grid is read before the drain.
+        damage.take(&backend);
+        damage.unread = false;
+        // The drain finds none left, and still has a frame to ask for.
+        damage.take(&backend);
+        assert!(std::mem::take(&mut damage.untold));
+        assert!(!damage.unread, "the grid read is the newest");
+        // Once.
+        damage.take(&backend);
+        assert!(!damage.untold);
+    }
+
+    #[test]
+    fn a_trackpad_scrolls_by_parts_of_a_row() {
+        let near = |(offset, part): (usize, f32), to: usize, rest: f32| {
+            assert!(
+                offset == to && (part - rest).abs() < 0.001,
+                "{offset} {part}"
+            );
+        };
+        // Up by a quarter row: the row above, three quarters of it hidden,
+        // and three quarters of the one that was last.
+        near(scrolled(0, 0.0, 0.25, 0), 1, 0.75);
+        near(scrolled(1, 0.75, 0.5, 0), 1, 0.25);
+        near(scrolled(1, 0.25, 0.25, 0), 1, 0.0);
+        near(scrolled(1, 0.0, 2.5, 0), 4, 0.5);
+        // And down again, as far as the prompt tucked away.
+        near(scrolled(4, 0.5, -1.25, 0), 3, 0.75);
+        near(scrolled(3, 0.75, -9.0, 2), 2, 0.0);
+        near(scrolled(3, 0.75, -9.0, 0), 0, 0.0);
+        near(scrolled(0, 0.0, -0.5, 0), 0, 0.0);
+        near(scrolled(900_001, 0.5, 0.25, 0), 900_001, 0.25);
+    }
+
+    #[test]
+    fn only_later_output_brings_a_tucked_prompt_back() {
+        let tuck = Tuck {
+            floor: Some(2),
+            output: 7,
+            ..Tuck::default()
+        };
+        // A late drain for the output the prompt came with.
+        assert!(!tuck.undone_by(7, 2));
+        assert!(tuck.undone_by(8, 2));
+        // Reading back, at the bottom already, or nothing tucked.
+        assert!(!tuck.undone_by(8, 3));
+        assert!(!tuck.undone_by(8, 0));
+        assert!(!Tuck::default().undone_by(8, 1));
+    }
+
+    #[test]
+    fn a_wake_after_quiet_drains_at_once() {
+        let start = Instant::now();
+        let mut pace = DrainPace::default();
+        assert_eq!(pace.wait(start), (NONE, NONE));
+        pace.drained(start, true);
+        pace.drawn();
+        assert_eq!(pace.wait(start + MS(1)), (MS(3), NONE));
+        assert_eq!(pace.wait(start + MS(4)), (NONE, NONE));
+        assert_eq!(pace.wait(start + MS(900)), (NONE, NONE));
+    }
+
+    #[test]
+    fn a_terminal_nobody_sees_drains_less_often() {
+        let start = Instant::now();
+        let mut pace = DrainPace::default();
+        pace.drained(start, true);
+        // A frame is still to come.
+        pace.drained(start + MS(20), true);
+        assert_eq!(pace.wait(start + MS(21)), (MS(3), NONE));
+        // None came: what's urgent waits as on screen, the rest longer.
+        pace.drained(start + MS(60), true);
+        assert_eq!(pace.wait(start + MS(61)), (MS(3), MS(36)));
+        assert_eq!(pace.wait(start + MS(70)), (NONE, MS(30)));
+        assert_eq!(pace.wait(start + MS(100)), (NONE, NONE));
+        // Shown again.
+        pace.drawn();
+        pace.drained(start + MS(120), true);
+        assert_eq!(pace.wait(start + MS(120)), (MS(4), NONE));
+        // Nothing to draw isn't a frame that never came.
+        pace.drawn();
+        pace.drained(start + MS(130), false);
+        assert_eq!(pace.wait(start + MS(131)), (MS(3), NONE));
+        pace.drained(start + MS(400), false);
+        assert_eq!(pace.wait(start + MS(401)), (MS(3), NONE));
+    }
+}
+
+#[cfg(test)]
 mod restore_tests {
     use super::{without_rule, RESTORED_RULE};
 
@@ -4284,6 +4759,20 @@ mod pointer_tests {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn the_sticky_header_cuts_at_a_character_that_fits() {
+        // Ten wide each, the é two bytes long.
+        let text = "\u{276F} caf\u{e9} noir";
+        let x = |index: usize| px(text[..index].chars().count() as f32 * 10.);
+        let cut = |room: f32| &text[..header_cut(text, px(room), x)];
+        assert_eq!(cut(60.), "\u{276F} caf\u{e9}");
+        assert_eq!(cut(59.), "\u{276F} caf");
+        assert_eq!(cut(500.), text);
+        // Never less than its third character.
+        assert_eq!(cut(0.), "\u{276F} c");
+        assert_eq!(cut(-20.), "\u{276F} c");
+    }
 
     fn cell(ch: char, flags: CellFlags) -> Cell {
         Cell {

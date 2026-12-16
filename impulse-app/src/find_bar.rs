@@ -57,6 +57,8 @@ pub(crate) struct FindBar {
     /// The matches: how many, which one is current (1-based, 0 for none),
     /// and whether the pattern compiles.
     pub stats: SearchStats,
+    /// There are matches, still being counted (`stats` is empty till then).
+    pub counting: bool,
     replace: Option<ReplaceRow>,
 }
 
@@ -134,6 +136,7 @@ impl FindBar {
             field,
             query,
             stats: SearchStats::default(),
+            counting: false,
             replace,
         }
     }
@@ -227,6 +230,9 @@ impl FindBar {
         if self.stats.invalid {
             return "Invalid pattern".into();
         }
+        if self.counting {
+            return "Counting\u{2026}".into();
+        }
         if self.stats.total == 0 {
             return "No results".into();
         }
@@ -245,8 +251,8 @@ impl FindBar {
     /// The bar, its clicks going to `T`.
     pub fn render<T: FindHost>(&self, p: &ChromePalette, cx: &mut Context<T>) -> AnyElement {
         let status = self.status();
-        let failed = self.stats.invalid || (self.stats.total == 0 && !self.query.text.is_empty());
-        let none = self.stats.total == 0;
+        let none = self.stats.total == 0 && !self.counting;
+        let failed = self.stats.invalid || (none && !self.query.text.is_empty());
         let toggle = |id: &'static str, label: &'static str, on: bool, underline: bool| {
             div()
                 .id(id)

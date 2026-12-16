@@ -23,9 +23,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    actions, div, point, prelude::*, px, AnyElement, App, Context, Entity, Focusable, FontWeight,
-    HighlightStyle, KeyBinding, ScrollHandle, StyledText, Subscription, Task, WeakEntity, Window,
+    actions, div, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, Focusable,
+    FontWeight, HighlightStyle, KeyBinding, ScrollStrategy, StyledText, Subscription, Task,
+    UniformListScrollHandle, WeakEntity, Window,
 };
+use impulse_git::search::SearchResult;
 use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::command_palette::{CommandPaletteItem, RecentCommandStore};
 use impulse_kit::document_symbols::OutlineSymbol;
@@ -36,6 +38,7 @@ use impulse_kit::settings::Settings;
 use crate::command_history::CommandHistory;
 use crate::commands::AppCommand;
 use crate::editor_tab::EditorTab;
+use crate::search_panel::SearchResults;
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::{abbreviate_home, hsla, icon};
@@ -362,7 +365,7 @@ pub struct Palette {
     busy: bool,
     /// Text shown when there are no rows.
     empty_message: String,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     recents: RecentCommandStore,
 
     file_index: Arc<Vec<String>>,
@@ -429,7 +432,7 @@ impl Palette {
             selected: 0,
             busy: false,
             empty_message: String::new(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             recents: RecentCommandStore::default(),
             file_index: Arc::default(),
             file_index_version: 0,
@@ -475,9 +478,12 @@ impl Palette {
         let stale = self
             .file_index_date
             .is_none_or(|date| date.elapsed() > Duration::from_secs(20));
-        if root != self.file_index_root || stale {
+        if root != self.file_index_root {
             self.file_index_root = root.clone();
-            self.set_file_index(Vec::new());
+            self.set_file_index(Arc::default());
+            self.load_file_index(root, window, cx);
+        } else if stale {
+            // The list from last time serves until the new one is in.
             self.load_file_index(root, window, cx);
         }
         if self.query == prefix {
@@ -521,7 +527,8 @@ impl Palette {
         }
         let count = self.rows.len() as isize;
         self.selected = ((self.selected as isize + delta + count) % count) as usize;
-        self.scroll.scroll_to_item(self.selected);
+        self.scroll
+            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -585,11 +592,16 @@ impl Palette {
         self.input.update(cx, |input, cx| {
             input.set_placeholder(mode.placeholder(), window, cx)
         });
+        // A text search leaves the last one's rows up until it has its own;
+        // not another mode's.
+        if mode == Mode::Text && self.mode != Mode::Text {
+            self.rows.clear();
+        }
         self.mode = mode;
         self.selected = 0;
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         match mode {
-            Mode::Files => self.refresh_files(term, window, cx),
+            Mode::Files => self.refresh_files(term, false, window, cx),
             Mode::Commands => self.refresh_commands(&term),
             Mode::GoToLine => self.refresh_go_to_line(&term),
             Mode::Text => self.refresh_text(term, window, cx),
@@ -609,8 +621,8 @@ impl Palette {
 
     // MARK: Files
 
-    fn set_file_index(&mut self, files: Vec<String>) {
-        self.file_index = Arc::new(files);
+    fn set_file_index(&mut self, files: Arc<Vec<String>>) {
+        self.file_index = files;
         self.file_index_version += 1;
     }
 
@@ -621,33 +633,81 @@ impl Palette {
         }
         self.busy = true;
         let trusted = self.host.trusted;
-        let listing = {
-            let root = root.clone();
-            cx.background_executor().spawn(async move {
-                impulse_git::file_index::files(
-                    &root,
-                    impulse_git::file_index::DEFAULT_LIMIT,
-                    trusted,
-                )
-            })
-        };
+        let known = self.file_index.clone();
         self.index_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let files = listing.await;
+            let limit = impulse_git::file_index::DEFAULT_LIMIT;
+            // Nothing to show yet: the tracked files come at once, the
+            // untracked ones need a walk through the folders.
+            let mut known = known;
+            if known.is_empty() {
+                let listing = {
+                    let root = root.clone();
+                    cx.background_executor().spawn(async move {
+                        impulse_git::file_index::tracked_files(&root, limit, trusted)
+                    })
+                };
+                if let Some(files) = listing.await.filter(|files| !files.is_empty()) {
+                    known = Arc::new(files);
+                    let files = known.clone();
+                    let _ = this.update_in(cx, |palette, window, cx| {
+                        palette.file_index_loaded(&root, Some(files), false, window, cx)
+                    });
+                }
+            }
+            let listing = {
+                let root = root.clone();
+                cx.background_executor().spawn(async move {
+                    let files = impulse_git::file_index::files(&root, limit, trusted);
+                    (files != *known).then(|| Arc::new(files))
+                })
+            };
+            let changed = listing.await;
             let _ = this.update_in(cx, |palette, window, cx| {
-                if palette.file_index_root != root {
-                    return;
-                }
-                palette.set_file_index(files);
-                palette.file_index_date = Some(Instant::now());
-                palette.busy = false;
-                if palette.mode == Mode::Files {
-                    palette.refresh(window, cx);
-                }
+                palette.file_index_loaded(&root, changed, true, window, cx)
             });
         }));
     }
 
-    fn refresh_files(&mut self, term: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// `files` are `root`'s (None: the ones known are still right), all of
+    /// them when `complete`.
+    fn file_index_loaded(
+        &mut self,
+        root: &str,
+        files: Option<Arc<Vec<String>>>,
+        complete: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_index_root != root {
+            return;
+        }
+        let changed = files.is_some();
+        if let Some(files) = files {
+            self.set_file_index(files);
+        }
+        if complete {
+            self.file_index_date = Some(Instant::now());
+            self.busy = false;
+        }
+        if self.visible && self.mode == Mode::Files && (changed || self.rows.is_empty()) {
+            self.generation += 1;
+            self.latest.store(self.generation, Ordering::Relaxed);
+            let (_, term) = parse(&self.query);
+            let term = trim(term).to_string();
+            self.refresh_files(term, true, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `keep_selection`: the same query over a newer file list, so the row
+    /// chosen meanwhile stays chosen.
+    fn refresh_files(
+        &mut self,
+        term: String,
+        keep_selection: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let root = self.file_index_root.clone();
         if term.is_empty() {
             // Open files first, most useful when no query has been typed.
@@ -706,10 +766,18 @@ impl Palette {
                 if palette.file_index_version == version {
                     palette.file_matches = Some((term, version, Arc::new(paths)));
                 }
+                let selected = palette
+                    .rows
+                    .get(palette.selected)
+                    .filter(|_| keep_selection)
+                    .map(|row| row.id.clone());
                 palette.rows = ranked
                     .iter()
                     .map(|(path, m)| file_row(&Path::new(&root).join(path), &root, &m.positions))
                     .collect();
+                palette.selected = selected
+                    .and_then(|id| palette.rows.iter().position(|row| row.id == id))
+                    .unwrap_or(0);
                 palette.empty_message = if palette.busy {
                     "Indexing files…".into()
                 } else {
@@ -805,14 +873,15 @@ impl Palette {
     // MARK: Text search
 
     fn refresh_text(&mut self, term: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.rows = Vec::new();
         if term.chars().count() < 2 {
+            self.rows = Vec::new();
             self.empty_message = "Type at least 2 characters".into();
             self.busy = false;
             return;
         }
         let root = self.file_index_root.clone();
         if root.is_empty() {
+            self.rows = Vec::new();
             self.empty_message = "No project folder".into();
             return;
         }
@@ -823,53 +892,36 @@ impl Palette {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
-            let results = {
-                let (root, term) = (root.clone(), term.clone());
-                cx.background_executor()
-                    .spawn(async move {
-                        let case_sensitive = term.chars().any(char::is_uppercase);
-                        impulse_git::search::search_contents(&root, &term, 200, case_sensitive)
-                    })
-                    .await
-            };
-            let _ = this.update(cx, |palette, cx| {
-                if palette.generation != generation {
-                    return;
+            let case_sensitive = term.chars().any(char::is_uppercase);
+            // Typing on or closing drops this task, and the search with it.
+            let (found, _search) =
+                SearchResults::start(root.clone(), term.clone(), 200, case_sensitive, cx);
+            let mut first = true;
+            loop {
+                let results = found.next().await;
+                let more = results.is_some();
+                let updated = this.update(cx, |palette, cx| {
+                    if palette.generation != generation {
+                        return false;
+                    }
+                    // The last query's rows stay until this one has some.
+                    if std::mem::take(&mut first) {
+                        palette.rows.clear();
+                    }
+                    palette
+                        .rows
+                        .extend(results.into_iter().flatten().map(|r| text_row(r, &root)));
+                    if !more {
+                        palette.busy = false;
+                        palette.empty_message = format!("No matches for “{term}”");
+                    }
+                    cx.notify();
+                    more
+                });
+                if !updated.unwrap_or(false) {
+                    break;
                 }
-                palette.busy = false;
-                palette.rows = results
-                    .into_iter()
-                    .map(|result| {
-                        let relative = relative_to(&result.path, &root);
-                        let line = result.line_number.unwrap_or(0);
-                        let column = result.column_start;
-                        let snippet = result.line_content.as_deref().unwrap_or("").trim();
-                        let title = if snippet.is_empty() {
-                            file_name(&relative)
-                        } else {
-                            snippet.to_string()
-                        };
-                        let path = PathBuf::from(&result.path);
-                        Row::new(
-                            format!("text:{}:{line}:{}", result.path, column.unwrap_or(0)),
-                            Some("file-code"),
-                            title,
-                            move |w, window, cx| {
-                                w.palette_open_file(
-                                    &path,
-                                    result.line_number,
-                                    column.map(|c| c + 1),
-                                    window,
-                                    cx,
-                                )
-                            },
-                        )
-                        .subtitle(Some(format!("{relative}:{line}")))
-                    })
-                    .collect();
-                palette.empty_message = format!("No matches for “{term}”");
-                cx.notify();
-            });
+            }
         }));
     }
 
@@ -1529,18 +1581,22 @@ impl Palette {
         div()
             .relative()
             .child(
-                div()
-                    .id("palette-results")
-                    .h(px(height))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .py(px(5.))
-                    .children(
-                        self.rows
-                            .iter()
-                            .enumerate()
-                            .map(|(index, row)| self.row(index, row, cx)),
-                    ),
+                // Only the rows on screen are built.
+                uniform_list(
+                    "palette-results",
+                    self.rows.len(),
+                    cx.processor(|palette, range: Range<usize>, _, cx| {
+                        range
+                            .filter_map(|index| {
+                                let row = palette.rows.get(index)?;
+                                Some(palette.row(index, row, cx).into_any_element())
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .h(px(height))
+                .track_scroll(&self.scroll)
+                .py(px(5.)),
             )
             .vertical_scrollbar(&self.scroll)
             .into_any_element()
@@ -1742,6 +1798,29 @@ fn highlighted(text: &str, positions: &[usize], p: &ChromePalette) -> StyledText
         }
     }
     StyledText::new(text.to_string()).with_highlights(ranges.into_iter().map(|r| (r, style)))
+}
+
+/// A text search's result: the line, then where it is.
+fn text_row(result: SearchResult, root: &str) -> Row {
+    let relative = relative_to(&result.path, root);
+    let line = result.line_number.unwrap_or(0);
+    let column = result.column_start;
+    let snippet = result.line_content.as_deref().unwrap_or("").trim();
+    let title = if snippet.is_empty() {
+        file_name(&relative)
+    } else {
+        snippet.to_string()
+    };
+    let path = PathBuf::from(&result.path);
+    Row::new(
+        format!("text:{}:{line}:{}", result.path, column.unwrap_or(0)),
+        Some("file-code"),
+        title,
+        move |w, window, cx| {
+            w.palette_open_file(&path, result.line_number, column.map(|c| c + 1), window, cx)
+        },
+    )
+    .subtitle(Some(format!("{relative}:{line}")))
 }
 
 /// A file's row: its name (with the matches that fall in it) and folder.

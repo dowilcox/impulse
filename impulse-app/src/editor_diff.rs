@@ -200,7 +200,7 @@ impl EditorTab {
             .or_else(|| self.git.root.is_some().then(String::new))
             .ok_or_else(|| "This file isn't in a git repository.".to_string())?;
         if self.preview == Some(false) {
-            self.preview = None;
+            self.set_preview(None, cx);
         }
         self.git.peek = None;
         let base = self.read_only_state(base_text.clone(), window, cx);

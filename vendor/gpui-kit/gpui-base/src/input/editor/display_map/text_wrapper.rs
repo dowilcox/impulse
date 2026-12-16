@@ -102,6 +102,119 @@ fn measured_wrap_boundaries(
     result
 }
 
+/// Impulse: how wide a font draws ASCII, when that's a matter of counting:
+/// every printable character as wide as any other, whatever its neighbors.
+#[derive(Clone, Copy, Debug)]
+struct Columns {
+    char: Pixels,
+    /// How far apart the stops are that tabs go to, if they do.
+    tab: Option<Pixels>,
+}
+
+/// Where a tab at `x` ends: the next of CoreText's twelve stops, or past them
+/// where it starts.
+fn tab_stop(x: Pixels, tab: Pixels) -> Pixels {
+    let stop = ((x + px(0.01)) / tab).floor() + 1.;
+    if stop <= 12. { tab * stop } else { x }
+}
+
+impl Columns {
+    fn measure(mut measure: impl FnMut(&str) -> Pixels) -> Option<Self> {
+        let all: String = (' '..='~').collect();
+        let char = measure("0");
+        let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.01);
+        let even = char > px(0.)
+            && (0..all.len()).all(|ix| near(measure(&all[ix..ix + 1]), char))
+            && near(measure(&all), char * all.len() as f32);
+        if !even {
+            return None;
+        }
+        let tab = measure("\t");
+        let stops = tab > px(0.)
+            && (0..40).all(|ix| {
+                let text = format!("{}\t{}\t0", "0".repeat(ix), "\t".repeat(ix % 13));
+                let x = (0..ix % 13 + 2)
+                    .fold(char * ix as f32, |x, _| tab_stop(x, tab));
+                near(measure(&text), x + char)
+            });
+        Some(Self {
+            char,
+            tab: stops.then_some(tab),
+        })
+    }
+
+    /// [`measured_wrap_boundaries`] without measuring: `None` for a line
+    /// with more in it than ASCII.
+    fn wrap_boundaries(
+        &self,
+        text: &str,
+        width: Pixels,
+        wrapping_indent: WrappingIndent,
+    ) -> Option<Vec<gpui::Boundary>> {
+        let plain = |b: u8| matches!(b, b' '..=b'~') || (b == b'\t' && self.tab.is_some());
+        if !text.bytes().all(plain) {
+            return None;
+        }
+        // The end of the longest run from `start` that fits. Columns are
+        // counted from the last tab, so rounding doesn't add up.
+        let fitting_end = |start: usize, available: Pixels| {
+            let (mut from, mut chars) = (px(0.), 0);
+            for (ix, b) in text.bytes().enumerate().skip(start) {
+                match self.tab {
+                    Some(tab) if b == b'\t' => {
+                        from = tab_stop(from + self.char * chars as f32, tab);
+                        chars = 0;
+                    }
+                    _ => chars += 1,
+                }
+                if from + self.char * chars as f32 > available {
+                    return ix.max(start + 1);
+                }
+            }
+            text.len()
+        };
+        if fitting_end(0, width) == text.len() {
+            return Some(Vec::new());
+        }
+        let indent = if wrapping_indent == WrappingIndent::Same {
+            text.bytes()
+                .take_while(|&b| b == b' ')
+                .count()
+                .min(gpui::LineWrapper::MAX_INDENT as usize)
+        } else {
+            0
+        };
+        let opportunities: Vec<usize> = unicode_linebreak::linebreaks(text)
+            .map(|(ix, _)| ix)
+            .collect();
+        let mut result = Vec::new();
+        let mut start = 0;
+        while start < text.len() {
+            let available = if start == 0 {
+                width
+            } else {
+                width - self.char * indent as f32
+            };
+            let fitting_end = fitting_end(start, available);
+            if fitting_end == text.len() {
+                break;
+            }
+            let candidate = opportunities.partition_point(|&ix| ix <= fitting_end);
+            let end = candidate
+                .checked_sub(1)
+                .map(|ix| opportunities[ix])
+                .filter(|&ix| ix > start && (start != 0 || ix > indent))
+                .unwrap_or(fitting_end);
+            result.push(gpui::Boundary {
+                ix: end,
+                next_indent: indent as u32,
+            });
+            start = end;
+        }
+        Some(result)
+    }
+}
+
 /// A line with soft wrapped lines info.
 #[derive(Debug, Clone)]
 pub(crate) struct LineItem {
@@ -228,6 +341,8 @@ pub(crate) struct TextWrapper {
     pub(crate) lines: SumTree<LineItem>,
 
     inline_metrics: Rc<[(Range<usize>, Pixels)]>,
+    /// Impulse: the font's [`Columns`], once measured.
+    columns: Option<Option<Columns>>,
     _initialized: bool,
 }
 
@@ -242,6 +357,7 @@ impl TextWrapper {
             wrapping_indent: WrappingIndent::default(),
             lines: SumTree::new(&()),
             inline_metrics: Rc::from([]),
+            columns: None,
             _initialized: false,
         }
     }
@@ -341,6 +457,7 @@ impl TextWrapper {
 
         self.font = font;
         self.font_size = font_size;
+        self.columns = None;
         self.update_all(&self.text.clone(), cx);
     }
 
@@ -377,28 +494,31 @@ impl TextWrapper {
         let font = self.font.clone();
         let font_size = self.font_size;
         let wrapping_indent = self.wrapping_indent;
+        let measure = |text: &str| {
+            text_system
+                .layout_line(
+                    text,
+                    font_size,
+                    &[gpui::TextRun {
+                        len: text.len(),
+                        font: font.clone(),
+                        color: gpui::black(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                )
+                .width
+        };
+        let columns = self
+            .wrap_width
+            .and_then(|_| *self.columns.get_or_insert_with(|| Columns::measure(measure)));
         self._update(
             changed_text,
             range,
             new_text,
             &mut |line_str, wrap_width, line_start| {
-                let measure = |text: &str| {
-                    text_system
-                        .layout_line(
-                            text,
-                            font_size,
-                            &[gpui::TextRun {
-                                len: text.len(),
-                                font: font.clone(),
-                                color: gpui::black(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            }],
-                            None,
-                        )
-                        .width
-                };
                 // Impulse: inlay hints (empty ranges) on a line without
                 // tokens wrap at the same word boundaries as other lines,
                 // each piece measured with the hints inside it. A hint at a
@@ -456,6 +576,15 @@ impl TextWrapper {
                     offset = range.end;
                 }
                 if fragments.is_empty() {
+                    if let Some(boundaries) = columns
+                        .and_then(|c| c.wrap_boundaries(line_str, wrap_width, wrapping_indent))
+                    {
+                        return boundaries;
+                    }
+                    // Most lines fit: one measuring tells.
+                    if line_str.len() < 1000 && measure(line_str) <= wrap_width {
+                        return Vec::new();
+                    }
                     return measured_wrap_boundaries(
                         line_str,
                         wrap_width,

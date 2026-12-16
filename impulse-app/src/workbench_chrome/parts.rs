@@ -301,7 +301,7 @@ impl Workbench {
             |e, _| {
                 (
                     (e.title.clone(), e.path.clone(), e.notice.clone()),
-                    (e.dirty, e.preview.is_some(), e.tab_size, e.use_spaces),
+                    (e.dirty, e.preview, e.tab_size, e.use_spaces),
                 )
             },
             cx,

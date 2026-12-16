@@ -311,7 +311,8 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(id: u64, kind: Kind, root: PathBuf) -> Self {
+    /// `show_hidden` as `sidebar_show_hidden` has it.
+    pub fn new(id: u64, kind: Kind, root: PathBuf, show_hidden: bool) -> Self {
         let root = match kind {
             Kind::Scratch => scratch_root(),
             Kind::Folder => normalize(&root),
@@ -345,7 +346,7 @@ impl Workspace {
                 workspace.expanded_dirs.insert(dir);
             }
         }
-        workspace.reload_tree(false);
+        workspace.reload_tree(show_hidden);
         workspace
     }
 
@@ -405,7 +406,7 @@ impl Workspace {
 
     pub fn refresh_branch(&mut self) {
         self.branch = if self.kind == Kind::Folder {
-            git_branch(&self.root)
+            git_branch(&self.root).unwrap_or_default()
         } else {
             String::new()
         };
@@ -476,26 +477,12 @@ thread_local! {
 }
 
 pub fn list_dir(dir: &Path, show_hidden: bool) -> Vec<(String, bool)> {
-    let mut entries: Vec<(String, bool)> =
-        impulse_kit::directory_lister::read_directory_entries(&dir.to_string_lossy(), show_hidden)
-            .map(|entries| entries.into_iter().map(|e| (e.name, e.is_dir)).collect())
-            .unwrap_or_default();
-    entries.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-    });
-    entries
+    impulse_kit::directory_lister::read_directory_names(dir, show_hidden).unwrap_or_default()
 }
 
-pub fn git_branch(dir: &Path) -> String {
-    impulse_git::cli::run(
-        &["rev-parse", "--abbrev-ref", "HEAD"],
-        &dir.to_string_lossy(),
-        impulse_git::cli::RunOptions {
-            timeout: Some(std::time::Duration::from_secs(5)),
-            ..Default::default()
-        },
-    )
-    .map(|o| o.stdout.trim().to_string())
-    .unwrap_or_default()
+/// The branch checked out in `dir`, or the commit a detached HEAD is at (as
+/// `RepositoryState::branch_label` shows them). Read without starting git:
+/// every restored workspace asks on the main thread before the window opens.
+pub fn git_branch(dir: &Path) -> Option<String> {
+    impulse_git::branches::branch_for_path(&dir.to_string_lossy())
 }

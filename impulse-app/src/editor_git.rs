@@ -7,6 +7,7 @@
 //! `impulse_kit::git::editor_marks`; the marks are painted over the editor
 //! from its own layout (GPUI Kit's editor has no gutter decorations).
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
@@ -54,10 +55,16 @@ impl EventEmitter<EditorGitAction> for EditorTab {}
 pub(crate) struct GitLayer {
     /// The file's index version (`\n` line ends); `None`: no marks.
     base: Option<String>,
+    /// Which version that is, to read it again only for another.
+    version: Option<impulse_git::BaseVersion>,
+    /// The base may have changed, and is read when the editor is next
+    /// drawn: hidden ones don't follow every change of the repository.
+    pub(crate) stale: bool,
     /// The repository root, once known, and whether it's trusted.
     pub(crate) root: Option<String>,
     trusted: bool,
-    hunks: Vec<LineHunk>,
+    /// Shared with each frame's painting.
+    hunks: Rc<Vec<LineHunk>>,
     /// The peeked hunk, by its start line.
     pub(crate) peek: Option<usize>,
     /// The peek's view zone, and the line and height it was made for.
@@ -67,7 +74,7 @@ pub(crate) struct GitLayer {
     /// the conflicts they were made for (their starts).
     conflict_zones: (Vec<usize>, Vec<ViewZoneId>),
     /// Whole lines tinted (1-based, inclusive): the conflicts' sides.
-    line_fills: Vec<(std::ops::RangeInclusive<usize>, Hsla)>,
+    line_fills: Rc<Vec<(std::ops::RangeInclusive<usize>, Hsla)>>,
     /// Bracket pair colors (kept here as they follow the same edits).
     brackets: Option<TextDecorationCollection>,
     /// The pairs and their guides, for the matching-bracket box and the
@@ -205,27 +212,40 @@ pub(crate) fn bracket_marks(
 }
 
 impl EditorTab {
+    /// The editor is drawn: read its git base if it may have changed.
+    pub(crate) fn refresh_git_if_stale(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.git.stale) {
+            self.refresh_git(cx);
+        }
+    }
+
     /// Read the file's git base again (opened, saved, or the repository
-    /// changed).
+    /// changed), unless its index entry is still the same.
     pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
         if self.untitled.is_some() || self.path.as_os_str().is_empty() {
             return;
         }
         let path = self.path.clone();
         let root = self.git.root.clone();
+        let mut version = self.git.version.clone();
         self.git._base = Some(cx.spawn(async move |tab, cx| {
             cx.background_executor().timer(BASE_DELAY).await;
             let read = cx.background_executor().spawn(async move {
                 let file = path.to_string_lossy().into_owned();
-                let base = impulse_git::base_content(&file).map(|b| LineEnding::normalize(&b));
+                let base = impulse_git::base_content_if_changed(&file, &mut version)
+                    .map(|base| base.map(|b| LineEnding::normalize(&b)));
                 let root = root.or_else(|| {
                     impulse_git::repo_root(&path.parent()?.to_string_lossy())
                         .map(|r| r.trim_end_matches('/').to_string())
                 });
-                (base, root)
+                (base, version, root)
             });
-            let (base, root) = read.await;
+            let (base, version, root) = read.await;
             let _ = tab.update(cx, |tab, cx| {
+                tab.git.version = version;
+                let Some(base) = base else {
+                    return;
+                };
                 // The Diff View compares against the same base.
                 let diff_base = base
                     .clone()
@@ -257,7 +277,8 @@ impl EditorTab {
             if now != seen {
                 seen = now;
                 tab.git.trusted = now.0;
-                tab.refresh_git(cx);
+                tab.git.stale = true;
+                cx.notify();
             }
         }));
     }
@@ -295,7 +316,7 @@ impl EditorTab {
     }
 
     fn apply_marks(&mut self, marks: Marks, cx: &mut Context<Self>) {
-        self.git.hunks = marks.hunks;
+        self.git.hunks = Rc::new(marks.hunks);
         if let Some(start) = self.git.peek {
             if !self.git.hunks.iter().any(|h| h.new_start == start) {
                 self.git.peek = None;
@@ -376,7 +397,7 @@ impl EditorTab {
             fills.push((block.end..=block.end, marker));
         }
         fills.retain(|(lines, _)| !lines.is_empty());
-        self.git.line_fills = fills;
+        self.git.line_fills = Rc::new(fills);
     }
 
     /// The words on the conflict markers' lines that Monaco's tokenizer
@@ -520,7 +541,7 @@ impl EditorTab {
         let state = self.state.clone();
         // The Diff View marks the changes its own way.
         let hunks = if self.diff.is_some() {
-            Vec::new()
+            Rc::default()
         } else {
             self.git.hunks.clone()
         };
@@ -610,7 +631,7 @@ impl EditorTab {
                     // Whole-line tints, from the text's left edge to the
                     // right.
                     if let Some(rows) = state.visible_row_range() {
-                        for (lines, color) in &line_fills {
+                        for (lines, color) in line_fills.iter() {
                             let first = (*lines.start()).max(rows.start + 1);
                             let last = (*lines.end()).min(rows.end);
                             if first > last {
@@ -635,12 +656,19 @@ impl EditorTab {
                 // The change bars stay in the gutter whatever the
                 // horizontal scroll (inside the text area's height).
                 let mut bars: Vec<(Bounds<Pixels>, usize)> = Vec::new();
+                let rows = state.visible_row_range().unwrap_or_default();
                 window.with_content_mask(Some(gpui_kit::ContentMask { bounds: view }), |window| {
-                    for hunk in &hunks {
-                        let (color, lines) = match hunk.kind() {
-                            MarkKind::Added => (colors.added, hunk.marked_lines()),
-                            MarkKind::Modified => (colors.modified, hunk.marked_lines()),
-                            MarkKind::Deleted => (colors.deleted, hunk.marked_lines()),
+                    for hunk in hunks.iter() {
+                        // Only its lines on screen: a hunk can be the file.
+                        let marked = hunk.marked_lines();
+                        let lines = marked.start.max(rows.start + 1)..marked.end.min(rows.end + 1);
+                        if lines.is_empty() {
+                            continue;
+                        }
+                        let color = match hunk.kind() {
+                            MarkKind::Added => colors.added,
+                            MarkKind::Modified => colors.modified,
+                            MarkKind::Deleted => colors.deleted,
                         };
                         let first = lines.clone().find_map(|l| {
                             line_offset(l).and_then(|o| state.range_to_bounds(&(o..o)))
@@ -683,7 +711,7 @@ impl EditorTab {
                     f32::from(map.display_row_top(row, lh)) / total
                 };
                 let height = view.size.height;
-                for hunk in &hunks {
+                for hunk in hunks.iter() {
                     let color = match hunk.kind() {
                         MarkKind::Added => colors.added,
                         MarkKind::Modified => colors.modified,

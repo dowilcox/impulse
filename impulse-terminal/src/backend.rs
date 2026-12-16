@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -35,8 +35,10 @@ use crate::history::{
     command_history_rerun_input, CommandHistoryContext, CommandHistoryQuery, CommandHistoryRecord,
     CommandHistorySearchResult, CommandHistoryStore,
 };
-use crate::osc_scanner::{OscEvent, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
-use crate::search::{SearchResult, SearchStats, TerminalSearch};
+use crate::osc_scanner::{OscEvent, OscEventSpan, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
+use crate::search::{
+    Look, Rows, Scan, SearchJob, SearchResult, SearchStats, SearchStep, TerminalSearch,
+};
 
 // ---------------------------------------------------------------------------
 // Event proxy — bridges alacritty events to our channel
@@ -44,26 +46,50 @@ use crate::search::{SearchResult, SearchStats, TerminalSearch};
 
 /// Wakes the frontend when events are waiting, at most once per poll: the
 /// frontend's `poll_events` re-arms it before draining, so an event that
-/// arrives mid-drain still triggers one more (possibly empty) poll.
+/// arrives mid-drain still triggers one more (possibly empty) poll. Once
+/// more in between for an event that can't wait (`is_urgent`), as a
+/// frontend may put off its poll while output floods in.
 pub(crate) struct WakeNotifier {
     armed: AtomicBool,
-    #[allow(clippy::type_complexity)]
-    callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    urgent_armed: AtomicBool,
+    callback: Mutex<Option<WakeCallback>>,
+}
+
+/// Called with whether something urgent is waiting.
+type WakeCallback = Box<dyn Fn(bool) + Send + Sync>;
+
+/// What the user watches for rather than reads: the shell's prompt, a
+/// command's end, the program asking for a password, the shell exiting.
+fn is_urgent(event: &TerminalEvent) -> bool {
+    use TerminalEvent as E;
+    matches!(
+        event,
+        E::PromptStart
+            | E::CommandEnd(_)
+            | E::CommandBlockEnded(_)
+            | E::PasswordInputChanged(_)
+            | E::ChildExited(_)
+            | E::StartFailed
+            | E::Exit
+    )
 }
 
 impl WakeNotifier {
     fn new() -> Self {
         Self {
             armed: AtomicBool::new(true),
+            urgent_armed: AtomicBool::new(true),
             callback: Mutex::new(None),
         }
     }
 
-    fn notify(&self) {
-        if self.armed.swap(false, Ordering::AcqRel) {
+    fn notify(&self, urgent: bool) {
+        let first = self.armed.swap(false, Ordering::AcqRel);
+        let urgent = urgent && self.urgent_armed.swap(false, Ordering::AcqRel);
+        if first || urgent {
             if let Ok(callback) = self.callback.lock() {
                 if let Some(callback) = callback.as_ref() {
-                    callback();
+                    callback(urgent);
                 }
             }
         }
@@ -71,6 +97,7 @@ impl WakeNotifier {
 
     fn arm(&self) {
         self.armed.store(true, Ordering::Release);
+        self.urgent_armed.store(true, Ordering::Release);
     }
 }
 
@@ -84,15 +111,30 @@ struct EventSink {
 impl EventSink {
     /// Queue an event and wake the frontend. False if the frontend is gone.
     fn send(&self, event: TerminalEvent) -> bool {
+        let urgent = is_urgent(&event);
         let sent = self.tx.send(event).is_ok();
-        self.notifier.notify();
+        self.notifier.notify(urgent);
         sent
+    }
+}
+
+/// Answers to programs' queries, on their way to the reader thread. They
+/// are made there too, as the query is parsed, so it sends them before it
+/// waits for more output: a program waiting for one (a shell's prompt, an
+/// editor starting) never waits for the main thread's frame.
+#[derive(Clone)]
+struct Replies(Sender<BackendMsg>);
+
+impl Replies {
+    fn send(&self, text: String) {
+        let _ = self.0.send(BackendMsg::Reply(text.into_bytes()));
     }
 }
 
 #[derive(Clone)]
 struct EventProxy {
     event_tx: EventSink,
+    replies: Replies,
     wakeup_pending: Arc<AtomicBool>,
     /// Snapshot of the configured palette for answering OSC 4/10/11/12 color
     /// queries (TUI apps use these to detect light vs dark backgrounds).
@@ -106,7 +148,7 @@ impl EventListener for EventProxy {
     fn send_event(&self, event: AlacEvent) {
         match event {
             AlacEvent::PtyWrite(text) => {
-                let _ = self.event_tx.send(TerminalEvent::PtyWrite(text));
+                self.replies.send(text);
             }
             AlacEvent::Wakeup => {
                 send_wakeup(&self.event_tx, &self.wakeup_pending);
@@ -152,7 +194,7 @@ impl EventListener for EventProxy {
                     g: color.g,
                     b: color.b,
                 });
-                let _ = self.event_tx.send(TerminalEvent::PtyWrite(response));
+                self.replies.send(response);
             }
             AlacEvent::TextAreaSizeRequest(_) | AlacEvent::MouseCursorDirty => {}
         }
@@ -283,6 +325,60 @@ struct IgnoreAll;
 
 impl Handler for IgnoreAll {}
 
+/// What the reader thread does to the grid, counted while it holds the
+/// term's lock.
+#[derive(Default)]
+struct GridChanges {
+    /// Output parsed, a synchronized update let go, a resize.
+    version: AtomicU64,
+    /// Output alone: parsed, or let go by a synchronized update.
+    output: AtomicU64,
+    /// Rows no longer where they were counted: a resize, the scrollback
+    /// cleared, the other screen. Output scrolling them doesn't move them.
+    epoch: AtomicU64,
+}
+
+impl GridChanges {
+    fn touched(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn written(&self) {
+        self.output.fetch_add(1, Ordering::Relaxed);
+        self.touched();
+    }
+
+    fn moved(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Where `term`'s rows are (see `Rows`).
+    fn rows<T>(&self, term: &Term<T>, blocks: &Mutex<CommandBlockTracker>) -> Rows {
+        let top = blocks.lock().map_or(0, |blocks| blocks.row_base());
+        Rows {
+            top,
+            screen: top + term.grid().history_size() as i64,
+            epoch: self.epoch.load(Ordering::Relaxed),
+            version: self.version.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The terminal as a `SearchJob` sees it, locked a slice at a time.
+struct SearchedTerm {
+    term: Arc<FairMutex<Term<EventProxy>>>,
+    blocks: Arc<Mutex<CommandBlockTracker>>,
+    changes: Arc<GridChanges>,
+}
+
+impl Look for SearchedTerm {
+    fn look(&self, with: &mut dyn FnMut(&mut dyn Scan, Rows)) {
+        let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        with(&mut &*term, rows);
+    }
+}
+
 /// The reader thread's handling of PTY output: Impulse's own OSCs are
 /// picked out, the rest goes to alacritty's parser, and command-block rows
 /// are recorded against the grid as each mark arrives.
@@ -300,11 +396,24 @@ struct OutputPipeline {
     images_enabled: Arc<AtomicBool>,
     /// A cell's size in device pixels (`pack_cell`).
     cell_pixels: Arc<AtomicU32>,
+    replies: Replies,
+    changes: Arc<GridChanges>,
+    /// The alternate screen was showing after the last output.
+    alt_screen: bool,
+}
+
+/// What `OutputPipeline::scan` found in one read.
+struct Scanned {
+    events: Vec<OscEventSpan>,
+    skips: Vec<OscSkip>,
 }
 
 impl OutputPipeline {
-    fn new(nonce: Option<String>, max_scrollback: usize) -> Self {
+    fn new(nonce: Option<String>, max_scrollback: usize, replies: Replies) -> Self {
         Self {
+            replies,
+            changes: Arc::default(),
+            alt_screen: false,
             scanner: OscScanner::with_nonce(nonce),
             processor: Processor::new(),
             max_scrollback,
@@ -325,6 +434,12 @@ impl OutputPipeline {
         self.images = images;
         self.images_enabled = enabled;
         self.cell_pixels = cell_pixels;
+        self
+    }
+
+    /// Count what changes where the backend looks.
+    fn with_changes(mut self, changes: Arc<GridChanges>) -> Self {
+        self.changes = changes;
         self
     }
 
@@ -350,7 +465,7 @@ impl OutputPipeline {
                 if let Some(reply) =
                     graphics::reply(&cmd, cmd.id, Err("EINVAL:images are turned off"))
                 {
-                    let _ = event_tx.send(TerminalEvent::PtyWrite(reply));
+                    self.replies.send(reply);
                 }
             }
             return;
@@ -367,7 +482,7 @@ impl OutputPipeline {
             images.handle(cmd, payload, &at)
         };
         if let Some(reply) = outcome.reply {
-            let _ = event_tx.send(TerminalEvent::PtyWrite(reply));
+            self.replies.send(reply);
         }
         if let Some((down, col)) = outcome.cursor_move {
             let history_before = term.grid().history_size();
@@ -417,7 +532,19 @@ impl OutputPipeline {
         }
     }
 
-    /// Handle one read of PTY output.
+    /// Scan one read of PTY output for the sequences Impulse handles, for
+    /// `apply`. Done before taking the term's lock: an OSC 7's folder is
+    /// looked up here, which can take a while on a slow disk.
+    fn scan(&mut self, bytes: &[u8]) -> Scanned {
+        self.scanner.scan(bytes);
+        Scanned {
+            events: self.scanner.drain_event_spans(),
+            skips: self.scanner.drain_skips(),
+        }
+    }
+
+    /// `scan` and `apply` in one.
+    #[cfg(test)]
     fn process<T: EventListener>(
         &mut self,
         term: &mut Term<T>,
@@ -427,11 +554,36 @@ impl OutputPipeline {
         history_context: &CommandHistoryContext,
         event_tx: &EventSink,
     ) {
-        // Scan for OSC sequences, then use their offsets to capture command
-        // output without the shell's marks.
-        self.scanner.scan(bytes);
-        let osc_events = self.scanner.drain_event_spans();
-        let skips = self.scanner.drain_skips();
+        let scanned = self.scan(bytes);
+        self.apply(
+            term,
+            bytes,
+            scanned,
+            blocks,
+            history,
+            history_context,
+            event_tx,
+        );
+    }
+
+    /// Hand one read of PTY output to the terminal, doing what was scanned
+    /// in it where it stands: the sequences' offsets leave the shell's marks
+    /// out of the command output captured.
+    #[allow(clippy::too_many_arguments)]
+    fn apply<T: EventListener>(
+        &mut self,
+        term: &mut Term<T>,
+        bytes: &[u8],
+        scanned: Scanned,
+        blocks: &Mutex<CommandBlockTracker>,
+        history: &Mutex<CommandHistoryStore>,
+        history_context: &CommandHistoryContext,
+        event_tx: &EventSink,
+    ) {
+        let Scanned {
+            events: osc_events,
+            skips,
+        } = scanned;
         let n = bytes.len();
         let mut output_cursor = 0usize;
         let mut parsed = 0usize;
@@ -520,12 +672,11 @@ impl OutputPipeline {
                     }
                 }
                 OscEvent::DeviceAttributes => {
-                    let _ = event_tx.send(TerminalEvent::PtyWrite(DEVICE_ATTRIBUTES.into()));
+                    self.replies.send(DEVICE_ATTRIBUTES.into());
                 }
                 OscEvent::CellSizeRequest => {
                     let (width, height) = self.cell_size();
-                    let _ =
-                        event_tx.send(TerminalEvent::PtyWrite(format!("\x1b[6;{height};{width}t")));
+                    self.replies.send(format!("\x1b[6;{height};{width}t"));
                 }
             }
 
@@ -627,6 +778,11 @@ impl OutputPipeline {
         newlines: usize,
     ) {
         let history = term.grid().history_size();
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        if history < history_before || alt_screen != self.alt_screen {
+            self.alt_screen = alt_screen;
+            self.changes.moved();
+        }
         let mut evicted = trim_scrollback(term, self.max_scrollback);
         if evicted > 0 && history >= self.max_scrollback + SCROLLBACK_HEADROOM {
             // The headroom filled up (escape sequences that scroll a screen
@@ -1033,6 +1189,67 @@ fn pty_password_input(fd: std::os::unix::io::RawFd) -> bool {
     (lflag & libc::ECHO) == 0 && (lflag & libc::ICANON) != 0
 }
 
+/// Held while a shell is started, by each terminal's reader thread in turn.
+/// macOS can't open a PTY that's already closed on exec, so a shell started
+/// beside another could keep the other's PTY open past its end.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+/// The shell's process and its PTY, as the reader thread has them.
+struct ShellProcess {
+    /// 0 without one.
+    pid: AtomicU32,
+    /// The PTY master, -1 without one.
+    master_fd: AtomicI32,
+}
+
+impl ShellProcess {
+    fn new() -> Self {
+        Self {
+            pid: AtomicU32::new(0),
+            master_fd: AtomicI32::new(-1),
+        }
+    }
+
+    fn started(&self, pid: u32, master_fd: i32) {
+        self.pid.store(pid, Ordering::Release);
+        self.master_fd.store(master_fd, Ordering::Release);
+    }
+
+    fn gone(&self) {
+        self.master_fd.store(-1, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.pid.load(Ordering::Acquire)).filter(|pid| *pid != 0)
+    }
+
+    fn master_fd(&self) -> Option<i32> {
+        Some(self.master_fd.load(Ordering::Acquire)).filter(|fd| *fd >= 0)
+    }
+}
+
+/// Say in the grid why there's no shell, and that there won't be one.
+fn start_failed(
+    term: &FairMutex<Term<EventProxy>>,
+    changes: &GridChanges,
+    event_tx: &EventSink,
+    error: &str,
+) {
+    log::error!("the shell couldn't be started: {error}");
+    let text: String = error.chars().filter(|c| !c.is_control()).collect();
+    {
+        let mut term = term.lock();
+        let mut processor: Processor = Processor::new();
+        processor.advance(
+            &mut *term,
+            format!("The shell couldn't be started: {text}\r\n").as_bytes(),
+        );
+        changes.written();
+    }
+    let _ = event_tx.send(TerminalEvent::StartFailed);
+}
+
 fn spawn_pty(pty_options: &PtyOptions, window_size: WindowSize) -> io::Result<tty::Pty> {
     // The shell's environment is trimmed by `env -u` (see to_pty_options),
     // not by changing this process's environment.
@@ -1138,6 +1355,31 @@ enum BackendMsg {
         cell_height: u16,
     },
     Shutdown,
+}
+
+/// Where a resize goes: the shell's PTY, or the size to open it with.
+enum PtyWindow<'a> {
+    Open(&'a mut tty::Pty),
+    ToOpen(&'a mut WindowSize),
+}
+
+/// The next queued command. Of resizes one after another only the last
+/// counts: each reflows the whole scrollback, so a window's edge dragged
+/// faster than that would otherwise leave the terminal resizing long after.
+/// The command found behind them waits in `held`.
+fn next_command(queue: &Receiver<BackendMsg>, held: &mut Option<BackendMsg>) -> Option<BackendMsg> {
+    let mut msg = held.take().or_else(|| queue.try_recv().ok())?;
+    while matches!(msg, BackendMsg::Resize { .. }) {
+        match queue.try_recv() {
+            Ok(next @ BackendMsg::Resize { .. }) => msg = next,
+            Ok(other) => {
+                *held = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    Some(msg)
 }
 
 /// Input waiting for the program past which the terminal's own answers to
@@ -1253,7 +1495,8 @@ pub fn wait_for_closed_terminals() {
 pub struct TerminalBackend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     cmd_tx: Sender<BackendMsg>,
-    poller: Arc<Poller>,
+    /// None when the system had none to give, so there's no shell either.
+    poller: Option<Arc<Poller>>,
     event_rx: Receiver<TerminalEvent>,
     read_thread: Mutex<Option<JoinHandle<()>>>,
     reader_state: ReaderState,
@@ -1264,7 +1507,7 @@ pub struct TerminalBackend {
     colors: ConfiguredColors,
     /// Palette snapshot shared with the `EventProxy` for OSC color queries.
     query_colors: Arc<RwLock<[RgbColor; 269]>>,
-    child_pid: u32,
+    shell: Arc<ShellProcess>,
     search: Mutex<TerminalSearch>,
     blocks: Arc<Mutex<CommandBlockTracker>>,
     history: Arc<Mutex<CommandHistoryStore>>,
@@ -1276,10 +1519,14 @@ pub struct TerminalBackend {
     /// changes alacritty's damage tracker does not cover (selection, search
     /// highlights, colors, focus). Starts true so the first frame paints fully.
     force_full_damage: AtomicBool,
+    /// The viewport has a row more than the screen (`set_extra_row`).
+    extra_row: AtomicBool,
+    /// What the reader thread has done to the grid.
+    changes: Arc<GridChanges>,
+    /// `changes.version` at the last `take_damage()`.
+    damage_version: AtomicU64,
     /// Wakes the frontend when events arrive (see `set_wakeup_callback`).
     notifier: Arc<WakeNotifier>,
-    /// The PTY master, or -1 after the reader thread has closed it.
-    master_fd: Arc<AtomicI32>,
     /// Images programs sent, shared with the reader thread.
     images: Arc<Mutex<ImageStore>>,
     images_enabled: Arc<AtomicBool>,
@@ -1388,14 +1635,17 @@ fn coalesce_events(events: Vec<TerminalEvent>) -> Vec<TerminalEvent> {
 }
 
 impl TerminalBackend {
-    /// Create a new terminal backend and spawn a shell process.
+    /// Create a new terminal backend. Its reader thread starts the shell,
+    /// so the caller doesn't wait for that; input, resizes and `close` work
+    /// meanwhile. If it can't be started, the grid says so
+    /// (`TerminalEvent::StartFailed`).
     pub fn new(
         config: TerminalConfig,
         cols: u16,
         rows: u16,
         cell_width: u16,
         cell_height: u16,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let (raw_event_tx, event_rx) = crossbeam_channel::unbounded();
         let notifier = Arc::new(WakeNotifier::new());
         let event_tx = EventSink {
@@ -1408,8 +1658,10 @@ impl TerminalBackend {
 
         let colors = ConfiguredColors::from_config(&config);
         let query_colors = Arc::new(RwLock::new(colors.palette));
+        let replies = Replies(cmd_tx.clone());
         let proxy = EventProxy {
             event_tx: event_tx.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::clone(&wakeup_pending),
             query_colors: Arc::clone(&query_colors),
         };
@@ -1448,22 +1700,9 @@ impl TerminalBackend {
             cell_width,
             cell_height,
         };
-        let mut pty = spawn_pty(&pty_options, window_size)
-            .map_err(|e| format!("Failed to create PTY: {e}"))?;
-        let child_pid = pty.child().id();
-        let master_fd = {
-            use std::os::unix::io::AsRawFd;
-            Arc::new(AtomicI32::new(pty.reader().as_raw_fd()))
-        };
-        let master_fd_clone = Arc::clone(&master_fd);
-        let history_context = CommandHistoryContext {
-            session_id: Some(format!("terminal:{child_pid}")),
-            shell: shell_name_from_path(&config.shell_path),
-            git_branch: None,
-        };
-
-        let poller =
-            Arc::new(Poller::new().map_err(|e| format!("Failed to create PTY poller: {e}"))?);
+        let shell = Arc::new(ShellProcess::new());
+        let shell_clone = Arc::clone(&shell);
+        let shell_name = shell_name_from_path(&config.shell_path);
 
         let mut tracker = CommandBlockTracker::new();
         if let Some(row) = restored_end {
@@ -1486,40 +1725,49 @@ impl TerminalBackend {
         let term_clone = Arc::clone(&term);
         let blocks_clone = Arc::clone(&blocks);
         let history_clone = Arc::clone(&history);
+        let changes = Arc::new(GridChanges::default());
+        let changes_clone = Arc::clone(&changes);
         let wakeup_pending_clone = Arc::clone(&wakeup_pending);
         let password_input_clone = Arc::clone(&password_input);
-        let poller_clone = Arc::clone(&poller);
+        let failed_tx = event_tx.clone();
         let reader_state = ReaderState::default();
         let done = ReaderDone(reader_state.clone());
+        // Here rather than on the thread, so whatever is queued meanwhile
+        // can wake it.
+        let poller = Poller::new().map(Arc::new);
+        let shared_poller = poller.as_ref().ok().cloned();
         let read_thread = std::thread::Builder::new()
             .name("impulse-pty-reader".into())
             .spawn(move || {
                 let _done = done;
                 Self::read_loop(
-                    master_fd_clone,
-                    pty,
+                    shell_clone,
+                    (pty_options, window_size),
                     term_clone,
                     event_tx,
                     cmd_rx,
-                    poller_clone,
+                    poller,
                     blocks_clone,
                     history_clone,
-                    history_context,
+                    shell_name,
                     wakeup_pending_clone,
+                    changes_clone,
                     password_input_clone,
                     max_scrollback,
                     shell_nonce,
                     (images_clone, images_enabled_clone, cell_pixels_clone),
+                    replies,
                 );
             })
-            .map_err(|e| format!("Failed to spawn read thread: {e}"))?;
+            .inspect_err(|error| start_failed(&term, &changes, &failed_tx, &error.to_string()))
+            .ok();
 
-        Ok(Self {
+        Self {
             term,
             cmd_tx,
-            poller,
+            poller: shared_poller,
             event_rx,
-            read_thread: Mutex::new(Some(read_thread)),
+            read_thread: Mutex::new(read_thread),
             reader_state,
             cols,
             rows,
@@ -1527,38 +1775,49 @@ impl TerminalBackend {
             cell_height,
             colors,
             query_colors,
-            child_pid,
+            shell,
             search: Mutex::new(TerminalSearch::new()),
             blocks,
             history,
             wakeup_pending,
             password_input,
             force_full_damage: AtomicBool::new(true),
+            extra_row: AtomicBool::new(false),
+            changes,
+            damage_version: AtomicU64::new(0),
             notifier,
-            master_fd,
             images,
             images_enabled,
             cell_pixels,
-        })
+        }
     }
 
-    /// The PTY read loop — runs on a dedicated thread.
+    /// Wake the reader thread for what was queued.
+    fn wake_reader(&self) {
+        if let Some(poller) = &self.poller {
+            let _ = poller.notify();
+        }
+    }
+
+    /// The PTY read loop — runs on a dedicated thread. Starts the shell
+    /// first, unless the terminal was closed by then.
     ///
     /// Reads bytes from the PTY, scans for OSC sequences, feeds data to
     /// alacritty's terminal state machine, and processes commands from the
     /// main thread (input, resize, shutdown).
     #[allow(clippy::too_many_arguments)]
     fn read_loop(
-        master_fd: Arc<AtomicI32>,
-        mut pty: tty::Pty,
+        shell: Arc<ShellProcess>,
+        (pty_options, mut window_size): (PtyOptions, WindowSize),
         term: Arc<FairMutex<Term<EventProxy>>>,
         event_tx: EventSink,
         cmd_rx: Receiver<BackendMsg>,
-        poller: Arc<Poller>,
+        poller: io::Result<Arc<Poller>>,
         blocks: Arc<Mutex<CommandBlockTracker>>,
         history: Arc<Mutex<CommandHistoryStore>>,
-        history_context: CommandHistoryContext,
+        shell_name: Option<String>,
         wakeup_pending: Arc<AtomicBool>,
+        changes: Arc<GridChanges>,
         password_input: Arc<AtomicBool>,
         max_scrollback: usize,
         shell_nonce: String,
@@ -1567,47 +1826,20 @@ impl TerminalBackend {
             Arc<AtomicBool>,
             Arc<AtomicU32>,
         ),
+        replies: Replies,
     ) {
-        // Invalidate the shared master fd before `pty` (a parameter, dropped
-        // after every local) closes it, so it's never queried once reused.
-        struct ForgetFd(Arc<AtomicI32>);
-        impl Drop for ForgetFd {
-            fn drop(&mut self) {
-                self.0.store(-1, Ordering::Release);
-            }
-        }
-        let _forget_fd = ForgetFd(master_fd);
-        // Make sure the child is gone before `pty` waits for it on drop.
-        struct StopChild(u32, i32);
-        impl Drop for StopChild {
-            fn drop(&mut self) {
-                stop_child(self.0, self.1);
-            }
-        }
-        let _stop_child = {
-            use std::os::unix::io::AsRawFd;
-            StopChild(pty.child().id(), pty.reader().as_raw_fd())
-        };
-
         let mut buf = [0u8; 0x10000]; // 64KB read buffer
-        let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback).with_images(
-            Arc::clone(&images),
-            images_enabled,
-            cell_pixels,
-        );
+        let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback, replies)
+            .with_images(Arc::clone(&images), images_enabled, cell_pixels)
+            .with_changes(Arc::clone(&changes));
 
-        #[cfg(unix)]
-        let master_fd = {
-            use std::os::unix::io::AsRawFd;
-            pty.reader().as_raw_fd()
-        };
         let mut password_input_active = false;
 
         let mut pending_input: VecDeque<u8> = VecDeque::new();
 
         // Helper closure: process a single BackendMsg. Returns false on Shutdown.
         let handle_cmd =
-            |msg: BackendMsg, pty: &mut tty::Pty, pending_input: &mut VecDeque<u8>| -> bool {
+            |msg: BackendMsg, window: PtyWindow, pending_input: &mut VecDeque<u8>| -> bool {
                 match msg {
                     BackendMsg::Input(data) => {
                         queue_input(pending_input, data, false);
@@ -1629,17 +1861,84 @@ impl TerminalBackend {
                             cell_width,
                             cell_height,
                         };
-                        pty.on_resize(ws);
+                        match window {
+                            PtyWindow::Open(pty) => pty.on_resize(ws),
+                            PtyWindow::ToOpen(size) => *size = ws,
+                        }
                         let size = TermSize {
                             columns: cols as usize,
                             screen_lines: rows as usize,
                         };
-                        resize_term(&mut term.lock(), &blocks, &images, size, max_scrollback);
+                        {
+                            let mut term = term.lock();
+                            resize_term(&mut term, &blocks, &images, size, max_scrollback);
+                            changes.moved();
+                            changes.touched();
+                        }
+                        // The frontend drew its frame before this landed.
+                        send_wakeup(&event_tx, &wakeup_pending);
                         true
                     }
                     BackendMsg::Shutdown => false,
                 }
             };
+
+        let mut held = None;
+        let spawned = {
+            let _turn = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
+            // What was asked for while the thread started or waited its turn.
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
+                let window = PtyWindow::ToOpen(&mut window_size);
+                if !handle_cmd(msg, window, &mut pending_input) {
+                    return;
+                }
+            }
+            poller.and_then(|poller| Ok((spawn_pty(&pty_options, window_size)?, poller)))
+        };
+        let (mut pty, poller) = match spawned {
+            Ok(started) => started,
+            Err(error) => {
+                start_failed(&term, &changes, &event_tx, &error.to_string());
+                // What it says still follows the pane's size.
+                while let Some(msg) = held.take().or_else(|| cmd_rx.recv().ok()) {
+                    let window = PtyWindow::ToOpen(&mut window_size);
+                    if !handle_cmd(msg, window, &mut pending_input) {
+                        break;
+                    }
+                    pending_input.clear();
+                }
+                return;
+            }
+        };
+        let pid = pty.child().id();
+        let master_fd = {
+            use std::os::unix::io::AsRawFd;
+            pty.reader().as_raw_fd()
+        };
+        // Known before any output of the shell's is handled.
+        shell.started(pid, master_fd);
+        // Forgotten before `pty` (dropped after what's declared below it)
+        // closes the fd and reaps the shell, so neither is used once reused.
+        struct Forget(Arc<ShellProcess>);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                self.0.gone();
+            }
+        }
+        let _forget = Forget(shell);
+        // Make sure the child is gone before `pty` waits for it on drop.
+        struct StopChild(u32, i32);
+        impl Drop for StopChild {
+            fn drop(&mut self) {
+                stop_child(self.0, self.1);
+            }
+        }
+        let _stop_child = StopChild(pid, master_fd);
+        let history_context = CommandHistoryContext {
+            session_id: Some(format!("terminal:{pid}")),
+            shell: shell_name,
+            git_branch: None,
+        };
 
         let poll_opts = PollMode::Level;
         let mut interest = PollingEvent::readable(0);
@@ -1653,9 +1952,10 @@ impl TerminalBackend {
         let mut writable_registered = false;
 
         'event_loop: loop {
-            // Drain all pending commands first (non-blocking).
-            while let Ok(msg) = cmd_rx.try_recv() {
-                if !handle_cmd(msg, &mut pty, &mut pending_input) {
+            // Drain all pending commands first (non-blocking), among them
+            // the answers to queries in the output just read.
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
+                if !handle_cmd(msg, PtyWindow::Open(&mut pty), &mut pending_input) {
                     break 'event_loop;
                 }
             }
@@ -1697,15 +1997,19 @@ impl TerminalBackend {
 
             if events.is_empty() && sync_deadline.is_some_and(|deadline| Instant::now() >= deadline)
             {
-                pipeline.stop_sync(&mut term.lock(), &blocks);
+                {
+                    let mut term = term.lock();
+                    pipeline.stop_sync(&mut term, &blocks);
+                    changes.written();
+                }
                 send_wakeup(&event_tx, &wakeup_pending);
                 continue;
             }
 
             // A command-channel notify wakes the poller with no events. Drain
             // commands immediately instead of waiting for the next PTY event.
-            while let Ok(msg) = cmd_rx.try_recv() {
-                if !handle_cmd(msg, &mut pty, &mut pending_input) {
+            while let Some(msg) = next_command(&cmd_rx, &mut held) {
+                if !handle_cmd(msg, PtyWindow::Open(&mut pty), &mut pending_input) {
                     break 'event_loop;
                 }
             }
@@ -1755,14 +2059,20 @@ impl TerminalBackend {
                             // Hold the term lock across the chunk so block row
                             // marks are recorded against the exact grid state at
                             // each shell-integration mark.
-                            pipeline.process(
-                                &mut term.lock(),
-                                &buf[..n],
-                                &blocks,
-                                &history,
-                                &history_context,
-                                &event_tx,
-                            );
+                            {
+                                let scanned = pipeline.scan(&buf[..n]);
+                                let mut term = term.lock();
+                                pipeline.apply(
+                                    &mut term,
+                                    &buf[..n],
+                                    scanned,
+                                    &blocks,
+                                    &history,
+                                    &history_context,
+                                    &event_tx,
+                                );
+                                changes.written();
+                            }
 
                             // Notify frontend of content change.
                             send_wakeup(&event_tx, &wakeup_pending);
@@ -1807,7 +2117,7 @@ impl TerminalBackend {
     pub fn write(&self, data: &[u8]) {
         if !data.is_empty() {
             let _ = self.cmd_tx.send(BackendMsg::Input(data.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -1817,7 +2127,7 @@ impl TerminalBackend {
     pub fn reply(&self, data: &[u8]) {
         if !data.is_empty() {
             let _ = self.cmd_tx.send(BackendMsg::Reply(data.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -1846,20 +2156,28 @@ impl TerminalBackend {
             cell_width,
             cell_height,
         });
-        let _ = self.poller.notify();
+        self.wake_reader();
     }
 
-    /// Poll for terminal events (non-blocking).
     /// Call `callback` (from the PTY reader thread) when events are waiting
-    /// to be polled — at most once between polls. Lets the frontend sleep
+    /// to be polled — at most once between polls, and once more, with
+    /// `true`, when one of them shouldn't wait: a prompt, a command's end, a
+    /// password being read, the shell's exit. Lets the frontend sleep
     /// instead of polling on a timer. `None` removes it; once this returns,
     /// the previous callback is no longer running.
-    pub fn set_wakeup_callback(&self, callback: Option<Box<dyn Fn() + Send + Sync>>) {
+    pub fn set_wakeup_callback(&self, callback: Option<Box<dyn Fn(bool) + Send + Sync>>) {
         if let Ok(mut slot) = self.notifier.callback.lock() {
             *slot = callback;
+            // Events that came before it.
+            if let Some(callback) = slot.as_ref() {
+                if !self.notifier.armed.load(Ordering::Acquire) {
+                    callback(!self.notifier.urgent_armed.load(Ordering::Acquire));
+                }
+            }
         }
     }
 
+    /// Poll for terminal events (non-blocking).
     pub fn poll_events(&self) -> Vec<TerminalEvent> {
         // Re-arm before draining (see `WakeNotifier`).
         self.notifier.arm();
@@ -1867,13 +2185,6 @@ impl TerminalBackend {
         let mut emitted_wakeup = false;
         while let Ok(ev) = self.event_rx.try_recv() {
             match &ev {
-                TerminalEvent::PtyWrite(text) => {
-                    // PtyWrite responses need to go back to the PTY.
-                    let _ = self
-                        .cmd_tx
-                        .send(BackendMsg::Reply(text.as_bytes().to_vec()));
-                    let _ = self.poller.notify();
-                }
                 TerminalEvent::Wakeup => {
                     self.wakeup_pending.store(false, Ordering::Release);
                     if !emitted_wakeup {
@@ -1903,6 +2214,32 @@ impl TerminalBackend {
             .unwrap_or_default()
     }
 
+    /// Whether there are command blocks.
+    pub fn has_command_blocks(&self) -> bool {
+        self.blocks
+            .lock()
+            .is_ok_and(|blocks| blocks.iter_blocks().next().is_some())
+    }
+
+    /// The newest command block, running or not, without its output.
+    pub fn last_command_block(&self) -> Option<TerminalCommandBlockSummary> {
+        let blocks = self.blocks.lock().ok()?;
+        let block = blocks.iter_blocks().next_back()?;
+        Some(block.into())
+    }
+
+    /// The newest command there is, blank ones aside.
+    pub fn latest_command(&self) -> Option<String> {
+        let blocks = self.blocks.lock().ok()?;
+        blocks.latest_command().map(str::to_string)
+    }
+
+    /// The output of the newest command block that printed any.
+    pub fn latest_output(&self) -> Option<String> {
+        let blocks = self.blocks.lock().ok()?;
+        blocks.latest_output().map(str::to_string)
+    }
+
     /// One command block with its captured output.
     pub fn command_block(&self, id: u64) -> Option<TerminalCommandBlock> {
         self.blocks
@@ -1921,7 +2258,7 @@ impl TerminalBackend {
             let grid = term.grid();
             (
                 *term.mode(),
-                term.screen_lines(),
+                self.viewport_rows(&term),
                 grid.display_offset() as i64,
                 grid.history_size() as i64,
                 i64::from(grid.cursor.point.line.0),
@@ -2063,7 +2400,7 @@ impl TerminalBackend {
             let grid = term.grid();
             (
                 term.mode().contains(TermMode::ALT_SCREEN),
-                term.screen_lines(),
+                self.viewport_rows(&term),
                 grid.display_offset(),
                 grid.history_size(),
                 grid.cursor.point.line.0,
@@ -2163,7 +2500,7 @@ impl TerminalBackend {
         let mode = content.mode;
         let cursor = content.cursor;
         let num_cols = term.columns();
-        let num_lines = term.screen_lines();
+        let num_lines = self.viewport_rows(&term);
         // When the viewport is scrolled into history, `display_iter` emits
         // points with negative line numbers. Shift by `display_offset` so
         // each cell maps to a 0-based viewport row.
@@ -2224,7 +2561,7 @@ impl TerminalBackend {
         let mut search_ranges = self
             .search
             .lock()
-            .map(|mut s| s.visible_matches(&term))
+            .map(|mut s| s.visible_matches(&term, num_lines))
             .unwrap_or_default();
         // The header counts each kind in a u16 (grid_buffer_size reserves
         // that much at most).
@@ -2272,7 +2609,21 @@ impl TerminalBackend {
         let mut last_contrast: Option<(RgbColor, RgbColor, RgbColor)> = None;
         // Image placeholders continue from the cell to their left.
         let mut placeholders = (i32::MIN, graphics::PlaceholderRow::default());
-        for indexed in content.display_iter {
+        let grid = term.grid();
+        let extra = (term.screen_lines()..num_lines).flat_map(|row| {
+            let line = alacritty_terminal::index::Line(row as i32 - display_offset);
+            (0..num_cols).map(move |col| {
+                let point = alacritty_terminal::index::Point::new(
+                    line,
+                    alacritty_terminal::index::Column(col),
+                );
+                alacritty_terminal::grid::Indexed {
+                    point,
+                    cell: &grid[point],
+                }
+            })
+        });
+        for indexed in content.display_iter.chain(extra) {
             let row_i32 = indexed.point.line.0 + display_offset;
             let col = indexed.point.column.0;
             if row_i32 >= 0 && (row_i32 as usize) < num_lines && col < num_cols {
@@ -2350,7 +2701,7 @@ impl TerminalBackend {
         // thread). This prevents a race where the buffer is allocated for the
         // old grid size, then write_grid_to_buffer() sees the new (larger)
         // grid and returns 0 because the buffer is too small.
-        let lines = self.rows;
+        let lines = self.rows.saturating_add(1);
         let cols = self.cols;
         // Selection can produce at most one range per visible line. Search can
         // produce one range per visible cell for dense or single-character
@@ -2363,19 +2714,36 @@ impl TerminalBackend {
     /// Take the damage accumulated since the last call and reset tracking.
     ///
     /// Returns `None` when the entire viewport must be repainted, or
-    /// `Some(rows)` with the viewport row indices that changed. Selection,
+    /// `Some(rows)` with the viewport row indices that changed, none when
+    /// nothing did. alacritty reports the cursor's row every time, changed
+    /// or not, so its rows count only once the reader thread has touched
+    /// the grid (`GridChanges::version`); telling by the cells reported wouldn't
+    /// do, as a character written in the last column damages the cursor's
+    /// cell alone. Selection,
     /// search highlights, color, and focus changes are not covered by
     /// alacritty's damage tracker, so the methods mutating that state set
     /// `force_full_damage` and this method honours it.
     pub fn take_damage(&self) -> Option<Vec<u16>> {
         let force_full = self.force_full_damage.swap(false, Ordering::Relaxed);
         let mut term = self.term.lock();
+        let version = self.changes.version.load(Ordering::Relaxed);
+        let changed = self.damage_version.swap(version, Ordering::Relaxed) != version;
         let result = collect_term_damage(&mut term);
-        if force_full {
-            None
-        } else {
-            result
+        match result {
+            _ if force_full => None,
+            // Scrolled: alacritty's own full damage.
+            None => None,
+            Some(_) if !changed => Some(Vec::new()),
+            // alacritty leaves out the line below the screen's.
+            Some(_) if self.viewport_rows(&term) > term.screen_lines() => None,
+            rows => rows,
         }
+    }
+
+    /// A number that moves with the program's output, and not with a
+    /// resize, scrolling or a selection, which are damage as well.
+    pub fn output_version(&self) -> u64 {
+        self.changes.output.load(Ordering::Relaxed)
     }
 
     /// Force the next `take_damage()` to report full damage.
@@ -2490,7 +2858,7 @@ impl TerminalBackend {
         } else {
             images.row_base() + grid.history_size() as i64
         };
-        images.layer(alt, top, grid.display_offset(), grid.screen_lines())
+        images.layer(alt, top, grid.display_offset(), self.viewport_rows(&term))
     }
 
     /// An image's pixels, once it's decoded.
@@ -2512,6 +2880,20 @@ impl TerminalBackend {
         self.term
             .lock()
             .scroll_display(alacritty_terminal::grid::Scroll::Delta(delta));
+    }
+
+    /// Have the viewport go on for one row below the screen's height, for a
+    /// frontend scrolling by less than a row: the grid, the blocks, matches
+    /// and images then include that row. Only while scrolled back, as there
+    /// is none below the last.
+    pub fn set_extra_row(&self, extra: bool) {
+        self.extra_row.store(extra, Ordering::Relaxed);
+    }
+
+    /// The rows the viewport shows: the screen's, and the extra one.
+    fn viewport_rows<T>(&self, term: &Term<T>) -> usize {
+        let extra = self.extra_row.load(Ordering::Relaxed) && term.grid().display_offset() > 0;
+        term.screen_lines() + usize::from(extra)
     }
 
     /// How far the viewport is scrolled back into the scrollback, in lines
@@ -2581,7 +2963,7 @@ impl TerminalBackend {
     pub fn hyperlink_at(&self, col: usize, row: usize) -> Option<String> {
         let term = self.term.lock();
         let grid = term.grid();
-        if row >= grid.screen_lines() || col >= grid.columns() {
+        if row >= self.viewport_rows(&term) || col >= grid.columns() {
             return None;
         }
         let point = viewport_point(&term, col, row);
@@ -2602,18 +2984,17 @@ impl TerminalBackend {
         (self.cols, self.rows)
     }
 
-    /// Get the PID of the child shell process.
-    pub fn child_pid(&self) -> u32 {
-        self.child_pid
+    /// The shell's process id: None until the reader thread has started it,
+    /// and once it's gone.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.shell.pid()
     }
 
     /// The process group in the foreground of the PTY (the shell itself, or
-    /// the program it's running), or None once the terminal has closed.
+    /// the program it's running), or None before the shell has started and
+    /// once the terminal has closed.
     pub fn foreground_pid(&self) -> Option<i32> {
-        let fd = self.master_fd.load(Ordering::Acquire);
-        if fd < 0 {
-            return None;
-        }
+        let fd = self.shell.master_fd()?;
         let pgid = unsafe { libc::tcgetpgrp(fd) };
         (pgid > 0).then_some(pgid)
     }
@@ -2640,7 +3021,7 @@ impl TerminalBackend {
         if emit {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             let _ = self.cmd_tx.send(BackendMsg::Input(seq.to_vec()));
-            let _ = self.poller.notify();
+            self.wake_reader();
         }
     }
 
@@ -2650,7 +3031,7 @@ impl TerminalBackend {
     pub fn close(&self) {
         self.reader_state.closing();
         let _ = self.cmd_tx.send(BackendMsg::Shutdown);
-        let _ = self.poller.notify();
+        self.wake_reader();
         // Dropping the handle detaches the thread.
         drop(self.read_thread.lock().ok().and_then(|mut h| h.take()));
     }
@@ -2660,7 +3041,7 @@ impl TerminalBackend {
     /// process or PTY close hangs.
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(BackendMsg::Shutdown);
-        let _ = self.poller.notify();
+        self.wake_reader();
         let handle = self.read_thread.lock().ok().and_then(|mut h| h.take());
         if let Some(handle) = handle {
             let (done_tx, done_rx) = mpsc::channel();
@@ -2684,47 +3065,46 @@ impl TerminalBackend {
         }
     }
 
-    /// Search for a regex pattern in the terminal. Returns the first match.
+    /// Search for a regex pattern in the terminal. Returns the first match
+    /// from the top of the viewport on when it's near; `search_job` does the
+    /// rest.
     pub fn search(&self, pattern: &str) -> SearchResult {
-        self.mark_force_full_damage();
-        let mut term = self.term.lock();
-        let Ok(mut search) = self.search.lock() else {
-            return SearchResult::no_match();
-        };
-        let result = search.search(&term, pattern);
-        Self::reveal_match(&mut term, &search, result)
+        self.search_with(|search, term, rows| search.search(term, rows, pattern))
     }
 
     /// Find the next search match after the current one.
     pub fn search_next(&self) -> SearchResult {
-        self.mark_force_full_damage();
-        let mut term = self.term.lock();
-        let Ok(mut search) = self.search.lock() else {
-            return SearchResult::no_match();
-        };
-        let result = search.search_next(&term);
-        Self::reveal_match(&mut term, &search, result)
+        self.search_with(TerminalSearch::search_next)
     }
 
     /// Find the previous search match before the current one.
     pub fn search_prev(&self) -> SearchResult {
+        self.search_with(TerminalSearch::search_prev)
+    }
+
+    /// Run a search, and scroll what it found into view.
+    fn search_with(
+        &self,
+        run: impl FnOnce(&mut TerminalSearch, &Term<EventProxy>, &Rows) -> SearchResult,
+    ) -> SearchResult {
         self.mark_force_full_damage();
         let mut term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
         let Ok(mut search) = self.search.lock() else {
             return SearchResult::no_match();
         };
-        let result = search.search_prev(&term);
-        Self::reveal_match(&mut term, &search, result)
+        let result = run(&mut search, &term, &rows);
+        Self::reveal_match(&mut term, search.current_match(&rows), result)
     }
 
     /// Scroll a match found in the scrollback into view; the result's row is
     /// then relative to the new viewport.
     fn reveal_match(
         term: &mut Term<EventProxy>,
-        search: &TerminalSearch,
+        current: Option<alacritty_terminal::index::Point>,
         result: SearchResult,
     ) -> SearchResult {
-        let Some(start) = search.current_match() else {
+        let Some(start) = current else {
             return result;
         };
         let before = term.grid().display_offset() as i32;
@@ -2739,12 +3119,48 @@ impl TerminalBackend {
         }
     }
 
-    /// Match count and position for the current search.
+    /// What's left to do of the search, if anything, for a background
+    /// thread: run `SearchJob::next` until there's no more, handing each
+    /// step to `search_progress`.
+    pub fn search_job(&self) -> Option<SearchJob> {
+        let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        let look = SearchedTerm {
+            term: Arc::clone(&self.term),
+            blocks: Arc::clone(&self.blocks),
+            changes: Arc::clone(&self.changes),
+        };
+        self.search.lock().ok()?.job(&rows, look)
+    }
+
+    /// Take what a job found, scrolling a first match into view. One from
+    /// before the search changed is ignored.
+    pub fn search_progress(&self, step: SearchStep) {
+        self.mark_force_full_damage();
+        let mut term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
+        let Ok(mut search) = self.search.lock() else {
+            return;
+        };
+        if search.progress(&rows, step) {
+            let current = search.current_match(&rows);
+            Self::reveal_match(&mut term, current, SearchResult::no_match());
+        }
+    }
+
+    /// Whether the current search's matches are still to be counted:
+    /// `search_stats` says nothing until a job has.
+    pub fn search_counting(&self) -> bool {
+        self.search.lock().is_ok_and(|search| search.counting())
+    }
+
+    /// Match count, as last counted, and position for the current search.
     pub fn search_stats(&self) -> SearchStats {
         let term = self.term.lock();
+        let rows = self.changes.rows(&term, &self.blocks);
         self.search
             .lock()
-            .map(|mut search| search.stats(&term, 9_999))
+            .map(|search| search.stats(&rows))
             .unwrap_or_default()
     }
 
@@ -2759,6 +3175,8 @@ impl TerminalBackend {
 
 impl Drop for TerminalBackend {
     fn drop(&mut self) {
+        // Jobs still counting stop.
+        self.search_clear();
         self.shutdown();
     }
 }
@@ -2905,8 +3323,8 @@ fn convert_flags(flags: AlacFlags) -> CellFlags {
 mod tests {
     use super::{
         apply_minimum_contrast, collect_term_damage, contrast_ratio, flush_pending_input,
-        queue_input, send_wakeup, ConfiguredColors, EventProxy, EventSink, TermSize, WakeNotifier,
-        MAX_PENDING_REPLIES,
+        queue_input, send_wakeup, BackendMsg, ConfiguredColors, EventProxy, EventSink, Replies,
+        TermSize, WakeNotifier, MAX_PENDING_REPLIES,
     };
     use crate::config::{TerminalColors, TerminalConfig};
     use crate::event::TerminalEvent;
@@ -3009,6 +3427,20 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
     }
 
+    /// Where a program's answers go, and what was sent there.
+    fn test_replies() -> (Replies, impl Fn() -> Vec<String>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sent = move || {
+            rx.try_iter()
+                .filter_map(|msg| match msg {
+                    BackendMsg::Reply(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                    _ => None,
+                })
+                .collect()
+        };
+        (Replies(tx), sent)
+    }
+
     fn test_sink() -> (EventSink, crossbeam_channel::Receiver<TerminalEvent>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let sink = EventSink {
@@ -3024,7 +3456,7 @@ mod tests {
         let (sink, _rx) = test_sink();
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        *sink.notifier.callback.lock().unwrap() = Some(Box::new(move || {
+        *sink.notifier.callback.lock().unwrap() = Some(Box::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
 
@@ -3041,6 +3473,63 @@ mod tests {
         sink.notifier.arm();
         sink.send(TerminalEvent::Bell);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn resizes_in_a_row_become_the_last_one() {
+        use super::{next_command, BackendMsg};
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let resize = |cols| BackendMsg::Resize {
+            cols,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let input = |text: &str| BackendMsg::Input(text.into());
+        for msg in [
+            resize(1),
+            resize(2),
+            input("a"),
+            input("b"),
+            resize(3),
+            resize(4),
+            resize(5),
+            BackendMsg::Shutdown,
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let mut held = None;
+        let order: Vec<String> = std::iter::from_fn(|| next_command(&rx, &mut held))
+            .map(|msg| match msg {
+                BackendMsg::Resize { cols, .. } => cols.to_string(),
+                BackendMsg::Input(text) => String::from_utf8(text).unwrap(),
+                BackendMsg::Shutdown => "end".into(),
+                BackendMsg::Reply(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, ["2", "a", "b", "5", "end"]);
+        assert!(held.is_none());
+    }
+
+    #[test]
+    fn an_urgent_event_wakes_once_more_before_the_poll() {
+        let (sink, _rx) = test_sink();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        *sink.notifier.callback.lock().unwrap() =
+            Some(Box::new(move |urgent| seen.lock().unwrap().push(urgent)));
+
+        sink.send(TerminalEvent::Wakeup);
+        sink.send(TerminalEvent::PromptStart);
+        sink.send(TerminalEvent::CommandEnd(0));
+        sink.send(TerminalEvent::Wakeup);
+        assert_eq!(*calls.lock().unwrap(), [false, true]);
+
+        // Urgent from the start, it's one wake.
+        sink.notifier.arm();
+        sink.send(TerminalEvent::Exit);
+        sink.send(TerminalEvent::Wakeup);
+        assert_eq!(*calls.lock().unwrap(), [false, true, true]);
     }
 
     #[test]
@@ -3095,9 +3584,11 @@ mod tests {
     fn color_request_replies_with_configured_palette() {
         let config = TerminalConfig::default();
         let colors = ConfiguredColors::from_config(&config);
-        let (tx, rx) = test_sink();
+        let (tx, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: tx,
+            replies,
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new(colors.palette)),
         };
@@ -3110,12 +3601,10 @@ mod tests {
         ));
 
         let bg = config.colors.background;
-        match rx.try_recv() {
-            Ok(TerminalEvent::PtyWrite(s)) => {
-                assert_eq!(s, format!("11;rgb:{:02x}/{:02x}/{:02x}", bg.r, bg.g, bg.b));
-            }
-            other => panic!("expected PtyWrite, got {other:?}"),
-        }
+        assert_eq!(
+            replied(),
+            [format!("11;rgb:{:02x}/{:02x}/{:02x}", bg.r, bg.g, bg.b)]
+        );
     }
 
     #[test]
@@ -3295,6 +3784,38 @@ mod tests {
         alacritty_terminal::term::Term::new(config, &size, listener)
     }
 
+    #[test]
+    fn rows_move_when_the_scrollback_is_cleared_or_the_screen_changes() {
+        use super::{GridChanges, OutputPipeline};
+        use crate::blocks::CommandBlockTracker;
+        use crate::history::{CommandHistoryContext, CommandHistoryStore};
+        use alacritty_terminal::event::VoidListener;
+        use std::sync::Mutex;
+
+        let mut term = term_with_scrollback(50, 20, 5, VoidListener);
+        let blocks = Mutex::new(CommandBlockTracker::new());
+        let history = Mutex::new(CommandHistoryStore::new());
+        let (sink, _rx) = test_sink();
+        let changes = Arc::new(GridChanges::default());
+        let mut pipeline =
+            OutputPipeline::new(None, 50, test_replies().0).with_changes(Arc::clone(&changes));
+        let mut moved = |bytes: &[u8]| {
+            let before = changes.rows(&term, &blocks);
+            let context = CommandHistoryContext::default();
+            pipeline.process(&mut term, bytes, &blocks, &history, &context, &sink);
+            let after = changes.rows(&term, &blocks);
+            (after.epoch != before.epoch, after.screen - before.screen)
+        };
+        // Output scrolls them, past the scrollback's end too, and no more.
+        assert_eq!(moved(&b"line\r\n".repeat(44)), (false, 40));
+        assert_eq!(moved(&b"line\r\n".repeat(3000)), (false, 3000));
+        assert_eq!(moved(b"\x1b[2Ktext\x1b[H"), (false, 0));
+        assert!(moved(b"\x1b[3J").0);
+        assert!(moved(b"\x1b[?1049h").0);
+        assert!(!moved(b"text").0);
+        assert!(moved(b"\x1b[?1049l").0);
+    }
+
     /// The text of a grid line (0 is the top of the screen, negative lines
     /// are scrollback), without trailing blanks.
     fn test_images() -> std::sync::Mutex<crate::graphics::ImageStore> {
@@ -3310,9 +3831,11 @@ mod tests {
         use base64::Engine as _;
         use std::sync::Mutex;
 
-        let (sink, rx) = test_sink();
+        let (sink, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3320,7 +3843,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         pipeline
             .cell_pixels
             .store(super::pack_cell(10, 20), Ordering::Relaxed);
@@ -3329,21 +3852,12 @@ mod tests {
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
         };
-        let replies = || -> Vec<String> {
-            rx.try_iter()
-                .filter_map(|event| match event {
-                    TerminalEvent::PtyWrite(text) => Some(text),
-                    _ => None,
-                })
-                .collect()
-        };
-
         // 25×30 pixels in 10×20 cells: 3 columns, 2 rows, placed after
         // "ab"; the cursor goes to the right of its last row.
         let data = base64::engine::general_purpose::STANDARD.encode(vec![9u8; 25 * 30 * 3]);
         let command = format!("ab\x1b_Ga=T,f=24,s=25,v=30,i=1;{data}\x1b\\cd");
         process(&mut term, command.as_bytes());
-        assert_eq!(replies(), ["\x1b_Gi=1;OK\x1b\\"]);
+        assert_eq!(replied(), ["\x1b_Gi=1;OK\x1b\\"]);
         assert_eq!(row_text(&term, 1), "     cd");
         let layer = |term: &alacritty_terminal::term::Term<_>| {
             let images = images.lock().unwrap();
@@ -3359,7 +3873,7 @@ mod tests {
 
         // The cell size, for programs that ask.
         process(&mut term, b"\x1b[16t");
-        assert_eq!(replies(), ["\x1b[6;20;10t"]);
+        assert_eq!(replied(), ["\x1b[6;20;10t"]);
 
         // Erasing the screen takes the image with it.
         process(&mut term, b"\x1b[2J");
@@ -3369,7 +3883,7 @@ mod tests {
         enabled.store(false, Ordering::Relaxed);
         process(&mut term, b"\x1b_Ga=q,i=5,s=1,v=1,f=24;AAAA\x1b\\");
         process(&mut term, b"\x1b_Ga=T,i=6,s=1,v=1,f=24;AAAA\x1b\\");
-        assert_eq!(replies(), ["\x1b_Gi=5;EINVAL:images are turned off\x1b\\"]);
+        assert_eq!(replied(), ["\x1b_Gi=5;EINVAL:images are turned off\x1b\\"]);
         assert!(images.lock().unwrap().image(6).is_none());
     }
 
@@ -3380,9 +3894,11 @@ mod tests {
         use crate::history::{CommandHistoryContext, CommandHistoryStore};
         use std::sync::Mutex;
 
-        let (sink, rx) = test_sink();
+        let (sink, _rx) = test_sink();
+        let (replies, replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3390,7 +3906,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         pipeline.process(
             &mut term,
             b"x\x1b[cy\x1b[>c",
@@ -3399,13 +3915,7 @@ mod tests {
             &context,
             &sink,
         );
-        let replies: Vec<String> = rx
-            .try_iter()
-            .filter_map(|event| match event {
-                TerminalEvent::PtyWrite(text) => Some(text),
-                _ => None,
-            })
-            .collect();
+        let replies = replied();
         // Impulse's answer to the primary request; alacritty's own to the
         // secondary one.
         assert_eq!(replies.len(), 2, "{replies:?}");
@@ -3422,8 +3932,10 @@ mod tests {
         use std::sync::Mutex;
 
         let (sink, _rx) = test_sink();
+        let (replies, _replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3431,7 +3943,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         let images = Arc::clone(&pipeline.images);
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
@@ -3485,7 +3997,7 @@ mod tests {
             let history = Mutex::new(CommandHistoryStore::new());
             let context = CommandHistoryContext::default();
             let (sink, _rx) = test_sink();
-            let mut pipeline = OutputPipeline::new(None, max);
+            let mut pipeline = OutputPipeline::new(None, max, test_replies().0);
             for read in session.chunks(read_size) {
                 pipeline.process(&mut term, read, &blocks, &history, &context, &sink);
             }
@@ -3516,8 +4028,10 @@ mod tests {
         use std::sync::Mutex;
 
         let (sink, rx) = test_sink();
+        let (replies, _replied) = test_replies();
         let proxy = EventProxy {
             event_tx: sink.clone(),
+            replies: replies.clone(),
             wakeup_pending: Arc::new(AtomicBool::new(false)),
             query_colors: Arc::new(RwLock::new([RgbColor::new(0, 0, 0); 269])),
         };
@@ -3525,7 +4039,7 @@ mod tests {
         let blocks = Mutex::new(CommandBlockTracker::new());
         let history = Mutex::new(CommandHistoryStore::new());
         let context = CommandHistoryContext::default();
-        let mut pipeline = OutputPipeline::new(None, 100);
+        let mut pipeline = OutputPipeline::new(None, 100, replies);
         let mut process = |term: &mut _, bytes: &[u8]| {
             pipeline.process(term, bytes, &blocks, &history, &context, &sink)
         };
