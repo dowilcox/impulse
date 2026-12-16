@@ -249,6 +249,39 @@ fn scrolled(offset: usize, part: f32, lines: f32, lowest: usize) -> (usize, f32)
     ((offset as f32 + whole).max(0.0) as usize, part)
 }
 
+/// The sticky header's height.
+fn header_height(row_height: Pixels) -> Pixels {
+    row_height + px(6.)
+}
+
+/// The hovered block's toolbar's top in the terminal: over the block's first
+/// rows, which start `block_top` below the grid's top edge, or, for a block
+/// that reaches above the view (None), at the top, where it stays as the
+/// rows go by under it. Never over the sticky header.
+fn toolbar_top(block_top: Option<Pixels>, header: bool, row_height: Pixels) -> Pixels {
+    let top = px(PADDING) + block_top.unwrap_or(px(0.)) + row_height * 0.55;
+    if header {
+        top.max(header_height(row_height) + px(1.))
+    } else {
+        top
+    }
+}
+
+/// The block whose command the sticky header shows: one that starts above
+/// the view.
+fn sticky_block(
+    overlay: &BlockOverlay,
+    draw_rows: usize,
+) -> Option<(&impulse_terminal::BlockOverlayRegion, &str)> {
+    if draw_rows <= 1 {
+        return None;
+    }
+    let mut blocks = overlay.blocks.iter();
+    let block = blocks.find(|b| b.start_row < 0 && b.end_row >= 1)?;
+    let command = block.command.as_deref().filter(|c| !c.is_empty())?;
+    Some((block, command))
+}
+
 fn mouse_report(button: u8, col: usize, row: usize, release: bool, sgr: bool) -> Vec<u8> {
     if sgr {
         let end = if release { 'm' } else { 'M' };
@@ -2849,7 +2882,7 @@ impl Frame {
         cx: &mut App,
     ) {
         let m = self.metrics;
-        let bar_height = m.height + px(6.);
+        let bar_height = header_height(m.height);
         let top = bounds.origin.y;
         window.paint_quad(fill(
             Bounds::new(bounds.origin, size(bounds.size.width, bar_height)),
@@ -3392,20 +3425,10 @@ impl Frame {
         // Warp-style sticky header: when a block starts above the viewport,
         // its command stays along the top edge so you know whose output
         // you're reading.
-        if decorate && rows > 1 {
-            let pinned = self
-                .overlay
-                .blocks
-                .iter()
-                .find(|b| b.start_row < 0 && b.end_row >= 1);
-            if let Some((block, command)) = pinned.and_then(|b| {
-                let command = b.command.as_deref().filter(|c| !c.is_empty())?;
-                Some((b, command))
-            }) {
-                window.paint_layer(bounds, |window| {
-                    self.paint_sticky_header(block, command, bounds, (muted, red), window, cx)
-                });
-            }
+        if let Some((block, command)) = sticky_block(&self.overlay, rows).filter(|_| decorate) {
+            window.paint_layer(bounds, |window| {
+                self.paint_sticky_header(block, command, bounds, (muted, red), window, cx)
+            });
         }
 
         // Hints: each target underlined, its label in a pill over its start
@@ -4056,6 +4079,7 @@ impl TerminalView {
     }
 
     /// The toolbar over the hovered block: copy output, run again, more.
+    /// Placed by where this frame's rows are (`layout_rows`).
     fn block_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.blocks.hovered?;
         if self.direct || self.hints.is_some() {
@@ -4078,7 +4102,12 @@ impl TerminalView {
         }
         buttons.push((ToolbarButton::SendToAgent, "bot", "Send to agent"));
         buttons.push((ToolbarButton::Menu, "ellipsis", "More"));
-        let top = px(PADDING) + self.y_offset + self.row_layout.top(row) + ch * 0.55;
+        let in_view = block.start_row >= 0;
+        let top = toolbar_top(
+            in_view.then(|| self.y_offset + self.row_layout.top(row)),
+            sticky_block(&overlay, self.draw_rows).is_some(),
+            ch,
+        );
         Some(
             div()
                 .absolute()
@@ -4158,7 +4187,7 @@ impl TerminalView {
             && SettingsStore::get(cx).terminal_cursor_blink;
         self.caret.drawn(blinks, |view| &mut view.caret, cx);
         let link_cursor = self.hover_link.is_some();
-        let toolbar = self.block_toolbar(cx);
+        let toolbar_view = view.clone();
         let bounds_cell = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let (middle_bounds, middle_up_bounds, up_out_bounds) = (
             bounds_cell.clone(),
@@ -4337,7 +4366,28 @@ impl TerminalView {
                 )
                 .size_full(),
             )
-            .children(toolbar)
+            // Made once the rows are laid out, above, as it follows them.
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let toolbar = toolbar_view.update(cx, |view, cx| view.block_toolbar(cx))?;
+                        let mut toolbar = div()
+                            .relative()
+                            .size_full()
+                            .child(toolbar)
+                            .into_any_element();
+                        toolbar.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                        Some(toolbar)
+                    },
+                    |_, toolbar, window, cx| {
+                        if let Some(mut toolbar) = toolbar {
+                            toolbar.paint(window, cx);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .into_any_element()
     }
 
@@ -4638,6 +4688,20 @@ mod pace_tests {
         near(scrolled(0, 0.0, -0.25, 3), 0, 0.0);
         near(scrolled(1, 0.75, -0.25, 3), 1, 0.75);
         near(scrolled(1, 0.75, 4.0, 3), 5, 0.75);
+    }
+
+    #[test]
+    fn the_block_toolbar_rests_below_the_sticky_header() {
+        let height = px(17.);
+        // Under the block's command row while that's in view, wherever the
+        // rows are drawn.
+        let in_view = |top: f32| toolbar_top(Some(px(top)), false, height);
+        assert_eq!(in_view(34.5) - in_view(34.), px(0.5));
+        // Still while a block reaches above the view.
+        let above = toolbar_top(None, true, height);
+        assert!(above >= header_height(height));
+        assert!(above < header_height(height) + height);
+        assert_eq!(toolbar_top(None, false, height), in_view(0.));
     }
 
     #[test]
