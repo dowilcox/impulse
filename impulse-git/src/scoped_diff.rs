@@ -15,8 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::hunks::{hunk_header, line_content, DiffHunk, DiffLine, DiffLineKind};
 use crate::language::language_for_path;
+use crate::left_out;
 use crate::patch::BuildError;
 use crate::path_validation::validate_rel_path_lexically;
+use crate::plain_index;
 use crate::raw::{head_tree, join_path, lossy, open_repo, with_repo, workdir};
 use crate::snapshot::{line_stats, MAX_COUNTED_FILES};
 use crate::types::{ChangeStatus, DiffScope, FileChange};
@@ -596,8 +598,23 @@ pub(crate) fn make_diff<'r>(
             options.pathspec(path);
         }
     }
-    let options = Some(&mut options);
+    let with_working_tree = scope.includes_working_tree();
+    if with_working_tree || matches!(scope, DiffScope::Staged) {
+        plain_index::ensure(repo);
+    }
+    if with_working_tree {
+        return left_out::diff(repo, &mut options, |options| {
+            scope_diff(repo, scope, Some(options))
+        });
+    }
+    scope_diff(repo, scope, Some(&mut options))
+}
 
+fn scope_diff<'r>(
+    repo: &'r Repository,
+    scope: &DiffScope,
+    options: Option<&mut git2::DiffOptions>,
+) -> Result<Diff<'r>, GitError> {
     let diff = match scope {
         DiffScope::Uncommitted => {
             repo.diff_tree_to_workdir_with_index(head_tree(repo).as_ref(), options)

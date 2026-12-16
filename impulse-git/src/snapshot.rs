@@ -12,7 +12,9 @@ use git2::{
     StatusShow,
 };
 
-use crate::raw::{git_dir, index_entry, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
+use crate::left_out;
+use crate::plain_index::open_repo_with_index;
+use crate::raw::{git_dir, index_entry, lossy, trim_trailing_slash, with_repo, workdir};
 use crate::scoped_diff::{make_diff, DiffOptions};
 use crate::types::{ChangeStatus, DiffScope, FileChange, RepoOperation};
 use crate::MAX_DIFF_CONTENT_SIZE;
@@ -107,7 +109,7 @@ impl RepoSnapshot {
 /// in a (non-bare) repository. Without `line_counts` its files carry no
 /// added and removed counts, for callers that only need which files changed.
 pub fn snapshot(path: &str, line_counts: bool) -> Option<RepoSnapshot> {
-    let mut repo = open_repo(path).ok()?;
+    let mut repo = open_repo_with_index(path).ok()?;
     snapshot_of(&mut repo, |repo| read_status(repo, line_counts))
 }
 
@@ -254,8 +256,9 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
     };
 
     let mut sections = StatusSections::default();
+    let index = repo.index().ok();
     for entry in statuses.iter() {
-        sections.add(&entry);
+        sections.add(&entry, left_out::status_of(&entry, index.as_ref()));
     }
     if line_counts {
         sections.count_lines(repo);
@@ -264,8 +267,9 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
 }
 
 impl StatusSections {
-    /// Adds `entry` to the sections it belongs in. An ignored one is in none.
-    pub(crate) fn add(&mut self, entry: &git2::StatusEntry) {
+    /// Adds `entry`, with its `status` (`left_out::status_of`), to the
+    /// sections it belongs in. An ignored one is in none.
+    pub(crate) fn add(&mut self, entry: &git2::StatusEntry, status: Status) {
         let path_of = |delta: Option<&git2::DiffDelta>| -> Option<String> {
             let delta = delta?;
             delta
@@ -274,7 +278,6 @@ impl StatusSections {
                 .or_else(|| delta.old_file().path_bytes())
                 .map(lossy)
         };
-        let status = entry.status();
         if status.intersects(Status::CONFLICTED) {
             if let Some(path) = path_of(
                 entry

@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 use git2::{Oid, Repository};
 
 use crate::operations::{git_with, Call};
-use crate::raw::{canonical_path, index_entry, open_repo, stamp, unix_time, workdir, Stamp};
+use crate::plain_index::open_repo_with_index;
+use crate::raw::{canonical_path, index_entry, stamp, unix_time, workdir, Stamp};
 use crate::MAX_DIFF_CONTENT_SIZE;
 
 /// Who last changed a line.
@@ -115,7 +116,7 @@ pub fn blame(path: &str, root: &str) -> HashMap<usize, BlameLine> {
 /// is binary.
 pub fn base_content(absolute_path: &str) -> Option<String> {
     let canonical = canonical_path(absolute_path).unwrap_or_else(|| absolute_path.to_string());
-    base_in(&open_repo(absolute_path).ok()?, &canonical, None)?.ok()
+    base_in(&open_repo_with_index(absolute_path).ok()?, &canonical, None)?.ok()
 }
 
 /// Which index version of a file `base_content` gave, to read it again only
@@ -145,7 +146,7 @@ pub fn base_content_if_changed(
             return None;
         }
     }
-    let Ok(repo) = open_repo(absolute_path) else {
+    let Ok(repo) = open_repo_with_index(absolute_path) else {
         return Some(None);
     };
     let index = repo.path().join("index");

@@ -72,7 +72,7 @@ fn recording_environment(root: &str, trusted: bool) -> GitResult<HashMap<String,
 
 /// The largest index copied for a snapshot; past it, the snapshot is taken
 /// as if there were none (a real index is far smaller).
-const MAX_INDEX_BYTES: u64 = 2 << 30;
+pub(crate) const MAX_INDEX_BYTES: u64 = 2 << 30;
 
 /// A copy of the real index at `copy`, removed when dropped.
 struct TempIndex(String);
@@ -92,7 +92,7 @@ impl TempIndex {
 
 /// Copy `from`, when it's a regular file of at most `limit` bytes (opened
 /// without following a link or waiting on a FIFO), to `to`, created new.
-fn copy_regular(from: &Path, to: &Path, limit: u64) -> std::io::Result<()> {
+pub(crate) fn copy_regular(from: &Path, to: &Path, limit: u64) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Read};
     let mut options = std::fs::OpenOptions::new();
     options.read(true);

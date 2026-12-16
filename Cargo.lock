@@ -3537,6 +3537,7 @@ version = "1.4.3"
 dependencies = [
  "git2",
  "libc",
+ "libgit2-sys",
  "log",
  "memchr",
  "notify",

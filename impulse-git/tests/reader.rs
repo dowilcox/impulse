@@ -6,7 +6,11 @@ mod common;
 
 use common::messy;
 use common::{setup, RemoveOnDrop, TempRepo};
-use impulse_git::{all_statuses, snapshot, ChangeStatus, RepoReader, RepoStatus};
+use impulse_git::scoped_diff::{changed_files_in_scope, file_diff};
+use impulse_git::{
+    all_statuses, base_content, snapshot, ChangeStatus, DiffOptions, DiffScope, FileChange,
+    RepoReader, RepoStatus,
+};
 
 #[track_caller]
 fn compare(reader: &mut RepoReader, root: &str, context: &str) -> RepoStatus {
@@ -171,6 +175,43 @@ fn many_untracked_files_are_cut_off_alike() {
     assert!(read.snapshot.unwrap().untracked_truncated);
 }
 
+/// The paths `git status` lists as staged, changed and untracked.
+fn by_git(repo: &TempRepo) -> [Vec<String>; 3] {
+    let text = repo
+        // The branch first, as `git` trims what's before the first letters.
+        .git(&["status", "--porcelain", "-b", "-uall", "--no-renames"])
+        .unwrap();
+    let with = |is: &dyn Fn(char, char) -> bool| {
+        let lines = text.lines().skip(1).filter(|line| {
+            let mut letters = line.chars();
+            is(letters.next().unwrap(), letters.next().unwrap())
+        });
+        lines.map(|line| line[3..].to_string()).collect()
+    };
+    [
+        with(&|staged, _| staged != ' ' && staged != '?'),
+        with(&|_, changed| changed != ' ' && changed != '?'),
+        with(&|staged, _| staged == '?'),
+    ]
+}
+
+/// The files read are those git lists.
+#[track_caller]
+fn compare_with_git(read: &RepoStatus, repo: &TempRepo, context: &str) {
+    let snapshot = read.snapshot.as_ref().expect("a snapshot");
+    let paths = |changes: &[FileChange]| -> Vec<String> {
+        let mut paths: Vec<_> = changes.iter().map(|c| c.path.clone()).collect();
+        paths.sort();
+        paths
+    };
+    let found = [
+        paths(&snapshot.staged),
+        paths(&snapshot.unstaged),
+        paths(&snapshot.untracked),
+    ];
+    assert_eq!(found, by_git(repo), "{context}");
+}
+
 /// Whether the index has the extension `name`.
 fn index_has(repo: &TempRepo, name: &[u8; 4]) -> bool {
     let index = std::fs::read(format!("{}/.git/index", repo.root)).unwrap();
@@ -178,7 +219,7 @@ fn index_has(repo: &TempRepo, name: &[u8; 4]) -> bool {
 }
 
 #[test]
-fn a_sparse_index_isnt_half_read() {
+fn a_sparse_index_is_read() {
     setup();
     let repo = TempRepo::create();
     let deep: Vec<String> = (0..5).map(|i| format!("deep/x/y{i}.txt")).collect();
@@ -206,10 +247,33 @@ fn a_sparse_index_isnt_half_read() {
     repo.git(&["sparse-checkout", "reapply"]).unwrap();
     assert!(index_has(&repo, b"sdir"));
     repo.write("keep/z.txt", "edited\n");
+    repo.write("keep/new.txt", "new\n");
     for context in ["sparse", "sparse, again"] {
         let read = compare(&mut reader, &repo.root, context);
-        assert!(read.snapshot.unwrap().staged.is_empty(), "{context}");
+        compare_with_git(&read, &repo, context);
+        assert_eq!(read.snapshot.unwrap().unstaged.len(), 1, "{context}");
     }
+    repo.git(&["add", "keep/z.txt"]).unwrap();
+    assert!(index_has(&repo, b"sdir"));
+    repo.write("keep/z.txt", "edited more\n");
+    let read = compare(&mut reader, &repo.root, "sparse, staged");
+    compare_with_git(&read, &repo, "sparse, staged");
+    let snapshot = read.snapshot.unwrap();
+    assert_eq!((snapshot.staged.len(), snapshot.unstaged.len()), (1, 1));
+    // So do its diffs and an editor's marks.
+    let z = format!("{}/keep/z.txt", repo.root);
+    assert_eq!(base_content(&z).as_deref(), Some("edited\n"));
+    for (scope, line) in [
+        (DiffScope::Staged, "edited"),
+        (DiffScope::Unstaged, "edited more"),
+    ] {
+        let files = changed_files_in_scope(&repo.root, &scope).unwrap();
+        assert!(files.iter().any(|f| f.path == "keep/z.txt"), "{scope:?}");
+        let options = DiffOptions::default();
+        let diff = file_diff(&repo.root, "keep/z.txt", None, &scope, &options).unwrap();
+        assert_eq!(diff.hunks[0].lines[1].content, line, "{scope:?}");
+    }
+    repo.git(&["reset", "-q", "keep/z.txt"]).unwrap();
 
     // And back to one it can.
     repo.git(&["sparse-checkout", "disable"]).unwrap();
@@ -217,8 +281,53 @@ fn a_sparse_index_isnt_half_read() {
     assert_eq!(read.snapshot.unwrap().unstaged.len(), 1);
 }
 
+/// The files a sparse checkout leaves out aren't deleted ones, in a plain
+/// index either.
 #[test]
-fn a_split_index_isnt_half_read() {
+fn files_a_sparse_checkout_leaves_out_arent_deleted() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(
+        &[
+            ("keep/a.txt", "1\n"),
+            ("keep/b.txt", "2\n"),
+            ("out/c.txt", "3\n"),
+            ("out/deep/d.txt", "4\n"),
+        ],
+        "one",
+    );
+    let cone = ["sparse-checkout", "set", "--cone", "--no-sparse-index"];
+    repo.git(&[&cone[..], &["keep"]].concat()).unwrap();
+    assert!(!index_has(&repo, b"sdir"));
+    let mut reader = RepoReader::new(&repo.root);
+    let read = compare(&mut reader, &repo.root, "clean");
+    compare_with_git(&read, &repo, "clean");
+    assert!(read.statuses.is_empty(), "{:?}", read.statuses);
+
+    repo.write("keep/a.txt", "edited\n");
+    repo.remove("keep/b.txt");
+    let read = compare(&mut reader, &repo.root, "changed");
+    compare_with_git(&read, &repo, "changed");
+    let files = |scope: &DiffScope| -> Vec<String> {
+        let files = changed_files_in_scope(&repo.root, scope).unwrap();
+        files.into_iter().map(|file| file.path).collect()
+    };
+    for scope in [DiffScope::Uncommitted, DiffScope::Unstaged] {
+        assert_eq!(files(&scope), ["keep/a.txt", "keep/b.txt"], "{scope:?}");
+    }
+
+    // One removed from the index is gone, left out or not.
+    repo.git(&["rm", "-q", "--sparse", "--cached", "out/c.txt"])
+        .unwrap();
+    let read = compare(&mut reader, &repo.root, "removed");
+    compare_with_git(&read, &repo, "removed");
+    assert_eq!(files(&DiffScope::Staged), ["out/c.txt"]);
+    let all = files(&DiffScope::Uncommitted);
+    assert_eq!(all, ["keep/a.txt", "keep/b.txt", "out/c.txt"]);
+}
+
+#[test]
+fn a_split_index_is_read() {
     setup();
     let repo = TempRepo::create();
     repo.commit(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")], "1");
@@ -233,7 +342,10 @@ fn a_split_index_isnt_half_read() {
     repo.write("a.txt", "changed\n");
     for context in ["split, staged", "split, again"] {
         let read = compare(&mut reader, &repo.root, context);
-        assert!(read.snapshot.unwrap().staged.is_empty(), "{context}");
+        compare_with_git(&read, &repo, context);
+        let snapshot = read.snapshot.unwrap();
+        assert_eq!(snapshot.staged[0].path, "b.txt", "{context}");
+        assert_eq!(snapshot.unstaged[0].path, "a.txt", "{context}");
     }
     repo.git(&["update-index", "--no-split-index"]).unwrap();
     let read = compare(&mut reader, &repo.root, "whole again");
