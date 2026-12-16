@@ -35,6 +35,7 @@ use crate::history::{
     command_history_rerun_input, CommandHistoryContext, CommandHistoryQuery, CommandHistoryRecord,
     CommandHistorySearchResult, CommandHistoryStore,
 };
+use crate::left_behind;
 use crate::osc_scanner::{OscEvent, OscEventSpan, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
 use crate::search::{
     Look, Rows, Scan, SearchJob, SearchResult, SearchStats, SearchStep, TerminalSearch,
@@ -2048,11 +2049,15 @@ impl TerminalBackend {
             }
         }
         let _forget = Forget(shell);
-        // Make sure the child is gone before `pty` waits for it on drop.
+        // Make sure the child is gone before `pty` waits for it on drop, and
+        // that it leaves nothing suspended.
         struct StopChild(u32, i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
                 stop_child(self.0, self.1);
+                if let Ok(pid) = libc::pid_t::try_from(self.0) {
+                    left_behind::continue_stopped(pid);
+                }
             }
         }
         let _stop_child = StopChild(pid, master_fd);

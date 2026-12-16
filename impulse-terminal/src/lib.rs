@@ -11,6 +11,7 @@ mod event;
 mod graphics;
 mod grid;
 mod history;
+mod left_behind;
 pub mod osc_scanner;
 mod search;
 mod transcript;
