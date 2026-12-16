@@ -1,3 +1,4 @@
+use super::TabStops;
 use super::inline_line::InputLine;
 use gpui::Half;
 use std::borrow::Cow;
@@ -107,15 +108,6 @@ fn measured_wrap_boundaries(
 #[derive(Clone, Copy, Debug)]
 struct Columns {
     char: Pixels,
-    /// How far apart the stops are that tabs go to, if they do.
-    tab: Option<Pixels>,
-}
-
-/// Where a tab at `x` ends: the next of CoreText's twelve stops, or past them
-/// where it starts.
-fn tab_stop(x: Pixels, tab: Pixels) -> Pixels {
-    let stop = ((x + px(0.01)) / tab).floor() + 1.;
-    if stop <= 12. { tab * stop } else { x }
 }
 
 impl Columns {
@@ -129,18 +121,7 @@ impl Columns {
         if !even {
             return None;
         }
-        let tab = measure("\t");
-        let stops = tab > px(0.)
-            && (0..40).all(|ix| {
-                let text = format!("{}\t{}\t0", "0".repeat(ix), "\t".repeat(ix % 13));
-                let x = (0..ix % 13 + 2)
-                    .fold(char * ix as f32, |x, _| tab_stop(x, tab));
-                near(measure(&text), x + char)
-            });
-        Some(Self {
-            char,
-            tab: stops.then_some(tab),
-        })
+        Some(Self { char })
     }
 
     /// [`measured_wrap_boundaries`] without measuring: `None` for a line
@@ -150,8 +131,9 @@ impl Columns {
         text: &str,
         width: Pixels,
         wrapping_indent: WrappingIndent,
+        tabs: TabStops,
     ) -> Option<Vec<gpui::Boundary>> {
-        let plain = |b: u8| matches!(b, b' '..=b'~') || (b == b'\t' && self.tab.is_some());
+        let plain = |b: u8| matches!(b, b' '..=b'~' | b'\t');
         if !text.bytes().all(plain) {
             return None;
         }
@@ -160,12 +142,11 @@ impl Columns {
         let fitting_end = |start: usize, available: Pixels| {
             let (mut from, mut chars) = (px(0.), 0);
             for (ix, b) in text.bytes().enumerate().skip(start) {
-                match self.tab {
-                    Some(tab) if b == b'\t' => {
-                        from = tab_stop(from + self.char * chars as f32, tab);
-                        chars = 0;
-                    }
-                    _ => chars += 1,
+                if b == b'\t' {
+                    from = tabs.after(from + self.char * chars as f32);
+                    chars = 0;
+                } else {
+                    chars += 1;
                 }
                 if from + self.char * chars as f32 > available {
                     return ix.max(start + 1);
@@ -220,6 +201,8 @@ impl Columns {
 pub(crate) struct LineItem {
     /// The byte length of the line, without the end `\n`.
     len: usize,
+    /// Impulse: how many columns its tabs may take besides the byte each is.
+    tab_columns: usize,
     /// Number of leading characters of the line reserved as indentation for continuation wrapped
     /// lines, when [`WrappingIndent::Same`] is used.
     ///
@@ -254,7 +237,8 @@ pub(crate) struct LineSummary {
     wrap_rows: usize,
     /// Sum of byte lengths of the buffer lines (without the trailing `\n`).
     bytes: usize,
-    /// Byte length of the longest line in this subtree.
+    /// Byte length of the longest line in this subtree, its tabs counted as
+    /// the columns they may take.
     max_line_len: usize,
     /// Buffer row (relative to this subtree) of the first line achieving `max_line_len`.
     longest_row: usize,
@@ -293,7 +277,7 @@ impl sum_tree::Item for LineItem {
             buffer_rows: 1,
             wrap_rows: self.lines_len(),
             bytes: self.len(),
-            max_line_len: self.len(),
+            max_line_len: self.len() + self.tab_columns,
             longest_row: 0,
         }
     }
@@ -343,6 +327,9 @@ pub(crate) struct TextWrapper {
     inline_metrics: Rc<[(Range<usize>, Pixels)]>,
     /// Impulse: the font's [`Columns`], once measured.
     columns: Option<Option<Columns>>,
+    /// Impulse: how many columns a tab is, and where that has them go.
+    tab_size: usize,
+    tabs: TabStops,
     _initialized: bool,
 }
 
@@ -358,6 +345,8 @@ impl TextWrapper {
             lines: SumTree::new(&()),
             inline_metrics: Rc::from([]),
             columns: None,
+            tab_size: 0,
+            tabs: TabStops::new(px(0.), 0),
             _initialized: false,
         }
     }
@@ -385,7 +374,8 @@ impl TextWrapper {
         self.lines.summary().buffer_rows
     }
 
-    /// Get the 0-based row index of the longest line (by byte length).
+    /// Get the 0-based row index of the longest line (by byte length, tabs
+    /// as the columns they may take).
     #[inline]
     pub(crate) fn longest_row(&self) -> usize {
         self.lines.summary().longest_row
@@ -450,11 +440,26 @@ impl TextWrapper {
         self.update_all(&self.text.clone(), cx);
     }
 
-    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        if self.font.eq(&font) && self.font_size == font_size {
+    /// Where tabs go, with the font and tab size last set.
+    pub(crate) fn tabs(&self) -> TabStops {
+        self.tabs
+    }
+
+    pub(crate) fn set_font(
+        &mut self,
+        font: Font,
+        font_size: Pixels,
+        tab_size: usize,
+        cx: &mut App,
+    ) {
+        if self.font.eq(&font) && self.font_size == font_size && self.tab_size == tab_size {
             return;
         }
 
+        let id = cx.text_system().resolve_font(&font);
+        let space = cx.text_system().layout_width(id, font_size, ' ');
+        self.tabs = TabStops::new(space, tab_size);
+        self.tab_size = tab_size;
         self.font = font;
         self.font_size = font_size;
         self.columns = None;
@@ -494,7 +499,8 @@ impl TextWrapper {
         let font = self.font.clone();
         let font_size = self.font_size;
         let wrapping_indent = self.wrapping_indent;
-        let measure = |text: &str| {
+        let tabs = self.tabs;
+        let shaped = |text: &str| {
             text_system
                 .layout_line(
                     text,
@@ -511,9 +517,10 @@ impl TextWrapper {
                 )
                 .width
         };
+        let measure = |text: &str| tabs.advance(px(0.), text, shaped);
         let columns = self
             .wrap_width
-            .and_then(|_| *self.columns.get_or_insert_with(|| Columns::measure(measure)));
+            .and_then(|_| *self.columns.get_or_insert_with(|| Columns::measure(shaped)));
         self._update(
             changed_text,
             range,
@@ -541,15 +548,15 @@ impl TextWrapper {
                             // the line, from the two pointers.
                             let start = text.as_ptr() as usize - line_str.as_ptr() as usize;
                             let end = start + text.len();
-                            let inlays = hints
-                                .iter()
-                                .filter(|(at, _)| {
-                                    (*at >= start && *at < end)
-                                        || (*at == end && end == line_str.len())
-                                })
-                                .map(|(_, width)| *width)
-                                .fold(px(0.), |sum, width| sum + width);
-                            measure(text) + inlays
+                            let inside = hints.iter().filter(|(at, _)| {
+                                (*at >= start && *at < end) || (*at == end && end == line_str.len())
+                            });
+                            let (mut x, mut from) = (px(0.), start);
+                            for (at, width) in inside {
+                                x = tabs.advance(x, &line_str[from..*at], shaped) + *width;
+                                from = *at;
+                            }
+                            tabs.advance(x, &line_str[from..end], shaped)
                         },
                     );
                 }
@@ -576,9 +583,9 @@ impl TextWrapper {
                     offset = range.end;
                 }
                 if fragments.is_empty() {
-                    if let Some(boundaries) = columns
-                        .and_then(|c| c.wrap_boundaries(line_str, wrap_width, wrapping_indent))
-                    {
+                    if let Some(boundaries) = columns.and_then(|c| {
+                        c.wrap_boundaries(line_str, wrap_width, wrapping_indent, tabs)
+                    }) {
                         return boundaries;
                     }
                     // Most lines fit: one measuring tells.
@@ -755,8 +762,10 @@ impl TextWrapper {
                 wrapped_lines.push(prev_boundary_ix..line.len());
             }
 
+            let tabs = line.bytes().filter(|b| *b == b'\t').count();
             new_lines.push(LineItem {
                 len: line.len(),
+                tab_columns: tabs * self.tab_size.saturating_sub(1),
                 indent: indent_chars,
                 wrapped_lines,
             });
@@ -1239,7 +1248,10 @@ impl LineLayout {
             .max()
             .unwrap_or(self.longest_width);
         // Impulse: the view zones under the line push the next one down.
-        size(width, self.wrapped_lines.len() * line_height + self.zone_after)
+        size(
+            width,
+            self.wrapped_lines.len() * line_height + self.zone_after,
+        )
     }
 
     /// Impulse: the height of the line's own rows, without the view zones
@@ -1337,7 +1349,10 @@ mod tests {
         };
         assert_eq!(marked(RenderWhitespace::All, vec![]), [0, 1, 3, 5, 6, 8, 9]);
         // The single space between words goes.
-        assert_eq!(marked(RenderWhitespace::Boundary, vec![]), [0, 1, 5, 6, 8, 9]);
+        assert_eq!(
+            marked(RenderWhitespace::Boundary, vec![]),
+            [0, 1, 5, 6, 8, 9]
+        );
         assert_eq!(marked(RenderWhitespace::Trailing, vec![]), [8, 9]);
         // Selections are in text offsets; the line starts at 10.
         assert_eq!(marked(RenderWhitespace::Selection, vec![14..17]), [5, 6]);
@@ -1761,16 +1776,19 @@ mod tests {
             vec![
                 LineItem {
                     len: 2,
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..2],
                 },
                 LineItem {
                     len: 4,
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..2, 2..4],
                 },
                 LineItem {
                     len: 1,
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..1],
                 },
@@ -1933,11 +1951,13 @@ mod tests {
             vec![
                 LineItem {
                     len: Rope::from("first line").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..10],
                 },
                 LineItem {
                     len: Rope::from("this one wraps").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..9, 9..14],
                 },
@@ -1989,24 +2009,28 @@ mod tests {
                 // range: 0..15
                 LineItem {
                     len: Rope::from("Hello, 世界!\r").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..15],
                 },
                 // range: 16..36
                 LineItem {
                     len: Rope::from("This is second line.\n").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..10, 10..20],
                 },
                 // range: 37..56
                 LineItem {
                     len: Rope::from("This is third line.\n").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..9, 9..15, 15..20],
                 },
                 // range: 57..79
                 LineItem {
                     len: Rope::from("这里是第 4 行。").len(),
+                    tab_columns: 0,
                     indent: 0,
                     wrapped_lines: smallvec::smallvec![0..22],
                 },

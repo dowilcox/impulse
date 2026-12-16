@@ -1,5 +1,8 @@
 //! A visual row whose offsets remain in source UTF-8 bytes.
-use gpui::{App, Hsla, Pixels, Point, ShapedLine, SharedString, TextAlign, Window, point, px};
+use gpui::{
+    App, Hsla, Pixels, Point, ShapedLine, SharedString, TextAlign, UnderlineStyle, Window, point,
+    px,
+};
 use std::ops::Range;
 
 pub(crate) struct InlineFragment {
@@ -11,6 +14,19 @@ pub(crate) struct InlineFragment {
     /// range (no text of the buffer's), so the offset it sits at lands after
     /// it and a click on it lands at that offset.
     pub(crate) inlay: Option<InlayLabel>,
+    /// Impulse: a tab, as wide as it is to the next of the [`TabStops`],
+    /// which nothing is shaped for.
+    ///
+    /// [`TabStops`]: super::TabStops
+    pub(crate) tab: Option<TabRun>,
+}
+
+/// Impulse: what's drawn where a tab is, as for the text around it.
+#[derive(Default)]
+pub(crate) struct TabRun {
+    pub(crate) background: Option<Hsla>,
+    /// With the ascent and descent of the font it's under.
+    pub(crate) underline: Option<(UnderlineStyle, Pixels, Pixels)>,
 }
 
 /// Impulse: an inlay hint as a line draws it: its label, how far into the
@@ -42,7 +58,10 @@ pub(crate) fn row_pieces(text: &str) -> Option<Vec<Range<usize>>> {
     let bytes = text.as_bytes();
     let alone = |b: u8| {
         b.is_ascii_alphabetic()
-            && !matches!(b.to_ascii_lowercase(), b'f' | b'i' | b'j' | b'l' | b'w' | b'x')
+            && !matches!(
+                b.to_ascii_lowercase(),
+                b'f' | b'i' | b'j' | b'l' | b'w' | b'x'
+            )
     };
     let mut pieces = Vec::with_capacity(bytes.len() / 256 + 1);
     let mut start = 0;
@@ -150,11 +169,19 @@ impl InputLine {
     pub(crate) fn index_for_x(&self, x: Pixels) -> Option<usize> {
         match &self.content {
             Content::Text(line) => line.index_for_x(x),
-            // Impulse: a long row's pieces answer as the whole row does.
-            Content::Inline(fragments) if fragments.iter().all(|f| f.text.is_some()) => {
+            // Impulse: a long row's pieces, and the parts between tabs,
+            // answer as the whole row does.
+            Content::Inline(fragments)
+                if fragments
+                    .iter()
+                    .all(|f| f.text.is_some() || f.tab.is_some()) =>
+            {
                 let f = fragments.iter().find(|f| x < f.x + f.width)?;
-                let ix = f.text.as_ref()?.index_for_x(x - f.x)?;
-                Some(f.range.start + ix)
+                let ix = match &f.text {
+                    Some(line) => line.index_for_x(x - f.x)?,
+                    None => 0,
+                };
+                (x >= f.x).then_some(f.range.start + ix)
             }
             Content::Inline(_) => {
                 (x >= px(0.) && x <= self.width).then(|| self.closest_index_for_x(x))
@@ -233,6 +260,19 @@ impl InputLine {
                             window,
                             cx,
                         );
+                    }
+                    if let Some(tab) = &f.tab {
+                        let origin = pos + point(offset + f.x, px(0.));
+                        if let Some(color) = tab.background.filter(|_| background) {
+                            let size = gpui::size(f.width, height);
+                            window.paint_quad(gpui::fill(gpui::Bounds::new(origin, size), color));
+                        }
+                        if let Some((style, ascent, descent)) =
+                            tab.underline.as_ref().filter(|_| !background)
+                        {
+                            let y = gpui::underline_y_offset(height, *ascent, *descent);
+                            window.paint_underline(origin + point(px(0.), y), f.width, style);
+                        }
                     }
                     // Impulse: an inlay hint's label over its background,
                     // the height of its glyphs, as Monaco's span.

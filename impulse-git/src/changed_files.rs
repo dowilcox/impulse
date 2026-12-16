@@ -8,7 +8,9 @@ use git2::{Delta, Diff, DiffDelta, Patch, Repository};
 use serde::{Deserialize, Serialize};
 
 use crate::branches::branch_for_path;
-use crate::raw::{file_size, head_tree, join_path, lossy, open_repo, workdir};
+use crate::left_out;
+use crate::plain_index::open_repo_with_index;
+use crate::raw::{file_size, head_tree, join_path, lossy, workdir};
 use crate::MAX_DIFF_CONTENT_SIZE;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +95,7 @@ fn delta_line_stats(
 /// The uncommitted changes of the repository holding `repo_path`; `None`
 /// when it isn't in one, or on error.
 pub fn changed_files(repo_path: &str) -> Option<ChangeSet> {
-    let repo = open_repo(repo_path).ok()?;
+    let repo = open_repo_with_index(repo_path).ok()?;
     let repo_root = workdir(&repo).ok()?;
     let head = head_tree(&repo);
 
@@ -103,9 +105,10 @@ pub fn changed_files(repo_path: &str) -> Option<ChangeSet> {
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true);
-    let mut diff = repo
-        .diff_tree_to_workdir_with_index(head.as_ref(), Some(&mut options))
-        .ok()?;
+    let mut diff = left_out::diff(&repo, &mut options, |options| {
+        repo.diff_tree_to_workdir_with_index(head.as_ref(), Some(options))
+    })
+    .ok()?;
     // Renames, so they report "R" and the old path.
     diff.find_similar(None).ok()?;
 

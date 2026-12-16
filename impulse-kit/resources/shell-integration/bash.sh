@@ -18,8 +18,8 @@ __impulse_urlencode() {
     # bytes (bash 3.2 reports bytes above 0x7F as negative numbers), in
     # pieces, as bash takes longer for each byte of a long string: in each,
     # every kind of byte to escape at once, % first. The terminal drops
-    # anything over 64 KB, so what's longer encoded is cut, before a
-    # character rather than inside it.
+    # anything over 64 KB: what's longer encoded fails instead, never cut,
+    # as part of a command is another command.
     local LC_ALL=C
     local string="$1" encoded="" piece rest i c v
     for (( i=0; i<${#string} && ${#encoded}<=60000; i+=256 )); do
@@ -39,15 +39,7 @@ __impulse_urlencode() {
         done
         encoded+="$piece"
     done
-    if (( ${#encoded} > 60000 )); then
-        encoded="${encoded:0:60000}"
-        case "$encoded" in
-            *%) encoded="${encoded%?}" ;;
-            *%?) encoded="${encoded%??}" ;;
-        esac
-        while [[ "$encoded" == *%[89AB]? ]]; do encoded="${encoded%???}"; done
-        [[ "$encoded" == *%[C-F]? ]] && encoded="${encoded%???}"
-    fi
+    (( ${#encoded} > 60000 )) && return 1
     printf '%s' "$encoded"
 }
 # Commands that aren't files on PATH (aliases, functions, builtins, keywords)
@@ -104,6 +96,12 @@ __impulse_prompt_command() {
 __impulse_prompt_end() {
     __impulse_in_prompt=""
 }
+# The command about to run; nothing for one too long to send.
+__impulse_report_command() {
+    local encoded
+    encoded="$(__impulse_urlencode "$1")" || return 0
+    printf '\e]6973;Command=%s;Nonce=%s\a' "$encoded" "$__impulse_nonce"
+}
 __impulse_preexec() {
     local command="$1"
     [ -n "$__impulse_in_prompt" ] && return
@@ -138,7 +136,7 @@ __impulse_preexec() {
     case "$command" in
         alias*|unalias*|source*|". "*|function*|*"()"*|unset*|eval*) __impulse_names_sent="" ;;
     esac
-    printf '\e]6973;Command=%s;Nonce=%s\a' "$(__impulse_urlencode "$command")" "$__impulse_nonce"
+    __impulse_report_command "$command"
     printf '\e]133;C;Nonce=%s\a' "$__impulse_nonce"
 }
 if [[ ! "$PROMPT_COMMAND" == *"__impulse_prompt_command"* ]]; then

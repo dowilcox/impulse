@@ -35,6 +35,7 @@ use crate::history::{
     command_history_rerun_input, CommandHistoryContext, CommandHistoryQuery, CommandHistoryRecord,
     CommandHistorySearchResult, CommandHistoryStore,
 };
+use crate::left_behind;
 use crate::osc_scanner::{OscEvent, OscEventSpan, OscScanner, OscSkip, MAX_CLIPBOARD_OSC_LEN};
 use crate::search::{
     Look, Rows, Scan, SearchJob, SearchResult, SearchStats, SearchStep, TerminalSearch,
@@ -1176,17 +1177,86 @@ impl SelectionKind {
     }
 }
 
-/// Whether the PTY is in password-input mode: termios ECHO disabled with
-/// ICANON still on — the shape used by sudo, ssh, and `read -s`. Raw-mode
-/// programs (shell line editors, TUIs) clear ICANON too and are excluded.
-#[cfg(unix)]
-fn pty_password_input(fd: std::os::unix::io::RawFd) -> bool {
+/// How the program on the PTY reads its input, by its termios.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    /// A line at a time, echoed.
+    Line,
+    /// A line at a time with ECHO off: the shape used by sudo, ssh, and
+    /// `read -s`.
+    Password,
+    /// Key by key (shell line editors, full-screen programs), or unknown.
+    Raw,
+}
+
+fn pty_input_mode(fd: std::os::unix::io::RawFd) -> InputMode {
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
     if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
-        return false;
+        return InputMode::Raw;
     }
     let lflag = unsafe { termios.assume_init() }.c_lflag;
-    (lflag & libc::ECHO) == 0 && (lflag & libc::ICANON) != 0
+    if lflag & libc::ICANON == 0 {
+        InputMode::Raw
+    } else if lflag & libc::ECHO == 0 {
+        InputMode::Password
+    } else {
+        InputMode::Line
+    }
+}
+
+/// When to look at the input mode again after output or input. Nothing
+/// tells the reader that echo went off: a program that does it a moment
+/// after its prompt's text (`printf 'Password: '; read -s pw`) and then
+/// waits leaves nothing to read. A few looks, further and further apart,
+/// then none until the PTY is heard from again.
+const INPUT_MODE_LOOKS: [Duration; 5] = [
+    Duration::from_millis(10),
+    Duration::from_millis(50),
+    Duration::from_millis(200),
+    Duration::from_millis(700),
+    Duration::from_millis(2000),
+];
+
+/// The PTY's input mode, as the reader thread last saw it.
+struct InputModeWatch {
+    mode: InputMode,
+    /// When the PTY was last heard from.
+    heard: Instant,
+    /// How many of `INPUT_MODE_LOOKS` have been taken since.
+    looks: usize,
+}
+
+impl InputModeWatch {
+    fn new() -> Self {
+        Self {
+            mode: InputMode::Raw,
+            heard: Instant::now(),
+            looks: INPUT_MODE_LOOKS.len(),
+        }
+    }
+
+    /// Output was read or input written: the mode may change just after.
+    fn heard(&mut self) {
+        self.heard = Instant::now();
+        self.looks = 0;
+    }
+
+    /// When to look again with nothing heard. Never while a program reads
+    /// by key: it draws what it does next.
+    fn next_look(&self) -> Option<Instant> {
+        let after = INPUT_MODE_LOOKS.get(self.looks)?;
+        (self.mode != InputMode::Raw).then(|| self.heard + *after)
+    }
+
+    /// Look now. Whether a password is being read, if that changed.
+    fn look(&mut self, fd: std::os::unix::io::RawFd) -> Option<bool> {
+        while (self.next_look()).is_some_and(|due| Instant::now() >= due) {
+            self.looks += 1;
+        }
+        let was = std::mem::replace(&mut self.mode, pty_input_mode(fd));
+        let active = self.mode == InputMode::Password;
+        (active != (was == InputMode::Password)).then_some(active)
+    }
 }
 
 /// Held while a shell is started, by each terminal's reader thread in turn.
@@ -1256,6 +1326,77 @@ fn spawn_pty(pty_options: &PtyOptions, window_size: WindowSize) -> io::Result<tt
     tty::new(pty_options, window_size, 0)
 }
 
+/// How a child stands (`child_state`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+enum ChildState {
+    Running,
+    /// With its exit code, None when a signal ended it.
+    Exited(Option<i32>),
+    /// Waited for already, or no child of ours.
+    Reaped,
+}
+
+/// Look at a child without reaping it (WNOWAIT), so its pid isn't freed, and
+/// perhaps reused, before alacritty signals and waits on it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn child_state(pid: libc::pid_t) -> ChildState {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return ChildState::Reaped;
+    }
+    #[cfg(target_os = "macos")]
+    let (exited_pid, status) = (info.si_pid, info.si_status);
+    #[cfg(target_os = "linux")]
+    let (exited_pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if exited_pid != pid {
+        return ChildState::Running;
+    }
+    ChildState::Exited((info.si_code == libc::CLD_EXITED).then_some(status))
+}
+
+/// How long a shell whose PTY has ended gets to finish exiting before it's
+/// hung up. The PTY's end is usually read first, the exit a moment later.
+const EXIT_AFTER_PTY_END: Duration = Duration::from_secs(1);
+
+/// The exit code of a shell whose PTY has ended, -1 for one that a signal
+/// ended. One that lives on without its terminal is hung up, as nothing can
+/// reach it any more. None when `closing` says the terminal was closed
+/// meanwhile, which hangs it up too.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn exit_code_after_end(pid: u32, master_fd: i32, mut closing: impl FnMut() -> bool) -> Option<i32> {
+    let child = libc::pid_t::try_from(pid).ok()?;
+    let deadline = Instant::now() + EXIT_AFTER_PTY_END;
+    let mut pause = Duration::from_millis(1);
+    while matches!(child_state(child), ChildState::Running) {
+        if closing() {
+            return None;
+        }
+        if Instant::now() >= deadline {
+            stop_child(pid, master_fd);
+            break;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    match child_state(child) {
+        ChildState::Exited(code) => Some(code.unwrap_or(-1)),
+        ChildState::Running | ChildState::Reaped => Some(-1),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn exit_code_after_end(_: u32, _: i32, _: impl FnMut() -> bool) -> Option<i32> {
+    Some(-1)
+}
+
 /// How long a closing terminal's shell gets to exit after SIGHUP before it
 /// is killed.
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(1);
@@ -1274,25 +1415,7 @@ fn stop_child(pid: u32, master_fd: i32) {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return;
     };
-    let exited = || {
-        // WNOWAIT looks without reaping, so the pid isn't freed (and
-        // perhaps reused) before alacritty signals and waits on it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        // An error means it's already been reaped.
-        #[cfg(target_os = "macos")]
-        let exited_pid = info.si_pid;
-        #[cfg(target_os = "linux")]
-        let exited_pid = unsafe { info.si_pid() };
-        result != 0 || exited_pid == pid
-    };
+    let exited = || !matches!(child_state(pid), ChildState::Running);
     // Waits up to `grace` for the child to exit, draining its output.
     let wait = |grace: Duration| {
         let mut buf = [0u8; 0x4000];
@@ -1833,7 +1956,7 @@ impl TerminalBackend {
             .with_images(Arc::clone(&images), images_enabled, cell_pixels)
             .with_changes(Arc::clone(&changes));
 
-        let mut password_input_active = false;
+        let mut input_mode = InputModeWatch::new();
 
         let mut pending_input: VecDeque<u8> = VecDeque::new();
 
@@ -1926,11 +2049,15 @@ impl TerminalBackend {
             }
         }
         let _forget = Forget(shell);
-        // Make sure the child is gone before `pty` waits for it on drop.
+        // Make sure the child is gone before `pty` waits for it on drop, and
+        // that it leaves nothing suspended.
         struct StopChild(u32, i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
                 stop_child(self.0, self.1);
+                if let Ok(pid) = libc::pid_t::try_from(self.0) {
+                    left_behind::continue_stopped(pid);
+                }
             }
         }
         let _stop_child = StopChild(pid, master_fd);
@@ -1950,6 +2077,8 @@ impl TerminalBackend {
 
         let mut events = Events::with_capacity(NonZeroUsize::new(1024).unwrap());
         let mut writable_registered = false;
+        // The PTY ended before the shell was seen to exit.
+        let mut pty_ended = false;
 
         'event_loop: loop {
             // Drain all pending commands first (non-blocking), among them
@@ -1961,6 +2090,7 @@ impl TerminalBackend {
             }
 
             if !pending_input.is_empty() {
+                input_mode.heard();
                 if let Err(err) = flush_pending_input(pty.writer(), &mut pending_input) {
                     log::warn!("failed to write PTY input: {err}");
                     pending_input.clear();
@@ -1982,8 +2112,11 @@ impl TerminalBackend {
             // the program dies mid-frame it never does, so wake at its
             // deadline and flush, as alacritty's own event loop does.
             let sync_deadline = pipeline.processor.sync_timeout().sync_timeout();
-            let timeout =
-                sync_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            let timeout = sync_deadline
+                .into_iter()
+                .chain(input_mode.next_look())
+                .min()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
             events.clear();
             if let Err(err) = poller.wait(&mut events, timeout) {
@@ -2039,6 +2172,7 @@ impl TerminalBackend {
             }
 
             if readable {
+                input_mode.heard();
                 let mut read_this_pass = 0usize;
                 loop {
                     // Read from PTY until it would block, or until a pass's
@@ -2051,7 +2185,7 @@ impl TerminalBackend {
                     }
                     match pty.reader().read(&mut buf) {
                         Ok(0) => {
-                            let _ = event_tx.send(TerminalEvent::Exit);
+                            pty_ended = true;
                             break 'event_loop;
                         }
                         Ok(n) => {
@@ -2080,14 +2214,11 @@ impl TerminalBackend {
                         Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) => {
-                            #[cfg(target_os = "linux")]
-                            if err.raw_os_error() == Some(libc::EIO) {
-                                let _ = event_tx.send(TerminalEvent::Exit);
-                                break 'event_loop;
+                            // How Linux says the PTY has ended.
+                            if !cfg!(target_os = "linux") || err.raw_os_error() != Some(libc::EIO) {
+                                log::warn!("failed to read PTY: {err}");
                             }
-
-                            log::warn!("failed to read PTY: {err}");
-                            let _ = event_tx.send(TerminalEvent::Exit);
+                            pty_ended = true;
                             break 'event_loop;
                         }
                     };
@@ -2095,22 +2226,29 @@ impl TerminalBackend {
             }
 
             // Password prompts (sudo, ssh, `read -s`) disable termios ECHO
-            // while keeping canonical mode. The prompt bytes that accompany
-            // the tcsetattr wake this loop, so checking once per wake flips
-            // the flag in the same frame the prompt appears.
-            #[cfg(unix)]
-            {
-                let active = pty_password_input(master_fd);
-                if active != password_input_active {
-                    password_input_active = active;
-                    password_input.store(active, Ordering::Release);
-                    let _ = event_tx.send(TerminalEvent::PasswordInputChanged(active));
-                    send_wakeup(&event_tx, &wakeup_pending);
-                }
+            // while keeping canonical mode. Mostly the prompt's bytes come
+            // with that, so looking once per wake flips the flag in the same
+            // frame the prompt appears; INPUT_MODE_LOOKS has the rest.
+            if let Some(active) = input_mode.look(master_fd) {
+                password_input.store(active, Ordering::Release);
+                let _ = event_tx.send(TerminalEvent::PasswordInputChanged(active));
+                send_wakeup(&event_tx, &wakeup_pending);
             }
         }
 
         let _ = pty.deregister(&poller);
+        if pty_ended {
+            // The frontend closes a terminal for its shell's exit, so that's
+            // reported here too, with its status.
+            let mut closing = || {
+                std::iter::from_fn(|| next_command(&cmd_rx, &mut held))
+                    .any(|msg| matches!(msg, BackendMsg::Shutdown))
+            };
+            if let Some(code) = exit_code_after_end(pid, master_fd, &mut closing) {
+                let _ = event_tx.send(TerminalEvent::ChildExited(code));
+            }
+            let _ = event_tx.send(TerminalEvent::Exit);
+        }
     }
 
     /// Send input bytes to the PTY.

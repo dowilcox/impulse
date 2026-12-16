@@ -132,6 +132,7 @@ pub(super) struct LongestLineKey {
     len: usize,
     font: gpui::Font,
     text_size: Pixels,
+    tabs: crate::input::display_map::TabStops,
     wrap_width: Option<Pixels>,
 }
 
@@ -630,9 +631,10 @@ impl<M: InputModeKind> TextElement<M> {
         let caret_for = |row: usize, offset: usize, affinity: bool| -> Point<Pixels> {
             // y of the top of buffer line `row` in content space.
             // Impulse: below the view zones above it.
-            let top = state
-                .display_map
-                .display_row_top(state.display_map.buffer_line_to_display_row(row), line_height);
+            let top = state.display_map.display_row_top(
+                state.display_map.buffer_line_to_display_row(row),
+                line_height,
+            );
             let line_origin = point(px(0.), top);
 
             if let Some(vi) = visible_buffer_lines.iter().position(|&bl| bl == row) {
@@ -773,12 +775,11 @@ impl<M: InputModeKind> TextElement<M> {
                 caret_style,
                 crate::input::CaretStyle::LineThin | crate::input::CaretStyle::Line
             );
-            let next_char = (spans_char
-                && cursor <= state.text.len()
-                && state.text.is_char_boundary(cursor))
-            .then(|| state.text.chars_at(cursor).next())
-            .flatten()
-            .filter(|c| *c != '\n');
+            let next_char =
+                (spans_char && cursor <= state.text.len() && state.text.is_char_boundary(cursor))
+                    .then(|| state.text.chars_at(cursor).next())
+                    .flatten()
+                    .filter(|c| *c != '\n');
             let char_width = next_char
                 .map(|c| caret_for(cursor_row, cursor + c.len_utf8(), false))
                 .filter(|end| end.y == cursor_pos.y && end.x > cursor_pos.x)
@@ -1217,7 +1218,9 @@ impl<M: InputModeKind> TextElement<M> {
             .buffer_line_to_display_row_range(start_line)
         {
             Some(range) => state.display_map.display_row_top(range.start, line_height),
-            None => state.display_map.display_row_top(first_display, line_height),
+            None => state
+                .display_map
+                .display_row_top(first_display, line_height),
         };
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
@@ -1474,10 +1477,8 @@ impl<M: InputModeKind> TextElement<M> {
             if height <= px(0.) || zone_top + height < top || zone_top > bottom {
                 continue;
             }
-            let zone_bounds = Bounds::new(
-                point(left, bounds.top() + zone_top),
-                size(width, height),
-            );
+            let zone_bounds =
+                Bounds::new(point(left, bounds.top() + zone_top), size(width, height));
             last_layout.view_zones.push((id, zone_bounds));
             if let Some(render) = zone.render.clone() {
                 renderers.push((id, render, zone_bounds));
@@ -1988,6 +1989,7 @@ impl<M: InputModeKind> TextElement<M> {
                     rows.push(state.display_map.longest_row());
                     rows.sort_unstable();
                     rows.dedup();
+                    let tabs = state.display_map.tabs();
                     cache.unwrapped_width = rows
                         .into_iter()
                         .map(|row| {
@@ -1996,28 +1998,8 @@ impl<M: InputModeKind> TextElement<M> {
                             let mut offset = 0;
                             let mut width = px(0.);
                             let first = spans.partition_point(|s| s.range().end <= start);
-                            for span in spans[first..]
-                                .iter()
-                                .take_while(|s| s.range().start < start + text.len())
-                            {
-                                let local = span.range().start - start..span.range().end - start;
-                                let part = &text[offset..local.start];
-                                width += window
-                                    .text_system()
-                                    .shape_line(
-                                        part.to_owned().into(),
-                                        style.font_size.to_pixels(window.rem_size()),
-                                        &[style.to_run(part.len())],
-                                        None,
-                                    )
-                                    .width;
-                                width +=
-                                    cache.widths.get(span.token()).copied().unwrap_or_default();
-                                offset = local.end;
-                            }
-                            let part = &text[offset..];
-                            width
-                                + window
+                            let shaped = |part: &str| {
+                                window
                                     .text_system()
                                     .shape_line(
                                         part.to_owned().into(),
@@ -2026,6 +2008,18 @@ impl<M: InputModeKind> TextElement<M> {
                                         None,
                                     )
                                     .width
+                            };
+                            for span in spans[first..]
+                                .iter()
+                                .take_while(|s| s.range().start < start + text.len())
+                            {
+                                let local = span.range().start - start..span.range().end - start;
+                                width = tabs.advance(width, &text[offset..local.start], shaped);
+                                width +=
+                                    cache.widths.get(span.token()).copied().unwrap_or_default();
+                                offset = local.end;
+                            }
+                            tabs.advance(width, &text[offset..], shaped)
                         })
                         .max()
                         .unwrap_or_default();
@@ -2058,6 +2052,7 @@ impl<M: InputModeKind> TextElement<M> {
             .token_layout_cache
             .as_ref()
             .expect("tokens measured before shaping");
+        let tabs = state.display_map.tabs();
         let mut run_offset = 0;
         last_layout
             .visible_buffer_lines
@@ -2089,21 +2084,18 @@ impl<M: InputModeKind> TextElement<M> {
                         let local = span.range().start - line_start..span.range().end - line_start;
                         if offset < local.start {
                             let part = offset..local.start;
-                            let shaped = window.text_system().shape_line(
-                                text[part.clone()].to_owned().into(),
+                            let at = part.start - range.start;
+                            let part_runs = runs_for_range(runs, run_offset, &part);
+                            let part = (&text[part], at);
+                            push_row_text(
+                                &mut fragments,
+                                &mut x,
+                                part,
                                 font_size,
-                                &runs_for_range(runs, run_offset, &part),
-                                None,
+                                &part_runs,
+                                tabs,
+                                window,
                             );
-                            let width = shaped.width;
-                            fragments.push(InlineFragment {
-                                range: part.start - range.start..part.end - range.start,
-                                x,
-                                width,
-                                text: Some(shaped),
-                                inlay: None,
-                            });
-                            x += width;
                         }
                         let width = cache.widths.get(span.token()).copied().unwrap_or_default();
                         fragments.push(InlineFragment {
@@ -2112,26 +2104,25 @@ impl<M: InputModeKind> TextElement<M> {
                             width,
                             text: None,
                             inlay: None,
+                            tab: None,
                         });
                         x += width;
                         offset = local.end;
                     }
                     if offset < range.end {
                         let part = offset..range.end;
-                        let shaped = window.text_system().shape_line(
-                            text[part.clone()].to_owned().into(),
+                        let at = part.start - range.start;
+                        let part_runs = runs_for_range(runs, run_offset, &part);
+                        let part = (&text[part], at);
+                        push_row_text(
+                            &mut fragments,
+                            &mut x,
+                            part,
                             font_size,
-                            &runs_for_range(runs, run_offset, &part),
-                            None,
+                            &part_runs,
+                            tabs,
+                            window,
                         );
-                        let width = shaped.width;
-                        fragments.push(InlineFragment {
-                            range: part.start - range.start..part.end - range.start,
-                            x,
-                            width,
-                            text: Some(shaped),
-                            inlay: None,
-                        });
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
                 }
@@ -2275,6 +2266,7 @@ impl<M: InputModeKind> TextElement<M> {
         font_size: Pixels,
         (runs, run_offset): (&[TextRun], usize),
         bg_segments: &[(Range<usize>, Hsla)],
+        tabs: crate::input::display_map::TabStops,
         window: &mut Window,
     ) -> (SmallVec<[crate::input::display_map::InputLine; 1]>, bool) {
         use crate::input::display_map::{InlayLabel, InlineFragment, InputLine};
@@ -2299,18 +2291,16 @@ impl<M: InputModeKind> TextElement<M> {
                 let part_runs =
                     align_runs_to_char_boundaries(&text, &part_runs).unwrap_or(part_runs);
                 line_has_background |= has_background(&part_runs);
-                let shaped = window
-                    .text_system()
-                    .shape_line(text, font_size, &part_runs, None);
-                let width = shaped.width;
-                fragments.push(InlineFragment {
-                    range: part.start - range.start..part.end - range.start,
-                    x: *x,
-                    width,
-                    text: Some(shaped),
-                    inlay: None,
-                });
-                *x += width;
+                let at = part.start - range.start;
+                push_row_text(
+                    fragments,
+                    x,
+                    (&text, at),
+                    font_size,
+                    &part_runs,
+                    tabs,
+                    window,
+                );
             };
             for hint in hints {
                 let at = hint.hint.offset() - line_start;
@@ -2334,6 +2324,7 @@ impl<M: InputModeKind> TextElement<M> {
                         x: left,
                         background,
                     }),
+                    tab: None,
                 });
                 x += width;
             }
@@ -2403,6 +2394,7 @@ impl<M: InputModeKind> TextElement<M> {
             return vec![line_layout];
         }
 
+        let tabs = state.display_map.tabs();
         let mut lines = Vec::with_capacity(last_layout.visible_buffer_lines.len());
         // run_offset tracks position in the runs vec coordinate space (only visible line bytes).
         // This is separate from the visible_text offset because runs from highlight_lines
@@ -2447,6 +2439,7 @@ impl<M: InputModeKind> TextElement<M> {
                     font_size,
                     (runs, run_offset),
                     bg_segments,
+                    tabs,
                     window,
                 );
                 let wrap_indent = if line_item.indent > 0 && inline.len() > 1 {
@@ -2476,7 +2469,9 @@ impl<M: InputModeKind> TextElement<M> {
 
             for range in &line_item.wrapped_lines {
                 let (start, end) = (run_offset + range.start, run_offset + range.end);
-                let first = run_starts.partition_point(|&s| s <= start).saturating_sub(1);
+                let first = run_starts
+                    .partition_point(|&s| s <= start)
+                    .saturating_sub(1);
                 let before = run_starts.get(first).copied().unwrap_or(0);
                 let line_runs = runs_for_range(&runs[first..], 0, &(start - before..end - before));
                 let line_runs = if bg_segments.is_empty() {
@@ -2493,7 +2488,7 @@ impl<M: InputModeKind> TextElement<M> {
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
                 line_has_background |= has_background(&line_runs);
-                wrapped_lines.push(shape_row(sub_line, font_size, &line_runs, window));
+                wrapped_lines.push(shape_row(sub_line, font_size, &line_runs, tabs, window));
             }
 
             // Use the first visual line's indentation width for continuation lines.
@@ -2958,7 +2953,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // to, inside the frame that clips it, and springs back over the next
         // frames. Scrolling and everything measured from it stay exact.
         let mut stretch = self.state.update(cx, |state, cx| {
-            state.display_map.set_font(font, text_size, cx);
+            let tab_size = state.mode.tab_size().tab_size;
+            state.display_map.set_font(font, text_size, tab_size, cx);
             state.display_map.ensure_text_prepared(&state.text, cx);
             if cx.reduce_motion() {
                 state.overscroll.reset();
@@ -3002,7 +2998,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
             (
                 &Rope::from(placeholder.as_str()),
                 // Impulse: the host's placeholder color, when it set one.
-                dim(state.placeholder_color.unwrap_or(state.editor_style.muted_foreground)),
+                dim(state
+                    .placeholder_color
+                    .unwrap_or(state.editor_style.muted_foreground)),
             )
         } else if state.masked {
             (
@@ -3205,6 +3203,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 len: longest_line.len(),
                 font: style.font(),
                 text_size,
+                tabs: state.display_map.tabs(),
                 wrap_width,
             };
             let cached = state
@@ -3224,7 +3223,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                         strikethrough: None,
                     };
                     if wrap_width.is_none() {
-                        shape_row(longest_line, text_size, &[run], window).width
+                        shape_row(longest_line, text_size, &[run], key.tabs, window).width
                     } else {
                         window
                             .text_system()
@@ -4025,32 +4024,55 @@ fn placeholder_line_runs<'a>(
     result
 }
 
-/// Get the runs for the given range.
-///
-/// The range is the byte range of the wrapped line.
 /// Impulse: a row's text shaped, a long one in pieces
-/// ([`crate::input::display_map::row_pieces`]).
+/// ([`crate::input::display_map::row_pieces`]) and one with tabs in the
+/// parts between them.
 fn shape_row(
     text: SharedString,
     font_size: Pixels,
     runs: &[TextRun],
+    tabs: crate::input::display_map::TabStops,
     window: &mut Window,
 ) -> crate::input::display_map::InputLine {
-    use crate::input::display_map::{InlineFragment, InputLine, row_pieces};
-    let Some(pieces) = row_pieces(&text) else {
+    use crate::input::display_map::{InputLine, LONG_ROW};
+    if text.len() <= LONG_ROW && !text.contains('\t') {
         return window
             .text_system()
             .shape_line(text, font_size, runs, None)
             .into();
-    };
-    let mut fragments = Vec::with_capacity(pieces.len());
+    }
+    let mut fragments = Vec::new();
     let mut x = px(0.);
+    push_row_text(
+        &mut fragments,
+        &mut x,
+        (&text, 0),
+        font_size,
+        runs,
+        tabs,
+        window,
+    );
+    InputLine::inline(text, fragments)
+}
+
+/// Impulse: `text`, which is at `at` in its row and has `runs`, shaped onto
+/// `fragments` from `x`.
+fn push_row_text(
+    fragments: &mut Vec<crate::input::display_map::InlineFragment>,
+    x: &mut Pixels,
+    (text, at): (&str, usize),
+    font_size: Pixels,
+    runs: &[TextRun],
+    tabs: crate::input::display_map::TabStops,
+    window: &mut Window,
+) {
+    use crate::input::display_map::{InlineFragment, TabRun, row_pieces};
     // The first run not used up, and how much of it is.
     let (mut run, mut used) = (0, 0);
-    let mut piece_runs = Vec::new();
-    for range in pieces {
+    let mut piece_runs: Vec<TextRun> = Vec::new();
+    let mut take = |len: usize, piece_runs: &mut Vec<TextRun>| {
         piece_runs.clear();
-        let mut left = range.len();
+        let mut left = len;
         while left > 0 && run < runs.len() {
             let len = (runs[run].len - used).min(left);
             if len > 0 {
@@ -4065,25 +4087,64 @@ fn shape_row(
                 (run, used) = (run + 1, 0);
             }
         }
-        let shaped = window.text_system().shape_line(
-            text[range.clone()].to_string().into(),
-            font_size,
-            &piece_runs,
-            None,
-        );
-        let width = shaped.width;
-        fragments.push(InlineFragment {
-            range,
-            x,
-            width,
-            text: Some(shaped),
-            inlay: None,
-        });
-        x += width;
+    };
+    let mut start = 0;
+    for (ix, part) in text.split('\t').enumerate() {
+        if ix > 0 {
+            take(1, &mut piece_runs);
+            let tab = piece_runs.first().map(|run| TabRun {
+                background: run.background_color,
+                underline: run.underline.map(|style| {
+                    let color = style.color.or(Some(run.color));
+                    let id = window.text_system().resolve_font(&run.font);
+                    (
+                        gpui::UnderlineStyle { color, ..style },
+                        window.text_system().ascent(id, font_size),
+                        window.text_system().descent(id, font_size).abs(),
+                    )
+                }),
+            });
+            let end = tabs.after(*x);
+            fragments.push(InlineFragment {
+                range: at + start..at + start + 1,
+                x: *x,
+                width: end - *x,
+                text: None,
+                inlay: None,
+                tab: Some(tab.unwrap_or_default()),
+            });
+            *x = end;
+            start += 1;
+        }
+        if part.is_empty() {
+            continue;
+        }
+        for range in row_pieces(part).unwrap_or_else(|| vec![0..part.len()]) {
+            take(range.len(), &mut piece_runs);
+            let shaped = window.text_system().shape_line(
+                part[range.clone()].to_string().into(),
+                font_size,
+                &piece_runs,
+                None,
+            );
+            let width = shaped.width;
+            fragments.push(InlineFragment {
+                range: at + start + range.start..at + start + range.end,
+                x: *x,
+                width,
+                text: Some(shaped),
+                inlay: None,
+                tab: None,
+            });
+            *x += width;
+        }
+        start += part.len();
     }
-    InputLine::inline(text, fragments)
 }
 
+/// Get the runs for the given range.
+///
+/// The range is the byte range of the wrapped line.
 pub(super) fn runs_for_range(
     runs: &[TextRun],
     line_offset: usize,

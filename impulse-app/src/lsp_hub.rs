@@ -320,8 +320,17 @@ pub fn config_stamp(folders: Vec<PathBuf>) -> ConfigStamp {
     stamp
 }
 
-/// An lsp.json was written, made or removed between the two. A folder only
-/// in `now` has a file just opened, which had its lsp.json read for it.
+/// Adds `folder`'s lsp.json files, and the global one, to `known` as they
+/// are now, where they aren't there. Where the files are read: it costs a
+/// few `stat`s more, once for each folder.
+pub fn note_config(known: &mut ConfigStamp, folder: PathBuf) {
+    for (folder, files) in config_stamp(vec![folder]) {
+        known.entry(folder).or_insert(files);
+    }
+}
+
+/// An lsp.json was written, made or removed between the two, in a folder
+/// that's in both.
 pub fn config_changed(before: &ConfigStamp, now: &ConfigStamp) -> bool {
     before
         .iter()
@@ -1271,6 +1280,21 @@ mod tests {
         assert!(config_changed(&made, &written));
         std::fs::remove_file(a.join(".impulse-lsp.json")).unwrap();
         assert!(config_changed(&written, &config_stamp(vec![a])));
+
+        // A folder's files are known from when they were first read, also
+        // when they change before anything else looked.
+        let mut known = config_stamp(Vec::new());
+        note_config(&mut known, b.clone());
+        std::fs::write(b.join(".impulse-lsp.json"), "{}").unwrap();
+        note_config(&mut known, b.clone());
+        let now = config_stamp(vec![b.clone()]);
+        assert!(config_changed(&known, &now));
+        // With its last file closed and another opened later, too.
+        known.extend(now);
+        known.extend(config_stamp(Vec::new()));
+        std::fs::remove_file(b.join(".impulse-lsp.json")).unwrap();
+        note_config(&mut known, b.clone());
+        assert!(config_changed(&known, &config_stamp(vec![b])));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -10,6 +10,8 @@ license = "GPL-3.0-only"
 # transports (so no OpenSSL or libssh2): Impulse only reads through libgit2,
 # and fetches and pushes run the user's `git`.
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+# The diff options git2 has no calls for (`left_out`).
+libgit2-sys = { version = "0.18", default-features = false }
 # FSEvents on macOS, inotify on Linux.
 notify = "8"
 sha2 = "0.10"

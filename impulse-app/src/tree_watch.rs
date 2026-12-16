@@ -106,6 +106,8 @@ impl Workbench {
             cx.notify();
         }
         self.read_folders(dirs, cx);
+        // A folder that went may be back already.
+        self.sync_tree_watch(cx);
     }
 
     /// Watch exactly the folders the tree has listed.

@@ -65,6 +65,10 @@ fn ago(since: Instant) -> String {
     }
 }
 
+/// How often what says how long ago something was is drawn again, while it's
+/// on screen.
+pub(crate) const AGES_STEP: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How far round the working ring is: one turn every 900 ms, in twelve
 /// steps (`Workbench::start_spinner` draws what shows one again for each, rather
 /// than every frame).
@@ -763,6 +767,11 @@ impl Workbench {
                 .trigger(trigger)
                 .content(move |_, window, cx| {
                     shown.set(true);
+                    // After the frame, which may hold the workbench.
+                    let aging = workbench.clone();
+                    cx.defer(move |cx| {
+                        let _ = aging.update(cx, |workbench, cx| workbench.age_inbox(cx));
+                    });
                     inbox(&agents, &p, &hint, workbench.clone(), window, cx)
                 })
                 .into_any_element(),
@@ -1076,6 +1085,29 @@ impl crate::workbench::Workbench {
                 turning
             });
             if !matches!(turning, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    /// While the inbox is open, its agents' ages are drawn again now and
+    /// then.
+    fn age_inbox(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        if self.inbox_ages.is_some() {
+            return;
+        }
+        self.inbox_ages = Some(cx.spawn(async move |workbench, cx| loop {
+            cx.background_executor().timer(AGES_STEP).await;
+            let open = workbench.update(cx, |workbench, cx| {
+                let open = workbench.inbox_shown.get();
+                if open {
+                    workbench.refresh_part(crate::workbench_chrome::parts::Part::Titlebar, cx);
+                } else {
+                    workbench.inbox_ages = None;
+                }
+                open
+            });
+            if !matches!(open, Ok(true)) {
                 break;
             }
         }));

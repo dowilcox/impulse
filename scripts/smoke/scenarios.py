@@ -246,11 +246,15 @@ IMAGES_MD = (
 )
 
 
+def drawing(height: int) -> str:
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="{height}">'
+            f'<rect width="60" height="{height}" fill="teal"/></svg>')
+
+
 def setup_preview() -> None:
     write(SMOKE / "images.md", IMAGES_MD)
     write(SMOKE / "picture.png", tiny_png(60, 300))
-    write(SMOKE / "drawing.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="200">'
-                                 '<rect width="60" height="200" fill="teal"/></svg>')
+    write(SMOKE / "drawing.svg", drawing(200))
     write(SMOKE / "preview.md", PREVIEW_MD)
     write(SMOKE / "preview-linked.txt", "linked\n")
     write(PROJECT.parent / "outside.txt", "outside the project\n")
@@ -307,6 +311,11 @@ PREVIEW_ACTIONS = [
     "open=smoke/images.md", "until=editor", "preview-beside", "sleep=1",
     "preview-do=jump:click Past the images", "sleep=1", "preview-do=past:",
     "preview-do=up-images:" + "scroll 100\n" * 7, "sleep=2", "preview-do=loaded:",
+    # One written again is shown as it is now, also when that was while the
+    # preview was closed.
+    "write-file=smoke/drawing.svg|" + drawing(300), "sleep=2", "preview-do=taller:",
+    "preview-beside", "sleep=1", "write-file=smoke/drawing.svg|" + drawing(100), "sleep=1",
+    "preview-beside", "sleep=2", "preview-do=shorter:",
     # A key held down: the preview keeps up before there's a pause.
     "preview-do=to-top:" + "scroll 100000\n" * 3, "edit=first:cursor 1:1", "typing=held-key:1.5",
     "dump=images",
@@ -374,6 +383,9 @@ def check_preview(run) -> None:
     heading = [images[label]["places"].get("Past the images") for label in ("past", "up-images", "loaded")]
     run.expect(None not in heading and abs(heading[1] - heading[0] - 700) < 1 and abs(heading[2] - heading[1]) < 1,
                "images loading above don't move the text below them", heading)
+    # An SVG is drawn at twice its size.
+    heights = [images[label]["images"].get("drawing.svg", [0, 0])[1] for label in ("loaded", "taller", "shorter")]
+    run.expect(heights == [400, 600, 200], "an image written again is shown as it is now", heights)
     held = images["held-key"]["shown"][0]
     run.expect(held.startswith("aaa"), "the preview follows a key held down", held[:80])
 
@@ -501,6 +513,36 @@ def terminal_scenario(shell: str, path: str, cli: bool = False) -> dict:
         "session": ONE, "shell": path, "setup": setup_terminal, "actions": terminal_actions(cli),
         "check": lambda run: check_terminal(run, shell, cli),
     }
+
+
+# ---------------------------------------------------------------------------
+# A shell that ends closes its pane, whatever its status, and the last one
+# its tab.
+
+EXIT_ACTIONS = ["until=prompt"]
+for shell in ("/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish"):
+    name = Path(shell).name
+    # The new pane's shell is the one running (`exec`), so it's the pane's own.
+    EXIT_ACTIONS += [
+        "command=split_right", "until=panes:2", "until=prompt", f"dump={name}-split",
+        f"run=exec {shutil.which(name) or shell} -c 'exit 3'", "sleep=2", f"dump={name}-status",
+    ]
+EXIT_ACTIONS += [
+    "command=split_right", "until=panes:2", "until=prompt", "run=exit", "sleep=2", "dump=typed",
+    "new-terminal", "until=tabs:2", "until=prompt", "run=exit 4", "sleep=2", "dump=tab",
+]
+
+
+def check_exit(run) -> None:
+    def panes(name: str) -> list[int]:
+        return [len(tab["surfaces"]) for tab in run.dump(name)["tabs"]]
+
+    for shell in ("zsh", "bash", "fish"):
+        run.expect(panes(f"{shell}-split") == [2], f"a second pane for {shell}", panes(f"{shell}-split"))
+        run.expect(panes(f"{shell}-status") == [1], f"{shell} ending with a status closes its pane",
+                   panes(f"{shell}-status"))
+    run.expect(panes("typed") == [1], "a typed exit closes its pane", panes("typed"))
+    run.expect(panes("tab") == [1], "and a tab's only pane its tab", panes("tab"))
 
 
 # ---------------------------------------------------------------------------
@@ -1992,6 +2034,8 @@ SCENARIOS = [
     terminal_scenario("zsh", "/bin/zsh", cli=True),
     terminal_scenario("bash", "/bin/bash"),
     terminal_scenario("fish", "/opt/homebrew/bin/fish"),
+    {"name": "shell-exit", "about": "a shell that ends closes its pane, whatever its status, and then its tab",
+     "session": ONE, "actions": EXIT_ACTIONS, "check": check_exit},
     {"name": "fish-check", "about": "commands fish can't parse stay in the bar: Run with bash, drafts, "
                                     "start commands",
      "session": ONE, "shell": "/opt/homebrew/bin/fish", "actions": FISH_ACTIONS, "check": check_fish_check},

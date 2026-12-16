@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AppContext as _};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::ModifyKind;
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher, WatcherKind};
 
 /// How long a folder that couldn't be watched waits to be tried again.
 const RETRY: Duration = Duration::from_secs(2);
@@ -22,8 +23,8 @@ const RETRY: Duration = Duration::from_secs(2);
 pub(crate) enum Seen {
     /// Something at this path changed.
     Changed(PathBuf),
-    /// This folder is watched from now on: what changed in it since it was
-    /// last read wasn't reported.
+    /// This folder is watched from now on, or again: what changed in it
+    /// since it was last read may not have been reported.
     Watching(PathBuf),
 }
 
@@ -31,17 +32,21 @@ pub(crate) enum Seen {
 struct Watched<W> {
     watcher: Option<W>,
     dirs: HashSet<PathBuf>,
+    /// No longer watched, though the watcher may still have them.
+    left: HashSet<PathBuf>,
 }
 
 impl<W: Watcher> Watched<W> {
     /// Watch exactly `wanted`, as one change to the watcher. A folder that
-    /// can't be watched is left out and the others still are. Returns the
-    /// folders newly watched.
-    fn watch(&mut self, wanted: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    /// can't be watched is left out and the others still are, and one of
+    /// `lost` is watched anew. Returns the folders to read again.
+    fn watch(&mut self, wanted: &HashSet<PathBuf>, lost: HashSet<PathBuf>) -> Vec<PathBuf> {
         let Some(watcher) = self.watcher.as_mut() else {
             return Vec::new();
         };
-        let gone: Vec<&PathBuf> = self.dirs.difference(wanted).collect();
+        self.left
+            .extend(lost.into_iter().filter(|dir| self.dirs.remove(dir)));
+        let gone: Vec<PathBuf> = self.dirs.difference(wanted).cloned().collect();
         // One that isn't there would fail, after stopping the stream.
         let new: Vec<&PathBuf> = wanted
             .difference(&self.dirs)
@@ -51,7 +56,7 @@ impl<W: Watcher> Watched<W> {
             return Vec::new();
         }
         let mut paths = watcher.paths_mut();
-        for dir in gone {
+        for dir in gone.iter().chain(&self.left) {
             let _ = paths.remove(dir);
         }
         let added: Vec<PathBuf> = new
@@ -59,18 +64,37 @@ impl<W: Watcher> Watched<W> {
             .filter(|dir| paths.add(dir, RecursiveMode::NonRecursive).is_ok())
             .cloned()
             .collect();
-        if let Err(error) = paths.commit() {
-            log::warn!("couldn't watch folders: {error}");
-        }
+        let committed = paths.commit();
         self.dirs.retain(|dir| wanted.contains(dir));
         self.dirs.extend(added.iter().cloned());
+        self.left.clear();
+        if let Err(error) = committed {
+            // Nothing is watched: all of them are tried again.
+            log::warn!("couldn't watch folders: {error}");
+            self.left = std::mem::take(&mut self.dirs);
+            return Vec::new();
+        }
+        if W::kind() == WatcherKind::Fsevent {
+            // The stream was stopped and started again, from then on.
+            return self.dirs.iter().cloned().collect();
+        }
         added
     }
+}
+
+/// Whether a watch on a folder ends with it: inotify's does, and one made
+/// in its place at once looks no different from the one before. FSEvents
+/// watches paths, whatever is there.
+fn ends_with_folder(kind: WatcherKind) -> bool {
+    kind == WatcherKind::Inotify
 }
 
 pub(crate) struct FolderWatch {
     watched: Arc<Mutex<Watched<RecommendedWatcher>>>,
     wanted: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Wanted folders that went, and maybe came back, since they were
+    /// watched.
+    lost: Arc<Mutex<HashSet<PathBuf>>>,
     /// Some wanted folder isn't watched.
     failed: Arc<AtomicBool>,
     /// `paths_key` of what the set was last built from.
@@ -85,10 +109,24 @@ impl FolderWatch {
     pub(crate) fn new(what: &'static str, counts: fn(&EventKind) -> bool) -> Self {
         let (sender, receiver) = async_channel::unbounded();
         let events = sender.clone();
+        let wanted: Arc<Mutex<HashSet<PathBuf>>> = Default::default();
+        let lost: Arc<Mutex<HashSet<PathBuf>>> = Default::default();
+        let (watched, went) = (wanted.clone(), lost.clone());
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             let Ok(event) = event else {
                 return;
             };
+            let goes = matches!(
+                event.kind,
+                EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+            );
+            if goes && ends_with_folder(RecommendedWatcher::kind()) {
+                // Not `watched`'s own set: that's held while the watcher
+                // changes, which waits for the thread this runs on.
+                let watched = watched.lock().unwrap();
+                let gone = event.paths.iter().filter(|path| watched.contains(*path));
+                went.lock().unwrap().extend(gone.cloned());
+            }
             if counts(&event.kind) {
                 for path in event.paths {
                     let _ = events.try_send(Seen::Changed(path));
@@ -101,8 +139,10 @@ impl FolderWatch {
             watched: Arc::new(Mutex::new(Watched {
                 watcher,
                 dirs: HashSet::new(),
+                left: HashSet::new(),
             })),
-            wanted: Default::default(),
+            wanted,
+            lost,
             failed: Default::default(),
             key: (0, 0),
             asked: Instant::now(),
@@ -117,11 +157,12 @@ impl FolderWatch {
     }
 
     /// Whether the set has to be asked for again: `key` (`paths_key` of
-    /// what it's built from) changed, or a folder waits to be tried again.
+    /// what it's built from) changed, a folder went, or one waits to be tried
+    /// again.
     /// Cheap, for every frame.
     pub(crate) fn needs(&mut self, key: (u64, usize)) -> bool {
         let retry = self.failed.load(Ordering::Relaxed) && self.asked.elapsed() >= RETRY;
-        if key == self.key && !retry {
+        if key == self.key && !retry && self.lost.lock().unwrap().is_empty() {
             return false;
         }
         self.key = key;
@@ -134,12 +175,13 @@ impl FolderWatch {
         *self.wanted.lock().unwrap() = wanted;
         let (watched, wanted) = (self.watched.clone(), self.wanted.clone());
         let (failed, sender) = (self.failed.clone(), self.sender.clone());
+        let lost = std::mem::take(&mut *self.lost.lock().unwrap());
         cx.background_spawn(async move {
             // One change at a time, each to the set asked for last, so the
             // order they run in doesn't matter.
             let mut watched = watched.lock().unwrap();
             let wanted = wanted.lock().unwrap().clone();
-            for dir in watched.watch(&wanted) {
+            for dir in watched.watch(&wanted, lost) {
                 let _ = sender.try_send(Seen::Watching(dir));
             }
             let all = watched.watcher.is_none() || watched.dirs.len() == wanted.len();
@@ -181,16 +223,18 @@ mod tests {
         let mut watched = Watched {
             watcher: notify::recommended_watcher(sender).ok(),
             dirs: HashSet::new(),
+            left: HashSet::new(),
         };
-        assert_eq!(watched.watch(&set(&[&a, &gone])), [a.clone()]);
+        let none = HashSet::new;
+        assert_eq!(watched.watch(&set(&[&a, &gone]), none()), [a.clone()]);
         assert_eq!(watched.dirs, set(&[&a]));
         // It's there now, and `a` isn't wanted any more.
         std::fs::create_dir(&gone).unwrap();
-        let mut added = watched.watch(&set(&[&b, &gone]));
+        let mut added = watched.watch(&set(&[&b, &gone]), none());
         added.sort();
         assert_eq!(added, [b.clone(), gone.clone()]);
         assert_eq!(watched.dirs, set(&[&b, &gone]));
-        assert!(watched.watch(&set(&[&b, &gone])).is_empty());
+        assert!(watched.watch(&set(&[&b, &gone]), none()).is_empty());
 
         std::fs::write(b.join("new"), "").unwrap();
         let seen = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(20)).ok())
@@ -198,6 +242,104 @@ mod tests {
             .any(|event| event.paths.contains(&b.join("new")));
         assert!(seen, "a file made in a watched folder is reported");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Has the paths it was given, and fails to start when told to.
+    struct Fake<const KIND: u8> {
+        paths: Vec<PathBuf>,
+        fails: bool,
+    }
+
+    impl<const KIND: u8> Watcher for Fake<KIND> {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            unimplemented!()
+        }
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.paths.push(path.to_path_buf());
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.paths.retain(|p| p != path);
+            Ok(())
+        }
+        fn paths_mut<'me>(&'me mut self) -> Box<dyn notify::PathsMut + 'me> {
+            Box::new(FakePaths(self))
+        }
+        fn kind() -> WatcherKind {
+            match KIND {
+                0 => WatcherKind::Fsevent,
+                _ => WatcherKind::Inotify,
+            }
+        }
+    }
+
+    struct FakePaths<'a, const KIND: u8>(&'a mut Fake<KIND>);
+
+    impl<const KIND: u8> notify::PathsMut for FakePaths<'_, KIND> {
+        fn add(&mut self, path: &Path, mode: RecursiveMode) -> notify::Result<()> {
+            self.0.watch(path, mode)
+        }
+        fn remove(&mut self, path: &Path) -> notify::Result<()> {
+            self.0.unwatch(path)
+        }
+        fn commit(self: Box<Self>) -> notify::Result<()> {
+            match self.0.fails {
+                true => Err(notify::Error::generic("unable to start")),
+                false => Ok(()),
+            }
+        }
+    }
+
+    fn fake<const KIND: u8>(fails: bool) -> Watched<Fake<KIND>> {
+        Watched {
+            watcher: Some(Fake {
+                paths: Vec::new(),
+                fails,
+            }),
+            dirs: HashSet::new(),
+            left: HashSet::new(),
+        }
+    }
+
+    fn sorted(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+        dirs.sort();
+        dirs
+    }
+
+    #[test]
+    fn folders_a_failed_start_left_unwatched_are_tried_again() {
+        let (a, b) = (Path::new("/"), Path::new("/usr"));
+        let mut watched = fake::<0>(true);
+        assert!(watched.watch(&set(&[a, b]), HashSet::new()).is_empty());
+        assert!(watched.dirs.is_empty());
+        watched.watcher.as_mut().unwrap().fails = false;
+        let read = watched.watch(&set(&[a, b]), HashSet::new());
+        assert_eq!(sorted(read), [a, b]);
+        let paths = watched.watcher.unwrap().paths;
+        assert_eq!(sorted(paths), [a, b], "each once");
+    }
+
+    #[test]
+    fn a_restarted_stream_has_every_folder_read_again() {
+        let (a, b) = (Path::new("/"), Path::new("/usr"));
+        let mut watched = fake::<0>(false);
+        watched.watch(&set(&[a]), HashSet::new());
+        let read = watched.watch(&set(&[a, b]), HashSet::new());
+        assert_eq!(sorted(read), [a, b]);
+        // inotify goes on watching the others meanwhile.
+        let mut watched = fake::<1>(false);
+        watched.watch(&set(&[a]), HashSet::new());
+        assert_eq!(watched.watch(&set(&[a, b]), HashSet::new()), [b]);
+    }
+
+    #[test]
+    fn a_folder_made_again_is_watched_anew() {
+        let (a, b) = (Path::new("/"), Path::new("/usr"));
+        let mut watched = fake::<1>(false);
+        watched.watch(&set(&[a, b]), HashSet::new());
+        assert_eq!(watched.watch(&set(&[a, b]), set(&[b])), [b]);
+        let paths = watched.watcher.unwrap().paths;
+        assert_eq!(sorted(paths), [a, b], "each once");
     }
 
     #[test]

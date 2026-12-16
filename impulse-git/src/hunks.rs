@@ -7,8 +7,10 @@ use git2::{DiffLine as Git2Line, Patch};
 use serde::{Deserialize, Serialize};
 
 use crate::language::language_for_path;
+use crate::left_out;
 use crate::path_validation::validate_rel_path_lexically;
-use crate::raw::{file_size, head_tree, join_path, lossy, open_repo, workdir};
+use crate::plain_index::open_repo_with_index;
+use crate::raw::{file_size, head_tree, join_path, lossy, workdir};
 use crate::word_diff::assign_word_spans;
 use crate::{MAX_DIFF_CONTENT_SIZE, MAX_DIFF_HUNKS, MAX_DIFF_LINE_LENGTH, MAX_DIFF_TOTAL_LINES};
 
@@ -73,7 +75,7 @@ pub struct FileHunks {
 /// The hunks of the repo-relative `file_path`, HEAD against the index and
 /// working tree. `None` on error.
 pub fn file_hunks(repo_path: &str, file_path: &str) -> Option<FileHunks> {
-    let repo = open_repo(repo_path).ok()?;
+    let repo = open_repo_with_index(repo_path).ok()?;
     let workdir = workdir(&repo).ok()?;
     // Lexically only: a deleted file is a valid target.
     validate_rel_path_lexically(&workdir, file_path).ok()?;
@@ -94,9 +96,10 @@ pub fn file_hunks(repo_path: &str, file_path: &str) -> Option<FileHunks> {
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .show_untracked_content(true);
-    let mut diff = repo
-        .diff_tree_to_workdir_with_index(head.as_ref(), Some(&mut options))
-        .ok()?;
+    let mut diff = left_out::diff(&repo, &mut options, |options| {
+        repo.diff_tree_to_workdir_with_index(head.as_ref(), Some(options))
+    })
+    .ok()?;
     // Pair renames so a rename diffs old to new content, not all added.
     let _ = diff.find_similar(None);
 

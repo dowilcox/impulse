@@ -12,7 +12,9 @@ use git2::{
     StatusShow,
 };
 
-use crate::raw::{git_dir, index_entry, lossy, open_repo, trim_trailing_slash, with_repo, workdir};
+use crate::left_out;
+use crate::plain_index::open_repo_with_index;
+use crate::raw::{git_dir, index_entry, lossy, trim_trailing_slash, with_repo, workdir};
 use crate::scoped_diff::{make_diff, DiffOptions};
 use crate::types::{ChangeStatus, DiffScope, FileChange, RepoOperation};
 use crate::MAX_DIFF_CONTENT_SIZE;
@@ -107,7 +109,7 @@ impl RepoSnapshot {
 /// in a (non-bare) repository. Without `line_counts` its files carry no
 /// added and removed counts, for callers that only need which files changed.
 pub fn snapshot(path: &str, line_counts: bool) -> Option<RepoSnapshot> {
-    let mut repo = open_repo(path).ok()?;
+    let mut repo = open_repo_with_index(path).ok()?;
     snapshot_of(&mut repo, |repo| read_status(repo, line_counts))
 }
 
@@ -254,8 +256,9 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
     };
 
     let mut sections = StatusSections::default();
+    let index = repo.index().ok();
     for entry in statuses.iter() {
-        sections.add(&entry);
+        sections.add(&entry, left_out::status_of(&entry, index.as_ref()));
     }
     if line_counts {
         sections.count_lines(repo);
@@ -264,8 +267,9 @@ fn read_status(repo: &Repository, line_counts: bool) -> StatusSections {
 }
 
 impl StatusSections {
-    /// Adds `entry` to the sections it belongs in. An ignored one is in none.
-    pub(crate) fn add(&mut self, entry: &git2::StatusEntry) {
+    /// Adds `entry`, with its `status` (`left_out::status_of`), to the
+    /// sections it belongs in. An ignored one is in none.
+    pub(crate) fn add(&mut self, entry: &git2::StatusEntry, status: Status) {
         let path_of = |delta: Option<&git2::DiffDelta>| -> Option<String> {
             let delta = delta?;
             delta
@@ -274,7 +278,6 @@ impl StatusSections {
                 .or_else(|| delta.old_file().path_bytes())
                 .map(lossy)
         };
-        let status = entry.status();
         if status.intersects(Status::CONFLICTED) {
             if let Some(path) = path_of(
                 entry
@@ -501,7 +504,18 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
         removed: 0,
         is_binary: true,
     };
-    let mut result = HashMap::new();
+    let mut result: HashMap<String, LineStat> = HashMap::new();
+    // A file replaced by one of another type is two deltas: their sum.
+    let mut add = |path: String, stat: LineStat| {
+        let total = result.entry(path).or_insert(LineStat {
+            added: 0,
+            removed: 0,
+            is_binary: false,
+        });
+        total.added += stat.added;
+        total.removed += stat.removed;
+        total.is_binary |= stat.is_binary;
+    };
     for (index, delta) in diff.deltas().enumerate() {
         let Some(path) = delta
             .new_file()
@@ -512,7 +526,7 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
             continue;
         };
         if delta.flags().is_binary() {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         }
         if delta.new_file().size() > MAX_DIFF_CONTENT_SIZE
@@ -521,15 +535,15 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
             continue;
         }
         let Ok(Some(patch)) = Patch::from_diff(diff, index) else {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         };
         if patch.delta().flags().is_binary() {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         }
         let (_, added, removed) = patch.line_stats().unwrap_or((0, 0, 0));
-        result.insert(
+        add(
             path,
             LineStat {
                 added,

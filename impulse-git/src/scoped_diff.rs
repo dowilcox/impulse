@@ -15,8 +15,10 @@ use sha2::{Digest, Sha256};
 
 use crate::hunks::{hunk_header, line_content, DiffHunk, DiffLine, DiffLineKind};
 use crate::language::language_for_path;
+use crate::left_out;
 use crate::patch::BuildError;
 use crate::path_validation::validate_rel_path_lexically;
+use crate::plain_index;
 use crate::raw::{head_tree, join_path, lossy, open_repo, with_repo, workdir};
 use crate::snapshot::{line_stats, MAX_COUNTED_FILES};
 use crate::types::{ChangeStatus, DiffScope, FileChange};
@@ -71,6 +73,27 @@ pub struct FileDiff {
     pub content_id: String,
 }
 
+impl FileDiff {
+    /// Why its hunks and lines can't be staged, unstaged or reverted on their
+    /// own, only the whole file, when they can't.
+    pub fn whole_file_only(&self) -> Option<&'static str> {
+        if self.truncated {
+            Some(TRUNCATED_DIFF_MESSAGE)
+        } else if self.status == ChangeStatus::TypeChanged {
+            Some(TYPE_CHANGED_MESSAGE)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a file whose diff was cut short (`FileDiff::truncated`) can't be
+/// acted on by hunk or line.
+const TRUNCATED_DIFF_MESSAGE: &str = "This file's diff is too long to show in full, so its hunks and lines can't be staged, unstaged or reverted on their own. Use the whole file instead.";
+
+/// Why one whose type changed can't: part of a file is no symlink.
+const TYPE_CHANGED_MESSAGE: &str = "This file was replaced by one of another type (a symlink, say), so its hunks and lines can't be staged, unstaged or reverted on their own. Use the whole file instead.";
+
 /// Files changed in `scope`, with line counts (skipped above
 /// `MAX_COUNTED_FILES`).
 pub fn changed_files_in_scope(
@@ -87,18 +110,46 @@ pub fn changed_files_in_scope(
     } else {
         HashMap::new()
     };
-    Ok(diff
-        .deltas()
-        .filter_map(|delta| {
-            let mut change = file_change(&delta)?;
+    Ok(file_changes(&diff)
+        .into_iter()
+        .map(|(_, mut change)| {
             if let Some(stat) = stats.get(&change.path) {
                 change.added = (!stat.is_binary).then_some(stat.added);
                 change.removed = (!stat.is_binary).then_some(stat.removed);
                 change.is_binary = stat.is_binary;
             }
-            Some(change)
+            change
         })
         .collect())
+}
+
+/// The changed files of `diff`, without line counts, each with its delta's
+/// index. One whose type changed (a file that became a symlink) is two
+/// deltas, deleted and added: one file here, `TypeChanged`, with no index.
+fn file_changes(diff: &Diff) -> Vec<(Option<usize>, FileChange)> {
+    let mut changes: Vec<(Option<usize>, FileChange)> = Vec::with_capacity(diff.deltas().len());
+    let mut places: HashMap<String, usize> = HashMap::new();
+    for (index, delta) in diff.deltas().enumerate() {
+        let Some(change) = file_change(&delta) else {
+            continue;
+        };
+        if let Some((index, listed)) = places.get(&change.path).map(|&at| &mut changes[at]) {
+            if is_replaced(listed.status, change.status) {
+                *listed = FileChange::new(change.path, ChangeStatus::TypeChanged);
+                *index = None;
+                continue;
+            }
+        }
+        places.insert(change.path.clone(), changes.len());
+        changes.push((Some(index), change));
+    }
+    changes
+}
+
+/// Whether two deltas of one path are a file gone and another in its place.
+fn is_replaced(one: ChangeStatus, other: ChangeStatus) -> bool {
+    let new = |status| matches!(status, ChangeStatus::Added | ChangeStatus::Untracked);
+    (one == ChangeStatus::Deleted && new(other)) || (new(one) && other == ChangeStatus::Deleted)
 }
 
 /// `delta`'s file, without line counts.
@@ -143,9 +194,8 @@ pub fn diffs_in_scope(
     let mut diff = make_diff(&repo, scope, &[], options)?;
     let sizes = SideSizes::new(&diff);
     // A path can be listed twice: a file that became a symlink is deleted
-    // and added. Which of the two comes first, the one `file_diff` takes (and
-    // so staging one of its hunks), depends on whether there are renames
-    // among the files diffed: such a file is diffed by itself.
+    // and added, unless the old one turns out to have been renamed. Such a
+    // file is diffed by itself.
     let mut listed = HashSet::new();
     let mut twice = HashSet::new();
     for path in diff.deltas().filter_map(|d| Some(file_change(&d)?.path)) {
@@ -155,14 +205,10 @@ pub fn diffs_in_scope(
     }
     let _ = diff.find_similar(None);
 
-    let mut changes = Vec::with_capacity(diff.deltas().len());
-    let mut indices = Vec::with_capacity(diff.deltas().len());
-    for (index, delta) in diff.deltas().enumerate() {
-        if let Some(change) = file_change(&delta) {
-            indices.push((!twice.contains(&change.path)).then_some(index));
-            changes.push(change);
-        }
-    }
+    let (indices, changes): (Vec<_>, Vec<_>) = file_changes(&diff)
+        .into_iter()
+        .map(|(index, change)| (index.filter(|_| !twice.contains(&change.path)), change))
+        .unzip();
     if !report(ScopeDiff::Files(changes.clone())) {
         return Ok(());
     }
@@ -288,6 +334,9 @@ fn file_diff_in(
     let mut diff = make_diff(repo, scope, &paths, options)?;
     let _ = diff.find_similar(None);
 
+    if let Some((gone, new)) = find_replaced(&diff, path) {
+        return Ok(replaced_file_diff(&diff, gone, new, path, workdir));
+    }
     let Some((index, delta)) = find_delta(&diff, path, old_path) else {
         return Ok(FileDiff {
             path: path.into(),
@@ -307,6 +356,51 @@ fn file_diff_in(
         });
     };
     Ok(delta_file_diff(&diff, index, &delta, path, workdir))
+}
+
+/// The two deltas of a path whose file was replaced by one of another type.
+fn find_replaced(diff: &Diff, path: &str) -> Option<(usize, usize)> {
+    let find = |is: &dyn Fn(ChangeStatus) -> bool| {
+        let mut deltas = diff.deltas().enumerate();
+        deltas.find_map(|(index, delta)| {
+            let change = file_change(&delta)?;
+            (change.path == path && is(change.status)).then_some((index, change.status))
+        })
+    };
+    let (gone, deleted) = find(&|status| status == ChangeStatus::Deleted)?;
+    let (new, _) = find(&|status| is_replaced(deleted, status))?;
+    Some((gone, new))
+}
+
+/// The diff of a file whose type changed: all of the old one out, and all of
+/// the new one in.
+fn replaced_file_diff(diff: &Diff, gone: usize, new: usize, path: &str, workdir: &str) -> FileDiff {
+    let side = |index| {
+        let delta = diff.get_delta(index);
+        delta.map(|delta| delta_file_diff(diff, index, &delta, path, workdir))
+    };
+    let (Some(gone), Some(mut file)) = (side(gone), side(new)) else {
+        unreachable!("both were just found in the diff");
+    };
+    file.status = ChangeStatus::TypeChanged;
+    file.is_binary |= gone.is_binary;
+    file.too_large |= gone.too_large;
+    file.truncated |= gone.truncated;
+    file.added += gone.added;
+    file.removed += gone.removed;
+    file.hunks.splice(0..0, gone.hunks);
+    file.hunk_ids.splice(0..0, gone.hunk_ids);
+    if file.is_binary || file.too_large {
+        // Neither side on its own.
+        (file.added, file.removed) = (0, 0);
+        file.hunks.clear();
+        file.hunk_ids.clear();
+    }
+    file.old_missing_newline_at_end = gone.old_missing_newline_at_end;
+    if !(gone.content_id.is_empty() && file.content_id.is_empty()) {
+        file.content_id = format!("{} {}", gone.content_id, file.content_id);
+    }
+    file
 }
 
 /// Delta `index` of `diff` as the diff of `path`.
@@ -504,8 +598,23 @@ pub(crate) fn make_diff<'r>(
             options.pathspec(path);
         }
     }
-    let options = Some(&mut options);
+    let with_working_tree = scope.includes_working_tree();
+    if with_working_tree || matches!(scope, DiffScope::Staged) {
+        plain_index::ensure(repo);
+    }
+    if with_working_tree {
+        return left_out::diff(repo, &mut options, |options| {
+            scope_diff(repo, scope, Some(options))
+        });
+    }
+    scope_diff(repo, scope, Some(&mut options))
+}
 
+fn scope_diff<'r>(
+    repo: &'r Repository,
+    scope: &DiffScope,
+    options: Option<&mut git2::DiffOptions>,
+) -> Result<Diff<'r>, GitError> {
     let diff = match scope {
         DiffScope::Uncommitted => {
             repo.diff_tree_to_workdir_with_index(head_tree(repo).as_ref(), options)

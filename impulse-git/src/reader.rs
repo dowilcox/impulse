@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use git2::{Repository, Status, StatusOptions, StatusShow};
 
+use crate::left_out;
+use crate::plain_index;
 use crate::raw::{canonical_path, lexically_normalized, lossy, open_repo, stamp, workdir, Stamp};
 use crate::snapshot::{snapshot_of, RepoSnapshot, StatusSections};
 use crate::status::{by_folder, status_code};
@@ -42,6 +44,9 @@ pub struct RepoReader {
 
 struct Kept {
     repo: Repository,
+    /// The index on disk was like this when the plain copy this one reads
+    /// in its place was made.
+    copied: Option<Stamp>,
     opened: Instant,
     stamps: Vec<(PathBuf, Stamp)>,
 }
@@ -68,6 +73,7 @@ impl Kept {
             paths.push(home.join(".config/git/config"));
         }
         Kept {
+            copied: plain_index::ensure(&repo),
             stamps: paths.into_iter().map(|p| (p.clone(), stamp(&p))).collect(),
             opened: Instant::now(),
             repo,
@@ -77,8 +83,10 @@ impl Kept {
     fn is_current(&self) -> bool {
         self.opened.elapsed() < HANDLE_LIFETIME
             && self.stamps.iter().all(|(path, was)| stamp(path) == *was)
-            && self.has_index()
-            && self.reads_index()
+            && match self.copied {
+                Some(copied) => stamp(&self.repo.path().join("index")) == copied,
+                None => self.has_index() && self.reads_index(),
+            }
     }
 
     /// Whether there is an index: without one, a handle that had read one
@@ -139,8 +147,8 @@ impl RepoReader {
                 self.kept = Some(kept);
                 break;
             }
-            // One a repository just opened can't read fails the whole walk:
-            // no changes, rather than half of them.
+            // One that git can't read either fails the whole walk: no
+            // changes, rather than half of them.
             if !loaded {
                 break;
             }
@@ -170,8 +178,9 @@ fn walk(repo: &Repository) -> Option<(StatusSections, HashMap<String, Status>)> 
     let mut letters: HashMap<String, Status> = HashMap::new();
     let mut untracked: Vec<Vec<u8>> = Vec::new();
     let mut folders: Vec<Vec<u8>> = Vec::new();
+    let index = repo.index().ok();
     for entry in statuses.iter() {
-        let status = entry.status();
+        let status = left_out::status_of(&entry, index.as_ref());
         let mut letter = |path: &[u8], status: Status| {
             *letters.entry(lossy(path)).or_insert(Status::CURRENT) |= status;
         };
@@ -206,7 +215,7 @@ fn walk(repo: &Repository) -> Option<(StatusSections, HashMap<String, Status>)> 
                 }
             }
         }
-        sections.add(&entry);
+        sections.add(&entry, status);
     }
     if !folders.is_empty() {
         untracked.extend(files_in(repo, &folders)?);

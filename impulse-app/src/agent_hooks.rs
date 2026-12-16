@@ -1210,8 +1210,13 @@ pub(crate) fn merge_candidates(refs: &[String], cwd: &str) -> Vec<MergeCandidate
             Some((branch.to_string(), record.clone(), commit))
         })
         .collect();
-    let checkouts = merged.iter().map(|(_, record, _)| record.path.as_str());
-    let snapshots = crate::tasks::snapshots(checkouts, None);
+    // As they are now, not as an open workspace last read them: an agent's
+    // last edits are what the question is about.
+    let checkouts: Vec<String> = merged
+        .iter()
+        .map(|(_, record, _)| task_registry::canonical(&record.path))
+        .collect();
+    let snapshots = crate::tasks::read_snapshots(&checkouts);
     merged
         .into_iter()
         .map(|(branch, record, commit)| MergeCandidate {
@@ -1229,6 +1234,31 @@ pub(crate) fn merge_candidates(refs: &[String], cwd: &str) -> Vec<MergeCandidate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A merge is asked about by what the task's folder holds, whatever the
+    /// snapshot its open workspace last read says.
+    #[test]
+    fn merge_candidates_count_files_changed_a_moment_ago() {
+        use crate::tasks::git;
+        let base = std::env::temp_dir().join(format!("impulse-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("app")).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let app = base.join("app");
+        git(&app, &["init", "-q"]);
+        git(&app, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let folder = "../app.worktrees/busy";
+        git(&app, &["worktree", "add", "-q", "-b", "busy", folder]);
+        let task = base.join("app.worktrees/busy");
+        let path = task.to_string_lossy().into_owned();
+        let clean = impulse_git::snapshot::snapshot(&path, false).unwrap();
+        crate::repository_state::hold_in_test(&path, clean);
+        std::fs::write(task.join("new.txt"), "x").unwrap();
+        let found = merge_candidates(&["busy".into()], &app.to_string_lossy());
+        let counts: Vec<_> = found.iter().map(|c| (&*c.branch, c.uncommitted)).collect();
+        assert_eq!(counts, [("busy", 1)]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn changes(path: &str, files: &[&str]) -> Changes {
         Changes::new(

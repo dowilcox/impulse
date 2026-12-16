@@ -52,7 +52,8 @@ use impulse_kit::markdown_page::{
 };
 
 use crate::editor_git::EditorGitAction;
-use crate::editor_tab::EditorTab;
+use crate::editor_tab::{EditorTab, EditorTabChanged};
+use crate::image_files;
 use crate::markdown_text::{MixedRun, MixedText, PageText, Screen, CELL_PADDING};
 use crate::workbench_chrome::hsla;
 
@@ -289,6 +290,15 @@ fn parse_wait(first: Duration, last: Duration) -> Duration {
         .min(PARSE_EVERY.saturating_sub(first))
 }
 
+/// An image of the page: its file, as it was last looked at, and the size
+/// it's drawn at, which its row has the room for before it's loaded.
+#[derive(Clone, PartialEq)]
+struct ImageFile {
+    path: PathBuf,
+    version: image_files::Version,
+    size: Option<Size<Pixels>>,
+}
+
 /// The size an image file is drawn at, in points, as GPUI loads it; from its
 /// header, without decoding it.
 fn image_size(path: &Path) -> Option<Size<Pixels>> {
@@ -405,9 +415,10 @@ pub(crate) struct MarkdownPreview {
     /// The images drawn, by link: the file each leads to, and when that was
     /// looked up.
     images: HashMap<String, (Instant, Option<PathBuf>)>,
-    /// The size of each image in the page, by link: its row has the room
-    /// for it before it's loaded.
-    image_sizes: HashMap<String, Size<Pixels>>,
+    /// The file each image in the page is in, by link.
+    image_files: HashMap<String, ImageFile>,
+    /// The images, by link, whose files are to be looked at again.
+    images_changed: HashSet<String>,
     /// The images drawn that were still loading.
     loading: HashMap<String, PathBuf>,
     screen: Rc<Screen>,
@@ -499,7 +510,8 @@ impl MarkdownPreview {
             code_scrolls: HashMap::new(),
             code_widths: HashMap::new(),
             images: HashMap::new(),
-            image_sizes: HashMap::new(),
+            image_files: HashMap::new(),
+            images_changed: HashSet::new(),
             loading: HashMap::new(),
             screen: Rc::default(),
             focus: cx.focus_handle(),
@@ -527,11 +539,35 @@ impl MarkdownPreview {
         if self.path != path {
             self.path = path.to_path_buf();
             self.images.clear();
-            self.image_sizes.clear();
+            self.image_files.clear();
             self.stale = true;
         }
         if shown && self.stale {
             self.read_text(cx);
+        }
+        if shown {
+            // Nothing followed them while it was closed.
+            self.look_at_images(|_| true, cx);
+        }
+    }
+
+    /// The files of the page's images, to watch while it's shown.
+    pub fn images(&self) -> impl Iterator<Item = &Path> {
+        self.image_files
+            .values()
+            .filter(|_| self.shown)
+            .map(|file| file.path.as_path())
+    }
+
+    /// The images in the files that `changed` picks may have been written:
+    /// those that were are shown as they are now.
+    pub fn look_at_images(&mut self, changed: impl Fn(&Path) -> bool, cx: &mut Context<Self>) {
+        let links = self.image_files.iter();
+        let links = links.filter(|(_, file)| changed(&file.path));
+        let links: Vec<String> = links.map(|(link, _)| link.clone()).collect();
+        if !links.is_empty() {
+            self.images_changed.extend(links);
+            self.measure_images(cx);
         }
     }
 
@@ -737,37 +773,64 @@ impl MarkdownPreview {
                 _ => None,
             })
             .collect();
-        self.image_sizes.retain(|url, _| links.contains(url));
-        let unknown: Vec<String> = links
+        self.image_files.retain(|url, _| links.contains(url));
+        self.images_changed.retain(|url| links.contains(url));
+        // With what's known of each already.
+        let wanted: Vec<(String, Option<ImageFile>)> = links
             .into_iter()
-            .filter(|url| !self.image_sizes.contains_key(url))
+            .filter(|url| !self.image_files.contains_key(url) || self.images_changed.contains(url))
+            .map(|url| {
+                let known = self.image_files.get(&url).cloned();
+                (url, known)
+            })
             .collect();
-        if unknown.is_empty() {
+        if wanted.is_empty() {
             self._sizes = None;
             return;
         }
         let folder = self.folder();
         self._sizes = Some(cx.spawn(async move |preview, cx| {
-            let sizes: Vec<(String, Size<Pixels>)> = cx
+            let files: Vec<(String, ImageFile)> = cx
                 .background_spawn(async move {
-                    unknown
-                        .into_iter()
-                        .filter_map(|url| {
-                            let size = image_size(&local_image(&folder, &url)?)?;
-                            Some((url, size))
-                        })
-                        .collect()
+                    let files = wanted.into_iter().filter_map(|(url, known)| {
+                        let path = local_image(&folder, &url)?;
+                        let version = image_files::version(&path)?;
+                        let same = known.filter(|k| k.path == path && k.version == version);
+                        let file = same.unwrap_or_else(|| ImageFile {
+                            size: image_size(&path),
+                            path,
+                            version,
+                        });
+                        Some((url, file))
+                    });
+                    files.collect()
                 })
                 .await;
-            if sizes.is_empty() {
-                return;
-            }
             let _ = preview.update(cx, |preview, cx| {
-                for (url, size) in sizes {
-                    preview.remeasure_image(&url);
-                    preview.image_sizes.insert(url, size);
+                preview.images_changed.clear();
+                let folders = |preview: &Self| -> HashSet<PathBuf> {
+                    let folders = preview.images().filter_map(Path::parent);
+                    folders.map(Path::to_path_buf).collect()
+                };
+                let before = folders(preview);
+                let mut changed = false;
+                for (url, file) in files {
+                    // Also when it's the one known here: another preview
+                    // may have shown it since.
+                    image_files::show(&file.path, file.version, cx);
+                    if preview.image_files.get(&url) != Some(&file) {
+                        preview.remeasure_image(&url);
+                        preview.image_files.insert(url, file);
+                        changed = true;
+                    }
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
+                // The window watches them.
+                if folders(preview) != before {
+                    let _ = preview.editor.update(cx, |_, cx| cx.emit(EditorTabChanged));
+                }
             });
         }));
     }
@@ -1313,7 +1376,7 @@ impl MarkdownPreview {
                     let loaded = window.use_asset::<ImgResourceLoader>(&resource, cx);
                     let mut room = None;
                     if loaded.is_none() {
-                        room = self.image_sizes.get(url).copied();
+                        room = self.image_files.get(url).and_then(|file| file.size);
                         self.loading.insert(url.clone(), path.clone());
                     }
                     div()
@@ -1637,7 +1700,7 @@ impl MarkdownPreview {
 impl Render for MarkdownPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(debug_assertions)]
-        {
+        if !crate::debug_snapshot::drawing_afresh() {
             self.renders += 1;
         }
         self.refresh_look(cx);
@@ -1876,6 +1939,21 @@ pub(crate) fn debug_shown(
 ) -> serde_json::Value {
     window.draw(cx).clear(cx);
     let selected = TextSelection::selected_text(window, cx);
+    // The pictures that have loaded, in pixels, by link.
+    let images: Vec<(String, PathBuf)> = preview
+        .read(cx)
+        .image_files
+        .iter()
+        .map(|(link, file)| (link.clone(), file.path.clone()))
+        .collect();
+    let images: serde_json::Map<String, serde_json::Value> = images
+        .into_iter()
+        .filter_map(|(link, path)| {
+            let loaded = cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.into()))?;
+            let size = loaded.ok()?.size(0);
+            Some((link, vec![size.width.0, size.height.0].into()))
+        })
+        .collect();
     let preview = preview.read(cx);
     let mut shown: Vec<(usize, usize, usize)> = preview
         .screen
@@ -1912,6 +1990,7 @@ pub(crate) fn debug_shown(
         "code": preview.colors.len(),
         "highlighted": preview.colors.iter().flatten().filter(|c| !c.is_empty()).count(),
         "renders": preview.renders,
+        "images": images,
     })
 }
 

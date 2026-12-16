@@ -5,7 +5,7 @@ mod common;
 
 use common::messy::{self, Messy};
 use common::{setup, TempRepo};
-use impulse_git::operations::{self, PatchTarget};
+use impulse_git::operations::{self, OperationError, PatchTarget};
 use impulse_git::patch::PatchSelection;
 use impulse_git::scoped_diff::{changed_files_in_scope, diffs_in_scope, file_diff, ScopeDiff};
 use impulse_git::{ChangeStatus, DiffOptions, DiffScope, FileChange, FileDiff, GitError};
@@ -125,38 +125,54 @@ fn copies_and_their_sources_keep_their_own_diffs() {
         .any(|l| l.content == "line thirty"));
 }
 
+/// A file replaced by a symlink is deleted and added to git: one changed file
+/// here, with both sides, acted on only as a whole.
 #[test]
-fn a_staged_link_in_a_file_s_place_is_shown_and_unstaged() {
+fn a_link_in_a_file_s_place_is_one_file_with_both_sides() {
     setup();
     let repo = TempRepo::create();
-    repo.commit(&[("a.txt", "a file\n"), ("b.txt", "b\n")], "one");
+    repo.commit(&[("a.txt", "a file\nof two\n"), ("b.txt", "b\n")], "one");
     repo.remove("a.txt");
     std::os::unix::fs::symlink("b.txt", format!("{}/a.txt", repo.root)).unwrap();
-    repo.git(&["add", "-A"]).unwrap();
     let options = DiffOptions::default();
-    for scope in [DiffScope::Staged, DiffScope::Uncommitted] {
-        assert_eq!(compare(&repo.root, &scope, "a staged link"), 2);
+    for staged in [false, true] {
+        if staged {
+            repo.git(&["add", "-A"]).unwrap();
+        }
+        let scope = match staged {
+            true => DiffScope::Staged,
+            false => DiffScope::Unstaged,
+        };
+        for scope in [scope, DiffScope::Uncommitted] {
+            assert_eq!(compare(&repo.root, &scope, "a link"), 1);
+            let (changes, diffs) = at_once(&repo.root, &scope, &options).unwrap();
+            assert_eq!(changes[0].status, ChangeStatus::TypeChanged);
+            let diff = diffs[0].as_ref().unwrap();
+            assert_eq!((diff.added, diff.removed), (1, 2));
+            assert_eq!(diff.hunks[0].lines[0].content, "a file");
+            assert_eq!(diff.hunks[1].lines[0].content, "b.txt");
+            assert_eq!(diff.hunk_ids.len(), 2);
+            assert!(diff.whole_file_only().is_some());
+            let counted = &changed_files_in_scope(&repo.root, &scope).unwrap()[0];
+            assert_eq!((counted.added, counted.removed), (Some(1), Some(2)));
+        }
+        let (target, scope) = match staged {
+            true => (PatchTarget::Unstage, DiffScope::Staged),
+            false => (PatchTarget::Stage, DiffScope::Unstaged),
+        };
+        let diff = file_diff(&repo.root, "a.txt", None, &scope, &options).unwrap();
+        let result = operations::apply(
+            target,
+            &PatchSelection::whole_hunks(&[0]),
+            "a.txt",
+            None,
+            &[(0, diff.hunk_ids[0].clone())].into(),
+            &options,
+            &repo.root,
+        );
+        let reason = diff.whole_file_only().unwrap();
+        assert_eq!(result, Err(OperationError::Invalid(reason.into())));
     }
-    let (_, diffs) = at_once(&repo.root, &DiffScope::Staged, &options).unwrap();
-    let link = diffs
-        .iter()
-        .flatten()
-        .find(|diff| diff.status == ChangeStatus::Added)
-        .expect("the link");
-    assert_eq!(link.hunks[0].lines[0].content, "b.txt");
-
-    // Its hunk is the one `apply` finds there.
-    let shown = [(0, link.hunk_ids[0].clone())].into();
-    operations::apply(
-        PatchTarget::Unstage,
-        &PatchSelection::whole_hunks(&[0]),
-        "a.txt",
-        None,
-        &shown,
-        &options,
-        &repo.root,
-    )
-    .unwrap();
 }
 
 #[test]

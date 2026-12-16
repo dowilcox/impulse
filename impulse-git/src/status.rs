@@ -11,9 +11,11 @@ use std::collections::HashMap;
 
 use git2::{Repository, Status, StatusOptions, StatusShow};
 
+use crate::left_out;
+use crate::plain_index::open_repo_with_index;
 use crate::raw::{
-    canonical_path, lexically_normalized, lossy, open_repo, path_components,
-    relative_path_components, trim_trailing_slash, workdir,
+    canonical_path, lexically_normalized, lossy, path_components, relative_path_components,
+    trim_trailing_slash, workdir,
 };
 
 /// Higher wins when a folder takes its contents' status.
@@ -63,11 +65,12 @@ fn collect_entries(
     options: &mut StatusOptions,
 ) -> Option<Vec<(String, &'static str)>> {
     let statuses = repo.statuses(Some(options)).ok()?;
+    let index = repo.index().ok();
     Some(
         statuses
             .iter()
             .filter_map(|entry| {
-                let code = status_code(entry.status())?;
+                let code = status_code(left_out::status_of(&entry, index.as_ref()))?;
                 Some((lossy(entry.path_bytes()), code))
             })
             .collect(),
@@ -81,7 +84,7 @@ pub fn status_for_directory(path: &str, refresh_index: bool) -> Option<HashMap<S
     // Canonical, so paths match the root libgit2 reports (/var is
     // /private/var on macOS).
     let dir_path = canonical_path(path).unwrap_or_else(|| lexically_normalized(path));
-    let Ok(repo) = open_repo(&dir_path) else {
+    let Ok(repo) = open_repo_with_index(&dir_path) else {
         return Some(HashMap::new());
     };
     let repo_root = workdir(&repo).ok()?;
@@ -136,7 +139,7 @@ pub fn all_statuses(
     refresh_index: bool,
 ) -> Option<HashMap<String, HashMap<String, String>>> {
     let dir_path = canonical_path(root).unwrap_or_else(|| lexically_normalized(root));
-    let Ok(repo) = open_repo(&dir_path) else {
+    let Ok(repo) = open_repo_with_index(&dir_path) else {
         return Some(HashMap::new());
     };
     let repo_root = workdir(&repo).ok()?;

@@ -190,13 +190,21 @@ because gpui-component builds that struct as a full literal.
   the OS (`file:` to an app, custom handlers). Not an option: a fix.
 - **Long lines and wrapping** (`input/editor/display_map/text_wrapper.rs`,
   `inline_line.rs`; `input/base/element.rs`): soft wrapping counts columns
-  for ASCII text where the font is monospaced and its tabs go to even stops
-  (`Columns`, which measures that first) instead of measuring each line a
-  dozen times: 10,000 lines of code wrapped in 250 to 700 ms. A row over
+  for ASCII text where the font is monospaced (`Columns`, which measures that
+  first) instead of measuring each line a dozen times: 10,000 lines of code
+  wrapped in 250 to 700 ms. A row over
   1,000 bytes (`LONG_ROW`) is shaped in pieces the text itself decides
   (`row_pieces`, `shape_row`), so a key in a minified file shapes one piece
   again instead of the whole line (130 ms at 100 KB); rows and pieces out of
   sight aren't painted, and a row's runs are found by binary search.
+- **Tab stops** (`input/editor/display_map/tabs.rs`, `text_wrapper.rs`,
+  `inline_line.rs`; `input/base/element.rs`): a tab goes to the next multiple
+  of the tab size (`TabStops`), in what's drawn and in what soft wrapping
+  measures. The text systems' own stops don't know the tab size, and
+  CoreText's are twelve, 28pt apart, past which a tab had no width. Text is
+  never shaped with its tabs: a row that has any is made of the parts between
+  them (`push_row_text`), and the longest line is found with its tabs counted
+  as columns.
 
 ### gpui-component
 

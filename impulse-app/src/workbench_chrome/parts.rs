@@ -147,6 +147,8 @@ pub(crate) struct ChromeParts {
 #[derive(PartialEq)]
 struct Seen {
     restricted: bool,
+    /// The titlebar leaves no room for the Mac's window buttons then.
+    full_screen: bool,
     repository: Option<EntityId>,
     tree_root: std::path::PathBuf,
     /// The workspaces with their branches, and the collapsed repositories.
@@ -314,6 +316,7 @@ impl Workbench {
     pub(crate) fn sync_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let seen = Seen {
             restricted: self.is_restricted(),
+            full_screen: window.is_fullscreen(),
             repository: self.git.active.as_ref().map(|r| r.entity_id()),
             tree_root: self.tree_root(cx),
             workspaces: {

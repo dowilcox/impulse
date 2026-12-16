@@ -120,6 +120,8 @@ fn row_key(section: Section, path: &str) -> String {
 
 struct Held {
     state: Entity<RepositoryState>,
+    /// The state's generation when the task states were last asked for.
+    generation: u64,
     _observing: Subscription,
     _events: Subscription,
 }
@@ -314,8 +316,18 @@ impl Workbench {
                 continue;
             }
             let state = RepositoryStore::state(root, cx);
-            let observing = cx.observe(&state, |workbench, _, cx| {
+            let key = root.clone();
+            let observing = cx.observe(&state, move |workbench, state, cx| {
                 workbench.sync_branches(cx);
+                // The task states (overlaps, summaries) go by the snapshot,
+                // which may come long after the change that was told of.
+                let generation = state.read(cx).generation;
+                let held = workbench.git.held.get_mut(&key);
+                if held
+                    .is_some_and(|h| std::mem::replace(&mut h.generation, generation) != generation)
+                {
+                    workbench.schedule_task_refresh(cx);
+                }
                 cx.notify();
             });
             let events = cx.subscribe(&state, |workbench, state, event, cx| match event {
@@ -331,6 +343,7 @@ impl Workbench {
             self.git.held.insert(
                 root.clone(),
                 Held {
+                    generation: state.read(cx).generation,
                     state,
                     _observing: observing,
                     _events: events,

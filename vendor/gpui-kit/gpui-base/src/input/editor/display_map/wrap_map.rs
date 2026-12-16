@@ -130,8 +130,19 @@ impl WrapMap {
     }
 
     /// Set font parameters
-    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrapper.set_font(font, font_size, cx);
+    pub(super) fn set_font(
+        &mut self,
+        font: Font,
+        font_size: Pixels,
+        tab_size: usize,
+        cx: &mut App,
+    ) {
+        self.wrapper.set_font(font, font_size, tab_size, cx);
+    }
+
+    /// Impulse: where tabs go.
+    pub(super) fn tabs(&self) -> super::TabStops {
+        self.wrapper.tabs()
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)

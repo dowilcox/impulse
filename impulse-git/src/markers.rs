@@ -9,9 +9,9 @@ use std::path::Path;
 use git2::{Patch, Status};
 use serde::{Deserialize, Serialize};
 
+use crate::plain_index::open_repo_with_index;
 use crate::raw::{
-    canonical_path, file_size, open_repo, relative_path_components, trim_trailing_slash,
-    workdir_raw,
+    canonical_path, file_size, relative_path_components, trim_trailing_slash, workdir_raw,
 };
 use crate::MAX_DIFF_CONTENT_SIZE;
 
@@ -56,7 +56,7 @@ fn file_diff(file_path: &str) -> Option<FileDiffResult> {
             deleted_lines: Vec::new(),
         });
     }
-    let repo = open_repo(file_path).ok()?;
+    let repo = open_repo_with_index(file_path).ok()?;
     // Bare: no markers.
     let repo_root = trim_trailing_slash(&workdir_raw(&repo)?);
 

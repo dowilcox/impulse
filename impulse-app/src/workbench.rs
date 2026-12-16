@@ -208,6 +208,8 @@ pub struct Workbench {
     pub(crate) spinner: Option<gpui_kit::Task<()>>,
     /// The titlebar's agents inbox is open, as last drawn.
     pub(crate) inbox_shown: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Drawing the open inbox's ages again (`age_inbox`).
+    pub(crate) inbox_ages: Option<gpui_kit::Task<()>>,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -358,6 +360,7 @@ impl Workbench {
             parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
             spinner: None,
             inbox_shown: Default::default(),
+            inbox_ages: None,
             known_overlaps: Default::default(),
         }
     }

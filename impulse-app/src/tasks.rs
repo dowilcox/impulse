@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
@@ -495,10 +495,18 @@ pub(crate) fn snapshots<'a>(
             None => {}
         }
     }
+    found.extend(read_snapshots(&unread));
+    found
+}
+
+/// The snapshot of each of `checkouts` (canonical paths) as it is now, a few
+/// read at a time. Off the main thread.
+pub(crate) fn read_snapshots(checkouts: &[String]) -> Snapshots {
+    let mut found = Snapshots::new();
     let next = AtomicUsize::new(0);
     let read = || {
         let mut read = Vec::new();
-        while let Some(path) = unread.get(next.fetch_add(1, Ordering::Relaxed)) {
+        while let Some(path) = checkouts.get(next.fetch_add(1, Ordering::Relaxed)) {
             if let Some(snapshot) = snapshot::snapshot(path, false) {
                 read.push((path.clone(), Arc::new(snapshot)));
             }
@@ -506,7 +514,7 @@ pub(crate) fn snapshots<'a>(
         read
     };
     std::thread::scope(|scope| {
-        let others: Vec<_> = (1..unread.len().min(PARALLEL_READS))
+        let others: Vec<_> = (1..checkouts.len().min(PARALLEL_READS))
             .map(|_| scope.spawn(read))
             .collect();
         found.extend(read());
@@ -537,11 +545,13 @@ pub(crate) fn changes(
     snapshots: &Snapshots,
     trusted: bool,
 ) -> Vec<task_overlap::Changes> {
+    let started = Instant::now();
     let changes = read_changes(main, tasks, snapshots, trusted);
-    KNOWN_CHANGES
-        .lock()
-        .unwrap()
-        .insert(main.to_string(), (Instant::now(), changes.clone()));
+    let mut known = KNOWN_CHANGES.lock().unwrap();
+    // Not over what a later read, done sooner, found.
+    if known.get(main).is_none_or(|(at, _)| *at <= started) {
+        known.insert(main.to_string(), (started, changes.clone()));
+    }
     changes
 }
 
@@ -550,16 +560,37 @@ pub(crate) fn changes(
 static KNOWN_CHANGES: Mutex<BTreeMap<String, (Instant, Vec<task_overlap::Changes>)>> =
     Mutex::new(BTreeMap::new());
 
-/// The repositories `known_changes` is reading.
-static READING_CHANGES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The reads `known_changes` has under way, by repository, for every caller
+/// to wait for.
+static READING_CHANGES: Mutex<BTreeMap<String, Arc<Reading>>> = Mutex::new(BTreeMap::new());
 
-/// What's known of what each workspace of the repository changes, without
+/// A read of a repository's changes.
+#[derive(Default)]
+struct Reading {
+    done: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl Reading {
+    /// Wait for it to end, `most` at most.
+    fn wait(&self, most: Duration) {
+        let done = self.done.lock().unwrap();
+        let _ = self.ended.wait_timeout_while(done, most, |done| !*done);
+    }
+}
+
+/// What's known of what each workspace of the repository changes, hardly
 /// waiting: an agent is held up until its edit is answered. Known from the
-/// task monitor or an earlier call, and read again for the next when that
-/// was a few seconds ago. Only with nothing known yet is the first read
-/// waited for, `FIRST_WAIT` at most. Off the main thread.
+/// task monitor or an earlier call; when that was a few seconds ago it's
+/// read again, which is mostly quick, as open workspaces' snapshots are
+/// held. One that takes longer (the status of many large worktrees) isn't
+/// waited for: the answer is what was known, and the next call's the new
+/// one. Off the main thread.
 pub(crate) fn known_changes(main: &str) -> Vec<task_overlap::Changes> {
     const FRESH: Duration = Duration::from_secs(3);
+    /// For a read to replace what's known.
+    const WAIT: Duration = Duration::from_millis(300);
+    /// For a first one, with nothing to answer with until it ends.
     const FIRST_WAIT: Duration = Duration::from_secs(1);
     let known = || {
         let (at, mut changes) = KNOWN_CHANGES.lock().unwrap().get(main).cloned()?;
@@ -573,38 +604,42 @@ pub(crate) fn known_changes(main: &str) -> Vec<task_overlap::Changes> {
             return changes.clone();
         }
     }
-    let (done, read) = std::sync::mpsc::channel::<()>();
-    if READING_CHANGES.lock().unwrap().insert(main.to_string()) {
-        /// Lets the next read start, however this one ended.
-        struct Reading(String);
-        impl Drop for Reading {
-            fn drop(&mut self) {
-                READING_CHANGES.lock().unwrap().remove(&self.0);
-            }
-        }
-        let reading = Reading(main.to_string());
-        std::thread::spawn(move || {
-            let main = &reading.0;
-            let tasks = registry(main).map(|r| r.tasks).unwrap_or_default();
-            let snapshots = match tasks.is_empty() {
-                true => Snapshots::new(),
-                false => repository_snapshots(main, &tasks, None),
-            };
-            let trusted = crate::workbench_trust::is_trusted(main);
-            changes(main, &tasks, &snapshots, trusted);
-            drop(done);
-        });
-    } else {
-        drop(done);
-    }
-    match found {
-        Some((_, changes)) => changes,
-        None => {
-            // Ends as soon as the read does, by dropping `done`.
-            let _ = read.recv_timeout(FIRST_WAIT);
-            known().map(|(_, changes)| changes).unwrap_or_default()
+    let reading = reading_changes(main);
+    reading.wait(if found.is_some() { WAIT } else { FIRST_WAIT });
+    known().map(|(_, changes)| changes).unwrap_or_default()
+}
+
+/// The read of the repository's changes under way, or a new one.
+fn reading_changes(main: &str) -> Arc<Reading> {
+    /// Ends the read for those waiting, and lets the next start, however it
+    /// ended.
+    struct Ends(String, Arc<Reading>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            READING_CHANGES.lock().unwrap().remove(&self.0);
+            *self.1.done.lock().unwrap() = true;
+            self.1.ended.notify_all();
         }
     }
+    let mut under_way = READING_CHANGES.lock().unwrap();
+    if let Some(reading) = under_way.get(main) {
+        return reading.clone();
+    }
+    let reading = Arc::new(Reading::default());
+    under_way.insert(main.to_string(), reading.clone());
+    drop(under_way);
+    let ends = Ends(main.to_string(), reading.clone());
+    std::thread::spawn(move || {
+        let main = &ends.0;
+        let tasks = registry(main).map(|r| r.tasks).unwrap_or_default();
+        let snapshots = match tasks.is_empty() {
+            true => Snapshots::new(),
+            false => repository_snapshots(main, &tasks, None),
+        };
+        let trusted = crate::workbench_trust::is_trusted(main);
+        changes(main, &tasks, &snapshots, trusted);
+    });
+    reading
 }
 
 fn read_changes(
@@ -2005,7 +2040,7 @@ pub(crate) fn confirm(
 }
 
 #[cfg(test)]
-fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .args([
             "-c",
@@ -2145,19 +2180,37 @@ mod changes_tests {
         assert_eq!(read.len(), 7);
         assert_eq!(changes(&main, &tasks, &read, true), first);
 
-        // Known for a while: answered as it was, then as it is.
+        // Known for a while: read again, for every caller at once.
         let task = base.join("app.worktrees/task0");
         std::fs::write(task.join("more.txt"), "x").unwrap();
-        KNOWN_CHANGES.lock().unwrap().get_mut(&main).unwrap().0 -= Duration::from_secs(60);
-        assert_eq!(known_changes(&main), first);
+        let age = || KNOWN_CHANGES.lock().unwrap().get_mut(&main).unwrap().0 -= SIXTY;
+        const SIXTY: Duration = Duration::from_secs(60);
+        age();
         let started = Instant::now();
         while files(&known_changes(&main), "task0").unwrap().len() < 2 {
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "never read again"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+            // Only a machine too busy to read it in `WAIT` comes back here.
+            assert!(started.elapsed() < Duration::from_secs(30), "never read");
         }
+        // With nothing known, callers at once all wait for the one read.
+        KNOWN_CHANGES.lock().unwrap().remove(&main);
+        std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| known_changes(&main)))
+                .collect();
+            for caller in callers {
+                let found = caller.join().unwrap();
+                assert_eq!(files(&found, "task0").unwrap().len(), 2);
+            }
+        });
+        // A read that takes long isn't waited for: what was known answers.
+        age();
+        let stuck = Arc::new(Reading::default());
+        let under_way = || READING_CHANGES.lock().unwrap();
+        under_way().insert(main.clone(), stuck);
+        let started = Instant::now();
+        assert_eq!(files(&known_changes(&main), "task0").unwrap().len(), 2);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        under_way().remove(&main);
         // A task that's gone is left out at once.
         std::fs::remove_dir_all(&task).unwrap();
         assert!(files(&known_changes(&main), "task0").is_none());

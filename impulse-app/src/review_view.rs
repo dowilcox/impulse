@@ -1170,8 +1170,9 @@ impl ReviewView {
         let Some(file) = self.files.get_mut(index).filter(|f| allowed && !f.busy) else {
             return;
         };
-        if hunk.is_some() && file.diff.as_ref().is_some_and(|d| d.truncated) {
-            self.message = Some(impulse_git::operations::TRUNCATED_DIFF_MESSAGE.to_string());
+        let whole_only = file.diff.as_ref().and_then(|d| d.whole_file_only());
+        if let (Some(reason), Some(_)) = (whole_only, hunk) {
+            self.message = Some(reason.to_string());
             cx.notify();
             return;
         }
@@ -1824,9 +1825,10 @@ impl ReviewView {
                     .map(|h| impulse_kit::hidden_text::revealed(&h.header))
                     .unwrap_or_default();
                 let focused = self.focused == Some((f, h));
-                let truncated = self.files[f].diff.as_ref().is_some_and(|d| d.truncated);
+                let diff = self.files[f].diff.as_ref();
+                let whole_only = diff.is_some_and(|d| d.whole_file_only().is_some());
                 let (can_stage, can_unstage, can_revert) = self.capabilities();
-                let (stage, unstage, revert) = if truncated {
+                let (stage, unstage, revert) = if whole_only {
                     (false, false, false)
                 } else {
                     (can_stage, can_unstage, can_revert)
@@ -1840,7 +1842,7 @@ impl ReviewView {
                 };
                 let mut actions = div().flex().items_center().gap(px(6.));
                 let p = &self.palette;
-                if truncated && (can_stage || can_unstage || can_revert) {
+                if whole_only && (can_stage || can_unstage || can_revert) {
                     actions = actions.child(
                         div()
                             .text_size(px(11.))

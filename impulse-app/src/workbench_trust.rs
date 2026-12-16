@@ -270,6 +270,11 @@ impl Workbench {
         let Some(hub) = self.workspaces.get(index).and_then(|w| w.lsp.clone()) else {
             return;
         };
+        // As it is now, when it's read: a change is noticed from here on.
+        let folder = path.parent().unwrap_or(&path).to_path_buf();
+        if !self.lsp_config_stamp.contains_key(&folder) {
+            crate::lsp_hub::note_config(&mut self.lsp_config_stamp, folder);
+        }
         let hooks = EditorHooks {
             show_document: self.show_document_handler(cx),
             apply_edit: self.apply_edit_handler(cx),
@@ -596,12 +601,13 @@ impl Workbench {
             let stamp = cx
                 .background_spawn(async move { crate::lsp_hub::config_stamp(folders) })
                 .await;
-            // The first look only records where things stand.
+            // A folder not seen before is only recorded; one whose last file
+            // was closed keeps how it was, for when another is opened.
             let _ = workbench.update_in(cx, |w, window, cx| {
                 if crate::lsp_hub::config_changed(&w.lsp_config_stamp, &stamp) {
                     w.lsp_config_changed(window, cx);
                 }
-                w.lsp_config_stamp = stamp;
+                w.lsp_config_stamp.extend(stamp);
             });
         })
         .detach();

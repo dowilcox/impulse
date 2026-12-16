@@ -11,9 +11,9 @@ use ropey::Rope;
 
 use super::fold_map::FoldMap;
 use super::folding::FoldRange;
-use super::view_zones::{ViewZone, ViewZoneId, ViewZones};
 pub use super::text_wrapper::WrappingIndent;
 use super::text_wrapper::{LineItem, WrapDisplayPoint};
+use super::view_zones::{ViewZone, ViewZoneId, ViewZones};
 use super::wrap_map::WrapMap;
 use super::{BufferPoint, DisplayPoint};
 use crate::input::Point as TreeSitterPoint;
@@ -265,9 +265,14 @@ impl DisplayMap {
     }
 
     /// Set font parameters
-    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
-        self.wrap_map.set_font(font, font_size, cx);
+    pub fn set_font(&mut self, font: Font, font_size: Pixels, tab_size: usize, cx: &mut App) {
+        self.wrap_map.set_font(font, font_size, tab_size, cx);
         self.rebuild_fold_projection();
+    }
+
+    /// Impulse: where tabs go, with that font and tab size.
+    pub(crate) fn tabs(&self) -> super::TabStops {
+        self.wrap_map.tabs()
     }
 
     /// Ensure text is prepared (initializes wrapper if needed)
@@ -312,7 +317,10 @@ impl DisplayMap {
         let line_count = self.wrap_map.buffer_line_count();
         let (wrap_map, fold_map) = (&self.wrap_map, &self.fold_map);
         self.view_zones.place(line_count, |line| {
-            let last = wrap_map.buffer_line_to_wrap_row_range(line).end.checked_sub(1)?;
+            let last = wrap_map
+                .buffer_line_to_wrap_row_range(line)
+                .end
+                .checked_sub(1)?;
             fold_map.wrap_row_to_display_row(last).map(|row| row + 1)
         });
     }

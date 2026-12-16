@@ -59,6 +59,7 @@ mod fonts;
 mod git_actions;
 mod history_actions;
 mod history_view;
+mod image_files;
 mod image_view;
 mod instance;
 mod keybindings_view;
