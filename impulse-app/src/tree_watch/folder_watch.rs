@@ -71,6 +71,10 @@ impl<W: Watcher> Watched<W> {
             self.left = std::mem::take(&mut self.dirs);
             return Vec::new();
         }
+        if W::kind() == WatcherKind::Fsevent {
+            // The stream was stopped and started again, from then on.
+            return self.dirs.iter().cloned().collect();
+        }
         added
     }
 }
@@ -283,6 +287,19 @@ mod tests {
         assert_eq!(sorted(read), [a, b]);
         let paths = watched.watcher.unwrap().paths;
         assert_eq!(sorted(paths), [a, b], "each once");
+    }
+
+    #[test]
+    fn a_restarted_stream_has_every_folder_read_again() {
+        let (a, b) = (Path::new("/"), Path::new("/usr"));
+        let mut watched = fake::<0>(false);
+        watched.watch(&set(&[a]));
+        let read = watched.watch(&set(&[a, b]));
+        assert_eq!(sorted(read), [a, b]);
+        // inotify goes on watching the others meanwhile.
+        let mut watched = fake::<1>(false);
+        watched.watch(&set(&[a]));
+        assert_eq!(watched.watch(&set(&[a, b])), [b]);
     }
 
     #[test]

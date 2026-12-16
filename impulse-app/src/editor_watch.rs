@@ -48,19 +48,25 @@ impl Workbench {
                 while let Ok(more) = receiver.try_recv() {
                     seen.push(more);
                 }
-                let changed: HashSet<PathBuf> = seen
-                    .into_iter()
-                    .filter_map(|seen| match seen {
-                        Seen::Changed(path) => Some(path),
-                        Seen::Watching(_) => None,
-                    })
-                    .flat_map(|p| {
-                        let canonical = p.canonicalize().ok();
-                        std::iter::once(p).chain(canonical)
-                    })
-                    .collect();
+                let mut changed = HashSet::new();
+                // A file is read before its folder is watched: looked at
+                // again, for what changed in between.
+                let mut dirs = HashSet::new();
+                for seen in seen {
+                    match seen {
+                        Seen::Changed(path) => {
+                            changed.extend(path.canonicalize().ok());
+                            changed.insert(path);
+                        }
+                        Seen::Watching(dir) => {
+                            dirs.insert(dir);
+                        }
+                    }
+                }
                 let gone = this
-                    .update_in(cx, |w, window, cx| w.files_changed(&changed, window, cx))
+                    .update_in(cx, |w, window, cx| {
+                        w.files_changed(&changed, &dirs, window, cx)
+                    })
                     .is_err();
                 if gone {
                     break;
@@ -70,9 +76,11 @@ impl Workbench {
         self.editor_watch._task = Some(task);
     }
 
+    /// Files in `changed` did change; any in the folders `dirs` may have.
     fn files_changed(
         &mut self,
         changed: &HashSet<PathBuf>,
+        dirs: &HashSet<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -86,8 +94,9 @@ impl Workbench {
             .collect();
         for editor in editors {
             let path = editor.read(cx).path.clone();
-            let canonical = path.canonicalize().ok();
-            if changed.contains(&path) || canonical.is_some_and(|c| changed.contains(&c)) {
+            let looked = || path.parent().is_some_and(|dir| dirs.contains(dir));
+            let canonical = || path.canonicalize().is_ok_and(|c| changed.contains(&c));
+            if changed.contains(&path) || looked() || canonical() {
                 editor.update(cx, |e, cx| e.disk_changed(window, cx));
             }
         }
