@@ -246,11 +246,15 @@ IMAGES_MD = (
 )
 
 
+def drawing(height: int) -> str:
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="60" height="{height}">'
+            f'<rect width="60" height="{height}" fill="teal"/></svg>')
+
+
 def setup_preview() -> None:
     write(SMOKE / "images.md", IMAGES_MD)
     write(SMOKE / "picture.png", tiny_png(60, 300))
-    write(SMOKE / "drawing.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="200">'
-                                 '<rect width="60" height="200" fill="teal"/></svg>')
+    write(SMOKE / "drawing.svg", drawing(200))
     write(SMOKE / "preview.md", PREVIEW_MD)
     write(SMOKE / "preview-linked.txt", "linked\n")
     write(PROJECT.parent / "outside.txt", "outside the project\n")
@@ -307,6 +311,11 @@ PREVIEW_ACTIONS = [
     "open=smoke/images.md", "until=editor", "preview-beside", "sleep=1",
     "preview-do=jump:click Past the images", "sleep=1", "preview-do=past:",
     "preview-do=up-images:" + "scroll 100\n" * 7, "sleep=2", "preview-do=loaded:",
+    # One written again is shown as it is now, also when that was while the
+    # preview was closed.
+    "write-file=smoke/drawing.svg|" + drawing(300), "sleep=2", "preview-do=taller:",
+    "preview-beside", "sleep=1", "write-file=smoke/drawing.svg|" + drawing(100), "sleep=1",
+    "preview-beside", "sleep=2", "preview-do=shorter:",
     # A key held down: the preview keeps up before there's a pause.
     "preview-do=to-top:" + "scroll 100000\n" * 3, "edit=first:cursor 1:1", "typing=held-key:1.5",
     "dump=images",
@@ -374,6 +383,9 @@ def check_preview(run) -> None:
     heading = [images[label]["places"].get("Past the images") for label in ("past", "up-images", "loaded")]
     run.expect(None not in heading and abs(heading[1] - heading[0] - 700) < 1 and abs(heading[2] - heading[1]) < 1,
                "images loading above don't move the text below them", heading)
+    # An SVG is drawn at twice its size.
+    heights = [images[label]["images"].get("drawing.svg", [0, 0])[1] for label in ("loaded", "taller", "shorter")]
+    run.expect(heights == [400, 600, 200], "an image written again is shown as it is now", heights)
     held = images["held-key"]["shown"][0]
     run.expect(held.startswith("aaa"), "the preview follows a key held down", held[:80])
 

@@ -2044,12 +2044,17 @@ impl TerminalView {
                 .spawn(async move {
                     let small = std::fs::metadata(&file)
                         .is_ok_and(|m| m.is_file() && m.len() <= MAX_PEEK_BYTES);
-                    small.then(|| image::image_dimensions(&file).ok()).flatten()
+                    let version = crate::image_files::version(&file)?;
+                    let dimensions = image::image_dimensions(&file).ok().filter(|_| small)?;
+                    Some((dimensions, version))
                 })
                 .await;
-            let Some((width, height)) = dimensions.filter(|(w, h)| *w > 0 && *h > 0) else {
+            let Some(((width, height), version)) =
+                dimensions.filter(|((w, h), _)| *w > 0 && *h > 0)
+            else {
                 return;
             };
+            cx.update(|cx| crate::image_files::show(&path, version, cx));
             // Scaled down to fit, never up.
             let fit = (PEEK_SIZE.0 / width as f32)
                 .min(PEEK_SIZE.1 / height as f32)

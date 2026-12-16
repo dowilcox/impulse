@@ -165,6 +165,13 @@ impl Surface {
         }
     }
 
+    pub fn image(&self) -> Option<&Entity<crate::image_view::ImageView>> {
+        match self {
+            Surface::Image(i) => Some(i),
+            _ => None,
+        }
+    }
+
     pub fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             Surface::Terminal(t) => Some(t),

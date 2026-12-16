@@ -70,7 +70,7 @@ pub struct EditorTab {
     /// The preview, once it's been opened: a view of its own that the pane
     /// draws (`Workbench::editor_pane`), kept while it's closed for its
     /// scroll position.
-    preview_view: Option<Entity<crate::markdown_view::MarkdownPreview>>,
+    pub(crate) preview_view: Option<Entity<crate::markdown_view::MarkdownPreview>>,
     /// A message for the status bar ("changed on disk", a failed save).
     pub notice: Option<String>,
     pub(crate) state: Entity<EditorState>,

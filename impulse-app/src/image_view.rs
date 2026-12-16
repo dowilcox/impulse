@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{div, img, prelude::*, px, App, Context, FocusHandle, ObjectFit, Window};
+use gpui_kit::{div, img, prelude::*, px, App, Context, FocusHandle, ObjectFit, Task, Window};
 
 /// Files that open as images rather than in the editor.
 pub fn is_image_file(path: &std::path::Path) -> bool {
@@ -27,15 +27,35 @@ pub struct ImageView {
     pub path: PathBuf,
     background: gpui_kit::Hsla,
     focus: FocusHandle,
+    _look: Option<Task<()>>,
 }
 
 impl ImageView {
     pub fn new(path: PathBuf, background: gpui_kit::Hsla, cx: &mut Context<Self>) -> Self {
-        ImageView {
+        let mut view = ImageView {
             path,
             background,
             focus: cx.focus_handle(),
-        }
+            _look: None,
+        };
+        view.look_again(cx);
+        view
+    }
+
+    /// Its file may have been written: the picture is read again if so.
+    pub fn look_again(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        self._look = Some(cx.spawn(async move |_, cx| {
+            let (path, version) = cx
+                .background_spawn(async move {
+                    let version = crate::image_files::version(&path);
+                    (path, version)
+                })
+                .await;
+            if let Some(version) = version {
+                cx.update(|cx| crate::image_files::show(&path, version, cx));
+            }
+        }));
     }
 
     pub fn title(&self) -> String {
