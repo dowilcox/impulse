@@ -223,6 +223,10 @@ pub struct HistoryView {
     _save_graph_height: Option<Task<()>>,
     _query_reload: Option<Task<()>>,
     _refresh: Option<Task<()>>,
+    /// Drawing the commits' ages again now and then (`age`), and whether
+    /// any were drawn since the last time.
+    ages: Option<Task<()>>,
+    ages_drawn: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -327,8 +331,36 @@ impl HistoryView {
             _save_graph_height: None,
             _query_reload: None,
             _refresh: None,
+            ages: None,
+            ages_drawn: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Drawn: the commits' ages are again now and then, until the view is
+    /// hidden.
+    fn age(&mut self, cx: &mut Context<Self>) {
+        self.ages_drawn = true;
+        if self.ages.is_some() {
+            return;
+        }
+        self.ages = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(crate::agent_views::AGES_STEP)
+                .await;
+            let drawn = this.update(cx, |view, cx| {
+                let drawn = std::mem::take(&mut view.ages_drawn);
+                if drawn {
+                    cx.notify();
+                } else {
+                    view.ages = None;
+                }
+                drawn
+            });
+            if !matches!(drawn, Ok(true)) {
+                break;
+            }
+        }));
     }
 
     /// Drawn: read history the first time, and what changed since.
@@ -1414,6 +1446,7 @@ fn paint_graph(
 impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.read_if_needed(cx);
+        self.age(cx);
         let p = self.palette.clone();
         let lanes = if self.shows_graph() {
             self.max_lanes
