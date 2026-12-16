@@ -614,6 +614,9 @@ impl HistoryView {
     /// selection and scroll position stay.
     fn refresh_in_place(&mut self, cx: &mut Context<Self>) {
         if self.loading {
+            // A page is being read, from where the history now starts: its
+            // end has this follow.
+            self.stale = true;
             return;
         }
         self.loading = true;
@@ -669,6 +672,9 @@ impl HistoryView {
                 }
                 // Asked for meanwhile: no page could be read for it.
                 view.reveal_pending(cx);
+                if view.stale {
+                    cx.notify();
+                }
             });
         })
         .detach();
