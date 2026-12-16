@@ -1918,8 +1918,9 @@ pub(crate) fn debug_preview(
             window.dispatch_event(PlatformInput::ScrollWheel(event), cx);
         }
         "end" => preview.update(cx, |preview, cx| {
-            let last = preview.page.rows.len().saturating_sub(1);
-            preview.list.scroll_to_reveal_item(last);
+            // Not `scroll_to_reveal_item`: it takes rows not measured yet
+            // as having no height, and stops short of the end.
+            preview.list.scroll_to_end();
             cx.notify();
         }),
         _ => return Err(format!("preview-do: unknown command “{command}”")),
