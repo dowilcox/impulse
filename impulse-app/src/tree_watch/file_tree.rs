@@ -209,7 +209,7 @@ impl Workbench {
     }
 
     /// The rows on show in the file tree.
-    pub(crate) fn tree_rows(&mut self, cx: &App) -> Rc<Vec<TreeRow>> {
+    pub(crate) fn tree_rows(&mut self, cx: &mut Context<Self>) -> Rc<Vec<TreeRow>> {
         let root = self.tree_root(cx);
         let workspace = &mut self.workspaces[self.active];
         let mut key = RowsKey {
@@ -225,11 +225,13 @@ impl Workbench {
         }
         let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
         let FileTree { asked, read, .. } = &mut self.file_tree;
+        let mut lists = false;
         let rows = flatten(
             &mut workspace.children,
             &workspace.expanded_dirs,
             &root,
             &mut |dir| {
+                lists = true;
                 *asked += 1;
                 read.insert(dir.to_path_buf(), *asked);
                 list_dir(dir, show_hidden)
@@ -238,6 +240,12 @@ impl Workbench {
         let rows = Rc::new(rows);
         key.state = state_key(workspace);
         self.file_tree.rows = Some((key, rows.clone()));
+        if lists {
+            // Watched from now on: the frame being drawn looked at what's
+            // watched before it got here, and there may be no other soon.
+            let this = cx.entity();
+            cx.defer(move |cx| this.update(cx, |this, cx| this.sync_tree_watch(cx)));
+        }
         rows
     }
 
