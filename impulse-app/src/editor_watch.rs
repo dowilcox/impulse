@@ -100,6 +100,8 @@ impl Workbench {
                 editor.update(cx, |e, cx| e.disk_changed(window, cx));
             }
         }
+        // A folder that went may be back already.
+        self.sync_editor_watch(cx);
     }
 
     /// Watch exactly the folders of the files open in editors.
