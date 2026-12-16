@@ -55,6 +55,7 @@ This release is about speed.
 - Making the window shorter in one go, as tiling it does, no longer hides the newest output until you scroll.
 - A terminal no longer keeps using the CPU after a command that printed a lot and then cleared the screen.
 - What you type while a dialog is open no longer goes to a file opened behind it, as when `impulse-app --open` or `impulse open` shows one under the question whether to trust its folder. The file gets the keyboard once you've answered.
+- The active tab stays fully in view when the tab strip is full, also once its title arrives or the window gets narrower.
 
 ## 1.4.3
 

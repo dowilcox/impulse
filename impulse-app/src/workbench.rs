@@ -123,9 +123,11 @@ pub struct Workbench {
     pub(crate) sidebar_shown: bool,
     pub(crate) sidebar_px: f32,
     sidebar_seen: (bool, i64),
-    /// The titlebar's tab strip, and the tab it last scrolled to.
+    /// The titlebar's tab strip, the tab it last scrolled to, and where that
+    /// was when last drawn.
     pub(crate) tab_scroll: gpui_kit::ScrollHandle,
     pub(crate) tab_scrolled_to: std::cell::Cell<Option<u64>>,
+    pub(crate) tab_seen: std::cell::Cell<Option<crate::workbench_chrome::TabSeen>>,
     /// Clears the status bar's notice after a while.
     notice_timer: Option<gpui_kit::Task<()>>,
     /// Workspace ids, the most recently shown last: closing one goes back to
@@ -322,6 +324,7 @@ impl Workbench {
             notice_timer: None,
             tab_scroll: gpui_kit::ScrollHandle::new(),
             tab_scrolled_to: Default::default(),
+            tab_seen: Default::default(),
             dismissed_settings_warning: None,
             undo_close: None,
             lsp_config_stamp: Default::default(),

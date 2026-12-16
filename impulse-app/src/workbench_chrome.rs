@@ -1243,12 +1243,57 @@ impl Workbench {
                         ),
                     ),
                 )
+                // After the strip, so it's been laid out by then.
+                .child(self.active_tab_keeper(cx))
             })
             // At least the trailing actions' 8 of padding (Swift's).
             .child(crate::window_frame::drag_region(window).min_w(px(8.)))
             .child(trailing)
             .children(crate::window_frame::controls(window, p))
             .child(space("titlebar-end", 8.))
+    }
+
+    /// Keeps the active tab in view as it or the strip changes size: a
+    /// terminal's title comes after its tab, and makes it wider. Not once
+    /// the user has scrolled the tab out of view.
+    fn active_tab_keeper(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.workspace();
+        let active = workspace.active;
+        let id = workspace.tabs.get(active).map(|tab| tab.id);
+        let workbench = cx.entity().downgrade();
+        let keep = move |workbench: &Workbench, cx: &mut Context<Workbench>| {
+            let scroll = &workbench.tab_scroll;
+            let (Some(id), Some(tab)) = (id, scroll.bounds_for_item(active)) else {
+                return;
+            };
+            let strip = scroll.bounds();
+            let strip = (f32::from(strip.left()), f32::from(strip.right()));
+            let tab = (f32::from(tab.left()), f32::from(tab.right()));
+            let offset = scroll.offset();
+            let (seen, to) = keep_in_view(
+                workbench.tab_seen.get(),
+                id,
+                strip,
+                tab,
+                f32::from(offset.x),
+            );
+            workbench.tab_seen.set(Some(seen));
+            if let Some(x) = to {
+                scroll.set_offset(gpui_kit::point(px(x), offset.y));
+                workbench.refresh_part(parts::Part::Titlebar, cx);
+            }
+        };
+        gpui_kit::canvas(
+            move |_, window, cx| {
+                // Drawn again a frame later, as the strip has been laid out.
+                window.defer(cx, move |_, cx| {
+                    let _ = workbench.update(cx, |workbench, cx| keep(workbench, cx));
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
     }
 
     /// A workspace's row, with its tabs under it while they're listed (their
@@ -3045,9 +3090,84 @@ impl RenderOnce for ChromeCheckbox {
     }
 }
 
+/// The active tab and its strip as last drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TabSeen {
+    id: u64,
+    strip: (f32, f32),
+    tab: (f32, f32),
+    in_view: bool,
+}
+
+/// How far to scroll the strip (left and right edges, as the tab's are when
+/// it isn't scrolled) to show all of the active tab, if it isn't already and
+/// has moved or changed size since it was.
+fn keep_in_view(
+    seen: Option<TabSeen>,
+    id: u64,
+    strip: (f32, f32),
+    tab: (f32, f32),
+    offset: f32,
+) -> (TabSeen, Option<f32>) {
+    let now = |in_view| TabSeen {
+        id,
+        strip,
+        tab,
+        in_view,
+    };
+    // The tab's start, where there's no room for all of it.
+    let to = if tab.0 + offset < strip.0 || tab.1 - tab.0 > strip.1 - strip.0 {
+        strip.0 - tab.0
+    } else {
+        offset.min(strip.1 - tab.1)
+    };
+    // Less than a point is rounding.
+    if (to - offset).abs() < 1. {
+        return (now(true), None);
+    }
+    let scrolled_away = seen.is_some_and(|seen| {
+        seen.id == id && (!seen.in_view || (seen.strip, seen.tab) == (strip, tab))
+    });
+    if scrolled_away {
+        (now(false), None)
+    } else {
+        (now(true), Some(to))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::truncate_middle;
+    use super::{keep_in_view, truncate_middle};
+
+    #[test]
+    fn the_active_tab_stays_in_view_as_it_grows() {
+        let strip = (100., 500.);
+        // All of it shows.
+        let (seen, to) = keep_in_view(None, 1, strip, (400., 500.), 0.);
+        assert_eq!((seen.in_view, to), (true, None));
+        // Its title came: scrolled by what it grew.
+        let (seen, to) = keep_in_view(Some(seen), 1, strip, (400., 560.), 0.);
+        assert_eq!(to, Some(-60.));
+        let (seen, to) = keep_in_view(Some(seen), 1, strip, (400., 560.), -60.);
+        assert_eq!((seen.in_view, to), (true, None));
+        // A narrower window.
+        let narrow = (100., 450.);
+        let (seen, to) = keep_in_view(Some(seen), 1, narrow, (400., 560.), -60.);
+        assert_eq!(to, Some(-110.));
+        // The user scrolled it away: it stays so, whatever its title does.
+        let (seen, to) = keep_in_view(Some(seen), 1, narrow, (400., 560.), 0.);
+        assert_eq!((seen.in_view, to), (false, None));
+        let (seen, to) = keep_in_view(Some(seen), 1, narrow, (400., 580.), 0.);
+        assert_eq!((seen.in_view, to), (false, None));
+        // Until another tab is picked, here one off the start.
+        let (seen, to) = keep_in_view(Some(seen), 2, narrow, (100., 200.), -130.);
+        assert_eq!((seen.in_view, to), (true, Some(0.)));
+        // One wider than the strip shows its start.
+        let (seen, to) = keep_in_view(Some(seen), 3, narrow, (300., 900.), 0.);
+        assert_eq!(to, Some(-200.));
+        let (_, to) = keep_in_view(Some(seen), 3, narrow, (300., 900.), -200.);
+        assert_eq!(to, None);
+    }
 
     #[test]
     fn middle_truncation_keeps_more_of_the_end() {
