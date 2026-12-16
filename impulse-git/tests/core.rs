@@ -8,9 +8,7 @@ use std::collections::HashMap;
 
 use common::{setup, RemoveOnDrop, TempRepo};
 use impulse_git::branches::{branch_for_path, checked_out_branch};
-use impulse_git::operations::{
-    self, CommitOptions, OperationError, PatchTarget, TRUNCATED_DIFF_MESSAGE,
-};
+use impulse_git::operations::{self, CommitOptions, OperationError, PatchTarget};
 use impulse_git::patch::{self, BuildError, PatchSelection};
 use impulse_git::scoped_diff::{
     change_identity, changed_files_in_scope, default_base_branch, file_diff, hunk_identity,
@@ -697,7 +695,9 @@ fn hunks_of_a_cut_short_diff_are_refused() {
         );
         assert_eq!(
             result,
-            Err(OperationError::Invalid(TRUNCATED_DIFF_MESSAGE.into())),
+            Err(OperationError::Invalid(
+                big.whole_file_only().unwrap().into()
+            )),
             "{target:?}"
         );
     }

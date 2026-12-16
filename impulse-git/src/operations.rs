@@ -289,10 +289,6 @@ impl PatchTarget {
     }
 }
 
-/// Why a file whose diff was cut short (`FileDiff::truncated`) can't be
-/// acted on by hunk or line.
-pub const TRUNCATED_DIFF_MESSAGE: &str = "This file's diff is too long to show in full, so its hunks and lines can't be staged, unstaged or reverted on their own. Use the whole file instead.";
-
 /// Stage, unstage or discard a selection of one file's hunks and lines.
 /// `expected_hunk_ids` (hunk index to the id from the `FileDiff` the user
 /// saw) guards against acting on a hunk that changed in the meantime.
@@ -314,8 +310,8 @@ pub fn apply(
         };
         // A diff cut short ends partway through a hunk (with the whole file
         // as context, its only one): the hunk would carry changes nobody saw.
-        if current.truncated {
-            return Err(OperationError::Invalid(TRUNCATED_DIFF_MESSAGE.into()));
+        if let Some(reason) = current.whole_file_only() {
+            return Err(OperationError::Invalid(reason.into()));
         }
         for (index, id) in expected_hunk_ids {
             if current.hunk_ids.get(*index) != Some(id) {

@@ -158,9 +158,12 @@ impl ReviewView {
         else {
             return menu;
         };
-        // A diff cut short can only be acted on as a whole file.
-        let truncated = file.diff.as_ref().is_some_and(|d| d.truncated);
-        let (stage, unstage, revert) = if truncated {
+        // A diff cut short, say, can only be acted on as a whole file.
+        let whole_only = file
+            .diff
+            .as_ref()
+            .is_some_and(|d| d.whole_file_only().is_some());
+        let (stage, unstage, revert) = if whole_only {
             (false, false, false)
         } else {
             self.capabilities()

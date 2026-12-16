@@ -501,7 +501,18 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
         removed: 0,
         is_binary: true,
     };
-    let mut result = HashMap::new();
+    let mut result: HashMap<String, LineStat> = HashMap::new();
+    // A file replaced by one of another type is two deltas: their sum.
+    let mut add = |path: String, stat: LineStat| {
+        let total = result.entry(path).or_insert(LineStat {
+            added: 0,
+            removed: 0,
+            is_binary: false,
+        });
+        total.added += stat.added;
+        total.removed += stat.removed;
+        total.is_binary |= stat.is_binary;
+    };
     for (index, delta) in diff.deltas().enumerate() {
         let Some(path) = delta
             .new_file()
@@ -512,7 +523,7 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
             continue;
         };
         if delta.flags().is_binary() {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         }
         if delta.new_file().size() > MAX_DIFF_CONTENT_SIZE
@@ -521,15 +532,15 @@ pub(crate) fn line_stats(diff: &Diff) -> HashMap<String, LineStat> {
             continue;
         }
         let Ok(Some(patch)) = Patch::from_diff(diff, index) else {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         };
         if patch.delta().flags().is_binary() {
-            result.insert(path, binary);
+            add(path, binary);
             continue;
         }
         let (_, added, removed) = patch.line_stats().unwrap_or((0, 0, 0));
-        result.insert(
+        add(
             path,
             LineStat {
                 added,
