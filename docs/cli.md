@@ -266,7 +266,7 @@ impulse tasks send <task>|--main [--now] [--pane <id>] [--wait [--timeout <secon
 impulse tasks reply <task>|--main [--wait [--timeout <seconds>]] [--json]
 ```
 
-`send` sends the agent running in a task, or with `--main` in the main checkout, a message: the words after the options, the file `--file` names, or standard input (`-`), at most 16 KB. Impulse asks you first unless you've allowed it. It prints the message's id and how far it got: delivered, queued (and why), or declined. `--now` gives it to an agent that can take it mid-turn (Pi, opencode) as soon as its current tool calls finish; `--pane` picks the agent when the workspace runs more than one, by the terminal id `impulse tasks show` lists; `--wait` waits for the reply and prints it. `send` only works from the pane's own shell or a program it started, like `split`.
+`send` sends the agent running in a task, or with `--main` in the main checkout, a message: the words after the options, the file `--file` names, or standard input (`-`), at most 16 KB. Impulse asks you first unless you've allowed it. It prints the message's id and how far it got: delivered, queued (and why), or declined. `--now` gives it to an agent that can take it mid-turn (Pi, Oh My Pi, opencode) as soon as its current tool calls finish; `--pane` picks the agent when the workspace runs more than one, by the terminal id `impulse tasks show` lists; `--wait` waits for the reply and prints it. `send` only works from the pane's own shell or a program it started, like `split`.
 
 `reply` prints the reply to the last message you sent that workspace, or says it hasn't come yet; `--wait` waits for it. The last reply a workspace gave yours is also saved in the repository (`.git/impulse/replies.json`), so after Impulse restarts, or from another terminal of your workspace, `reply` still prints it. `--json` prints the message as JSON: its `id`, `task`, `agent`, `pane`, `state` (`awaiting approval`, `queued`, `handed out`, `delivered`, `answered`, `declined` or `failed`), `note`, `reply` and `turnEnded`.
 
@@ -365,8 +365,8 @@ Impulse's [MCP server](agents.md#impulses-mcp-server): the agent starts it, and 
 ### `impulse hook`
 
 ```
-impulse hook <claude|codex|opencode|pi> [event]
-impulse hook <pi|opencode> inbox [--ack <id>]
+impulse hook <claude|codex|opencode|pi|omp> [event]
+impulse hook <pi|omp|opencode> inbox [--ack <id>]
 ```
 
 What the hooks installed by **Install Agent Hooks…** run; you don't normally call it yourself. Claude Code, and Impulse's opencode plugin, pass their hook input as JSON on standard input; Codex passes its notification JSON as the last argument. Impulse reads the event name (from the argument, or from the JSON), the message and the session id from it:
@@ -397,7 +397,7 @@ Impulse's opencode plugin runs it from the terminal opencode is in, names openco
 | `session.execution.succeeded`, `session.execution.interrupted` (not a subagent's) | **Finished**                                                        |                                                                                  |
 | `session.execution.failed` (not a subagent's)                                     | **Finished**, with the error in the notification                    |                                                                                  |
 
-`impulse hook <agent> inbox` is how Impulse's Pi extension and opencode plugin wait for [messages from other agents](agents.md#messages-between-agents): it waits up to four minutes and prints the next message for the pane's agent as one line of JSON (`id`, `text`, `mode`: `followUp` or `steer`, `sender`), or nothing. The next call's `--ack <id>` says it was delivered; a message handed out and never acknowledged is handed out again. Codex's and Claude Code's Stop hooks get waiting messages in their answer instead: `{"decision": "block", "reason": "<the message>"}`, which keeps the agent going.
+`impulse hook <agent> inbox` is how Impulse's Pi extension (in Pi and Oh My Pi) and opencode plugin wait for [messages from other agents](agents.md#messages-between-agents): it waits up to four minutes and prints the next message for the pane's agent as one line of JSON (`id`, `text`, `mode`: `followUp` or `steer`, `sender`), or nothing. The next call's `--ack <id>` says it was delivered; a message handed out and never acknowledged is handed out again. Codex's and Claude Code's Stop hooks get waiting messages in their answer instead: `{"decision": "block", "reason": "<the message>"}`, which keeps the agent going.
 
 Outside an Impulse terminal, or when Impulse isn't running, `impulse hook` does nothing and exits with status 0, so the hooks never get in the agent's way. See [Agents](agents.md#agent-hooks).
 

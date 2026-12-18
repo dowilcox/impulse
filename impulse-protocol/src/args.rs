@@ -57,9 +57,9 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
                                         running commands, with Undo)
   impulse editor [--json]               the file open in this workspace's editor, its
                                         cursor and selection, and the other open files
-  impulse hook <claude|codex|opencode|pi> [event]
+  impulse hook <claude|codex|opencode|pi|omp> [event]
                                         for agent hooks (reads hook input on stdin)
-  impulse hook <pi|opencode> inbox [--ack <id>]
+  impulse hook <pi|omp|opencode> inbox [--ack <id>]
                                         for Impulse's extensions: wait for a message
                                         for this pane's agent (one JSON line)
   impulse mcp                           an MCP server (stdio) for agents, with the
@@ -455,7 +455,7 @@ pub fn request(
         "hook" => {
             let Some(agent) = rest.first().cloned() else {
                 return Err(UsageError::new(
-                    "usage: impulse hook <claude|codex|opencode|pi> [event]",
+                    "usage: impulse hook <claude|codex|opencode|pi|omp> [event]",
                 ));
             };
             arguments.insert("agent".into(), agent.clone());
@@ -471,7 +471,7 @@ pub fn request(
                     // The inbox: the message the extension just delivered.
                     let Some(id) = words.next().filter(|id| !id.is_empty()) else {
                         return Err(UsageError::new(
-                            "usage: impulse hook <pi|opencode> inbox [--ack <id>]",
+                            "usage: impulse hook <pi|omp|opencode> inbox [--ack <id>]",
                         ));
                     };
                     arguments.insert("ack".into(), id.clone());
@@ -491,7 +491,7 @@ pub fn request(
             // Codex's hooks (as against its notify program, which passes
             // its JSON as an argument) name their event and write their
             // input to stdin.
-            let reads_stdin = matches!(agent.as_str(), "claude" | "opencode" | "pi")
+            let reads_stdin = matches!(agent.as_str(), "claude" | "opencode" | "pi" | "omp")
                 || (agent == "codex" && event.is_some());
             if payload.is_none() && reads_stdin {
                 payload = stdin();
@@ -539,6 +539,14 @@ pub fn request(
                 }
                 if let Some(subagent_type) = text("agent_type") {
                     arguments.insert("subagentType".into(), subagent_type);
+                }
+                // What a subagent was asked to do, said as it starts, where
+                // no Agent call before it said so (Impulse's extension in
+                // Oh My Pi).
+                if event.as_deref() == Some("SubagentStart") {
+                    if let Some(description) = text("description") {
+                        arguments.insert("subagentDescription".into(), description);
+                    }
                 }
                 // The subagents a Stop leaves running in the background,
                 // which wake the agent when they finish: `[{"id", "agentType",
@@ -638,7 +646,7 @@ pub fn request(
             }
             let Some(event) = event.filter(|event| !event.is_empty()) else {
                 return Err(UsageError::new(
-                    "usage: impulse hook <claude|codex|opencode|pi> <event>",
+                    "usage: impulse hook <claude|codex|opencode|pi|omp> <event>",
                 ));
             };
             arguments.insert("event".into(), event);

@@ -3,7 +3,8 @@
 //! `blocks`, and `TaskAwareness`' hook replies): what an agent's hooks
 //! report about it, `impulse status`, its turns, the terminals' command
 //! blocks, and what Impulse answers Claude Code's hooks, the opencode
-//! plugin and the Pi extension with, letting agents see each other: a
+//! plugin and the Pi extension (Pi's and Oh My Pi's) with, letting agents
+//! see each other: a
 //! summary of the repository's other workspaces when a session starts, a
 //! note when it edits a file another workspace changes, a question before it
 //! merges a branch a task is still working on, and dependency files that
@@ -481,8 +482,8 @@ impl Workbench {
                         self.check_claude_hooks(cwd, window, cx);
                     }
                 }
-                if agent == Some("pi") && event == "SessionStart" {
-                    self.check_pi_extension(window, cx);
+                if matches!(agent, Some("pi" | "omp")) && event == "SessionStart" {
+                    self.check_pi_extension(agent == Some("omp"), window, cx);
                 }
                 let tool = args.get("tool").map(String::as_str);
                 let Some(reply) = hook_events::reply(agent, event, tool) else {
@@ -595,16 +596,28 @@ impl Workbench {
     }
 
     /// Impulse's Pi extension as an older Impulse installed it, which Agent
-    /// Integration replaces: said once a run, as a Pi session starts.
-    fn check_pi_extension(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Integration replaces: said once a run, as a Pi session starts, and
+    /// once for Oh My Pi's copy (`omp`), in its own folder.
+    fn check_pi_extension(&mut self, omp: bool, window: &mut Window, cx: &mut Context<Self>) {
         static CHECKED: AtomicBool = AtomicBool::new(false);
-        if CHECKED.swap(true, Ordering::Relaxed) {
+        static CHECKED_OMP: AtomicBool = AtomicBool::new(false);
+        if (if omp { &CHECKED_OMP } else { &CHECKED }).swap(true, Ordering::Relaxed) {
             return;
         }
+        let agent = if omp {
+            crate::agent_integration::Agent::Omp
+        } else {
+            crate::agent_integration::Agent::Pi
+        };
         let home = crate::workspace::home();
         let outdated = cx.background_spawn(async move {
             let environment = hook_installer::agents_environment();
-            let folder = hook_installer::pi_agent_directory(&environment, &home.to_string_lossy());
+            let home = home.to_string_lossy();
+            let folder = if omp {
+                hook_installer::omp_agent_directory(&environment, &home)
+            } else {
+                hook_installer::pi_agent_directory(&environment, &home)
+            };
             let file = Path::new(&folder)
                 .join("extensions")
                 .join(hook_installer::PI_EXTENSION_NAME);
@@ -616,15 +629,21 @@ impl Workbench {
                 return;
             }
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                let note = Toast::warning(
-                    "This version of Impulse's Pi extension tells Pi and Impulse more. Update it, then /reload in a running Pi.",
-                )
-                .title("Impulse's Pi extension is out of date")
+                let note = Toast::warning(if omp {
+                    "This version of Impulse's Pi extension tells Oh My Pi and Impulse more. Update it, then start omp again.".to_string()
+                } else {
+                    "This version of Impulse's Pi extension tells Pi and Impulse more. Update it, then /reload in a running Pi.".to_string()
+                })
+                .title(if omp {
+                    "Impulse's extension for Oh My Pi is out of date"
+                } else {
+                    "Impulse's Pi extension is out of date"
+                })
                 .lifetime(None);
-                workbench.note_with_action(note, "Update…", window, cx, |workbench, window, cx| {
+                workbench.note_with_action(note, "Update…", window, cx, move |workbench, window, cx| {
                     workbench.present_agent_integration_for(
                         crate::agent_integration::Part::Hooks,
-                        Some(crate::agent_integration::Agent::Pi),
+                        Some(agent),
                         window,
                         cx,
                     )
@@ -1035,7 +1054,7 @@ fn apply_hook(
     let session = args.get("session").filter(|s| !s.is_empty()).cloned();
     terminal.update(cx, |t, cx| {
         let still_running = background.as_ref().is_some_and(|b| !b.is_empty());
-        let clash = matches!(agent.as_deref(), Some("claude" | "opencode"))
+        let clash = matches!(agent.as_deref(), Some("claude" | "opencode" | "omp"))
             .then(|| {
                 follow_subagents(
                     args,
@@ -1139,6 +1158,9 @@ fn follow_subagents(
         "SubagentStart" => {
             if let Some(id) = subagent {
                 subagents.started(id, arg("subagentType").unwrap_or(""), arg("hookCwd"), now);
+                if let Some(description) = arg("subagentDescription") {
+                    subagents.launched(id, Some(description), false, now);
+                }
             }
         }
         "SubagentStop" => {

@@ -518,12 +518,14 @@ pub fn opencode_plugin_text(found: &OpencodePlugin) -> String {
     parts.join("\n")
 }
 
-// Pi (an extension file)
+// Pi and Oh My Pi (an extension file)
 
 /// Impulse's extension, in Pi's extensions folder (`<Pi's folder>/extensions`,
 /// `pi_agent_directory`): Pi loads it in each terminal running Pi. It
 /// reports Pi's state, reads Impulse's answers, and gives Pi Impulse's
-/// tools as its own, so Pi needs no MCP server entry.
+/// tools as its own, so Pi needs no MCP server entry. Oh My Pi (`omp`,
+/// Pi's fork) loads the same file from its own folder
+/// (`omp_agent_directory`); the extension tells the two apart.
 pub const PI_EXTENSION_NAME: &str = "impulse.js";
 
 /// Its first line, which tells an older version of it from a file that
@@ -533,8 +535,6 @@ pub const PI_EXTENSION_MARKER: &str = "// Impulse's Pi extension";
 /// The extension, from `resources/agents/pi-extension/`.
 pub const PI_EXTENSION: &str = include_str!("../../resources/agents/pi-extension/impulse.js");
 
-/// Pi's own folder: `$PI_CODING_AGENT_DIR` (a leading `~` is the home
-/// folder), else `~/.pi/agent`.
 /// The environment agents' folders are found in: Impulse's own, with what
 /// the login shell sets on top (`shell::login::LOGIN_VARIABLES`), as an
 /// agent started in a terminal sees it. Impulse started from a desktop
@@ -549,21 +549,70 @@ pub fn agents_environment() -> std::collections::HashMap<String, String> {
     environment
 }
 
+/// Pi's own folder: `$PI_CODING_AGENT_DIR` (a leading `~` is the home
+/// folder), else `~/.pi/agent`.
 pub fn pi_agent_directory(
     environment: &std::collections::HashMap<String, String>,
     home: &str,
 ) -> String {
+    agent_directory_variable(environment, home)
+        .unwrap_or_else(|| format!("{}/.pi/agent", home.trim_end_matches('/')))
+}
+
+/// `$PI_CODING_AGENT_DIR`, a leading `~` the home folder; `None` unset.
+fn agent_directory_variable(
+    environment: &std::collections::HashMap<String, String>,
+    home: &str,
+) -> Option<String> {
     match environment
         .get("PI_CODING_AGENT_DIR")
         .map(|d| d.trim())
-        .filter(|d| !d.is_empty())
+        .filter(|d| !d.is_empty())?
     {
-        Some("~") => home.to_string(),
-        Some(dir) => match dir.strip_prefix("~/") {
+        "~" => Some(home.to_string()),
+        dir => Some(match dir.strip_prefix("~/") {
             Some(rest) => format!("{}/{rest}", home.trim_end_matches('/')),
             None => dir.to_string(),
-        },
-        None => format!("{}/.pi/agent", home.trim_end_matches('/')),
+        }),
+    }
+}
+
+/// Oh My Pi's own folder, as omp finds it: with a profile (`$OMP_PROFILE`,
+/// else `$PI_PROFILE`; none for "default") `<root>/profiles/<profile>/agent`,
+/// else `$PI_CODING_AGENT_DIR` (Pi's variable, which omp reads too), else
+/// `<root>/agent`; the root is `~/.omp`, or the folder `$PI_CONFIG_DIR`
+/// names under the home folder.
+pub fn omp_agent_directory(
+    environment: &std::collections::HashMap<String, String>,
+    home: &str,
+) -> String {
+    let home = home.trim_end_matches('/');
+    let set = |name: &str| environment.get(name).map(|v| v.trim());
+    let root = match set("PI_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => format!("{home}/{}", dir.trim_matches('/')),
+        None => format!("{home}/.omp"),
+    };
+    // omp's own rule for a profile's name; one it would refuse is no
+    // profile here.
+    let valid = |name: &str| {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name.len() <= 64
+            && !name.ends_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
+    };
+    let profile = set("OMP_PROFILE")
+        .or_else(|| set("PI_PROFILE"))
+        .filter(|p| !p.is_empty() && *p != "default" && valid(p));
+    match profile {
+        Some(profile) => format!("{root}/profiles/{profile}/agent"),
+        None => {
+            agent_directory_variable(environment, home).unwrap_or_else(|| format!("{root}/agent"))
+        }
     }
 }
 
@@ -588,7 +637,7 @@ pub fn installing_pi_extension(found: Option<&str>) -> Result<&'static str, Inst
     match found {
         Some(text) if !text.is_empty() && !is_pi_extension(text) => {
             Err(InstallError::InUse(format!(
-                "{PI_EXTENSION_NAME} in Pi's extensions folder isn't Impulse's; rename or remove it first"
+                "{PI_EXTENSION_NAME} in the extensions folder isn't Impulse's; rename or remove it first"
             )))
         }
         _ => Ok(PI_EXTENSION),
@@ -677,6 +726,53 @@ mod tests {
     }
 
     #[test]
+    fn pi_extension_sends_the_events_impulse_knows() {
+        // One file for both agents, calling the CLI by its path (no shell)
+        // as whichever of them loaded it, and nothing outside Impulse.
+        assert!(PI_EXTENSION.contains("if (!cli) return;"));
+        assert!(PI_EXTENSION.contains(r#"spawn(cli, ["hook", agent, event]"#));
+        let known = |agent: &str, event: &str| {
+            hook_events::hook(Some(agent), event, Some("bash"), None).is_some()
+                || hook_events::reply(Some(agent), event, Some("bash")).is_some()
+                || hook_events::reply(Some(agent), event, Some("edit")).is_some()
+        };
+        let both = [
+            "SessionStart",
+            "UserPromptSubmit",
+            "Stop",
+            "StopFailure",
+            "Interrupted",
+            "prompt.start",
+            "prompt.end",
+            "PreToolUse",
+            "PostToolUse",
+        ];
+        for event in both {
+            for agent in ["pi", "omp"] {
+                assert!(known(agent, event), "{agent} {event}");
+            }
+        }
+        for (agent, event) in [
+            ("pi", "prompt.closed"),
+            ("pi", "ProjectTrust"),
+            ("omp", "SubagentStart"),
+        ] {
+            assert!(known(agent, event), "{agent} {event}");
+        }
+        for event in both.iter().chain(&[
+            "prompt.closed",
+            "ProjectTrust",
+            "SubagentStart",
+            "SubagentStop",
+        ]) {
+            assert!(PI_EXTENSION.contains(&format!("\"{event}\"")), "{event}");
+        }
+        for tool in hook_events::PI_EDIT_TOOLS {
+            assert!(PI_EXTENSION.contains(&format!("\"{tool}\"")), "{tool}");
+        }
+    }
+
+    #[test]
     fn pi_keeps_its_files_where_its_variable_says() {
         let mut environment = std::collections::HashMap::new();
         assert_eq!(
@@ -694,6 +790,35 @@ mod tests {
         assert_eq!(
             pi_agent_directory(&environment, "/home/me/"),
             "/home/me/.pi/agent"
+        );
+    }
+
+    #[test]
+    fn oh_my_pi_keeps_its_files_where_omp_looks() {
+        let mut environment = std::collections::HashMap::new();
+        let omp = |environment: &std::collections::HashMap<String, String>| {
+            omp_agent_directory(environment, "/home/me")
+        };
+        assert_eq!(omp(&environment), "/home/me/.omp/agent");
+        // Pi's variable moves omp's folder too…
+        environment.insert("PI_CODING_AGENT_DIR".into(), "~/agents/pi".into());
+        assert_eq!(omp(&environment), "/home/me/agents/pi");
+        // …unless a profile is chosen, which has a folder of its own.
+        environment.insert("PI_PROFILE".into(), "work".into());
+        assert_eq!(omp(&environment), "/home/me/.omp/profiles/work/agent");
+        environment.insert("OMP_PROFILE".into(), "home".into());
+        assert_eq!(omp(&environment), "/home/me/.omp/profiles/home/agent");
+        environment.insert("OMP_PROFILE".into(), "default".into());
+        assert_eq!(omp(&environment), "/home/me/agents/pi");
+        environment.insert("OMP_PROFILE".into(), "Not/A/Name".into());
+        assert_eq!(omp(&environment), "/home/me/agents/pi");
+        environment.remove("PI_CODING_AGENT_DIR");
+        environment.insert("PI_CONFIG_DIR".into(), ".config/omp".into());
+        assert_eq!(omp(&environment), "/home/me/.config/omp/agent");
+        environment.insert("OMP_PROFILE".into(), "home".into());
+        assert_eq!(
+            omp(&environment),
+            "/home/me/.config/omp/profiles/home/agent"
         );
     }
 

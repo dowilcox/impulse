@@ -1394,8 +1394,8 @@ impl Workbench {
             Err(message) => return failure(&reply, message),
         };
         remember(&target.pane, &target.terminal);
-        // Only Pi and opencode take a message mid-turn.
-        let steers = matches!(target.agent_id.as_str(), "pi" | "opencode");
+        // Only Pi (and Oh My Pi) and opencode take a message mid-turn.
+        let steers = matches!(target.agent_id.as_str(), "pi" | "omp" | "opencode");
         let extra = (now && !steers).then(|| {
             format!(
                 "{} takes messages only once it has finished what it's doing, so --now (now) made no difference.",

@@ -152,8 +152,14 @@ pub fn default_shell_name() -> String {
 }
 
 /// Variables besides `PATH` read from the login shell, as a terminal's
-/// programs see them: where Pi keeps its settings and extensions.
-pub const LOGIN_VARIABLES: &[&str] = &["PI_CODING_AGENT_DIR"];
+/// programs see them: where Pi and Oh My Pi keep their settings and
+/// extensions (omp's profile and folder name among them).
+pub const LOGIN_VARIABLES: &[&str] = &[
+    "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+    "PI_PROFILE",
+    "PI_CONFIG_DIR",
+];
 
 /// What one login shell reported: its `PATH` (merged with the process's
 /// and common prefixes) and `LOGIN_VARIABLES` that are set.

@@ -1,10 +1,11 @@
 //! What agents' hook events mean to Impulse: Claude Code's hook events,
 //! Codex's notify, and the events Impulse's opencode plugin and Pi
-//! extension send (Pi's under Claude Code's names where they mean the
-//! same). An event may change the agent's state, and Claude Code, the
-//! opencode plugin and the Pi extension also read what Impulse answers (a
-//! summary of the other tasks, notes about shared files and dependencies, a
-//! question before a risky merge, and for Pi whether to trust the folder).
+//! extension send (Pi's, and Oh My Pi's through the same extension, under
+//! Claude Code's names where they mean the same). An event may change the
+//! agent's state, and Claude Code, the opencode plugin and the Pi
+//! extension also read what Impulse answers (a summary of the other tasks,
+//! notes about shared files and dependencies, a question before a risky
+//! merge, and for Pi whether to trust the folder).
 
 use super::state_machine::AgentHook;
 
@@ -28,13 +29,14 @@ pub fn hook(
         "Notification" => return Some(AgentHook::Notification(message())),
         _ => {}
     }
-    if agent == Some("pi") {
+    if let Some(name) = pi_like(agent) {
         return Some(match event {
             // A dialog waits for you mid-turn (titled, when it is), then
-            // it's answered.
+            // it's answered. Oh My Pi's: a tool call to approve, or its ask
+            // tool's questions.
             "prompt.start" => AgentHook::Notification(match message() {
-                title if title.is_empty() => "Pi needs your input".into(),
-                title => format!("Pi needs your input: {title}"),
+                title if title.is_empty() => format!("{name} needs your input"),
+                title => format!("{name} needs your input: {title}"),
             }),
             "prompt.end" => AgentHook::UsedTool(None),
             // A dialog before Pi's first turn (an extension asking at
@@ -66,6 +68,16 @@ pub fn hook(
         "session.execution.failed" => AgentHook::Failed(message()),
         _ => return None,
     })
+}
+
+/// The name of an agent Impulse's Pi extension reports for: Pi, or Oh My
+/// Pi (`omp`, Pi's fork, which loads the same extension).
+fn pi_like(agent: Option<&str>) -> Option<&'static str> {
+    match agent {
+        Some("pi") => Some("Pi"),
+        Some("omp") => Some("Oh My Pi"),
+        _ => None,
+    }
 }
 
 /// What Impulse can answer an event with.
@@ -105,10 +117,10 @@ pub const OPENCODE_EDIT_TOOLS: [&str; 3] = ["edit", "write", "patch"];
 /// opencode's tool that starts a subagent (a child session).
 pub const OPENCODE_SUBAGENT_TOOL: &str = "subagent";
 
-/// Pi's tools that edit files.
+/// Pi's tools that edit files (Oh My Pi's too).
 pub const PI_EDIT_TOOLS: [&str; 2] = ["edit", "write"];
 
-/// Pi's shell tool.
+/// Pi's shell tool (Oh My Pi's too).
 pub const PI_SHELL_TOOL: &str = "bash";
 
 /// Whether `agent`'s `tool` starts a subagent.
@@ -125,7 +137,7 @@ pub fn edits_files(agent: Option<&str>, tool: Option<&str>) -> bool {
     match (agent, tool) {
         (Some("claude"), Some(tool)) => CLAUDE_EDIT_TOOLS.contains(&tool),
         (Some("opencode"), Some(tool)) => OPENCODE_EDIT_TOOLS.contains(&tool),
-        (Some("pi"), Some(tool)) => PI_EDIT_TOOLS.contains(&tool),
+        (Some("pi" | "omp"), Some(tool)) => PI_EDIT_TOOLS.contains(&tool),
         _ => false,
     }
 }
@@ -134,7 +146,7 @@ pub fn edits_files(agent: Option<&str>, tool: Option<&str>) -> bool {
 /// extension reads (`{"context": …}`, `{"ask": …}`, `{"deny": …}`), not
 /// Claude Code's hook output.
 pub fn reads_plugin_replies(agent: Option<&str>) -> bool {
-    matches!(agent, Some("opencode" | "pi"))
+    matches!(agent, Some("opencode" | "pi" | "omp"))
 }
 
 /// The Claude Code hook event an event of `agent`'s stands for, as far as
@@ -196,6 +208,19 @@ pub fn reply(agent: Option<&str>, event: &str, tool: Option<&str>) -> Option<Rep
         }
         ("pi", "PostToolUse", Some(PI_SHELL_TOOL)) => Some(Reply::RanShell),
         ("pi", "PreToolUse", Some(PI_SHELL_TOOL)) => Some(Reply::BeforeShell),
+        // Oh My Pi: Pi's, without the folder's trust (it has no such
+        // hook), and with subagents (its task tool's, which load the
+        // extension too and report as subagents of the pane's agent).
+        ("omp", "SessionStart", _) => Some(Reply::SessionSummary),
+        ("omp", "PostToolUse", Some(tool)) if PI_EDIT_TOOLS.contains(&tool) => {
+            Some(Reply::EditedFile)
+        }
+        ("omp", "PostToolUse", Some(PI_SHELL_TOOL)) => Some(Reply::RanShell),
+        ("omp", "PreToolUse", Some(PI_SHELL_TOOL)) => Some(Reply::BeforeShell),
+        ("omp", "PreToolUse", Some(tool)) if PI_EDIT_TOOLS.contains(&tool) => {
+            Some(Reply::BeforeEdit)
+        }
+        ("omp", "SubagentStart", _) => Some(Reply::SubagentStarted),
         _ => None,
     }
 }
@@ -350,6 +375,36 @@ mod tests {
         // Claude Code's tool names aren't Pi's.
         assert_eq!(pi("PreToolUse", Some("Bash")), None);
         assert_eq!(reply(Some("claude"), "ProjectTrust", None), None);
+    }
+
+    #[test]
+    fn oh_my_pi_is_pi_with_subagents_and_without_the_folders_trust() {
+        let omp = |event, tool| hook(Some("omp"), event, tool, None);
+        assert_eq!(omp("SessionStart", None), Some(AgentHook::SessionStarted));
+        assert_eq!(omp("Interrupted", None), Some(AgentHook::Interrupted));
+        assert_eq!(
+            hook(Some("omp"), "prompt.start", None, Some("Approve bash?")),
+            Some(AgentHook::Notification(
+                "Oh My Pi needs your input: Approve bash?".into()
+            ))
+        );
+        assert_eq!(omp("prompt.end", None), Some(AgentHook::UsedTool(None)));
+        // Its subagents' starts and stops change nothing for the pane.
+        assert_eq!(omp("SubagentStart", None), None);
+        assert_eq!(omp("SubagentStop", None), None);
+        assert!(edits_files(Some("omp"), Some("edit")));
+        assert!(reads_plugin_replies(Some("omp")));
+        assert_eq!(subagent_event(Some("omp"), "SubagentStop"), "SubagentStop");
+
+        let omp = |event, tool| reply(Some("omp"), event, tool);
+        assert_eq!(omp("SessionStart", None), Some(Reply::SessionSummary));
+        assert_eq!(omp("ProjectTrust", None), None);
+        assert_eq!(omp("PostToolUse", Some("write")), Some(Reply::EditedFile));
+        assert_eq!(omp("PostToolUse", Some("bash")), Some(Reply::RanShell));
+        assert_eq!(omp("PreToolUse", Some("bash")), Some(Reply::BeforeShell));
+        assert_eq!(omp("PreToolUse", Some("edit")), Some(Reply::BeforeEdit));
+        assert_eq!(omp("SubagentStart", None), Some(Reply::SubagentStarted));
+        assert_eq!(omp("PostToolUse", Some("eval")), None);
     }
 
     #[test]
