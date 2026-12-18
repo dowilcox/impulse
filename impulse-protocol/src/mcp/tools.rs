@@ -789,7 +789,7 @@ fn task_actions() -> Vec<McpTool> {
         )
         .property(
             "agent",
-            string("The agent to start there: claude, codex, gemini, aider, opencode, amp, copilot, cursor, goose, qwen, crush or pi. Omit for a plain terminal."),
+            string("The agent to start there: claude, codex, gemini, aider, opencode, amp, copilot, cursor, goose, qwen, crush, pi or omp (Oh My Pi). Omit for a plain terminal."),
         )
         .property(
             "brief",

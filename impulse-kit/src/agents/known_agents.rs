@@ -46,6 +46,7 @@ pub fn resume_command(agent_id: &str, session: &str) -> Option<String> {
         "codex" => Some(format!("codex resume {session}")),
         "opencode" => Some(format!("opencode --session {session}")),
         "pi" => Some(format!("pi --session {session}")),
+        "omp" => Some(format!("omp --resume {session}")),
         _ => None,
     }
 }
@@ -79,6 +80,9 @@ static BUILT_IN: LazyLock<Vec<AgentKind>> = LazyLock::new(|| {
                 "@mariozechner/pi-coding-agent",
             ],
         ),
+        // Oh My Pi, a fork of Pi: its single binary (Homebrew's, its
+        // releases') or the npm package run by Bun.
+        AgentKind::new("omp", "Oh My Pi", &["omp"], &["@oh-my-pi/pi-coding-agent"]),
     ]
 });
 
@@ -307,6 +311,32 @@ mod tests {
     }
 
     #[test]
+    fn matches_oh_my_pi_however_its_installed() {
+        // Homebrew's single binary, which names itself plain `omp`.
+        assert_eq!(
+            id("/opt/homebrew/Cellar/omp/19.8.2/bin/omp", &["omp"]).as_deref(),
+            Some("omp")
+        );
+        // The npm package, run by Bun.
+        assert_eq!(
+            id(
+                "/Users/me/.bun/bin/bun",
+                &[
+                    "bun",
+                    "/Users/me/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/src/cli.ts"
+                ]
+            )
+            .as_deref(),
+            Some("omp")
+        );
+        // Not Pi.
+        assert_eq!(
+            id("/usr/local/bin/omp", &["omp", "-c"]).as_deref(),
+            Some("omp")
+        );
+    }
+
+    #[test]
     fn ignores_ordinary_programs() {
         assert_eq!(id("/usr/bin/vim", &["vim", "claude.md"]), None);
         assert_eq!(id("/usr/local/bin/node", &["node", "server.js"]), None);
@@ -326,6 +356,10 @@ mod tests {
         assert_eq!(
             resume_command("opencode", "ses_3a1f9c2e7ffeQ2xVbN8kLm4pRt").as_deref(),
             Some("opencode --session ses_3a1f9c2e7ffeQ2xVbN8kLm4pRt")
+        );
+        assert_eq!(
+            resume_command("omp", "01a28984-817c-726c-a8e4-266117601b9a").as_deref(),
+            Some("omp --resume 01a28984-817c-726c-a8e4-266117601b9a")
         );
         assert_eq!(
             resume_command("pi", "0193f5a2-7c1e-7b3d-9a4f-2e8c1d6b5a90").as_deref(),

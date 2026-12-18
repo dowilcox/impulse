@@ -220,18 +220,18 @@ pub enum ShellType {
 }
 
 /// How the command lines that take a first prompt and stay interactive
-/// take it: after `--` (Claude Code, Codex, Pi), or as the value of
+/// take it: after `--` (Claude Code, Codex, Pi, Oh My Pi), or as the value of
 /// opencode's `--prompt` (its bare argument is the folder to open).
 pub fn prompt_argument(agent_id: &str) -> Option<&'static str> {
     match agent_id {
-        "claude" | "codex" | "pi" => Some("-- "),
+        "claude" | "codex" | "pi" | "omp" => Some("-- "),
         "opencode" => Some("--prompt="),
         _ => None,
     }
 }
 
 /// Agents whose command line takes a first prompt and stays interactive.
-pub const TAKES_PROMPT: [&str; 4] = ["claude", "codex", "opencode", "pi"];
+pub const TAKES_PROMPT: [&str; 5] = ["claude", "codex", "opencode", "pi", "omp"];
 
 /// The first terminal's command for a task started with `agent`, with the
 /// brief saved at `brief_path` as its first prompt for the agents whose
