@@ -714,14 +714,24 @@ function ohMyPi(pi) {
   };
 
   // A session starts (omp's start), or the pane's omp moves to another
-  // (/new, /resume, a fork or a branch).
-  const sessionStarts = async (reason, ctx) => {
+  // (/new, /resume, a fork or a branch). omp doesn't wait for this before
+  // the first turn (`omp -- <brief>`, `omp -p`), so the turn waits for it
+  // (`starting`, in before_agent_start); the tools and Impulse's summary
+  // are asked for together, as `impulse mcp` takes a while to start.
+  let starting;
+  const sessionStarts = (reason, ctx) => {
+    starting = sessionBegins(reason, ctx);
+    return starting;
+  };
+  const sessionBegins = async (reason, ctx) => {
     cwd = ctx?.cwd ?? cwd;
     identify(ctx);
     if (reason !== "startup") awaitingFirst = false;
     holdUntil = Math.max(holdUntil, Date.now() + FIRST_PROMPT_WAIT);
-    await startTools();
-    if (!reports() || subagent) return;
+    if (!reports() || subagent) {
+      await startTools();
+      return;
+    }
     messages?.stop();
     messages = inbox(async (message) => {
       if (!mayDeliver()) return false;
@@ -758,7 +768,7 @@ function ohMyPi(pi) {
       : undefined;
     working = false;
     waiting.clear();
-    const answer = await send("SessionStart", { source: reason });
+    const [, answer] = await Promise.all([startTools(), send("SessionStart", { source: reason })]);
     summary =
       typeof answer.context === "string" && answer.context
         ? renamed(answer.context, tools)
@@ -780,6 +790,15 @@ function ohMyPi(pi) {
   // here, before its first request, and gets Impulse's note about the
   // checkout it shares, if there is one.
   pi.on("before_agent_start", async (event, ctx) => {
+    // Never long, as with the hooks.
+    let cap;
+    await Promise.race([
+      starting?.catch(() => {}),
+      new Promise((done) => {
+        cap = setTimeout(done, 10_000);
+      }),
+    ]);
+    clearTimeout(cap);
     identify(ctx);
     let note;
     if (subagent && reports() && !began) {

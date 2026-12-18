@@ -1493,7 +1493,8 @@ def check_omp(run) -> None:
     section = prompt[-1] if prompt else ""
     run.expect(prompt[:1] == ["You are omp."] and "main checkout of trailhead" in section
                and "add-trail-photos" in section,
-               "a new session gets the other tasks' summary at the end of omp's system prompt", prompt)
+               "the first turn, begun without waiting for the session's start, gets the other tasks' summary "
+               "at the end of omp's system prompt", prompt)
     run.expect("impulse_list_tasks" in section, "with Impulse's instructions, naming the tools as omp knows them",
                section)
     run.expect("src/photos.ts is also changed in the task add-trail-photos" in out.get("editNote", ""),

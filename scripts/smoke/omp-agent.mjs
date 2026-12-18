@@ -4,7 +4,8 @@
 // (~/.omp/agent/extensions/impulse.js, put there by Agent Integration) and
 // calls it as omp 19's extension runner does: its API (with the methods Pi
 // has no counterpart for, which tell the extension it runs in omp), its
-// events in their order (session_start with no reason, a run's end as an
+// events in their order (session_start with no reason and not waited
+// for before the first turn, a run's end as an
 // agent_end that won't continue, Esc's as an aborted one, a tool call's
 // approval, before_agent_start with the system prompt as a list), a
 // tool_call handler's block, a tool_result handler's additionalContext,
@@ -160,12 +161,16 @@ if (mode === "nested") {
 await pause(2.5);
 main = host({ kind: "main", id: "main", name: "main", depth: 0 });
 await main.load(pathToFileURL(extension).href);
-await main.emit("session_start");
+// omp doesn't wait for session_start's handlers before the first turn
+// (`omp -- <brief>`, `omp -p`): that turn begins at once.
+const sessionStarted = main.emit("session_start");
+const first = mode === "turn" || mode === "nested" ? prompt(main) : undefined;
+await sessionStarted;
 result.tools = [...main.tools.keys()];
 console.log(`omp (stand-in): ${mode}`);
 
 if (mode === "turn" || mode === "nested") {
-  result.systemPrompt = await prompt(main);
+  result.systemPrompt = await first;
   // A bash call waits for the user's approval.
   await main.emit("tool_approval_requested", {
     sessionId,
