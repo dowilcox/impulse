@@ -89,7 +89,10 @@ impl Subagent {
 }
 
 pub fn is_read_only(agent_type: &str) -> bool {
-    READ_ONLY_TYPES.contains(&agent_type)
+    // Oh My Pi's and opencode's are lowercase ("explore").
+    READ_ONLY_TYPES
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(agent_type))
 }
 
 /// The worktree a subagent works in, from the folder its hooks report:
@@ -607,6 +610,16 @@ mod tests {
         list.launching(Some("write c"), None, false);
         list.started("c", "general-purpose", Some("/r/app"), start);
         list
+    }
+
+    #[test]
+    fn read_only_types_match_however_they_are_written() {
+        // Claude Code's "Explore", opencode's and Oh My Pi's "explore".
+        assert!(is_read_only("Explore"));
+        assert!(is_read_only("explore"));
+        assert!(is_read_only("plan"));
+        assert!(!is_read_only("task"));
+        assert!(!is_read_only("general-purpose"));
     }
 
     #[test]
