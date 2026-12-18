@@ -174,6 +174,37 @@ fn pi_extension_events_read_stdin() {
 }
 
 #[test]
+fn oh_my_pi_events_read_stdin_and_name_its_subagents() {
+    // The same extension, as `impulse hook omp`.
+    let start = parse_stdin(
+        &["hook", "omp", "SessionStart"],
+        r#"{"session_id":"01a28984-817c","cwd":"/repo","source":"startup"}"#,
+    )
+    .unwrap();
+    assert_eq!(start.argument("agent"), Some("omp"));
+    assert_eq!(start.argument("session"), Some("01a28984-817c"));
+    // A subagent of its task tool: its id and type, and no session of
+    // the pane's to change.
+    let started = parse_stdin(
+        &["hook", "omp", "SubagentStart"],
+        r#"{"agent_id":"0-Explore","agent_type":"explore","cwd":"/repo","description":"0-Explore"}"#,
+    )
+    .unwrap();
+    assert_eq!(started.argument("subagentDescription"), Some("0-Explore"));
+    let stop = parse_stdin(
+        &["hook", "omp", "SubagentStop"],
+        r#"{"agent_id":"0-Explore","agent_type":"explore","cwd":"/repo","last_assistant_message":"Found it."}"#,
+    )
+    .unwrap();
+    assert_eq!(stop.argument("subagent"), Some("0-Explore"));
+    assert_eq!(stop.argument("subagentType"), Some("explore"));
+    assert_eq!(stop.argument("message"), Some("Found it."));
+    assert_eq!(stop.argument("session"), None);
+    let inbox = parse_stdin(&["hook", "omp", "inbox"], "never read").unwrap();
+    assert!(inbox.wait);
+}
+
+#[test]
 fn tool_hooks_carry_the_tool_and_what_it_acts_on() {
     let bash = parse_stdin(
         &["hook", "claude"],

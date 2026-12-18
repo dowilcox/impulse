@@ -1415,6 +1415,148 @@ def check_pi(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Oh My Pi (omp): Agent Integration puts the same extension in omp's own
+# folder, over an older copy. A stand-in omp (omp-agent.mjs) loads it as
+# omp 19's runner would, with omp's events: a tool call waiting for
+# approval needs the user, an edit's file comes from what the tool did, a
+# subagent of its task tool loads the extension again and reports as a
+# subagent (never as the pane's agent), Esc goes back to idle; and the
+# summary, the merge question, Impulse's tools, nested omps and resume.
+
+OMP_EXTENSIONS = HOME / ".omp" / "agent" / "extensions"
+OMP_OUT = HOME / "omp"
+
+
+def setup_omp() -> None:
+    write(OMP_EXTENSIONS / "impulse.js", PI_OLD_EXTENSION.replace('"pi"', '"omp"'))
+    stand_in = HOME / "bin" / "omp"
+    write(stand_in, (Path(__file__).parent / "omp-agent.mjs").read_text())
+    stand_in.chmod(0o755)
+
+
+OMP_ACTIONS = [
+    "until=prompt", "run=omp idle", f"until=40:file:{OMP_OUT / 'idle.json'}", "sleep=2", "dump=omp-outdated",
+    "newtab", "agent-sheet=hooks:oh", "sleep=1", "dump=omp-hooks-preview", "agent-sheet-apply", "sleep=1",
+    "agent-sheet-close", "sleep=1",
+    "until=prompt", "run=omp turn", f"until=40:file:{OMP_OUT / 'turn-approval.json'}", "sleep=1",
+    "dump=omp-approval", f"until=40:file:{OMP_OUT / 'turn-subagent-done.json'}", "sleep=1",
+    "dump=omp-subagent-done", "until=40:agent:done", "sleep=1", "dump=omp-turn",
+    "newtab", "until=prompt", "run=omp merge", "until=30:agent:needsInput", "dump=omp-merge-asked",
+    f"until=40:file:{OMP_OUT / 'merge.json'}", "until=20:agent:done", "dump=omp-merge",
+    "newtab", "until=prompt", "run=omp failed", f"until=40:file:{OMP_OUT / 'failed.json'}",
+    "until=20:agent:done", "dump=omp-failed",
+    "newtab", "until=prompt", "run=omp aborted", "until=30:agent:working", "dump=omp-aborting",
+    f"until=40:file:{OMP_OUT / 'aborted.json'}", "sleep=1", "dump=omp-aborted",
+    "newtab", "until=prompt", "run=omp nested", f"until=60:file:{OMP_OUT / 'nested.json'}", "sleep=1",
+    "dump=omp-nested",
+]
+
+
+def check_omp(run) -> None:
+    toasts = toast_messages(run.dump("omp-outdated"))
+    run.expect(any("Oh My Pi is out of date" in t or "start omp again" in t for t in toasts),
+               "an omp with an older extension gets the out-of-date note", toasts)
+    hooks = run.dump("omp-hooks-preview").get("agentSheet") or {}
+    run.expect(hooks.get("agent") == "Oh My Pi" and hooks.get("outdated")
+               and hooks.get("path", "").endswith("/.omp/agent/extensions/impulse.js"),
+               "the sheet offers the extension in omp's own folder, over an older one", hooks)
+    installed = OMP_EXTENSIONS / "impulse.js"
+    run.expect(installed.exists() and installed.read_text() == PI_EXTENSION_SOURCE.read_text(),
+               "Install writes the extension as shipped")
+
+    def stand_in(dump: dict, mode: str) -> dict | None:
+        return next((t for t in surfaces(dump, "terminal")
+                     if f"omp (stand-in): {mode}" in plain(t["transcript"])), None)
+
+    def output(mode: str) -> dict:
+        file = OMP_OUT / f"{mode}.json"
+        return json.loads(file.read_text()) if file.exists() else {}
+
+    for name, mode, state in (("omp-approval", "turn", "needsInput"), ("omp-subagent-done", "turn", "working"),
+                              ("omp-turn", "turn", "done"), ("omp-merge-asked", "merge", "needsInput"),
+                              ("omp-merge", "merge", "done"), ("omp-failed", "failed", "done"),
+                              ("omp-aborting", "aborted", "working"), ("omp-aborted", "aborted", "idle")):
+        found = stand_in(run.dump(name), mode)
+        if run.expect(found is not None and found["agent"] == "omp", f"it's recognized as Oh My Pi ({name})",
+                      found and found["agent"]):
+            run.expect(found["agentState"] == state, f"its extension reports {state} ({name})", found["agentState"])
+    turn = stand_in(run.dump("omp-turn"), "turn") or {}
+    run.expect(turn.get("resume") == "omp --resume 01a28984-smoke-turn",
+               "the session to resume comes from the extension, not the subagent's", turn.get("resume"))
+    subagents = turn.get("subagents") or []
+    run.expect(len(subagents) == 1 and not subagents[0]["running"] and subagents[0]["result"] == "Photos added.",
+               "its task tool's subagent is followed as a subagent, with what it reported", subagents)
+    run.expect(subagents[:1] and subagents[0]["label"] == "0-Photos",
+               "labeled by the name omp gave its task", subagents)
+    out = output("turn")
+    prompt = out.get("systemPrompt") or []
+    section = prompt[-1] if prompt else ""
+    run.expect(prompt[:1] == ["You are omp."] and "main checkout of trailhead" in section
+               and "add-trail-photos" in section,
+               "a new session gets the other tasks' summary at the end of omp's system prompt", prompt)
+    run.expect("impulse_list_tasks" in section, "with Impulse's instructions, naming the tools as omp knows them",
+               section)
+    run.expect("src/photos.ts is also changed in the task add-trail-photos" in out.get("editNote", ""),
+               "an edit whose file only the tool's result names gets the note as additional context",
+               out.get("editNote"))
+    run.expect("impulse_list_tasks" in out.get("tools", []) and "impulse_list_tasks" in out.get("subagentTools", []),
+               "Impulse's tools come with the extension, in the subagent too",
+               (out.get("tools"), out.get("subagentTools")))
+    run.expect("add-trail-photos" in (out.get("listTasks") or ""), "a tool call runs in omp's own pane",
+               out.get("listTasks"))
+    merge = output("merge")
+    asked = merge.get("asked", [])
+    run.expect(len(asked) == 1 and "add-trail-photos" in asked[0].get("message", ""),
+               "a merge of a busy task's branch is asked about, with Impulse's reason", asked)
+    run.expect(merge.get("blocked") is None, "approved, it runs", merge.get("blocked"))
+    nested = output("nested")
+    run.expect("add-trail-photos" in (nested.get("listTasks") or ""),
+               "an omp started by the pane's omp has Impulse's tools", nested.get("listTasks"))
+    run.expect("also changed" not in (nested.get("editNote") or ""),
+               "and reports nothing, so it gets no notes", nested.get("editNote"))
+    found = stand_in(run.dump("omp-nested"), "nested") or {}
+    run.expect(found.get("resume") is None and found.get("agentState") in (None, "idle"),
+               "nor a session to resume, nor states", (found.get("resume"), found.get("agentState")))
+
+
+# An omp at its prompt gets a message from another terminal through its
+# extension's inbox: asked first, a turn that answers it, the reply back.
+
+OMP_MESSAGES = HOME / "omp-messages"
+
+OMP_MESSAGE_ACTIONS = [
+    "until=prompt", "run=omp inbox", f"until=40:file:{OMP_OUT / 'inbox.json'}", "sleep=3",
+    "newtab", "until=prompt",
+    f"run=impulse tasks send --main --wait --timeout 60 'Say hello to the smoke test.' "
+    f"> {OMP_MESSAGES / 'sent.txt'} 2>&1; touch {OMP_MESSAGES / 'sent-done'}",
+    "until=20:sheet", "dump=omp-message-asked", "sheet-button=Send",
+    f"until=60:file:{OMP_MESSAGES / 'sent-done'}", "sleep=1", "dump=omp-message-done",
+]
+
+
+def setup_omp_messages() -> None:
+    setup_omp()
+    write(OMP_EXTENSIONS / "impulse.js", PI_EXTENSION_SOURCE.read_text())
+    OMP_MESSAGES.mkdir(parents=True, exist_ok=True)
+
+
+def check_omp_messages(run) -> None:
+    file = OMP_MESSAGES / "sent.txt"
+    sent = file.read_text() if file.exists() else ""
+    run.expect("answered" in sent and "Hello from omp (message 1)." in sent,
+               "send --wait answers with omp's reply", sent)
+    file = OMP_OUT / "inbox-received.json"
+    got = json.loads(file.read_text()) if file.exists() else {}
+    received = got.get("received", [])
+    run.expect(len(received) == 1 and "Say hello to the smoke test." in received[0]["text"],
+               "the message reaches omp once, through the inbox", received)
+    if received:
+        run.expect(received[0]["deliverAs"] is None, "idle, as a prompt of its own", received[0])
+    run.expect(any("Message from" in n["message"] for n in got.get("notes", [])),
+               "omp shows a note that a message came", got.get("notes"))
+
+
+# ---------------------------------------------------------------------------
 # Messages between agents: a terminal in the main checkout sends the Pi in
 # another tab of it a message (`impulse tasks send --main --wait`), the
 # user allows it, Pi's extension takes it from the inbox (the first time
@@ -2144,6 +2286,13 @@ SCENARIOS = [
                             "nested Pis and resume",
      "session": ONE, "setup": setup_pi,
      "actions": PI_ACTIONS, "check": check_pi},
+    {"name": "omp", "about": "Agent Integration puts the extension in Oh My Pi's folder over an older one; omp's "
+                             "events drive states (an approval, Esc), its task tool's subagent is followed as one, "
+                             "the summary, notes, the merge question, Impulse's tools, nested omps and resume",
+     "session": ONE, "setup": setup_omp, "actions": OMP_ACTIONS, "check": check_omp},
+    {"name": "omp-messages", "about": "impulse tasks send to a stand-in Oh My Pi: delivered through its extension's "
+                                      "inbox as a prompt, and its answer comes back as the reply",
+     "session": ONE, "setup": setup_omp_messages, "actions": OMP_MESSAGE_ACTIONS, "check": check_omp_messages},
     {"name": "messages", "about": "impulse tasks send to a stand-in Pi in the main checkout: asked first, "
                                   "delivered through its extension's inbox (once again after Pi can't take it), "
                                   "the reply, tasks reply and tasks wait --main; then a stand-in opencode beside "

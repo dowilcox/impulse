@@ -2,6 +2,12 @@
 
 All notable changes to Impulse are documented in this file.
 
+## Unreleased
+
+### Improvements
+
+- Oh My Pi (`omp`, Pi's fork) is a supported agent, as fully as Pi. Agent Integration ▸ Hooks ▸ Oh My Pi installs Impulse's Pi extension in omp's own folder (`~/.omp/agent/extensions/impulse.js`, or `$PI_CODING_AGENT_DIR` or the profile's folder): omp's state is exact (working, needs your input while a tool call waits for your approval or its ask tool asks you something, finished, stopped by an error, back to idle on Esc), it gets the other tasks' summary, the notes about shared files and changed dependencies, the question before merging a busy task's branch, Impulse's tools as its own, and other agents' messages. The subagents of its task tool show in the toolbelt's **Subagents** menu, with the same notes when they edit the same checkout. Sessions resume after a restart with `omp --resume`, and New Task can start omp with the task's brief. omp has no folder trust question, so that part is Pi's alone.
+
 ## 1.5.0
 
 This release is about speed.

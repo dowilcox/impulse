@@ -26,16 +26,19 @@ pub enum Agent {
     Opencode,
     /// Pi: Impulse's extension is its hooks and its tools.
     Pi,
+    /// Oh My Pi (`omp`, Pi's fork): the same extension, in its own folder.
+    Omp,
     /// Agents Impulse doesn't configure: the MCP entry to copy.
     Other,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 5] = [
+    pub const ALL: [Agent; 6] = [
         Agent::Claude,
         Agent::Codex,
         Agent::Opencode,
         Agent::Pi,
+        Agent::Omp,
         Agent::Other,
     ];
 
@@ -45,8 +48,14 @@ impl Agent {
             Agent::Codex => "Codex",
             Agent::Opencode => "opencode",
             Agent::Pi => "Pi",
+            Agent::Omp => "Oh My Pi",
             Agent::Other => "Other",
         }
+    }
+
+    /// Pi and Oh My Pi, whose hooks are Impulse's extension.
+    pub fn takes_extension(self) -> bool {
+        matches!(self, Agent::Pi | Agent::Omp)
     }
 }
 
@@ -194,7 +203,7 @@ impl Model {
     /// What the sheet installs, in its messages.
     pub fn what(&self) -> &'static str {
         match self.part {
-            Part::Hooks if self.agent == Agent::Pi => "extension",
+            Part::Hooks if self.agent.takes_extension() => "extension",
             Part::Hooks => "hooks",
             Part::Mcp => "MCP server",
         }
@@ -247,20 +256,22 @@ impl Model {
         self.part == Part::Hooks && self.agent == Agent::Opencode
     }
 
-    /// Pi's hooks are an extension file of Impulse's own, written whole and
-    /// removed.
+    /// Pi's hooks (and Oh My Pi's) are an extension file of Impulse's own,
+    /// written whole and removed.
     fn writes_pi_extension(&self) -> bool {
-        self.part == Part::Hooks && self.agent == Agent::Pi
+        self.part == Part::Hooks && self.agent.takes_extension()
     }
 
-    /// Where Impulse's Pi extension goes.
+    /// Where Impulse's Pi extension goes: Pi's folder, or Oh My Pi's.
     fn pi_extension(&self) -> PathBuf {
-        Path::new(&hooks::pi_agent_directory(
-            &self.environment,
-            &self.home_str(),
-        ))
-        .join("extensions")
-        .join(hooks::PI_EXTENSION_NAME)
+        let folder = if self.agent == Agent::Omp {
+            hooks::omp_agent_directory(&self.environment, &self.home_str())
+        } else {
+            hooks::pi_agent_directory(&self.environment, &self.home_str())
+        };
+        Path::new(&folder)
+            .join("extensions")
+            .join(hooks::PI_EXTENSION_NAME)
     }
 
     /// What's in opencode's plugins folder now: Impulse's folder and the
@@ -312,7 +323,7 @@ impl Model {
         if self.agent == Agent::Opencode {
             return self.reload_opencode_plugin();
         }
-        if self.agent == Agent::Pi {
+        if self.agent.takes_extension() {
             return self.reload_pi_extension();
         }
         let path = match (self.agent, self.scope, &self.project_root) {
@@ -432,10 +443,13 @@ impl Model {
                 Err(failure) => self.fail(failure),
             }
         }
-        self.notice = Some(
+        self.notice = Some(if self.agent == Agent::Omp {
+            "The extension also gives Oh My Pi Impulse's tools, so it needs no MCP server entry. Every omp loads it; outside Impulse terminals it does nothing. Start omp again to load it."
+                .into()
+        } else {
             "The extension also gives Pi Impulse's tools, so Pi needs no MCP server entry. Every Pi loads it; outside Impulse terminals it does nothing. In a running Pi, /reload picks it up."
-                .into(),
-        );
+                .into()
+        });
     }
 
     fn claude_scope(&self) -> ClaudeScope {
@@ -539,9 +553,9 @@ impl Model {
                     );
                 }
             }
-            Agent::Pi => {
+            Agent::Pi | Agent::Omp => {
                 // Pi gets Impulse's tools from the extension, as its own
-                // tools, from the pane it runs in.
+                // tools, from the pane it runs in (Oh My Pi too).
                 let path = self.pi_extension();
                 self.path = path.to_string_lossy().into_owned();
                 let data = read(&path);
@@ -552,10 +566,10 @@ impl Model {
                         .as_deref(),
                 ) == Status::Installed;
                 self.after = None;
-                self.notice = Some(
-                    "Pi gets Impulse's tools from Impulse's extension, as tools of its own: install it under Hooks."
-                        .into(),
-                );
+                self.notice = Some(format!(
+                    "{} gets Impulse's tools from Impulse's extension, as tools of its own: install it under Hooks.",
+                    self.agent.name()
+                ));
             }
             Agent::Other => {
                 self.path.clear();
@@ -703,9 +717,11 @@ impl Model {
     /// The status line above the preview.
     pub fn status_text(&self) -> &'static str {
         let old_entry = self.part == Part::Mcp && self.agent == Agent::Opencode;
-        let from_extension = self.part == Part::Mcp && self.agent == Agent::Pi;
+        let from_extension = self.part == Part::Mcp && self.agent.takes_extension();
         if from_extension {
-            if self.installed {
+            if self.installed && self.agent == Agent::Omp {
+                "Impulse's extension gives Oh My Pi the tools"
+            } else if self.installed {
                 "Impulse's extension gives Pi the tools"
             } else {
                 "Comes with Impulse's extension"
@@ -1037,7 +1053,7 @@ impl Render for AgentIntegration {
                 "{} {}",
                 if m.installed { "Remove" } else { "Install" },
                 match m.part {
-                    Part::Hooks if m.agent == Agent::Pi => "Extension",
+                    Part::Hooks if m.agent.takes_extension() => "Extension",
                     Part::Hooks => "Hooks",
                     Part::Mcp => "MCP Server",
                 }
@@ -1462,7 +1478,7 @@ mod tests {
         assert!(sheet
             .diff()
             .iter()
-            .any(|l| l == "+ // Impulse's Pi extension."));
+            .any(|l| l.starts_with("+ // Impulse's Pi extension")));
         assert_eq!(sheet.apply(), Outcome::Written);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), hooks::PI_EXTENSION);
         // Its tools come with it.
@@ -1502,6 +1518,29 @@ mod tests {
             environment,
         );
         assert!(sheet.path.ends_with("pi-config/extensions/impulse.js"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn oh_my_pi_gets_the_same_extension_in_its_own_folder() {
+        let home = home();
+        let mut sheet = model(Part::Hooks, &home);
+        sheet.set_agent(Agent::Omp);
+        let file = home.join(".omp/agent/extensions/impulse.js");
+        assert_eq!(sheet.path, file.to_string_lossy());
+        assert_eq!(sheet.what(), "extension");
+        assert_eq!(sheet.apply(), Outcome::Written);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), hooks::PI_EXTENSION);
+        sheet.set_part(Part::Mcp);
+        assert!(sheet.installed);
+        assert_eq!(
+            sheet.status_text(),
+            "Impulse's extension gives Oh My Pi the tools"
+        );
+        // Pi's folder is Pi's own.
+        sheet.set_part(Part::Hooks);
+        sheet.set_agent(Agent::Pi);
+        assert!(!sheet.installed);
         let _ = std::fs::remove_dir_all(&home);
     }
 

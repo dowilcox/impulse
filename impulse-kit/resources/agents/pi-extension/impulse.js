@@ -1,4 +1,4 @@
-// Impulse's Pi extension.
+// Impulse's Pi extension, for Pi and for Oh My Pi (omp, Pi's fork).
 //
 // In an Impulse terminal it tells Impulse what Pi is doing (working,
 // waiting for you, finished, stopped by an error) by running `impulse hook
@@ -19,14 +19,37 @@
 // bash tool) isn't the pane's agent: it gets Impulse's tools, and reports
 // nothing.
 //
+// Oh My Pi loads the same file, as `impulse hook omp …`, with its own
+// events where Pi's differ: a run ends at an agent_end that won't continue
+// (Esc's is an aborted one), a tool call waiting for your approval and its
+// ask tool's questions need you, and notes reach the model as the tool
+// result's additional context. It has no folder trust to answer. Its task
+// tool's subagents run in its process and load this file again: they get
+// Impulse's tools and report as subagents of the pane's agent (starts,
+// stops, edits, approvals), never as the agent.
+//
 // Impulse replaces or removes this file as a whole, so changes made to it
 // here don't last.
 
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { resolve } from "node:path";
 
 const cli = process.env.IMPULSE_CLI;
+
+// The agent this file runs in, as Impulse names it: "pi", or "omp".
+let agent = "pi";
+
+// Oh My Pi, by what its extension API offers that Pi's has no counterpart
+// for. Both run as Bun's single binary or as an npm package under node or
+// Bun, so the executable doesn't tell them apart; their events don't either
+// until one arrives, and by then the session has started.
+function isOhMyPi(pi) {
+  return ["registerTodoBackend", "registerFileWriteFallback", "registerTranscriptPresenter"].some(
+    (name) => typeof pi[name] === "function",
+  );
+}
 
 // How long other agents' messages wait for Pi's first prompt to start
 // (counted from the session's start, or a start-up dialog's answer), and a
@@ -54,7 +77,7 @@ function run(event, payload) {
     let output = "";
     // The CLI itself, by its path: no shell, so no alias or function can
     // stand in for it.
-    const child = spawn(cli, ["hook", "pi", event], {
+    const child = spawn(cli, ["hook", agent, event], {
       stdio: ["pipe", "pipe", "ignore"],
     });
     // Never keep Pi waiting long.
@@ -120,7 +143,7 @@ function mcpServer() {
           send({
             jsonrpc: "2.0",
             method: "notifications/cancelled",
-            params: { requestId: id, reason: "Cancelled in Pi" },
+            params: { requestId: id, reason: `Cancelled in ${agent === "omp" ? "Oh My Pi" : "Pi"}` },
           });
           done({ error: { message: "Cancelled." } });
         },
@@ -133,7 +156,10 @@ function mcpServer() {
       const init = await request("initialize", {
         protocolVersion: "2025-11-25",
         capabilities: {},
-        clientInfo: { name: "Pi (Impulse's extension)", version: "1" },
+        clientInfo: {
+          name: `${agent === "omp" ? "Oh My Pi" : "Pi"} (Impulse's extension)`,
+          version: "1",
+        },
       });
       send({ jsonrpc: "2.0", method: "notifications/initialized" });
       const list = await request("tools/list", {});
@@ -197,17 +223,30 @@ function editedFile(input, cwd) {
   return resolve(cwd, path.replace(/^@/, ""));
 }
 
+// The files an Oh My Pi edit or write changed, as absolute paths: its edit
+// tool's input is often a patch naming them, so they're read from what it
+// did (`details`), else from the input.
+function editedFiles(input, details, cwd) {
+  const paths = [details?.path, ...(details?.perFileResults ?? []).map((file) => file?.path)];
+  const files = paths
+    .filter((path) => typeof path === "string" && path !== "" && !path.includes("://"))
+    .map((path) => resolve(cwd, path.replace(/^@/, "")));
+  if (files.length > 0) return [...new Set(files)];
+  const file = editedFile(input, cwd);
+  return file && !(input?.path ?? "").includes("://") ? [file] : [];
+}
+
 // Messages from other agents, as Impulse hands them out: one per call,
 // which waits a few minutes for one; the next call says the last one was
 // delivered (one never acknowledged goes back in Impulse's queue).
-// `deliver` returns whether Pi took it.
+// `deliver` returns (or promises) whether Pi took it.
 function inbox(deliver) {
   let stopped = false;
   let child;
   let ack;
   const ask = () => {
     if (stopped) return;
-    const args = ["hook", "pi", "inbox"];
+    const args = ["hook", agent, "inbox"];
     if (ack) args.push("--ack", ack);
     ack = undefined;
     const started = Date.now();
@@ -215,7 +254,7 @@ function inbox(deliver) {
     child = spawn(cli, args, { stdio: ["ignore", "pipe", "ignore"] });
     child.stdout.on("data", (chunk) => (output += chunk));
     child.on("error", () => {});
-    child.on("close", () => {
+    child.on("close", async () => {
       child = undefined;
       if (stopped) return;
       let message;
@@ -223,7 +262,7 @@ function inbox(deliver) {
         message = JSON.parse(output);
       } catch {}
       if (typeof message?.id === "string" && typeof message.text === "string") {
-        if (deliver(message)) {
+        if (await deliver(message)) {
           ack = message.id;
           return ask();
         }
@@ -268,8 +307,84 @@ function failure(messages) {
   return last.errorMessage || "Pi stopped on an error";
 }
 
+// How an Oh My Pi run ended, from its last message: "stopped" (Esc, or its
+// own quiet stop), "failed" with the error, or "done".
+const ompStops = new Set([
+  "",
+  "Interrupted by user",
+  "Stopped by parent agent",
+  "Operation aborted",
+  "Request was aborted",
+  "__omp.silent_abort__",
+]);
+function ompEnding(messages) {
+  const last = [...(messages ?? [])]
+    .reverse()
+    .find((message) => message?.role === "assistant");
+  if (last?.stopReason === "error") {
+    return { how: "failed", error: last.errorMessage || "Oh My Pi stopped on an error" };
+  }
+  if (last?.stopReason === "aborted") {
+    const why = typeof last.errorMessage === "string" ? last.errorMessage : "";
+    return ompStops.has(why) ? { how: "stopped" } : { how: "failed", error: why };
+  }
+  return { how: "done" };
+}
+
+// Starts `server` (Impulse's MCP server) and registers its tools as the
+// agent's own; `undefined` (and the server stopped) when Impulse offers
+// none. Pi's tools are grouped under Impulse, with the tools' hints;
+// Oh My Pi's are plain tools.
+async function registerTools(pi, server, grouped) {
+  // The agent waits for this to start: never long, as with the hooks.
+  const catalog = await Promise.race([
+    server.start(),
+    new Promise((done) => setTimeout(done, 10_000, { tools: [] })),
+  ]).catch(() => ({ tools: [] }));
+  if (catalog.tools.length === 0) {
+    server.stop();
+    return undefined;
+  }
+  const tools = catalog.tools.filter((tool) => typeof tool?.name === "string");
+  if (tools.length === 0) return { tools, instructions: undefined };
+  const instructions = renamed(catalog.instructions, tools);
+  const namespace = {
+    name: "impulse",
+    description:
+      "Impulse, the terminal IDE Pi is running in: tasks, review comments, problems, terminals' output, unsaved files and project scripts.",
+    instructions,
+  };
+  for (const tool of tools) {
+    const { title, ...annotations } = tool.annotations ?? {};
+    pi.registerTool({
+      name: piName(tool.name),
+      label: tool.title ?? title ?? tool.name,
+      description: renamed(tool.description, tools),
+      parameters: tool.inputSchema ?? { type: "object", properties: {} },
+      ...(grouped ? { annotations, namespace } : {}),
+      async execute(_id, params, signal) {
+        const answer = await server.call(tool.name, params, signal);
+        if (answer.isError) throw new Error(answer.text || "Impulse refused.");
+        const result = {
+          content: [{ type: "text", text: answer.text || "Done." }],
+          details: undefined,
+        };
+        if (answer.structured && typeof answer.structured === "object") {
+          result.structuredContent = answer.structured;
+        }
+        return result;
+      },
+    });
+  }
+  return { tools, instructions };
+}
+
 export default function (pi) {
   if (!cli) return;
+  if (isOhMyPi(pi)) {
+    agent = "omp";
+    return ohMyPi(pi);
+  }
   // The first Pi in the pane is its agent; the ones it starts aren't.
   const owner = process.env.IMPULSE_PI_PID;
   const nested = owner !== undefined && owner !== String(process.pid);
@@ -319,50 +434,16 @@ export default function (pi) {
   const startTools = async () => {
     mcp?.stop();
     mcp = mcpServer();
-    // Pi waits for this to start: never long, as with the hooks.
     const server = mcp;
-    const catalog = await Promise.race([
-      server.start(),
-      new Promise((done) => setTimeout(done, 10_000, { tools: [] })),
-    ]).catch(() => ({ tools: [] }));
-    if (catalog.tools.length === 0) {
+    const started = await registerTools(pi, server, true);
+    if (!started) {
       tools = [];
-      server.stop();
       if (mcp === server) mcp = undefined;
       return;
     }
-    tools = catalog.tools.filter((tool) => typeof tool?.name === "string");
+    tools = started.tools;
     if (tools.length === 0) return;
-    instructions = renamed(catalog.instructions, tools);
-    const namespace = {
-      name: "impulse",
-      description:
-        "Impulse, the terminal IDE Pi is running in: tasks, review comments, problems, terminals' output, unsaved files and project scripts.",
-      instructions,
-    };
-    for (const tool of tools) {
-      const { title, ...annotations } = tool.annotations ?? {};
-      pi.registerTool({
-        name: piName(tool.name),
-        label: tool.title ?? title ?? tool.name,
-        description: renamed(tool.description, tools),
-        parameters: tool.inputSchema ?? { type: "object", properties: {} },
-        annotations,
-        namespace,
-        async execute(_id, params, signal) {
-          const answer = await server.call(tool.name, params, signal);
-          if (answer.isError) throw new Error(answer.text || "Impulse refused.");
-          const result = {
-            content: [{ type: "text", text: answer.text || "Done." }],
-            details: undefined,
-          };
-          if (answer.structured && typeof answer.structured === "object") {
-            result.structuredContent = answer.structured;
-          }
-          return result;
-        },
-      });
-    }
+    instructions = started.instructions;
   };
 
   pi.on("session_start", async (event, ctx) => {
@@ -536,5 +617,298 @@ export default function (pi) {
       ],
       structuredContent: event.structuredContent,
     };
+  });
+}
+
+// Oh My Pi. The pane's omp reports as Pi does, by omp's events; one its
+// bash tool started reports nothing, and its task tool's subagents (this
+// file loaded again in the same process, told by their context) report
+// as subagents.
+function ohMyPi(pi) {
+  const owner = process.env.IMPULSE_PI_PID;
+  const nested = owner !== undefined && owner !== String(process.pid);
+  if (!nested) process.env.IMPULSE_PI_PID = String(process.pid);
+
+  // This instance is a subagent's: its id (the short name the model gave
+  // its task, "FixParser", which labels it) and type, once its session says.
+  let subagent;
+  let session;
+  let cwd = process.cwd();
+  const send = (event, extra = {}) =>
+    hook(event, {
+      ...(subagent
+        ? { agent_id: subagent.id, agent_type: subagent.type }
+        : { session_id: session }),
+      cwd,
+      ...extra,
+    });
+  const reports = () => !nested;
+  // A subagent's context says so (omp's `ctx.agent`); an omp without it
+  // keeps a subagent's session file in a folder named after its parent's
+  // (`<parent>/<spawn key>.jsonl`).
+  const identify = (ctx) => {
+    if (subagent || !ctx) return;
+    if (ctx.agent?.kind === "sub") {
+      subagent = {
+        id: String(ctx.agent.id ?? ctx.sessionManager?.getSessionId?.() ?? "subagent"),
+        type: String(ctx.agent.name ?? "task"),
+      };
+      return;
+    }
+    if (ctx.agent?.kind !== undefined) return;
+    let file;
+    try {
+      file = ctx.sessionManager?.getSessionFile?.();
+    } catch {}
+    if (typeof file === "string" && file.endsWith(".jsonl") && existsSync(`${dirname(file)}.jsonl`)) {
+      subagent = { id: basename(file, ".jsonl"), type: "task" };
+    }
+  };
+
+  let summary;
+  let instructions;
+  let mcp;
+  let tools = [];
+  // A run goes on (agent_start until an agent_end that won't continue); a
+  // subagent's has begun (it starts once).
+  let working = false;
+  let began = false;
+  // Dialogs Impulse was told of, by what they wait on, to say when each
+  // is answered.
+  const waiting = new Set();
+  let messages;
+  // As for Pi: messages wait for the first prompt `omp -- <brief>` gave it.
+  const firstPrompt = (() => {
+    const at = process.argv.indexOf("--");
+    return at >= 0 && process.argv.slice(at + 1).some((word) => word.trim() !== "");
+  })();
+  let awaitingFirst = firstPrompt;
+  let holdUntil = 0;
+  const mayDeliver = () => working || !awaitingFirst || Date.now() >= holdUntil;
+
+  const startTools = async () => {
+    mcp?.stop();
+    mcp = mcpServer();
+    const server = mcp;
+    const started = await registerTools(pi, server, false);
+    if (!started) {
+      tools = [];
+      if (mcp === server) mcp = undefined;
+      return;
+    }
+    tools = started.tools;
+    if (tools.length > 0) instructions = started.instructions;
+  };
+
+  // Something waits for you (a tool call to approve, a question), then
+  // it's answered. Only with a UI to answer in: without one, omp decides
+  // at once.
+  const asking = async (key, title, ctx) => {
+    if (!reports() || !ctx?.hasUI || waiting.has(key)) return;
+    waiting.add(key);
+    await send("prompt.start", { message: title });
+  };
+  const answered = async (key) => {
+    if (!waiting.delete(key)) return;
+    await send("prompt.end");
+  };
+
+  // A session starts (omp's start), or the pane's omp moves to another
+  // (/new, /resume, a fork or a branch).
+  const sessionStarts = async (reason, ctx) => {
+    cwd = ctx?.cwd ?? cwd;
+    identify(ctx);
+    if (reason !== "startup") awaitingFirst = false;
+    holdUntil = Math.max(holdUntil, Date.now() + FIRST_PROMPT_WAIT);
+    await startTools();
+    if (!reports() || subagent) return;
+    messages?.stop();
+    messages = inbox(async (message) => {
+      if (!mayDeliver()) return false;
+      try {
+        // Idle, a message starts a turn; mid-turn it waits for the turn's
+        // end, or steers it (--now).
+        const sent = working
+          ? pi.sendUserMessage(message.text, {
+              deliverAs: message.mode === "steer" ? "steer" : "followUp",
+            })
+          : pi.sendUserMessage(message.text);
+        if (sent && typeof sent.then === "function") {
+          // A turn it starts settles when the turn does: taken, unless
+          // refused at once.
+          const refused = await Promise.race([
+            sent.then(
+              () => false,
+              () => true,
+            ),
+            new Promise((done) => setTimeout(done, 1_500, false)),
+          ]);
+          if (refused) return false;
+        }
+      } catch {
+        return false;
+      }
+      if (ctx?.hasUI) {
+        ctx.ui.notify(`Message from ${message.sender ?? "another agent"}, through Impulse`, "info");
+      }
+      return true;
+    });
+    session = ctx?.sessionManager?.getSessionFile?.()
+      ? ctx.sessionManager.getSessionId()
+      : undefined;
+    working = false;
+    waiting.clear();
+    const answer = await send("SessionStart", { source: reason });
+    summary =
+      typeof answer.context === "string" && answer.context
+        ? renamed(answer.context, tools)
+        : undefined;
+  };
+  pi.on("session_start", (_event, ctx) => sessionStarts("startup", ctx));
+  pi.on("session_switch", (event, ctx) => sessionStarts(event?.reason ?? "resume", ctx));
+  pi.on("session_branch", (event, ctx) => sessionStarts(event?.reason ?? "fork", ctx));
+
+  pi.on("session_shutdown", async () => {
+    mcp?.stop();
+    mcp = undefined;
+    messages?.stop();
+    messages = undefined;
+  });
+
+  // The other tasks' summary and how to use Impulse's tools, at the end of
+  // omp's system prompt (a list of its parts). A subagent says it started
+  // here, before its first request, and gets Impulse's note about the
+  // checkout it shares, if there is one.
+  pi.on("before_agent_start", async (event, ctx) => {
+    identify(ctx);
+    let note;
+    if (subagent && reports() && !began) {
+      began = true;
+      const answer = await send("SubagentStart", { description: subagent.id });
+      if (typeof answer.context === "string" && answer.context) {
+        note = renamed(answer.context, tools);
+      }
+    }
+    const parts = [subagent ? note : summary, tools.length > 0 ? instructions : undefined];
+    const section = parts.filter(Boolean).join("\n\n");
+    if (!section) return undefined;
+    const prompt = event?.systemPrompt;
+    const base = Array.isArray(prompt) ? prompt : typeof prompt === "string" ? [prompt] : [];
+    return { systemPrompt: [...base, section] };
+  });
+
+  pi.on("agent_start", async (_event, ctx) => {
+    identify(ctx);
+    awaitingFirst = false;
+    if (!reports() || working) return;
+    working = true;
+    if (subagent) {
+      if (began) return;
+      began = true;
+      await send("SubagentStart", { description: subagent.id });
+    } else {
+      await send("UserPromptSubmit");
+    }
+  });
+
+  // A run pauses (for background work it waits on) or ends.
+  pi.on("agent_end", async (event) => {
+    if (event?.willContinue === true || !reports() || !working) return;
+    working = false;
+    for (const key of [...waiting]) await answered(key);
+    const ending = ompEnding(event?.messages);
+    const said = lastText(event?.messages).trim();
+    if (subagent) {
+      await send("SubagentStop", {
+        last_assistant_message: ending.how === "failed" ? ending.error : said,
+      });
+    } else if (ending.how === "stopped") {
+      await send("Interrupted");
+    } else if (ending.how === "failed") {
+      await send("StopFailure", { error: ending.error, last_assistant_message: ending.error });
+    } else {
+      await send("Stop", { last_assistant_message: said ?? "" });
+    }
+  });
+
+  // A tool call waits for your approval; its ask tool's questions.
+  pi.on("tool_approval_requested", async (event, ctx) => {
+    const tool = event?.toolName ?? "a tool";
+    await asking(`approval:${event?.approvalId ?? tool}`, `approve ${tool}`, ctx);
+  });
+  pi.on("tool_approval_resolved", async (event) => {
+    await answered(`approval:${event?.approvalId ?? event?.toolName ?? "a tool"}`);
+  });
+  pi.on("tool_execution_start", async (event, ctx) => {
+    if (event?.toolName !== "ask") return;
+    await asking(`ask:${event.toolCallId}`, "a question for you", ctx);
+  });
+  pi.on("tool_execution_end", async (event) => {
+    if (event?.toolName !== "ask") return;
+    await answered(`ask:${event.toolCallId}`);
+  });
+
+  // Before a shell command: whether it merges a branch a task is still on
+  // (then you're asked, with Impulse's reason; without a UI it doesn't
+  // run). Before an edit of a file another agent in this checkout just
+  // changed: stopped once, so the model reads it again.
+  pi.on("tool_call", async (event, ctx) => {
+    if (!reports()) return;
+    if (event.toolName === shellTool) {
+      const command = event.input?.command;
+      if (typeof command !== "string") return;
+      const answer = await send("PreToolUse", {
+        tool_name: shellTool,
+        tool_input: { command },
+      });
+      if (typeof answer.ask !== "string" || !answer.ask) return;
+      const reason = answer.ask;
+      if (!ctx?.hasUI) return { block: true, reason };
+      await send("prompt.start", { message: "Impulse asks before this merge" });
+      let go = false;
+      try {
+        go = await ctx.ui.confirm("Impulse asks before this merge", reason);
+      } finally {
+        await send("prompt.end");
+      }
+      if (!go) return { block: true, reason: `You declined: ${reason}` };
+      return;
+    }
+    if (!editTools.has(event.toolName)) return;
+    const path = event.input?.path;
+    if (typeof path !== "string" || path.includes("://")) return;
+    const file = editedFile(event.input, ctx?.cwd ?? cwd);
+    if (!file) return;
+    const answer = await send("PreToolUse", {
+      tool_name: event.toolName,
+      tool_input: { file_path: file },
+    });
+    if (typeof answer.deny === "string" && answer.deny) {
+      return { block: true, reason: renamed(answer.deny, tools) };
+    }
+  });
+
+  // After an edit or a shell command: Impulse's notes, as context the
+  // model reads with the tool's result.
+  pi.on("tool_result", async (event, ctx) => {
+    if (!reports() || event.isError) return;
+    const notes = [];
+    const note = async (input) => {
+      const answer = await send("PostToolUse", { tool_name: event.toolName, tool_input: input });
+      if (typeof answer.context === "string" && answer.context) {
+        notes.push(renamed(answer.context, tools));
+      }
+    };
+    if (event.toolName === shellTool) {
+      await note({ command: event.input?.command });
+    } else if (editTools.has(event.toolName)) {
+      for (const file of editedFiles(event.input, event.details, ctx?.cwd ?? cwd)) {
+        await note({ file_path: file });
+      }
+    } else {
+      return;
+    }
+    if (notes.length === 0) return;
+    return { additionalContext: notes.join("\n\n") };
   });
 }
