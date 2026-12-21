@@ -2,6 +2,29 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.8.0
+
+A major UI and workflow upgrade across split panes, the editor, project search, git review and history, and multi-agent orchestration.
+
+### Improvements
+
+- **Per-pane headers and drag-to-rearrange splits**: Split tabs now show a compact 24pt header bar above each pane (**Pane headers**, `pane_headers`: `splits` by default, or `always` / `never`), displaying the surface icon or live agent status glyph, relative file path or terminal cwd/agent state, dirty/attention indicators, and focus/hover **Zoom**, **Split Right**, **Split Down**, and **Close Pane** buttons. Drag a pane header onto another pane's edge to re-split or center to swap, or onto the titlebar tab strip to extract the live pane into its own tab.
+- **Editor breadcrumbs and symbol path bar**: A toggleable 24pt breadcrumb bar (`editor_breadcrumbs`, on by default) shows clickable workspace-relative directory segments (opening sibling-file menus) followed by the enclosing LSP symbol chain at the cursor (with sibling symbol jump menus), plus right-side Diff View, Markdown/SVG Preview, and Copy Relative Path buttons. In split tabs, breadcrumbs and pane headers merge into a single 24pt row so vertical height is never doubled.
+- **Upgraded Agents Inbox and live Agent Activity view**: Inbox rows now lead with the workspace or task name, agent badge, brief snippet, live diff stats, turn count, and elapsed time, with keyboard navigation (`↑`/`↓`, `↩` to jump, `R` to review, `M` to compose, `Esc` to dismiss) and inline **Compose**, **Review**, and **Finish** actions. A new **Agent Activity** tab (from the inbox's **Activity…** link or the command palette) displays active inter-agent waits (`WaitGraph`), running subagents across all workspaces, and the chronological inter-agent message log with click-to-focus.
+- **Project Search overhaul**: Search results are now grouped under collapsible file headers showing the filename, relative directory, and match count, with compact match rows and always-on match highlighting. Added **Whole Word** (`ab`), **Regex** (`.*`) with inline error feedback, collapsible **Include** and **Exclude** file glob filters (`*.rs, src/**`, `!tests/**`), keyboard navigation (`↓`/`↑`/`←`/`→`/`↩`/`Esc`), and hover `×` dismissal for selective **Replace All**.
+- **Adaptive terminal input chips and interactive status bar**: A new `terminal_input_chips` setting (`divergent` by default, or `all` / `hidden`) hides shell, folder, branch, and diff chips in the terminal input bar when they already match the active workspace's status bar, collapsing the chip row and moving the history button inline to reclaim vertical terminal space. In editor tabs, clicking **Indentation** (`Spaces: N` / `Tab Size: N`), **Line Ending** (`LF` / `CRLF`), or **Language** in the status bar opens menus to change settings, convert file indentation, switch line endings, or override syntax highlighting for the session.
+- **Review and History ergonomics**: Review now supports in-diff **Find** (`⌘F` / `Ctrl+F`, `F3` / `⇧F3`) across all loaded hunks with match highlighting and auto-scroll, a draggable and collapsible file navigator (`180–420px`, double-click to reset, `panel-left` toggle button), and a prominent **Send N comments to &lt;Agent&gt;** / **Copy N comments** pill in the header when comments exist. History supports selecting a second commit via `Shift`-click or right-click **Compare with selected commit** to open an `older..newer` range diff in Review.
+- **New Task Brief and default agent**: The **Brief** editor in New Task now opens automatically whenever an agent is chosen under **Start** (with an **Add note / brief** toggle for plain terminals), supports `@file` fuzzy mention completion and `⌘↩` / `Ctrl+↩` submit, and pre-selects `default_task_agent` (when set and found on `PATH`) or remembers your last choice.
+- **Scalable Agent Integration dialog**: Switched Agent Integration to a two-column master–detail layout with a vertical agent list, live status dots, background `PATH` detection (`detected` badges), and an **Install All Detected** action for one-click setup across installed agents.
+- **Agent Composer improvements**: Drafts are now isolated per terminal pane (keeping sent history shared), `@file` mentions work anywhere in multi-line text (including mid-sentence and after newlines, `(`, or `[`), and pasting images or copied files inserts their paths at the cursor.
+- **Draggable editor/preview divider**: Side-by-side Markdown and SVG previews now have a draggable resize handle (`20%–80%`, double-click to reset to 50/50).
+- **Tab strip and titlebar improvements**: Open editor tabs sharing a filename now automatically show the shortest unique trailing parent folder in muted text (`api/mod.rs`, `ui/mod.rs`). Overflowing tab strips show subtle edge-fade cues and a **Show All Tabs** dropdown button, and every empty pixel of the titlebar now drags and double-click-zooms the window cleanly.
+- **Visual polish and OKLCH contrast**: Replaced circular toggle icons on Changes panel commit options (`Amend`, `Sign-off`, `Skip hooks`) with checkboxes, kept the changed-file count badge visible on the sidebar **Changes** tab even when labels collapse, centered the **Settings** and **Keyboard Shortcuts** content columns, added a left category sidebar and **Only modified** / **Only conflicts** filters to **Keyboard Shortcuts**, and upgraded `ChromePalette` surface and text contrast derivation to perceptual OKLCH stepping verified against WCAG AA across all 19 built-in themes.
+
+### Fixes
+
+- Updated the Agents Inbox empty state to list Pi, Oh My Pi, and Antigravity alongside the other supported agents, and made its toolbar tooltip show the actual bound shortcut for **Next Agent Needing You**.
+
 ## 1.7.1
 
 Fixes for Antigravity (`agy`) integration found in real-world use.
