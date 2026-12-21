@@ -37,6 +37,10 @@ impl AgentState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentHook {
     SessionStarted,
+    /// A conversation started lazily as a turn begins (Antigravity's
+    /// `SessionStart`): activates hooks and clears `Done -> Idle` (or
+    /// confirms `Idle`) without interrupting `Working`.
+    ConversationStarted,
     PromptSubmitted,
     /// A tool finished (named, when the hook says). The answer to a pending
     /// approval, even one given without Return; otherwise no change.
@@ -200,6 +204,13 @@ impl AgentStateMachine {
         self.state == AgentState::Working && self.awaiting_subagents
     }
 
+    /// Note that a hook arrived (for example from a subagent whose events
+    /// don't change the parent's state) so `silence_with_hooks` counts from
+    /// `now` without changing `state` or clearing `awaiting_subagents`.
+    pub fn touch_hook(&mut self, now: Instant) {
+        self.last_hook = Some(now);
+    }
+
     /// Output this soon after a keystroke is its echo.
     fn is_echo(&self, now: Instant) -> bool {
         self.last_keystroke
@@ -214,6 +225,7 @@ impl AgentStateMachine {
             &event,
             AgentEvent::Hook(
                 AgentHook::SessionStarted
+                    | AgentHook::ConversationStarted
                     | AgentHook::Stopped
                     | AgentHook::Failed(_)
                     | AgentHook::Interrupted
@@ -250,6 +262,9 @@ impl AgentStateMachine {
                 }
                 match hook {
                     AgentHook::SessionStarted => self.transition(AgentState::Idle, now),
+                    AgentHook::ConversationStarted => {
+                        self.state == AgentState::Done && self.transition(AgentState::Idle, now)
+                    }
                     AgentHook::AwaitingSubagents => {
                         let changed = self.transition(AgentState::Working, now);
                         self.awaiting_subagents = true;
@@ -872,6 +887,101 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_lazy_session_start_does_not_split_first_turn() {
+        let c = clock();
+
+        // Interactive first prompt: Submit starts Working, SessionStart arrives
+        // 100 ms later as the conversation is created lazily, then PreInvocation(0).
+        let mut interactive = AgentStateMachine::new(c.at(0.0));
+        assert!(interactive.handle(AgentEvent::Submit, c.at(1.0)));
+        assert_eq!(interactive.state(), AgentState::Working);
+        assert!(!hook(
+            &mut interactive,
+            AgentHook::ConversationStarted,
+            c.at(1.1)
+        ));
+        assert_eq!(interactive.state(), AgentState::Working);
+        assert!(!hook(
+            &mut interactive,
+            AgentHook::PromptSubmitted,
+            c.at(1.2)
+        ));
+        assert_eq!(interactive.state(), AgentState::Working);
+        assert!(hook(&mut interactive, AgentHook::Stopped, c.at(5.0)));
+        assert_eq!(interactive.state(), AgentState::Done);
+        assert!(interactive.ready_reported());
+
+        // --prompt-interactive= with pre-hook Output streak triggering Working.
+        let mut streamed = AgentStateMachine::new(c.at(0.0));
+        stream(&mut streamed, &c, 0.0, 2.0);
+        assert_eq!(streamed.state(), AgentState::Working);
+        assert!(!hook(
+            &mut streamed,
+            AgentHook::ConversationStarted,
+            c.at(2.1)
+        ));
+        assert_eq!(streamed.state(), AgentState::Working);
+        assert!(!hook(&mut streamed, AgentHook::PromptSubmitted, c.at(2.2)));
+        assert_eq!(streamed.state(), AgentState::Working);
+        assert!(hook(&mut streamed, AgentHook::Stopped, c.at(4.0)));
+        assert_eq!(streamed.state(), AgentState::Done);
+
+        // --prompt-interactive= with a pre-hook spinning title triggering Working.
+        let mut spun = AgentStateMachine::new(c.at(0.0));
+        assert!(spun.handle(title("⠋ Starting"), c.at(0.5)));
+        assert_eq!(spun.state(), AgentState::Working);
+        assert!(!hook(&mut spun, AgentHook::ConversationStarted, c.at(0.6)));
+        assert_eq!(spun.state(), AgentState::Working);
+        assert!(!hook(&mut spun, AgentHook::PromptSubmitted, c.at(0.7)));
+        assert!(hook(&mut spun, AgentHook::Stopped, c.at(3.0)));
+        assert_eq!(spun.state(), AgentState::Done);
+
+        // Idle --resume / fast SessionStart: stays Idle and marks ready_reported.
+        let mut resumed = AgentStateMachine::new(c.at(0.0));
+        assert!(!resumed.ready_reported());
+        assert!(!hook(
+            &mut resumed,
+            AgentHook::ConversationStarted,
+            c.at(0.5)
+        ));
+        assert_eq!(resumed.state(), AgentState::Idle);
+        assert!(resumed.ready_reported());
+        assert!(hook(&mut resumed, AgentHook::PromptSubmitted, c.at(2.0)));
+        assert_eq!(resumed.state(), AgentState::Working);
+
+        // Second lazy conversation after Done: Submit -> Working -> ConversationStarted
+        // stays Working; ConversationStarted directly from Done clears Done -> Idle.
+        let mut second = AgentStateMachine::new(c.at(0.0));
+        assert!(hook(&mut second, AgentHook::PromptSubmitted, c.at(1.0)));
+        assert!(hook(&mut second, AgentHook::Stopped, c.at(2.0)));
+        assert_eq!(second.state(), AgentState::Done);
+        assert!(second.handle(AgentEvent::Submit, c.at(3.0)));
+        assert_eq!(second.state(), AgentState::Working);
+        assert!(!hook(
+            &mut second,
+            AgentHook::ConversationStarted,
+            c.at(3.1)
+        ));
+        assert_eq!(second.state(), AgentState::Working);
+        assert!(!hook(&mut second, AgentHook::PromptSubmitted, c.at(3.2)));
+        assert!(hook(&mut second, AgentHook::Stopped, c.at(5.0)));
+        assert_eq!(second.state(), AgentState::Done);
+
+        assert!(hook(&mut second, AgentHook::ConversationStarted, c.at(6.0)));
+        assert_eq!(second.state(), AgentState::Idle);
+        assert!(second.ready_reported());
+
+        // Regression: Claude Code's SessionStarted still transitions Working -> Idle
+        // (e.g. /clear or slow boot output tripping heuristics before the prompt).
+        let mut claude = AgentStateMachine::new(c.at(0.0));
+        stream(&mut claude, &c, 0.0, 2.0);
+        assert_eq!(claude.state(), AgentState::Working);
+        assert!(hook(&mut claude, AgentHook::SessionStarted, c.at(2.1)));
+        assert_eq!(claude.state(), AgentState::Idle);
+        assert!(claude.ready_reported());
+    }
+
+    #[test]
     fn opencode_plugin_events_drive_the_state() {
         let event = |name: &str, tool: Option<&str>, message: Option<&str>| {
             hook_events::hook(Some("opencode"), name, tool, message)
@@ -1221,6 +1331,35 @@ mod tests {
         assert_eq!(machine.next_deadline(), Some(c.at(500.0)));
         assert!(machine.tick(c.at(500.0)));
         assert_eq!(machine.state(), AgentState::Idle);
+    }
+
+    #[test]
+    fn subagent_hook_heartbeats_keep_awaiting_subagents_alive() {
+        let c = clock();
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        hook(&mut machine, AgentHook::PromptSubmitted, c.at(1.0));
+        hook(&mut machine, AgentHook::AwaitingSubagents, c.at(10.0));
+        assert_eq!(machine.state(), AgentState::Working);
+        assert!(machine.awaiting_subagents());
+        assert_eq!(machine.next_deadline(), Some(c.at(310.0)));
+
+        // Advance 200 s and receive a subagent hook heartbeat.
+        assert!(!machine.tick(c.at(210.0)));
+        machine.touch_hook(c.at(210.0));
+        assert_eq!(machine.state(), AgentState::Working);
+        assert!(machine.awaiting_subagents());
+        assert_eq!(machine.next_deadline(), Some(c.at(510.0)));
+
+        // Advance another 200 s (400 s since AwaitingSubagents > 300 s silence_with_hooks).
+        assert!(!machine.tick(c.at(410.0)));
+        assert_eq!(machine.state(), AgentState::Working);
+        assert!(machine.awaiting_subagents());
+
+        // Silence for 300 s after the last touch_hook still expires cleanly.
+        assert!(!machine.tick(c.at(509.9)));
+        assert!(machine.tick(c.at(510.0)));
+        assert_eq!(machine.state(), AgentState::Idle);
+        assert!(!machine.awaiting_subagents());
     }
 
     #[test]

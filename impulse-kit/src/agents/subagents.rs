@@ -48,6 +48,10 @@ pub struct Subagent {
     pub description: Option<String>,
     /// Its own worktree, when it has one.
     pub worktree: Option<String>,
+    /// Started with its own isolated checkout or folder (for example
+    /// Antigravity's `Workspace: "branch"` / `"share"`, or Claude Code's
+    /// `isolation` / `cwd`).
+    pub isolated: bool,
     pub started: Instant,
     /// When it stopped; `None` while it runs.
     pub finished: Option<Instant>,
@@ -77,7 +81,7 @@ impl Subagent {
 
     /// Whether it may change the checkout its agent is in.
     pub fn edits_shared_checkout(&self) -> bool {
-        self.worktree.is_none() && !is_read_only(&self.agent_type)
+        !self.isolated && self.worktree.is_none() && !is_read_only(&self.agent_type)
     }
 
     /// Its description, or its type when the call had none.
@@ -158,6 +162,8 @@ type Editor = Option<String>;
 struct Call {
     description: Option<String>,
     agent_type: String,
+    /// Its subagent gets a checkout or folder of its own.
+    isolated: bool,
     /// Its subagent will work in the agent's checkout: no folder of its
     /// own, and a type that edits.
     shares_checkout: bool,
@@ -328,9 +334,40 @@ impl Subagents {
         let agent_type = agent_type.unwrap_or("general-purpose").to_string();
         self.pending.push_back(Call {
             description: description.map(str::to_string).filter(|d| !d.is_empty()),
+            isolated,
             shares_checkout: !isolated && !is_read_only(&agent_type),
             agent_type,
         });
+    }
+
+    /// A subagent call failed (PostToolUse with an error) without starting
+    /// a subagent: drop the matching pending call so `is_launching()` and
+    /// later starts aren't thrown off.
+    pub fn launch_failed(&mut self, description: Option<&str>, agent_type: Option<&str>) {
+        let description = description.filter(|d| !d.is_empty());
+        let agent_type = agent_type.filter(|t| !t.is_empty());
+        let pos = self
+            .pending
+            .iter()
+            .position(|c| {
+                c.description.as_deref() == description
+                    && agent_type.is_none_or(|t| c.agent_type == t)
+            })
+            .or_else(|| {
+                description.and_then(|d| {
+                    self.pending
+                        .iter()
+                        .position(|c| c.description.as_deref() == Some(d))
+                })
+            })
+            .or_else(|| {
+                agent_type.and_then(|t| self.pending.iter().position(|c| c.agent_type == t))
+            });
+        if let Some(at) = pos {
+            self.pending.remove(at);
+        } else {
+            self.pending.pop_front();
+        }
     }
 
     /// Whether an Agent call's subagent is yet to start: Antigravity's
@@ -360,15 +397,16 @@ impl Subagents {
             .launched_early
             .iter()
             .position(|(early, ..)| early == id);
-        let (description, background) = match early.map(|at| self.launched_early.remove(at)) {
-            Some((_, call, background, _)) => (call.description, background),
-            // Starting between the agent's turns, it runs in the
-            // background.
-            None => (
-                self.pending.pop_front().and_then(|c| c.description),
-                self.turn_ended.is_some(),
-            ),
-        };
+        let (description, isolated, background) =
+            match early.map(|at| self.launched_early.remove(at)) {
+                Some((_, call, background, _)) => (call.description, call.isolated, background),
+                // Starting between the agent's turns, it runs in the
+                // background.
+                None => match self.pending.pop_front() {
+                    Some(call) => (call.description, call.isolated, self.turn_ended.is_some()),
+                    None => (None, false, self.turn_ended.is_some()),
+                },
+            };
         if let Some(existing) = self.find_mut(id) {
             // Resumed (SendMessage to a subagent that finished).
             existing.finished = None;
@@ -383,6 +421,7 @@ impl Subagents {
             agent_type: agent_type.to_string(),
             description,
             worktree: cwd.and_then(worktree_of),
+            isolated,
             started: now,
             finished: None,
             result: None,
@@ -422,6 +461,7 @@ impl Subagents {
         .unwrap_or(Call {
             description,
             agent_type: String::new(),
+            isolated: false,
             // Its call went unseen: nothing known of where it works.
             shares_checkout: false,
         });
@@ -486,6 +526,7 @@ impl Subagents {
                     agent_type: agent_type.clone(),
                     description: Some(description.clone()).filter(|d| !d.is_empty()),
                     worktree: None,
+                    isolated: false,
                     started: now,
                     finished: None,
                     result: None,
@@ -622,7 +663,7 @@ impl Subagents {
         match editor {
             None => {
                 let subagent = self.find(other.as_deref()?)?;
-                (subagent.is_running() && subagent.worktree.is_none())
+                (subagent.is_running() && !subagent.isolated && subagent.worktree.is_none())
                     .then(|| Clash::WithRunningSubagent(subagent.label()))
             }
             Some(id) => {
@@ -1056,6 +1097,49 @@ mod tests {
         assert_eq!(list.agy_launch_note(Some("research"), false), None);
         list.started("r", "research", None, Instant::now());
         assert!(!list.all()[0].edits_shared_checkout());
+    }
+
+    #[test]
+    fn isolated_antigravity_subagents_do_not_warn_about_shared_checkout() {
+        let start = Instant::now();
+        let mut list = Subagents::default();
+        // Workspace: "branch" or "share" sets isolated = true, with a cwd
+        // outside /.claude/worktrees/.
+        list.launching(Some("own branch"), Some("coder"), true);
+        assert_eq!(list.agy_launch_note(Some("coder"), true), None);
+        list.started("b", "coder", Some("/tmp/agy-branch/app"), start);
+        assert!(!list.all()[0].edits_shared_checkout());
+        assert_eq!(list.start_note("b"), None);
+
+        // Launching a shared-checkout subagent beside an isolated one shouldn't
+        // warn either side.
+        list.launching(Some("shared"), Some("coder"), false);
+        assert_eq!(list.agy_launch_note(Some("coder"), false), None);
+        list.started("c", "coder", Some("/r/app"), start);
+        assert!(list.all()[1].edits_shared_checkout());
+        assert_eq!(list.start_note("c"), None);
+
+        // And launching another isolated subagent beside a shared one doesn't
+        // warn either.
+        list.launching(Some("own share"), Some("coder"), true);
+        assert_eq!(list.agy_launch_note(Some("coder"), true), None);
+        list.started("d", "coder", Some("/tmp/agy-share/app"), start);
+        assert!(!list.all()[2].edits_shared_checkout());
+        assert_eq!(list.start_note("d"), None);
+        assert_eq!(list.start_note("c"), None);
+    }
+
+    #[test]
+    fn failed_subagent_launch_clears_matching_pending_call() {
+        let mut list = Subagents::default();
+        list.launching(Some("alpha"), Some("coder"), false);
+        list.launching(Some("beta"), Some("research"), false);
+        assert!(list.is_launching());
+        list.launch_failed(Some("beta"), Some("research"));
+        assert!(list.is_launching());
+        assert_eq!(list.launching_type(), Some("coder"));
+        list.launch_failed(Some("alpha"), Some("coder"));
+        assert!(!list.is_launching());
     }
 
     #[test]

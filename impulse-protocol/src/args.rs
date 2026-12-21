@@ -715,6 +715,15 @@ fn agy_arguments(
             if let Some(command) = field("CommandLine") {
                 arguments.insert("toolCommand".into(), command);
             }
+            if tool.as_deref() == Some("run_command") {
+                if let Some(tool_cwd) = field("Cwd") {
+                    let resolved = match &cwd {
+                        Some(cwd) if !tool_cwd.starts_with('/') => absolute(&tool_cwd, cwd),
+                        _ => tool_cwd,
+                    };
+                    arguments.insert("hookCwd".into(), resolved);
+                }
+            }
             if let Some(file) = field("Path").or_else(|| field("TargetFile")) {
                 let file = match &cwd {
                     Some(cwd) if !file.starts_with('/') => absolute(&file, cwd),
@@ -735,6 +744,17 @@ fn agy_arguments(
                     arguments.insert("toolIsolated".into(), "1".into());
                 }
             }
+        }
+    }
+    if event.as_deref() == Some("PostToolUse") {
+        let error = match object.get("error") {
+            Some(Value::String(error)) => !error.trim().is_empty(),
+            Some(Value::Object(error)) => text(error.get("message")).is_some() || !error.is_empty(),
+            Some(Value::Bool(true)) => true,
+            _ => false,
+        };
+        if error {
+            arguments.insert("toolError".into(), "1".into());
         }
     }
     if event.as_deref() == Some("Stop") {

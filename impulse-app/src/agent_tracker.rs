@@ -651,7 +651,7 @@ impl TerminalView {
     /// Keep one timer armed for the machine's next timeout. Output pushes
     /// the deadline later many times a second; the timer only moves
     /// earlier, and when it fires early it just re-arms.
-    fn schedule_agent_tick(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn schedule_agent_tick(&mut self, cx: &mut Context<Self>) {
         let Some(deadline) = self.agent.machine.next_deadline() else {
             self.agent.tick = None;
             return;
