@@ -16,7 +16,7 @@ use gpui_kit::{
     Window,
 };
 
-use super::{stat, status_letter, viewed_checkbox, ReviewView, NAVIGATOR_WIDTH};
+use super::{stat, status_letter, viewed_checkbox, ReviewView};
 use crate::workbench_chrome::hsla;
 
 const FILE_HEIGHT: f32 = 24.;
@@ -210,12 +210,9 @@ impl ReviewView {
             .flex()
             .flex_col()
             .flex_none()
-            // Swift's 250 navigator and its 1 pt divider beside it.
-            .w(px(NAVIGATOR_WIDTH + 1.))
+            .w(px(self.navigator_width))
             .h_full()
             .bg(hsla(p.panel))
-            .border_r_1()
-            .border_color(hsla(p.hairline))
             .child(
                 div()
                     .p(px(8.))

@@ -391,6 +391,122 @@ impl HistoryView {
         &self.focus
     }
 
+    /// Open or toggle in-diff Find in the embedded Review pane.
+    pub fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.review
+            .update(cx, |review, cx| review.toggle_find(window, cx));
+    }
+
+    /// Order two SHAs as `(older, newer)` using their positions in `self.entries`
+    /// (which are newest-first: larger index is older).
+    pub(super) fn ordered_range(&self, sha_a: &str, sha_b: &str) -> (String, String) {
+        let pos_a = self.entries.iter().position(|e| e.sha == sha_a);
+        let pos_b = self.entries.iter().position(|e| e.sha == sha_b);
+        order_commit_range(sha_a, pos_a, sha_b, pos_b)
+    }
+
+    /// Two-commit compare banner when a compare base is active.
+    fn compare_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let base = self.compare_base.as_ref()?;
+        let p = &self.palette;
+        let selected_entry = self
+            .selected
+            .as_deref()
+            .and_then(|sha| self.entries.iter().find(|e| e.sha == sha))
+            .filter(|e| e.sha != base.sha);
+        let banner = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(28.))
+            .px(px(10.))
+            .bg(hsla(p.accent.opacity(0.10)))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
+            .child(icon("git-compare", 12., p.accent));
+        let banner = if let Some(other) = selected_entry {
+            let (from, to) = self.ordered_range(&base.sha, &other.sha);
+            let from_short: String = from.chars().take(7).collect();
+            let to_short: String = to.chars().take(7).collect();
+            let entry_for_event = other.clone();
+            banner
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.text))
+                        .child(format!("Comparing {from_short}..{to_short}")),
+                )
+                .child(
+                    div()
+                        .id("history-open-compare")
+                        .px(px(8.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(hsla(p.accent.opacity(0.18)))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(p.accent))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(p.accent.opacity(0.28))))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(HistoryEvent {
+                                action: HistoryAction::Compare(DiffScope::Range {
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                }),
+                                entry: entry_for_event.clone(),
+                            });
+                        }))
+                        .child("Open in Review"),
+                )
+        } else {
+            banner.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_secondary))
+                    .child(format!(
+                        "Compare base: {} — Shift-click another commit to compare",
+                        base.short_sha()
+                    )),
+            )
+        };
+        Some(
+            banner
+                .child(
+                    div()
+                        .id("history-clear-compare")
+                        .px(px(6.))
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .text_size(px(11.))
+                        .text_color(hsla(p.text_secondary))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(p.hover)))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.compare_base = None;
+                            cx.notify();
+                        }))
+                        .child("Clear"),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub fn review(&self) -> &Entity<ReviewView> {
         &self.review
     }
@@ -844,6 +960,12 @@ impl HistoryView {
 
     /// Up and Down through the visible rows.
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.compare_base.is_some() {
+            self.compare_base = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let delta: i64 = match event.keystroke.key.as_str() {
             "down" => 1,
             "up" => -1,
@@ -991,6 +1113,10 @@ impl HistoryView {
         let before_fork = self.is_before_fork(&entry.sha);
         let fork_here =
             self.scope == LogScope::Head && self.fork.as_ref().is_some_and(|f| f.sha == entry.sha);
+        let is_compare_base = self
+            .compare_base
+            .as_ref()
+            .is_some_and(|b| b.sha == entry.sha);
         let mut line = div()
             .id(("commit", index))
             .w_full()
@@ -1002,11 +1128,41 @@ impl HistoryView {
             .pr(px(10.))
             .relative()
             .when(selected, |d| d.bg(hsla(p.selection)))
-            .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                window.focus(&view.focus, cx);
-                view.select(index, ScrollStrategy::Nearest, cx)
-            }))
+            .when(!selected && is_compare_base, |d| {
+                d.bg(hsla(p.warning.opacity(0.14)))
+            })
+            .when(!selected && !is_compare_base, |d| {
+                d.hover(|s| s.bg(hsla(p.hover)))
+            })
+            .on_click(
+                cx.listener(move |view, event: &gpui_kit::ClickEvent, window, cx| {
+                    window.focus(&view.focus, cx);
+                    if event.modifiers().shift {
+                        if let Some(anchor_sha) = view.selected.clone() {
+                            if let Some(clicked) = view.entries.get(index).cloned() {
+                                if clicked.sha != anchor_sha {
+                                    if let Some(anchor_entry) =
+                                        view.entries.iter().find(|e| e.sha == anchor_sha).cloned()
+                                    {
+                                        view.compare_base = Some(anchor_entry);
+                                    }
+                                    let (from, to) = view.ordered_range(&anchor_sha, &clicked.sha);
+                                    view.select(index, ScrollStrategy::Nearest, cx);
+                                    cx.emit(HistoryEvent {
+                                        action: HistoryAction::Compare(DiffScope::Range {
+                                            from,
+                                            to,
+                                        }),
+                                        entry: clicked,
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    view.select(index, ScrollStrategy::Nearest, cx)
+                }),
+            )
             .when(lanes > 0, |d| {
                 d.child(
                     canvas(
@@ -1530,6 +1686,7 @@ impl Render for HistoryView {
                     })
                     .min_h(px(GRAPH_MIN_HEIGHT))
                     .child(self.header(window, cx))
+                    .children(self.compare_banner(cx))
                     .child(list),
             )
             .child(self.divider(cx))
@@ -1657,5 +1814,38 @@ fn load_graph_height() -> Option<f32> {
 impl gpui_kit::Focusable for HistoryView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+/// Order two commit SHAs chronologically as `(older, newer)` from their
+/// positions in a newest-first list (larger index = older).
+pub(super) fn order_commit_range(
+    sha_a: &str,
+    pos_a: Option<usize>,
+    sha_b: &str,
+    pos_b: Option<usize>,
+) -> (String, String) {
+    if pos_a.unwrap_or(0) > pos_b.unwrap_or(0) {
+        (sha_a.to_string(), sha_b.to_string())
+    } else {
+        (sha_b.to_string(), sha_a.to_string())
+    }
+}
+
+#[cfg(test)]
+mod compare_tests {
+    use super::*;
+
+    #[test]
+    fn orders_older_commit_first_from_newest_first_indices() {
+        // Index 5 is older than index 1 in newest-first history.
+        assert_eq!(
+            order_commit_range("older", Some(5), "newer", Some(1)),
+            ("older".into(), "newer".into())
+        );
+        assert_eq!(
+            order_commit_range("newer", Some(1), "older", Some(5)),
+            ("older".into(), "newer".into())
+        );
     }
 }

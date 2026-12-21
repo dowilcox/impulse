@@ -63,18 +63,27 @@ fn merge_target(decorations: &[RefDecoration], entry: &LogEntry) -> String {
 
 /// A commit's menu (`HistoryRowView.menu`).
 pub(super) fn commit_items(view: &Entity<HistoryView>, entry: &LogEntry, cx: &App) -> MenuSpec {
-    let (context, compare_base, decorations, entries_order) = {
+    let (context, compare_base, selected_entry, decorations, entries_order, selected_order) = {
         let history = view.read(cx);
         let position = |sha: &str| history.entries.iter().position(|e| e.sha == sha);
         let order = history
             .compare_base
             .as_ref()
             .map(|base| (position(&base.sha), position(&entry.sha)));
+        let sel_entry = history
+            .selected
+            .as_deref()
+            .and_then(|sha| history.entries.iter().find(|e| e.sha == sha).cloned());
+        let sel_order = sel_entry
+            .as_ref()
+            .map(|sel| (position(&sel.sha), position(&entry.sha)));
         (
             history.context.clone(),
             history.compare_base.clone(),
+            sel_entry,
             history.refs(entry),
             order,
+            sel_order,
         )
     };
     let current = context.branch.clone().unwrap_or_else(|| "HEAD".into());
@@ -144,14 +153,34 @@ pub(super) fn commit_items(view: &Entity<HistoryView>, entry: &LogEntry, cx: &Ap
         ),
     );
     let is_base = compare_base.as_ref().is_some_and(|b| b.sha == entry.sha);
+    if let (Some(sel), Some((sel_at, entry_at))) = (&selected_entry, selected_order) {
+        let same_as_base = compare_base.as_ref().is_some_and(|b| b.sha == sel.sha);
+        if sel.sha != entry.sha && !same_as_base {
+            let (from, to) = super::order_commit_range(&sel.sha, sel_at, &entry.sha, entry_at);
+            let sel_clone = sel.clone();
+            let entry_clone = entry.clone();
+            let view_cmp = view.clone();
+            menu = menu.item(
+                format!("Compare with selected commit ({})", sel.short_sha()),
+                move |_, cx| {
+                    let (from, to) = (from.clone(), to.clone());
+                    let (sel_clone, entry_clone) = (sel_clone.clone(), entry_clone.clone());
+                    view_cmp.update(cx, |view, cx| {
+                        view.compare_base = Some(sel_clone);
+                        cx.emit(HistoryEvent {
+                            action: HistoryAction::Compare(DiffScope::Range { from, to }),
+                            entry: entry_clone,
+                        });
+                        cx.notify();
+                    });
+                },
+            );
+        }
+    }
     if let (Some(base), Some((base_at, entry_at))) = (&compare_base, entries_order) {
         if !is_base {
             // Older → newer, by position in the (newest-first) list.
-            let (from, to) = if base_at.unwrap_or(0) > entry_at.unwrap_or(0) {
-                (base.sha.clone(), entry.sha.clone())
-            } else {
-                (entry.sha.clone(), base.sha.clone())
-            };
+            let (from, to) = super::order_commit_range(&base.sha, base_at, &entry.sha, entry_at);
             menu = menu.item(
                 format!("Compare with {} · {}", base.short_sha(), base.subject),
                 ask(

@@ -1693,8 +1693,16 @@ impl Workbench {
                     editor.update(cx, |tab, cx| tab.toggle_find(window, cx));
                 }
             }
-            // Review, History, images and tool tabs have no find, as in Swift.
-            "find" => {}
+            // In Review or History, in-diff Find (`review_view/find.rs`).
+            "find" => match self.focused_surface().cloned() {
+                Some(Surface::Review(review)) => {
+                    review.update(cx, |view, cx| view.toggle_find(window, cx));
+                }
+                Some(Surface::History(history)) => {
+                    history.update(cx, |view, cx| view.toggle_find(window, cx));
+                }
+                _ => {}
+            },
             block if crate::terminal_blocks::BLOCK_COMMANDS.contains(&block) => {
                 if let Some(terminal) = self.active_terminal().cloned() {
                     terminal.update(cx, |t, cx| t.perform_block_command(block, window, cx));

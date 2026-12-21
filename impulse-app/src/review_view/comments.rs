@@ -576,46 +576,105 @@ impl ReviewView {
 
     // MARK: Drawing
 
-    /// The header's comments menu: Send Comments to each agent, Copy
-    /// Comments as Prompt and Delete All, with this view's count.
-    pub(super) fn comments_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The header's comments handoff: when comments exist, a prominent accent
+    /// pill ("Send N comments to <Agent>" or "Copy N comments") beside the
+    /// dropdown for secondary options (`Choose agent…`, `Copy as Prompt`,
+    /// `Delete All`).
+    pub(super) fn comments_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let count = self.files.iter().map(|f| f.comments.len()).sum::<usize>();
         let total = self.comments.comments.len();
         let view = cx.entity().downgrade();
-        // Accent while there are comments, the count beside the icon in
-        // the code font (Swift's header).
         let p = &self.palette;
         let tint = if count > 0 {
             p.accent
         } else {
             p.text_secondary
         };
-        // Swift's `ChromeMenuButton`: 4 either side, at least 22 square.
+
+        let pill = (count > 0).then(|| {
+            let best_agent = crate::agent_send::best_agent_in_window(window, cx);
+            let has_agent = best_agent.is_some();
+            let noun = if count == 1 { "comment" } else { "comments" };
+            let (label, tooltip) = match &best_agent {
+                Some((name, _)) => (
+                    format!("Send {count} {noun} to {name}"),
+                    format!("Send all {count} review {noun} to {name}"),
+                ),
+                None => (
+                    format!("Copy {count} {noun}"),
+                    format!("Copy all {count} review {noun} as a prompt"),
+                ),
+            };
+            let tip: gpui_kit::SharedString = tooltip.into();
+            let view_pill = view.clone();
+            div()
+                .id("review-send-comments")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(11.))
+                .bg(hsla(p.accent.opacity(0.16)))
+                .border_1()
+                .border_color(hsla(p.accent.opacity(0.4)))
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(p.accent))
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(p.accent.opacity(0.24))))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some((_, ref terminal)) = best_agent {
+                        let prompt = view_pill
+                            .update(cx, |v, cx| v.prompt_for_agent(cx))
+                            .ok()
+                            .flatten();
+                        if let (Some(prompt), Some(workbench)) =
+                            (prompt, crate::agent_send::window_workbench(window, cx))
+                        {
+                            workbench
+                                .update(cx, |w, cx| w.send_to_agent(&prompt, terminal, window, cx));
+                            if let Some(root) = view_pill.upgrade().map(|v| v.read(cx).root.clone())
+                            {
+                                crate::agent_send::mark_reviewed(&root);
+                            }
+                        }
+                    } else {
+                        let _ = view_pill.update(cx, |v, cx| v.copy_prompt(cx));
+                    }
+                })
+                .child(icon(
+                    if has_agent { "message-square" } else { "copy" },
+                    11.5,
+                    p.accent,
+                ))
+                .child(label)
+        });
+
         let button = Button::new("review-comments")
             .ghost()
             .compact()
             .px(px(4.))
             .h(px(22.))
             .min_w(px(22.))
-            .tooltip("Review comments")
+            .tooltip("Comment options")
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .child(icon("message-square", 13., tint))
-                    .when(count > 0, |d| {
-                        d.child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::NORMAL)
-                                .text_color(hsla(tint))
-                                .child(count.to_string()),
-                        )
-                    }),
+                    .gap(px(3.))
+                    .when(count == 0, |d| d.child(icon("message-square", 13., tint)))
+                    .when(count > 0, |d| d.child(icon("chevron-down", 11., tint))),
             );
-        button.dropdown(move |window, cx| {
+        let dropdown = button.dropdown(move |window, cx| {
             let (copy, clear, send, mark) =
                 (view.clone(), view.clone(), view.clone(), view.clone());
             crate::agent_send::agent_menu_spec(
@@ -646,7 +705,15 @@ impl ReviewView {
                     let _ = clear.update(cx, |view, cx| view.confirm_clear(window, cx));
                 },
             )
-        })
+        });
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .children(pill)
+            .child(dropdown)
     }
 
     fn comment_indent(&self) -> f32 {
