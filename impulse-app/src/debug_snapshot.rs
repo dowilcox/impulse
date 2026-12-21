@@ -1709,6 +1709,7 @@ fn is_tool(surface: &Surface) -> bool {
             | Surface::Keybindings(_)
             | Surface::TaskFinish(_)
             | Surface::Problems(_)
+            | Surface::AgentActivity(_)
     )
 }
 

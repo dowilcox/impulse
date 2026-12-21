@@ -356,7 +356,8 @@ fn surface_state(surface: &Surface, with_scrollback: bool, cx: &App) -> SessionS
         | Surface::Keybindings(_)
         | Surface::Problems(_)
         | Surface::TaskFinish(_)
-        | Surface::ProjectSetup(_) => SessionSurface {
+        | Surface::ProjectSetup(_)
+        | Surface::AgentActivity(_) => SessionSurface {
             kind: "tool".into(),
             ..Default::default()
         },

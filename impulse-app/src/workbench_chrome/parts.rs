@@ -308,7 +308,14 @@ impl Workbench {
                         e.notice.clone(),
                         e.display_language.clone(),
                     ),
-                    (e.dirty, e.preview, e.tab_size, e.use_spaces, e.line_ending),
+                    (
+                        e.dirty,
+                        e.preview,
+                        e.tab_size,
+                        e.use_spaces,
+                        e.line_ending,
+                        e.breadcrumb_key(),
+                    ),
                 )
             },
             cx,

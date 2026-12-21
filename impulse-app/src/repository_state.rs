@@ -708,6 +708,28 @@ impl RepositoryStore {
         })
     }
 
+    /// Read-only version of `summary`: returns the cached summary for `dir`
+    /// if its repository root and state are already loaded.
+    pub fn summary_existing(dir: &Path, cx: &App) -> Option<RepoSummary> {
+        let store = cx.try_global::<RepositoryStore>()?;
+        let root = store
+            .roots
+            .get(dir)
+            .and_then(|r| r.as_deref())
+            .map(str::to_string)
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let state = store.states.get(&root)?.upgrade()?;
+        let snapshot = state.read(cx).snapshot.as_ref()?;
+        Some(RepoSummary {
+            root,
+            upstream: snapshot.upstream.clone(),
+            behind: snapshot.behind,
+            changed: snapshot.changed_file_count(),
+            added: snapshot.total_added(),
+            removed: snapshot.total_removed(),
+        })
+    }
+
     /// The state for a repository root, if something holds it.
     pub fn existing(root: &str, cx: &App) -> Option<Entity<RepositoryState>> {
         cx.try_global::<RepositoryStore>()?

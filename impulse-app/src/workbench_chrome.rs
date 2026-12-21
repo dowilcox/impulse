@@ -1415,12 +1415,28 @@ impl Workbench {
             .child(leading_part)
             // With `sidebar_tabs`, the sidebar lists the tabs while it's open.
             .when(!tabs_in_sidebar, |d| {
+                let pane_drop_bg = hsla(p.accent.opacity(0.18));
+                let pane_drop_border = hsla(p.accent.opacity(0.65));
                 d.child(
                     div()
+                        .id("titlebar-tab-strip-drop")
                         .relative()
                         .flex()
                         .items_center()
                         .min_w_0()
+                        .h(px(metrics::TAB_HEIGHT))
+                        .rounded(px(metrics::RADIUS))
+                        .drag_over::<crate::workbench_panes::DraggedPane>(move |style, _, _, _| {
+                            style
+                                .bg(pane_drop_bg)
+                                .border_1()
+                                .border_color(pane_drop_border)
+                        })
+                        .on_drop(cx.listener(
+                            |w, dragged: &crate::workbench_panes::DraggedPane, window, cx| {
+                                w.extract_pane_to_tab(dragged.tab_id, dragged.pane_id, window, cx);
+                            },
+                        ))
                         .child(tabs)
                         .child(tab_strip_fade),
                 )
@@ -1439,8 +1455,24 @@ impl Workbench {
                 // After the strip, so it's been laid out by then.
                 .child(self.active_tab_keeper(cx))
             })
-            // At least the trailing actions' 8 of padding (Swift's).
-            .child(div().flex_1().min_w(px(8.)).h_full())
+            // At least the trailing actions' 8 of padding (Swift's); also accepts
+            // pane drops to extract a split pane into a new tab.
+            .child(
+                div()
+                    .id("titlebar-extract-pane-drop")
+                    .flex_1()
+                    .min_w(px(8.))
+                    .h_full()
+                    .drag_over::<crate::workbench_panes::DraggedPane>({
+                        let drop_bg = hsla(p.accent.opacity(0.14));
+                        move |style, _, _, _| style.bg(drop_bg)
+                    })
+                    .on_drop(cx.listener(
+                        |w, dragged: &crate::workbench_panes::DraggedPane, window, cx| {
+                            w.extract_pane_to_tab(dragged.tab_id, dragged.pane_id, window, cx);
+                        },
+                    )),
+            )
             .child(trailing)
             .children(crate::window_frame::controls(window, p))
             .child(space(8.))

@@ -355,6 +355,8 @@ pub struct TaskInfo {
     /// A linked worktree of its repository.
     pub is_task: bool,
     pub summary: Option<String>,
+    /// First non-empty line of the task's saved brief (if any).
+    pub brief: Option<String>,
     /// Its branch is merged into its base.
     pub merged: bool,
     /// Its branch's upstream was deleted on the remote.
@@ -375,8 +377,25 @@ impl TaskInfo {
         let root = root.to_string_lossy();
         let common = branches::common_git_directory(&root);
         let is_task = common.is_some() && branches::git_directory(&root) != common;
+        let brief = if is_task {
+            common
+                .as_deref()
+                .and_then(|c| {
+                    impulse_kit::agents::task_requests::read_brief(&last_component(&root), c)
+                })
+                .and_then(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(|l| l.trim_start_matches('#').trim().to_string())
+                        .filter(|l| !l.is_empty())
+                })
+        } else {
+            None
+        };
         TaskInfo {
             summary: is_task.then(|| task_summary(&root)).flatten(),
+            brief,
             common_dir: common,
             is_task,
             ..Default::default()

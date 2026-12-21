@@ -7,6 +7,7 @@
 //! (`--install-lsp-servers` installs the managed language servers and
 //! quits; debug builds take `debug_snapshot`'s `--impulse-snapshot` flags)
 
+mod agent_activity;
 mod agent_checkpoints;
 mod agent_composer;
 mod agent_hooks;

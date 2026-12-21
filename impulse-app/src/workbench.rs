@@ -155,6 +155,8 @@ pub struct Workbench {
     pub(crate) told_lsp: std::collections::HashSet<String>,
     pub(crate) drag: Option<crate::workbench_panes::DividerDrag>,
     pub(crate) preview_drag: Option<Entity<crate::editor_tab::EditorTab>>,
+    /// Active pane header drag-over target `(tab_id, target_pane_id, zone)`.
+    pub(crate) pane_drop: Option<(u64, PaneId, impulse_kit::layout_tree::PaneDropZone)>,
     /// The sidebar's edge being dragged (`workbench_chrome`).
     pub(crate) sidebar_drag: Option<crate::workbench_chrome::SidebarDrag>,
     /// The Workspaces section's height once its handle moved (`None`: fit
@@ -214,6 +216,10 @@ pub struct Workbench {
     pub(crate) spinner: Option<gpui_kit::Task<()>>,
     /// The titlebar's agents inbox is open, as last drawn.
     pub(crate) inbox_shown: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Focus handle for the open Agents Inbox popover (keyboard navigation).
+    pub(crate) inbox_focus: FocusHandle,
+    /// Currently selected row index in the Agents Inbox popover.
+    pub(crate) inbox_selected: std::rc::Rc<std::cell::Cell<usize>>,
     /// Drawing the open inbox's ages again (`age_inbox`).
     pub(crate) inbox_ages: Option<gpui_kit::Task<()>>,
     /// Folders whose files were said to have language servers off.
@@ -337,6 +343,7 @@ impl Workbench {
             told_lsp: Default::default(),
             drag: None,
             preview_drag: None,
+            pane_drop: None,
             sidebar_drag: None,
             workspaces_height: None,
             collapsed_repositories: Default::default(),
@@ -369,6 +376,8 @@ impl Workbench {
             parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
             spinner: None,
             inbox_shown: Default::default(),
+            inbox_focus: cx.focus_handle(),
+            inbox_selected: Default::default(),
             inbox_ages: None,
             known_overlaps: Default::default(),
         }
@@ -583,6 +592,10 @@ impl Workbench {
                     cx.notify();
                 }),
                 Surface::ProjectSetup(view) => view.update(cx, |view, cx| {
+                    view.palette = self.palette.clone();
+                    cx.notify();
+                }),
+                Surface::AgentActivity(view) => view.update(cx, |view, cx| {
                     view.palette = self.palette.clone();
                     cx.notify();
                 }),
@@ -1132,13 +1145,27 @@ impl Workbench {
         let Some(tab) = self.workspace().active_tab() else {
             return;
         };
-        if !tab.is_split() {
-            let index = self.workspace().active;
-            return self.close_tab_at(index, window, cx);
+        self.close_pane(tab.id, tab.focused, window, cx);
+    }
+
+    /// Close a specific pane in `tab_id` (or the whole tab if it's the only
+    /// pane), asking first about a pin, unsaved changes and running commands.
+    pub(crate) fn close_pane(
+        &mut self,
+        tab_id: u64,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_index) = self.workspace().tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        if !self.workspace().tabs[tab_index].is_split() {
+            return self.close_tab_at(tab_index, window, cx);
         }
         let target = crate::close_flow::Target::Pane {
-            tab: tab.id,
-            pane: tab.focused,
+            tab: tab_id,
+            pane: pane_id,
         };
         self.confirm_close(
             target,
@@ -1949,11 +1976,15 @@ pub(crate) fn surface_id(surface: &Surface) -> gpui_kit::EntityId {
         Surface::TaskFinish(f) => f.entity_id(),
         Surface::Problems(p) => p.entity_id(),
         Surface::ProjectSetup(s) => s.entity_id(),
+        Surface::AgentActivity(a) => a.entity_id(),
     }
 }
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pane_drop.is_some() && !cx.has_active_drag() {
+            self.pane_drop = None;
+        }
         self.sync_git(cx);
         self.sync_editor_watch(cx);
         self.sync_tree_watch(cx);
