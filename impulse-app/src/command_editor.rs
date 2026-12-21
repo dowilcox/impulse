@@ -101,6 +101,8 @@ pub enum CommandEditorEvent {
     /// Paste with no text on the clipboard (files or an image): the owner
     /// may insert their paths.
     PasteOther,
+    /// The cursor moved without changing the text (arrows, mouse click).
+    CursorMoved,
 }
 
 impl EventEmitter<CommandEditorEvent> for CommandEditor {}
@@ -266,6 +268,9 @@ pub struct CommandEditor {
     /// Return submits (the input bar). Otherwise it adds a line and
     /// Cmd+Return (Ctrl+Return on Linux) submits (the agent composer).
     pub return_submits: bool,
+    /// When true (e.g. while a mention popup is open), Up and Down always emit
+    /// `EditorKey::Up` / `EditorKey::Down` instead of moving lines.
+    pub capture_vertical_arrows: bool,
     /// What the shell can run, with the folder relative commands start in.
     pub lookup: Option<(CommandLookup, Option<String>)>,
     pub colors: EditorColors,
@@ -302,6 +307,7 @@ impl CommandEditor {
             masked: false,
             single_line,
             return_submits: true,
+            capture_vertical_arrows: false,
             lookup: None,
             colors: EditorColors::new(theme),
             font: gpui_kit::font("JetBrains Mono"),
@@ -348,12 +354,26 @@ impl CommandEditor {
     /// cursor at the end. Undoable. Emits no `Changed`.
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         let text = text.into();
+        let end = text.len();
+        self.set_text_at(text, end, cx);
+    }
+
+    /// Replace the text (the owner's edits: history, completion), placing the
+    /// cursor at byte `offset`. Undoable. Emits no `Changed`.
+    pub fn set_text_at(&mut self, text: impl Into<String>, offset: usize, cx: &mut Context<Self>) {
+        let text = text.into();
         if text == self.text {
+            self.set_cursor(offset, cx);
             return;
         }
         self.push_undo(false);
         self.text = text;
-        self.selected = self.text.len()..self.text.len();
+        let mut offset = offset.min(self.text.len());
+        while !self.text.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        self.selected = offset..offset;
+        self.reversed = false;
         self.marked = None;
         self.show_caret();
         cx.notify();
@@ -447,7 +467,8 @@ impl CommandEditor {
         }
     }
 
-    fn cursor(&self) -> usize {
+    /// Current caret byte offset in `text()`.
+    pub fn cursor(&self) -> usize {
         if self.reversed {
             self.selected.start
         } else {
@@ -537,6 +558,7 @@ impl CommandEditor {
         self.reversed = false;
         self.typing = false;
         self.show_caret();
+        cx.emit(CommandEditorEvent::CursorMoved);
         cx.notify();
     }
 
@@ -763,11 +785,12 @@ impl CommandEditor {
             }
             "up" | "down" => {
                 let up = k.key == "up";
-                let edge = if up {
-                    self.is_on_first_line()
-                } else {
-                    self.is_on_last_line()
-                };
+                let edge = self.capture_vertical_arrows
+                    || if up {
+                        self.is_on_first_line()
+                    } else {
+                        self.is_on_last_line()
+                    };
                 if edge && !m.shift {
                     cx.emit(CommandEditorEvent::Key(if up {
                         EditorKey::Up

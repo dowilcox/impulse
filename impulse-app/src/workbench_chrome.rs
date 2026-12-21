@@ -1929,7 +1929,8 @@ impl Workbench {
         let workspace = self.workspace();
         let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
             .map_or(0, |r| r.changed);
-        let changes_label = if changed > 0 {
+        let changes_badge = (changed > 0).then(|| changed.to_string());
+        let changes_aria = if changed > 0 {
             format!("Changes {changed}")
         } else {
             "Changes".to_string()
@@ -1940,24 +1941,31 @@ impl Workbench {
                 SidebarPanel::Files,
                 "folder-tree",
                 "Files".to_string(),
+                "Files".to_string(),
+                None,
             ),
             (
                 "panel-changes",
                 SidebarPanel::Changes,
                 "git-branch",
-                changes_label,
+                "Changes".to_string(),
+                changes_aria,
+                changes_badge,
             ),
             (
                 "panel-search",
                 SidebarPanel::Search,
                 "search",
                 "Search".to_string(),
+                "Search".to_string(),
+                None,
             ),
         ];
         // Swift's DockSegmentedTabs (a ViewThatFits): every label if they
         // fit, else the selected one's, else none, the label then the
         // tooltip. A segment is 7 each side, the 12 icon, then 5 and its
-        // label; segments are 2 apart.
+        // label (and 5 + badge width when Changes has a count); segments
+        // are 2 apart.
         #[derive(Clone, Copy, PartialEq)]
         enum Labels {
             All,
@@ -1990,10 +1998,31 @@ impl Workbench {
                     .width,
             )
         };
+        let badge_width = |count: &str| {
+            let run = gpui_kit::TextRun {
+                len: count.len(),
+                font: gpui_kit::Font {
+                    weight: FontWeight::MEDIUM,
+                    ..gpui_kit::font("JetBrains Mono")
+                },
+                color: hsla(p.text),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let text_w = f32::from(
+                window
+                    .text_system()
+                    .shape_line(count.to_string().into(), px(10.), &[run], None)
+                    .width,
+            );
+            // 4pt horizontal padding on each side.
+            text_w.ceil() + 8.
+        };
         let row_width = |labels: Labels| {
             segments
                 .iter()
-                .map(|(_, panel, _, label)| {
+                .map(|(_, panel, _, label, _, badge)| {
                     let selected = self.panel == *panel;
                     14. + 12.
                         + if shows_label(labels, selected) {
@@ -2001,6 +2030,7 @@ impl Workbench {
                         } else {
                             0.
                         }
+                        + badge.as_deref().map_or(0., |b| 5. + badge_width(b))
                 })
                 .sum::<f32>()
                 + 2. * (segments.len() - 1) as f32
@@ -2022,7 +2052,7 @@ impl Workbench {
             .find(|&labels| row_width(labels) <= room)
             .unwrap_or(Labels::None);
         let mut segment_row = div().flex().flex_none().items_center().gap(px(2.));
-        for (id, panel, name, label) in segments {
+        for (id, panel, name, label, aria, badge) in segments {
             let selected = self.panel == panel;
             let labelled = shows_label(labels, selected);
             let color = if selected { p.text } else { p.text_tertiary };
@@ -2046,7 +2076,7 @@ impl Workbench {
                     .whitespace_nowrap()
                     .when(selected, |d| d.bg(hsla(p.raised)))
                     .role(gpui_kit::Role::Tab)
-                    .aria_label(label.clone())
+                    .aria_label(aria.clone())
                     .aria_selected(selected)
                     .on_click(cx.listener(move |w, _, _, cx| {
                         w.panel = panel;
@@ -2057,9 +2087,25 @@ impl Workbench {
                         if labelled {
                             d.child(label)
                         } else {
-                            d.tooltip(tooltip(label))
+                            d.tooltip(tooltip(aria))
                         }
-                    }),
+                    })
+                    .children(badge.map(|count| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .h(px(15.))
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .bg(hsla(if selected { p.accent_soft } else { p.raised }))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(if selected { p.accent } else { p.text_secondary }))
+                            .child(count)
+                    })),
             );
         }
         let show_hidden = settings.sidebar_show_hidden;

@@ -1068,6 +1068,7 @@ impl Workbench {
             let mut sheet = TaskSheet::new(root, moving, palette, workbench, trusted, window, cx);
             sheet.agent_request = Some(requester);
             sheet.command = command.to_string();
+            sheet.explicit_command = Some(command.to_string());
             sheet.outcome = Some(outcome);
             sheet.move_blocker = blocker;
             sheet.prefill(title, base, brief, window, cx);
@@ -1105,6 +1106,7 @@ impl Workbench {
             );
             sheet.agent_request = Some(requester);
             sheet.command = command.to_string();
+            sheet.explicit_command = Some(command.to_string());
             sheet.outcome = Some(outcome);
             sheet.without_asking = true;
             sheet.prefill(title, base, brief, window, cx);

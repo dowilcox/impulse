@@ -214,10 +214,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           Workbench::run_from_preview; markdown_text.rs:
                           its text, inline code at its own size) and SVG
                           preview (sanitized by impulse_kit::svg_preview)
-                          in or beside the editor (Workbench::editor_pane),
+                          in or beside the editor (Workbench::editor_pane,
+                          with EditorTab::preview_ratio and a draggable
+                          divider),
                           Settings and Keyboard Shortcuts tabs
-                          (settings_view.rs, keybindings_view.rs; shortcut
-                          overrides rebind live through
+                          (settings_view.rs, keybindings_view.rs with left
+                          category sidebar and modified/conflict filters;
+                          shortcut overrides rebind live through
                           commands::rebind_on_change), git
                           (repository_state.rs: RepositoryState per
                           repository root via RepositoryStore, refreshed by
@@ -270,7 +273,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           results and runs Replace All with Undo, reloading
                           clean editors with EditorTab::reload_from_disk),
                           tasks (tasks.rs: registry, identity, trust, prep;
-                          task_sheet.rs New Task; task_finish.rs Finish
+                          task_sheet.rs New Task, with CommandEditor Brief,
+                          @file mentions, default_task_agent and
+                          last-task-agent.json; task_finish.rs Finish
                           Task; task_cleanup.rs Archive/Undo;
                           task_sidebar.rs repository groups (collapsed by
                           their header: collapsed_repositories), merged and
@@ -364,8 +369,10 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           and the hook replies; agent_checkpoints.rs: turns
                           under refs/impulse/checkpoints/, saved in the
                           session file as agent_turns (SavedTurn);
-                          agent_integration.rs: the Agent Integration
-                          dialog; agent_notify.rs: desktop notifications by
+                          agent_integration.rs: the two-column Agent
+                          Integration dialog (background PATH detection via
+                          detect_agents_on_path and Install All Detected);
+                          agent_notify.rs: desktop notifications by
                           notify-send, or on macOS GPUI's Notification
                           Center (show_system_notification; osascript only
                           outside an app bundle), a click on one showing
@@ -388,7 +395,8 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           Problems' Fix with Agent, Review's comments menu,
                           conflicts' Ask Agent and a block's Send to Agent;
                           agent_composer.rs: the composer over an agent's
-                          TUI with @ mentions; agent_toolbelt.rs: the
+                          TUI with per-pane drafts, cursor-aware @ mentions
+                          and clipboard image/file paste; agent_toolbelt.rs: the
                           toolbelt under its terminal, Review Turn, the
                           Turns menu with Restore and the Subagents menu;
                           agent_tasks.rs: `impulse

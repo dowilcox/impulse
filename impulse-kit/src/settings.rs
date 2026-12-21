@@ -156,6 +156,8 @@ settings! {
     terminal_editor_integration: bool = "terminal_editor_integration" => false,
     /// Open the composer when the focused terminal's agent asks for input.
     agent_composer_auto_show: bool = "agent_composer_auto_show" => false,
+    /// Default agent command in New Task ("" remembers last choice, or "Just a terminal").
+    default_task_agent: String = "default_task_agent" => String::new(),
     /// Notify when two of a repository's workspaces start changing the same files.
     task_overlap_notify: bool = "task_overlap_notify" => true,
     agent_hook_task_summary: bool = "agent_hook_task_summary" => true,
@@ -1051,6 +1053,9 @@ pub fn catalog() -> Vec<SettingItem> {
             Some("git commit and friends open files in an Impulse tab.")),
         toggle("agent_composer_auto_show", "Open the composer when an agent needs input", Terminal, "Agents",
             Some("In the focused terminal, so you can answer without clicking into the agent.")),
+        other("default_task_agent", "Default agent for new tasks", Terminal, "Agents",
+            Control::Text { placeholder: "Remember last (e.g. claude, codex, agy)" },
+            Some("Agent command to pre-select in New Task when found on PATH. Leave empty to remember your last choice.")),
         toggle("task_overlap_notify", "Notify when tasks change the same files", Terminal, "Agents",
             Some("Once per pair of workspaces, when the main checkout or a task starts changing files another one changes.")),
         toggle("agent_hook_task_summary", "Tell agents about other tasks when they start", Terminal, "Agents",
@@ -1385,6 +1390,14 @@ mod tests {
         let schema = json_schema();
         assert_eq!(schema["properties"]["font_size"]["maximum"], json!(72));
         assert_eq!(schema["properties"]["font_size"]["default"], json!(14));
+        assert_eq!(
+            schema["properties"]["default_task_agent"]["type"],
+            json!("string")
+        );
+        assert_eq!(
+            schema["properties"]["default_task_agent"]["default"],
+            json!("")
+        );
         assert!(schema["properties"]["color_scheme"]["enum"]
             .as_array()
             .unwrap()

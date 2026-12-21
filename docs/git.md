@@ -40,7 +40,7 @@ If the active folder isn't inside a repository, the Changes panel says "Not a gi
 
 ## The Changes panel
 
-The Changes panel is the left-dock panel for staging, committing and the everyday git commands. Show it with **Git ▸ Show Changes** (⌃⇧G), or click **Changes** at the top of the left dock (it reads "Changes 3" when three files have changed). Pressing ⌃⇧G again while the panel has the keyboard takes you back to the tab you were working in.
+The Changes panel is the left-dock panel for staging, committing and the everyday git commands. Show it with **Git ▸ Show Changes** (⌃⇧G), or click **Changes** at the top of the left dock (a numeric badge shows how many files have changed even when the sidebar is narrow). Pressing ⌃⇧G again while the panel has the keyboard takes you back to the tab you were working in.
 
 ![The Changes panel for trailhead: the branch header, Staged with src/lib/cache.ts, Changes with src/forecast.ts and src/server.ts, Untracked with src/lib/metrics.ts and test/metrics.test.ts, and the commit composer at the bottom](images/git-changes-panel.png)
 

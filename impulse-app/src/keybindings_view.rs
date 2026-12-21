@@ -10,8 +10,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, FontWeight, Keystroke,
-    KeystrokeEvent, MouseButton, SharedString, Subscription, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable as _, FontWeight,
+    Keystroke, KeystrokeEvent, MouseButton, SharedString, Subscription, Window,
 };
 use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::keybindings::{self, Builtin, Platform, Shortcut, BUILTINS, UNBOUND};
@@ -20,11 +20,58 @@ use impulse_kit::settings::CustomKeybinding;
 use crate::settings_store::SettingsStore;
 use crate::settings_view::{add_button, icon_button, mono_field, set_unless_editing, MONO_FONT};
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
+use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind, ChromeCheckbox};
 use crate::workspace::Surface;
 
 /// What the next key press is recorded for.
 const SEARCH: &str = "search";
+
+/// Sidebar category selection for Keyboard Shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutCategory {
+    All,
+    Group(&'static str),
+    Custom,
+}
+
+impl ShortcutCategory {
+    fn all_entries() -> Vec<Self> {
+        let mut out = vec![Self::All];
+        for b in BUILTINS {
+            let entry = Self::Group(b.category);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        out.push(Self::Custom);
+        out
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "All Shortcuts",
+            Self::Group(name) => name,
+            Self::Custom => "Run in Terminal",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::All => "keyboard",
+            Self::Group("Tabs") => "layers",
+            Self::Group("Panes") => "columns-2",
+            Self::Group("Blocks") => "square-terminal",
+            Self::Group("Terminal") => "terminal",
+            Self::Group("Editor") => "file-code",
+            Self::Group("Navigation") => "command",
+            Self::Group("Git") => "git-branch",
+            Self::Group("Font") => "wrap-text",
+            Self::Group("App") => "sliders-horizontal",
+            Self::Group(_) => "keyboard",
+            Self::Custom => "play",
+        }
+    }
+}
 
 /// Shortcuts that can't be changed: on the Mac the standard menu items
 /// (and the Window menu's Tab 1 to 9), elsewhere the editing keys every
@@ -125,6 +172,9 @@ pub struct KeybindingsView {
     pub(crate) palette: ChromePalette,
     pub(crate) focus: FocusHandle,
     search: Entity<InputState>,
+    category: ShortcutCategory,
+    only_modified: bool,
+    only_conflicts: bool,
     /// The shortcut typed into the search (display form).
     key_filter: Option<String>,
     /// What the next key press is recorded for: a command id, "custom:N",
@@ -176,6 +226,9 @@ impl KeybindingsView {
             palette,
             focus,
             search,
+            category: ShortcutCategory::All,
+            only_modified: false,
+            only_conflicts: false,
             key_filter: None,
             recording: None,
             notice: None,
@@ -315,25 +368,62 @@ impl KeybindingsView {
         self.search.read(cx).value().trim().to_lowercase()
     }
 
+    fn is_searching(&self, cx: &App) -> bool {
+        !self.query(cx).is_empty() || self.key_filter.is_some()
+    }
+
+    fn has_conflict(
+        own: &str,
+        shown: Option<&String>,
+        conflicts: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> bool {
+        shown
+            .and_then(|key| conflicts.get(key))
+            .is_some_and(|list| list.iter().any(|other| other != own))
+    }
+
     /// Commands shown, in their categories.
-    fn groups(&self, cx: &App) -> Vec<(&'static str, Vec<(usize, &'static Builtin)>)> {
+    fn groups(
+        &self,
+        conflicts: &std::collections::BTreeMap<String, Vec<String>>,
+        cx: &App,
+    ) -> Vec<(&'static str, Vec<(usize, &'static Builtin)>)> {
         let overrides = &SettingsStore::get(cx).keybinding_overrides;
         let platform = Platform::current();
         let query = self.query(cx);
+        let searching = self.is_searching(cx);
+        if !searching && self.category == ShortcutCategory::Custom {
+            return Vec::new();
+        }
         let mut groups: Vec<(&'static str, Vec<(usize, &'static Builtin)>)> = Vec::new();
         for (index, binding) in BUILTINS.iter().enumerate() {
-            let shown =
-                keybindings::display_for(binding.id, overrides, platform).unwrap_or_default();
+            if !searching {
+                if let ShortcutCategory::Group(selected_cat) = self.category {
+                    if binding.category != selected_cat {
+                        continue;
+                    }
+                }
+            }
+            if self.only_modified && !overrides.contains_key(binding.id) {
+                continue;
+            }
+            let shown_opt = keybindings::display_for(binding.id, overrides, platform);
+            if self.only_conflicts && !Self::has_conflict(binding.id, shown_opt.as_ref(), conflicts)
+            {
+                continue;
+            }
+            let shown = shown_opt.unwrap_or_default();
             if self.key_filter.as_ref().is_some_and(|k| *k != shown) {
                 continue;
             }
-            if !query.is_empty()
-                && !(binding.description.to_lowercase().contains(&query)
+            if !query.is_empty() {
+                let matches = binding.description.to_lowercase().contains(&query)
                     || binding.id.contains(&query)
                     || binding.category.to_lowercase().contains(&query)
-                    || shown.to_lowercase().contains(&query))
-            {
-                continue;
+                    || shown.to_lowercase().contains(&query);
+                if !matches {
+                    continue;
+                }
             }
             match groups.iter_mut().find(|(c, _)| *c == binding.category) {
                 Some((_, items)) => items.push((index, binding)),
@@ -341,6 +431,47 @@ impl KeybindingsView {
             }
         }
         groups
+    }
+
+    fn modified_count(&self, category: ShortcutCategory, cx: &App) -> usize {
+        let settings = SettingsStore::get(cx);
+        match category {
+            ShortcutCategory::All => {
+                settings.keybinding_overrides.len() + settings.custom_keybindings.len()
+            }
+            ShortcutCategory::Group(cat) => BUILTINS
+                .iter()
+                .filter(|b| b.category == cat && settings.keybinding_overrides.contains_key(b.id))
+                .count(),
+            ShortcutCategory::Custom => settings.custom_keybindings.len(),
+        }
+    }
+
+    fn total_conflicts(
+        &self,
+        conflicts: &std::collections::BTreeMap<String, Vec<String>>,
+        cx: &App,
+    ) -> usize {
+        let settings = SettingsStore::get(cx);
+        let platform = Platform::current();
+        let builtin_count = BUILTINS
+            .iter()
+            .filter(|b| {
+                let shown =
+                    keybindings::display_for(b.id, &settings.keybinding_overrides, platform);
+                Self::has_conflict(b.id, shown.as_ref(), conflicts)
+            })
+            .count();
+        let custom_count = settings
+            .custom_keybindings
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                let shown = Shortcut::parse(&c.key).map(|s| s.display(platform));
+                Self::has_conflict(&format!("custom:{i}"), shown.as_ref(), conflicts)
+            })
+            .count();
+        builtin_count + custom_count
     }
 
     /// Shared shortcuts (by display form), including the ones that can't
@@ -394,46 +525,54 @@ impl KeybindingsView {
 
     // MARK: Drawing
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(
+        &self,
+        conflicts: &std::collections::BTreeMap<String, Vec<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = &self.palette;
+        let searching = self.is_searching(cx);
         let recording_search = self.recording.as_deref() == Some(SEARCH);
-        div()
+        let conflict_count = self.total_conflicts(conflicts, cx);
+        let mut column = div()
             .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(210.))
             .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .h(px(52.))
-            .px(px(28.))
+            .h_full()
+            .p(px(12.))
             .bg(hsla(p.panel))
-            .border_b_1()
-            .border_color(hsla(p.hairline))
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(p.text))
-                    .child("Keyboard Shortcuts"),
-            )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .h(px(28.))
                     .pl(px(8.))
+                    .mb(px(6.))
                     .rounded(px(metrics::RADIUS))
                     .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(
+                        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                            p.focus_ring
+                        } else {
+                            p.raised
+                        },
+                    ))
                     .child(icon("search", 12., p.text_tertiary))
                     .children(self.key_filter.clone().map(|filter| {
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(3.))
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
-                                    .text_size(px(12.))
+                                    .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(hsla(p.accent))
                                     .child(filter),
@@ -451,7 +590,8 @@ impl KeybindingsView {
                     }))
                     .child(
                         div()
-                            .w(px(200.))
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(12.5))
                             .child(Input::new(&self.search).appearance(false).small()),
                     ),
@@ -459,6 +599,7 @@ impl KeybindingsView {
             .child(
                 div()
                     .id("search-by-keys")
+                    .mb(px(8.))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|view, _, window, cx| {
@@ -466,23 +607,114 @@ impl KeybindingsView {
                             view.start_recording(SEARCH.into(), window, cx);
                         }),
                     )
-                    .child(chrome_button(
-                        "search-by-keys-button",
-                        if recording_search {
-                            "Press keys\u{2026}"
-                        } else {
-                            "Search by keys"
-                        },
-                        None,
-                        if recording_search {
-                            ButtonKind::Primary
-                        } else {
-                            ButtonKind::Secondary
-                        },
-                        false,
-                        &self.palette,
-                    )),
-            )
+                    .child(
+                        chrome_button(
+                            "search-by-keys-button",
+                            if recording_search {
+                                "Press keys\u{2026}"
+                            } else {
+                                "Search by keys"
+                            },
+                            Some("keyboard"),
+                            if recording_search {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Secondary
+                            },
+                            false,
+                            &self.palette,
+                        )
+                        .w_full()
+                        .justify_center(),
+                    ),
+            );
+        for (index, category) in ShortcutCategory::all_entries().into_iter().enumerate() {
+            let selected = !searching && self.category == category;
+            let modified = self.modified_count(category, cx);
+            column = column.child(
+                div()
+                    .id(("kb-category", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(metrics::RADIUS))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(hsla(p.selection)))
+                    .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.category = category;
+                        if !view.query(cx).is_empty() {
+                            view.search
+                                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        }
+                        view.key_filter = None;
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        category.icon(),
+                        13.,
+                        if selected { p.accent } else { p.text_secondary },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .text_color(hsla(p.text))
+                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(category.title()),
+                    )
+                    .when(modified > 0 && category != ShortcutCategory::All, |d| {
+                        d.child(
+                            div()
+                                .id(("kb-modified-count", index))
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.))
+                                .text_color(hsla(p.accent))
+                                .child(modified.to_string()),
+                        )
+                    }),
+            );
+        }
+        let conflict_label: SharedString = if conflict_count > 0 {
+            format!("Only conflicts ({conflict_count})").into()
+        } else {
+            "Only conflicts".into()
+        };
+        column.child(div().flex_1()).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .pt(px(6.))
+                .child(
+                    ChromeCheckbox::new("keybindings-only-modified")
+                        .checked(self.only_modified)
+                        .label("Only modified")
+                        .small()
+                        .label_style(11.5, p.text_secondary)
+                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                            view.only_modified = *checked;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    ChromeCheckbox::new("keybindings-only-conflicts")
+                        .checked(self.only_conflicts)
+                        .label(conflict_label)
+                        .small()
+                        .label_style(11.5, p.text_secondary)
+                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                            view.only_conflicts = *checked;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
     /// The recorded (or recording) shortcut; click to record.
@@ -654,7 +886,46 @@ impl KeybindingsView {
     ) -> Vec<AnyElement> {
         let p = self.palette.clone();
         let platform = Platform::current();
+        let query = self.query(cx);
+        let searching = self.is_searching(cx);
         let custom = SettingsStore::get(cx).custom_keybindings.clone();
+        let visible_rows: Vec<(usize, &CustomRow, &CustomKeybinding, Option<String>)> = self
+            .custom
+            .iter()
+            .zip(&custom)
+            .enumerate()
+            .filter_map(|(index, (row, binding))| {
+                let target = format!("custom:{index}");
+                let shown = Shortcut::parse(&binding.key).map(|s| s.display(platform));
+                if self.only_conflicts && !Self::has_conflict(&target, shown.as_ref(), conflicts) {
+                    return None;
+                }
+                if let Some(filter) = &self.key_filter {
+                    if shown.as_ref() != Some(filter) {
+                        return None;
+                    }
+                }
+                if !query.is_empty() {
+                    let matches = binding.name.to_lowercase().contains(&query)
+                        || binding.command.to_lowercase().contains(&query)
+                        || shown
+                            .as_deref()
+                            .is_some_and(|s| s.to_lowercase().contains(&query));
+                    if !matches {
+                        return None;
+                    }
+                }
+                Some((index, row, binding, shown))
+            })
+            .collect();
+        let show_section = match self.category {
+            ShortcutCategory::Custom => true,
+            ShortcutCategory::All => !self.only_conflicts || !visible_rows.is_empty(),
+            ShortcutCategory::Group(_) => searching && !visible_rows.is_empty(),
+        };
+        if !show_section {
+            return Vec::new();
+        }
         let mut out = vec![
             div()
                 .flex()
@@ -688,9 +959,8 @@ impl KeybindingsView {
                 )
                 .into_any_element(),
         ];
-        for (index, (row, binding)) in self.custom.iter().zip(&custom).enumerate() {
+        for (index, row, _, shown) in visible_rows {
             let target = format!("custom:{index}");
-            let shown = Shortcut::parse(&binding.key).map(|s| s.display(platform));
             out.push(
                 div()
                     .flex()
@@ -757,20 +1027,57 @@ fn set_shortcut(shortcut: Option<Shortcut>, target: &str, cx: &mut App) {
 }
 
 impl Render for KeybindingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let conflicts = self.conflicts(cx);
+        let searching = self.is_searching(cx);
+        let groups = self.groups(&conflicts, cx);
+        let custom = self.custom_section(&conflicts, cx);
+        let page_title = if searching {
+            "Results"
+        } else if self.category == ShortcutCategory::All {
+            "Keyboard Shortcuts"
+        } else {
+            self.category.title()
+        };
         let mut list = div()
             .flex()
             .flex_col()
             .w_full()
             .max_w(px(860.))
+            .mx_auto()
             .px(px(28.))
-            .pb(px(24.));
-        for (category, items) in self.groups(cx) {
+            .py(px(22.))
+            .child(
+                div()
+                    .pb(px(10.))
+                    .text_size(px(18.))
+                    .line_height(px(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(p.text))
+                    .child(page_title),
+            );
+        if groups.is_empty() && custom.is_empty() {
+            let empty_text = if self.only_conflicts {
+                "No shortcut conflicts.".to_string()
+            } else if self.only_modified {
+                "No modified shortcuts.".to_string()
+            } else if let Some(filter) = &self.key_filter {
+                format!("No shortcuts bound to {filter}.")
+            } else {
+                format!("No shortcuts match \u{201c}{}\u{201d}.", self.query(cx))
+            };
             list = list.child(
                 div()
-                    .pt(px(16.))
+                    .text_size(px(12.5))
+                    .text_color(hsla(p.text_secondary))
+                    .child(empty_text),
+            );
+        }
+        for (category, items) in groups {
+            list = list.child(
+                div()
+                    .pt(px(14.))
                     .pb(px(4.))
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -783,13 +1090,12 @@ impl Render for KeybindingsView {
                     .child(div().h(px(1.)).bg(hsla(p.hairline)));
             }
         }
-        list = list.children(self.custom_section(&conflicts, cx));
+        list = list.children(custom);
         div()
             .id("keybindings")
             .track_focus(&self.focus)
             .key_context("Keybindings")
             .flex()
-            .flex_col()
             .size_full()
             .bg(hsla(p.content))
             // A click anywhere but the recording chip stops recording.
@@ -801,13 +1107,16 @@ impl Render for KeybindingsView {
                     }
                 }),
             )
-            .child(self.header(cx))
+            .child(self.sidebar(&conflicts, window, cx))
+            .child(div().w(px(1.)).h_full().flex_none().bg(hsla(p.hairline)))
             .child(
                 div()
                     .id("keybindings-list")
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .overflow_y_scrollbar()
+                    .bg(hsla(p.content))
                     .child(list),
             )
     }

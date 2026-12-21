@@ -153,6 +153,7 @@ pub struct Workbench {
     /// Language-server problems already told (each is said once).
     pub(crate) told_lsp: std::collections::HashSet<String>,
     pub(crate) drag: Option<crate::workbench_panes::DividerDrag>,
+    pub(crate) preview_drag: Option<Entity<crate::editor_tab::EditorTab>>,
     /// The sidebar's edge being dragged (`workbench_chrome`).
     pub(crate) sidebar_drag: Option<crate::workbench_chrome::SidebarDrag>,
     /// The Workspaces section's height once its handle moved (`None`: fit
@@ -169,6 +170,7 @@ pub struct Workbench {
     pub(crate) workspaces_drag: Option<(f32, f32)>,
     pub(crate) workspaces_scroll: gpui_kit::ScrollHandle,
     pub(crate) split_bounds: crate::workbench_panes::SplitBounds,
+    pub(crate) preview_bounds: crate::workbench_panes::PreviewBounds,
     /// The size of the area a tab's panes share, as last drawn.
     pub(crate) content_size: Rc<std::cell::Cell<Option<gpui_kit::Size<gpui_kit::Pixels>>>>,
     /// `impulse edit` requests waiting for their editor to close.
@@ -333,6 +335,7 @@ impl Workbench {
             lsp_progress: Vec::new(),
             told_lsp: Default::default(),
             drag: None,
+            preview_drag: None,
             sidebar_drag: None,
             workspaces_height: None,
             collapsed_repositories: Default::default(),
@@ -340,6 +343,7 @@ impl Workbench {
             workspaces_drag: None,
             workspaces_scroll: gpui_kit::ScrollHandle::new(),
             split_bounds: Default::default(),
+            preview_bounds: Default::default(),
             content_size: Default::default(),
             pending_edits: Vec::new(),
             theme_override: args.theme.clone(),

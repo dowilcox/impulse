@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui_kit::{
     canvas, deferred, div, prelude::*, px, relative, size, AnyElement, App, Bounds, Context,
-    Entity, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window,
+    CursorStyle, Entity, EntityId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Window,
 };
 use impulse_kit::layout_tree::{LayoutRect, LayoutTree, PaneDirection, SplitAxis};
 
@@ -29,6 +29,9 @@ const RESIZE_STEP: f64 = 0.05;
 
 /// Where each split of each tab was drawn, for turning a drag into a ratio.
 pub type SplitBounds = Rc<RefCell<HashMap<(u64, Vec<usize>), Bounds<Pixels>>>>;
+
+/// Where each side-by-side editor/preview pane was drawn, for dragging its divider.
+pub type PreviewBounds = Rc<RefCell<HashMap<EntityId, Bounds<Pixels>>>>;
 
 /// A tab with terminals not sized to their panes yet.
 struct UnfittedTab {
@@ -289,7 +292,7 @@ impl Workbench {
         }
         let body: AnyElement = match surface {
             Surface::Terminal(t) => t.clone().into_any_element(),
-            Surface::Editor(e) => Self::editor_pane(e, window, cx),
+            Surface::Editor(e) => self.editor_pane(e, window, cx),
             Surface::Review(r) => fill(r, window),
             Surface::History(h) => fill(h, window),
             Surface::Image(i) => i.clone().into_any_element(),
@@ -331,35 +334,98 @@ impl Workbench {
     /// cached view of the pane's: GPUI draws whatever is inside a view that
     /// changed anew, so a preview inside the editor's would be drawn again
     /// at each blink of the caret.
-    fn editor_pane(editor: &Entity<EditorTab>, window: &Window, cx: &App) -> AnyElement {
+    fn editor_pane(
+        &self,
+        editor: &Entity<EditorTab>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let fill = || gpui_kit::StyleRefinement::default().size_full();
         match editor.read(cx).shown_preview() {
             None => kept(editor, fill(), window),
             Some((preview, false)) => kept(&preview, fill(), window),
-            // The editor on the left half, the preview from 1 pt past the
-            // middle, as the Swift tab lays them out (no rule between
-            // them).
-            Some((preview, true)) => div()
-                .flex()
-                .size_full()
-                .child(kept(
-                    editor,
-                    gpui_kit::StyleRefinement::default()
-                        .flex_none()
-                        .w(relative(0.5))
-                        .h_full(),
-                    window,
-                ))
-                .child(div().flex_none().w(px(1.)).h_full())
-                .child(kept(
-                    &preview,
-                    gpui_kit::StyleRefinement::default()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full(),
-                    window,
-                ))
-                .into_any_element(),
+            Some((preview, true)) => {
+                let ratio = editor.read(cx).preview_ratio;
+                let id = editor.entity_id();
+                let bounds = self.preview_bounds.clone();
+                let drag_editor = editor.clone();
+                div()
+                    .flex()
+                    .relative()
+                    .size_full()
+                    .child(
+                        canvas(
+                            move |b, _, _| {
+                                bounds.borrow_mut().insert(id, b);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(kept(
+                        editor,
+                        gpui_kit::StyleRefinement::default()
+                            .flex_none()
+                            .w(relative(ratio))
+                            .h_full(),
+                        window,
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .relative()
+                            .w(px(GAP))
+                            .h_full()
+                            .bg(hsla(self.palette.hairline))
+                            .child(
+                                deferred(
+                                    div()
+                                        .id(gpui_kit::ElementId::Name(
+                                            format!("preview-divider-{id:?}").into(),
+                                        ))
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(-3.))
+                                        .w(px(GAP + 6.))
+                                        .cursor(CursorStyle::ResizeLeftRight)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |workbench,
+                                                      e: &gpui_kit::MouseDownEvent,
+                                                      _,
+                                                      cx| {
+                                                    cx.stop_propagation();
+                                                    if e.click_count >= 2 {
+                                                        drag_editor.update(cx, |tab, _| {
+                                                            tab.set_preview_ratio(
+                                                                EditorTab::PREVIEW_RATIO_DEFAULT,
+                                                            );
+                                                        });
+                                                        cx.notify();
+                                                    } else {
+                                                        workbench.preview_drag =
+                                                            Some(drag_editor.clone());
+                                                    }
+                                                },
+                                            ),
+                                        ),
+                                )
+                                .with_priority(1),
+                            ),
+                    )
+                    .child(kept(
+                        &preview,
+                        gpui_kit::StyleRefinement::default()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full(),
+                        window,
+                    ))
+                    .into_any_element()
+            }
         }
     }
 
@@ -383,6 +449,9 @@ impl Workbench {
             return;
         }
         if self.drag_workspaces(event, window, cx) {
+            return;
+        }
+        if self.drag_preview_divider(event, cx) {
             return;
         }
         let Some(drag) = self.drag.clone() else {
@@ -430,8 +499,34 @@ impl Workbench {
         }
     }
 
+    fn drag_preview_divider(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = self.preview_drag.clone() else {
+            return false;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.preview_drag = None;
+            return true;
+        }
+        let Some(container) = self
+            .preview_bounds
+            .borrow()
+            .get(&editor.entity_id())
+            .copied()
+        else {
+            return true;
+        };
+        let available = (f32::from(container.size.width) - GAP).max(1.0);
+        let ratio = f32::from(event.position.x - container.origin.x) / available;
+        let changed = editor.update(cx, |tab, _| tab.set_preview_ratio(ratio));
+        if changed {
+            cx.notify();
+        }
+        true
+    }
+
     pub(crate) fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.drag = None;
+        self.preview_drag = None;
         self.workspaces_drag = None;
         self.end_sidebar_drag(cx);
     }
