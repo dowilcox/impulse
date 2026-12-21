@@ -2,6 +2,22 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.7.1
+
+Fixes for Antigravity (`agy`) integration found in real-world use.
+
+### Improvements
+
+- New Task now launches Antigravity in task worktrees with `--add-dir <common-git-dir>` (with or without a brief), so `git` commands inside `agy`'s sandbox can reach the repository's `.git/worktrees/` metadata without bypassing the sandbox.
+- Impulse's merge guard (`force_ask`) for Antigravity now marks the tab **Needs your input** until the command finishes or the next model call runs.
+
+### Fixes
+
+- Antigravity's lazy `SessionStart` hook no longer splits the first turn (interactive or `--prompt-interactive=`) into an empty ~100–300 ms turn before the real turn.
+- Antigravity `Stop` hooks that omit `fullyIdle` (proto3 JSON default `false`) now keep background subagents running instead of ending the turn early, and active subagent hooks refresh the 5-minute silence timeout so long-running subagents don't expire the parent turn.
+- Isolated Antigravity subagents (`Workspace: "branch"` or `"share"`) are no longer treated as sharing the checkout or triggering false clash warnings.
+- Failed `invoke_subagent` calls now clear their pending launch state, finished Antigravity subagents drop stale queued notes on `Stop`, and `run_command`'s `Cwd` argument is honored when checking merges and dependency changes.
+
 ## 1.7.0
 
 This release adds Antigravity.
