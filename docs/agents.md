@@ -148,8 +148,9 @@ Agent prompts in a terminal are awkward for long or multi-line messages. The com
 
 1. Focus the agent's terminal and press ⌘I (**File ▸ Compose Message to Agent**, **Compose Message to Agent** in the palette, or **Compose** on the toolbelt).
 2. Type your message. Return starts a new line.
-3. Type `@` and part of a file name to mention a file from the workspace. Choose with ↑ and ↓, then press Tab (or click) to insert its path, such as `@src/lib/units.ts`.
-4. Press ⌘↩ to send. Impulse pastes the message into the agent's prompt and presses Return, then closes the composer and puts focus back in the terminal.
+3. Type `@` anywhere in your message (at the start of the text, or after whitespace, a new line, `(` or `[`) and part of a file name to mention a file from the workspace. Choose with ↑ and ↓, then press Tab (or click) to insert `@path ` at the cursor.
+4. Paste an image or copied files (⌘V / Ctrl+V) to insert their file paths at the cursor.
+5. Press ⌘↩ to send. Impulse pastes the message into the agent's prompt and presses Return, then closes the composer and puts focus back in the terminal.
 
 | Key    | In the composer                                                              |
 | ------ | ---------------------------------------------------------------------------- |
@@ -162,7 +163,7 @@ Agent prompts in a terminal are awkward for long or multi-line messages. The com
 | Esc    | Close the mention list, or close the composer and return to the terminal     |
 | ⌘I     | Close the composer                                                           |
 
-The composer keeps an unsent draft when you close it. It works over any program that has taken over the terminal, not only agents. In a terminal where the input bar is showing (no program has taken over), ⌘I focuses the input bar instead.
+The composer keeps an unsent draft per terminal pane when you close it, while sent-message history (↑ / ↓) is shared across panes. It works over any program that has taken over the terminal, not only agents. In a terminal where the input bar is showing (no program has taken over), ⌘I focuses the input bar instead.
 
 To have the composer open on its own when the focused agent asks for input, turn on **Open the composer when an agent needs input** (`agent_composer_auto_show`) in Settings ▸ Terminal ▸ Agents. It's off by default. See [Settings and themes](settings-and-themes.md).
 
@@ -243,11 +244,11 @@ The hooks call the `impulse` command-line tool through the `IMPULSE_CLI` environ
 
 ![The Agent Integration sheet on Hooks, with Claude Code and "All projects" selected, "Not installed ~/.claude/settings.json", and a preview of the lines that will be added](images/agents-hooks-sheet.png)
 
-1. Run **Install Agent Hooks…** from the command palette, or click **Agent hooks give exact status…** at the bottom of the agent list. The Agent Integration sheet opens on **Hooks** (its other half sets up [Impulse's MCP server](#impulses-mcp-server)).
-2. Choose **Claude Code**, **Codex**, **opencode**, **Pi**, **Oh My Pi** or **Antigravity**.
+1. Run **Install Agent Hooks…** from the command palette, or click **Agent hooks give exact status…** at the bottom of the agent list. The Agent Integration sheet opens with the list of agents on the left (each showing a live status dot and a **detected** badge when its CLI is found on `PATH`) and the **Hooks | MCP Server** switcher and preview on the right.
+2. Choose **Claude Code**, **Codex**, **opencode**, **Pi**, **Oh My Pi** or **Antigravity** (or **Other** at the bottom for a generic MCP snippet).
 3. For Claude Code, choose **All projects** or **This project only** (only available when the window is in a git repository). The others' are for all projects.
-4. Check the status line ("Installed" or "Not installed", and the file that will change) and the preview of the change: added lines are marked `+`, removed lines `-`.
-5. Click **Install Hooks**. Impulse shows "Installed Claude Code hooks. Restart running agents to pick them up."
+4. Check the status line ("Installed", "Out of date", or "Not installed", and the file that will change) and the preview of the change: added lines are marked `+`, removed lines `-`.
+5. Click **Install Hooks** (or **Install All Detected** to install missing or outdated integrations for every detected agent on `PATH` in one step). Impulse shows a confirmation toast.
 6. Quit and restart any agents that were already running.
 
 Before writing, Impulse saves the previous version of the file beside it as `<file>.impulse-backup`. If the file is a symlink (as with many dotfile managers), Impulse writes through the link.

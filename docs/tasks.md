@@ -72,7 +72,13 @@ You can type any other base git understands: a local branch (`main`), a remote b
 
 #### Start
 
-What runs in the task's first terminal. **Just a terminal** (the default) opens a shell and nothing else. The rest of the list is every supported agent that Impulse finds on your login shell's `PATH`, by its display name: Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`), Aider (`aider`), opencode (`opencode`), Amp (`amp`), Copilot CLI (`copilot`), Cursor Agent (`cursor-agent`), Goose (`goose`), Qwen Code (`qwen`), Crush (`crush`) and Pi (`pi`). Agents that aren't installed don't appear. The agent starts with no arguments; type your first prompt into it once it's running.
+What runs in the task's first terminal. **Just a terminal** opens a shell and nothing else. The rest of the list is every supported agent that Impulse finds on your login shell's `PATH`, by its display name: Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`), Aider (`aider`), opencode (`opencode`), Amp (`amp`), Copilot CLI (`copilot`), Cursor Agent (`cursor-agent`), Goose (`goose`), Qwen Code (`qwen`), Crush (`crush`), Pi (`pi`), Oh My Pi (`omp`) and Antigravity (`agy`). Agents that aren't installed don't appear.
+
+New Task pre-selects **Default agent for new tasks** (`default_task_agent` in Settings ▸ Terminal ▸ Agents) when set and found on `PATH`, otherwise remembers your last choice (falling back to **Just a terminal**).
+
+#### Brief
+
+Whenever an agent is chosen under **Start**, the **Brief** editor opens so you can write the agent's first prompt right away before the task is created. When **Just a terminal** is selected, click **Add note / brief** to attach a saved task note. Type `@` to fuzzy-mention files from the repository (↑/↓ choose, Tab inserts). Plain Return inserts a new line; press ⌘↩ (Ctrl+↩ on Linux) to create the task.
 
 #### Move uncommitted files
 
