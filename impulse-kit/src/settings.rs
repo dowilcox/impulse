@@ -216,6 +216,7 @@ settings! {
     tab_width: i64 = "tab_width" => 4,
     use_spaces: bool = "use_spaces" => true,
     show_line_numbers: bool = "show_line_numbers" => true,
+    editor_breadcrumbs: bool = "editor_breadcrumbs" => true,
     show_right_margin: bool = "show_right_margin" => true,
     right_margin_position: i64 = "right_margin_position" => 120,
     word_wrap: bool = "word_wrap" => false,
@@ -262,6 +263,8 @@ settings! {
     terminal_input_chips: String = "terminal_input_chips" => "divergent".into(),
     // -- Tabs --
     sidebar_tabs: bool = "sidebar_tabs" => false,
+    /// splits, always or never.
+    pane_headers: String = "pane_headers" => "splits".into(),
     // -- Editor (additional) --
     editor_line_height: i64 = "editor_line_height" => 0,
     editor_auto_closing_brackets: String = "editor_auto_closing_brackets" => "languageDefined".into(),
@@ -332,6 +335,9 @@ impl Settings {
         }
         if !["type", "run", "off"].contains(&self.agent_terminal_commands.as_str()) {
             self.agent_terminal_commands = "type".into();
+        }
+        if !["splits", "always", "never"].contains(&self.pane_headers.as_str()) {
+            self.pane_headers = "splits".into();
         }
         self.window_width = self.window_width.clamp(400, 10000);
         self.window_height = self.window_height.clamp(300, 10000);
@@ -975,6 +981,9 @@ pub fn catalog() -> Vec<SettingItem> {
         toggle("check_for_updates", "Check for updates on launch", General, "Startup", none),
         toggle("confirm_close_warnings", "Warn before closing running commands", General, "Window",
             Some("Ask before closing a tab or window, or quitting, while a terminal is still running a command. Unsaved files are always asked about.")),
+        choice("pane_headers", "Pane headers", General, "Window",
+            &[("splits", "Only in split tabs"), ("always", "Always"), ("never", "Never")],
+            Some("Show a compact header bar above panes with drag-to-rearrange, zoom, split and close controls.")),
         toggle("sidebar_tabs", "List tabs in the sidebar", General, "Sidebar",
             Some("Show the active workspace's tabs under it in the sidebar instead of in the titlebar.")),
         toggle("sidebar_show_hidden", "Show hidden files", General, "Sidebar", none),
@@ -993,6 +1002,8 @@ pub fn catalog() -> Vec<SettingItem> {
         toggle("use_spaces", "Insert spaces instead of tabs", Editor, "Indentation", none),
         toggle("indent_guides", "Indent guides", Editor, "Indentation", none),
         toggle("show_line_numbers", "Line numbers", Editor, "Display", none),
+        toggle("editor_breadcrumbs", "Breadcrumbs", Editor, "Display",
+            Some("Show the clickable file path and enclosing symbol bar above the editor.")),
         toggle("word_wrap", "Word wrap", Editor, "Display", none),
         toggle("minimap_enabled", "Minimap", Editor, "Display", none),
         toggle("highlight_current_line", "Highlight current line", Editor, "Display", none),
@@ -1411,6 +1422,25 @@ mod tests {
             schema["properties"]["terminal_input_chips"]["enum"],
             json!(["divergent", "all", "hidden"])
         );
+        assert_eq!(
+            schema["properties"]["pane_headers"]["default"],
+            json!("splits")
+        );
+        assert_eq!(
+            schema["properties"]["pane_headers"]["enum"],
+            json!(["splits", "always", "never"])
+        );
+        assert_eq!(
+            schema["properties"]["editor_breadcrumbs"]["type"],
+            json!("boolean")
+        );
+        assert_eq!(
+            schema["properties"]["editor_breadcrumbs"]["default"],
+            json!(true)
+        );
+        let mut invalid_pane = Settings::from_json(&json!({ "pane_headers": "sometimes" }));
+        invalid_pane.validate();
+        assert_eq!(invalid_pane.pane_headers, "splits");
         assert!(schema["properties"]["color_scheme"]["enum"]
             .as_array()
             .unwrap()

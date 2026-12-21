@@ -117,6 +117,7 @@ The tables below list every setting in the order the Settings tab shows them. "K
 | Setting                              | Key                      | Values   | Default | What it does                                                                                                                        |
 | ------------------------------------ | ------------------------ | -------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Warn before closing running commands | `confirm_close_warnings` | on / off | on      | Ask before closing a tab or window, or quitting, while a terminal is still running a command. Unsaved files are always asked about. |
+| Pane headers                         | `pane_headers`           | `splits`, `always`, `never` | `splits` | Show a compact 24pt header bar above panes with drag-to-rearrange, zoom, split and close controls. |
 
 #### Sidebar
 
@@ -158,6 +159,7 @@ The tables below list every setting in the order the Settings tab shows them. "K
 | Setting                | Key                         | Values                                                                                        | Default     | What it does                                       |
 | ---------------------- | --------------------------- | --------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------- |
 | Line numbers           | `show_line_numbers`         | on / off                                                                                      | on          | Show line numbers in the gutter.                   |
+| Breadcrumbs            | `editor_breadcrumbs`        | on / off                                                                                      | on          | Show the clickable file path and enclosing symbol bar above the editor. |
 | Word wrap              | `word_wrap`                 | on / off                                                                                      | off         | Wrap long lines at the window edge.                |
 | Minimap                | `minimap_enabled`           | on / off                                                                                      | off         | Show a miniature of the file at the right edge.    |
 | Highlight current line | `highlight_current_line`    | on / off                                                                                      | on          | Tint the line the cursor is on.                    |

@@ -629,6 +629,10 @@ fn client_capabilities() -> ClientCapabilities {
                 ..Default::default()
             }),
             document_highlight: Some(Default::default()),
+            document_symbol: Some(lsp_types::DocumentSymbolClientCapabilities {
+                hierarchical_document_symbol_support: Some(true),
+                ..Default::default()
+            }),
             // Types and parameter names drawn in the text (Monaco's inlay
             // hints).
             inlay_hint: Some(lsp_types::InlayHintClientCapabilities::default()),

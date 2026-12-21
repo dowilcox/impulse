@@ -102,11 +102,20 @@ Spinners turn only in the window in front; in a window behind it they stand stil
 
 ![The Agents popover listing Codex (Needs your input) in the trailhead workspace, Claude Code (Finished, with a Review button) in fix-elevation, and another Claude Code (Working) in trailhead, with the "Agent hooks give exact status…" link at the bottom](images/agents-inbox.png)
 
-Click the Agents button in the titlebar to see every agent in the window, most urgent first: needs input, then finished, then working, then idle. Each row shows the agent and its tab's title, then the workspace, the state, the message from the agent's last [`impulse status`](cli.md#impulse-status) if it gave one, and how long ago the state changed.
+Click the Agents button in the titlebar to see every agent in the window, most urgent first: needs input, then finished, then working, then idle. Each row leads with the workspace or task name (plus a concise task brief snippet when available) and an agent badge (`Claude Code`, `Antigravity`, etc.), followed by the state, status message, turn count, live diff stats (`+41 −9`) and elapsed time.
 
 - Click a row to go to that agent's pane (its workspace, tab and pane are brought forward).
-- Click **Review** to review the agent's last turn. The button appears on agents with a recorded turn: always once they've finished, otherwise when you hover the row.
-- **Agent hooks give exact status…** at the bottom opens the [hooks sheet](#agent-hooks).
+- Navigate from the keyboard while the popover is open: **↑** / **↓** move selection, **↩** jumps to the selected agent's pane, **R** reviews its last turn, **M** jumps and opens its composer, and **Esc** closes the popover.
+- Inline hover actions (also shown for selected or waiting agents): **Compose** (focus pane and open the composer), **Review** (when turns are recorded) and **Finish** (for task worktrees).
+- At the bottom, **Agent hooks give exact status…** opens the [hooks sheet](#agent-hooks), and **Activity…** opens the live [Agent Activity](#agent-activity) view.
+
+### Agent Activity
+
+Open **Agent Activity** from the **Activity…** link in the Agents popover or from the command palette (**Agent Activity**). It opens a live tab showing orchestration across all open workspaces:
+
+- **Active Waits:** live `WaitGraph` edges (`task-a waiting on task-b`) from blocking `tasks send --wait`, `tasks wait` or `tasks reply --wait` calls. Click either end to focus its pane.
+- **Running Subagents:** subagents launched across all workspaces with their parent agent, workspace, current tool and elapsed time. Click a row to focus the parent pane.
+- **Inter-Agent Messages:** chronological log (newest first) of messages sent between agents, with delivery status (`Queued`, `Waiting on draft`, `Delivered`, `Replied`, `Failed`), message and reply previews, and click-to-focus on sender or recipient.
 
 ## Attention
 

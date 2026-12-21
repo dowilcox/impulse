@@ -40,6 +40,8 @@ pub enum Surface {
     Problems(Entity<ProblemsView>),
     /// Project Setup (`project_setup`), one per workspace.
     ProjectSetup(Entity<crate::project_setup::ProjectSetupView>),
+    /// Live Inter-Agent Activity (`agent_activity`), one per workspace.
+    AgentActivity(Entity<crate::agent_activity::AgentActivityView>),
 }
 
 impl Surface {
@@ -74,6 +76,7 @@ impl Surface {
             Surface::TaskFinish(f) => f.read(cx).title(),
             Surface::Problems(_) => "Problems".into(),
             Surface::ProjectSetup(_) => "Project Setup".into(),
+            Surface::AgentActivity(_) => "Agent Activity".into(),
         }
     }
 
@@ -91,6 +94,7 @@ impl Surface {
             Surface::TaskFinish(_) => "flag-checkered",
             Surface::Problems(_) => "triangle-alert",
             Surface::ProjectSetup(_) => "sliders-horizontal",
+            Surface::AgentActivity(_) => "git-fork",
         }
     }
 
@@ -141,6 +145,7 @@ impl Surface {
                 let handle = s.read(cx).focus.clone();
                 window.focus(&handle, cx);
             }
+            Surface::AgentActivity(a) => a.update(cx, |a, cx| a.focus(window, cx)),
         }
     }
 
@@ -154,7 +159,10 @@ impl Surface {
             Surface::ProjectSetup(s) => Some(PathBuf::from(&s.read(cx).model.root)),
             Surface::History(h) => Some(PathBuf::from(&h.read(cx).root)),
             Surface::Image(i) => i.read(cx).path.parent().map(Path::to_path_buf),
-            Surface::Settings(_) | Surface::Keybindings(_) | Surface::Problems(_) => None,
+            Surface::Settings(_)
+            | Surface::Keybindings(_)
+            | Surface::Problems(_)
+            | Surface::AgentActivity(_) => None,
         }
     }
 

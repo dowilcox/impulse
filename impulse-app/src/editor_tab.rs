@@ -149,6 +149,13 @@ pub struct EditorTab {
     pending_center: Option<Position>,
     /// The language server's inlay hints (`editor_inlay`).
     pub(crate) inlay: crate::editor_inlay::InlayState,
+    /// Cached LSP document symbols for the breadcrumb symbol path bar.
+    pub(crate) symbols: Vec<impulse_kit::document_symbols::OutlineSymbol>,
+    /// Indices into `symbols` for the outermost-to-innermost chain at the cursor.
+    pub(crate) enclosing_symbols: Vec<usize>,
+    /// Last 1-based `(line, column)` evaluated for `enclosing_symbols`.
+    symbols_cursor: Option<(usize, usize)>,
+    _symbols_request: Option<gpui_kit::Task<()>>,
 }
 
 impl EventEmitter<EditorTabChanged> for EditorTab {}
@@ -347,6 +354,7 @@ impl EditorTab {
             tab.git_text_changed(cx);
             tab.find_text_changed(cx);
             tab.refresh_inlay_hints(crate::editor_inlay::EDIT_DELAY, cx);
+            tab.refresh_symbols(SYMBOLS_DEBOUNCE, cx);
             if tab.settings_file {
                 tab.recheck_settings_file(cx);
             }
@@ -439,6 +447,10 @@ impl EditorTab {
             settings_file: false,
             pending_center: None,
             inlay: Default::default(),
+            symbols: Vec::new(),
+            enclosing_symbols: Vec::new(),
+            symbols_cursor: None,
+            _symbols_request: None,
         };
         tab.apply_settings(&settings, window, cx);
         // Read when it's first drawn (a restored tab may not be for long).
@@ -509,6 +521,9 @@ impl EditorTab {
             state.set_snippet_variables(snippet_variables(&self.path, &self.language));
         });
         self.set_inlay_mode(&settings.editor_inlay_hints, cx);
+        if settings.editor_breadcrumbs && self.symbols.is_empty() && self.primary_link().is_some() {
+            self.refresh_symbols(std::time::Duration::ZERO, cx);
+        }
         // The theme may have changed with the settings.
         self.find_retheme(cx);
         // Without a language server, the document's own words (settings.json
@@ -622,6 +637,9 @@ impl EditorTab {
         }
         self.links.push((id, link));
         self.refresh_inlay_hints(std::time::Duration::ZERO, cx);
+        if primary {
+            self.refresh_symbols(std::time::Duration::ZERO, cx);
+        }
     }
 
     /// Whether server `id` serves this file.
@@ -683,6 +701,15 @@ impl EditorTab {
         self._lsp_start.clear();
         self.lsp_pending.clear();
         self.inlay_server_gone(cx);
+        if primary {
+            self._symbols_request = None;
+            self.symbols.clear();
+            if !self.enclosing_symbols.is_empty() {
+                self.enclosing_symbols.clear();
+                self.symbols_cursor = None;
+                cx.notify();
+            }
+        }
     }
 
     /// The document's servers, each with whether it's the primary one.
@@ -708,6 +735,138 @@ impl EditorTab {
     {
         let link = self.primary_link()?;
         Some(link.document_symbols(self.state.read(cx).text(), cx))
+    }
+
+    /// Lazily fetch and cache LSP document symbols for the breadcrumb bar,
+    /// debounced after edits so typing is never blocked.
+    pub(crate) fn refresh_symbols(&mut self, delay: std::time::Duration, cx: &mut Context<Self>) {
+        self.refresh_symbols_with_retry(delay, 1, cx);
+    }
+
+    fn refresh_symbols_with_retry(
+        &mut self,
+        delay: std::time::Duration,
+        retries_left: u8,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::settings_store::SettingsStore::get(cx).editor_breadcrumbs {
+            self._symbols_request = None;
+            return;
+        }
+        if self.primary_link().is_none() {
+            return;
+        }
+        self._symbols_request = Some(cx.spawn(async move |tab, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let task = tab
+                .update(cx, |tab, cx| tab.document_symbols(cx))
+                .ok()
+                .flatten();
+            let Some(task) = task else {
+                return;
+            };
+            match task.await {
+                Ok(symbols) if !symbols.is_empty() => {
+                    let _ = tab.update(cx, |tab, cx| {
+                        tab.symbols = symbols;
+                        tab.symbols_cursor = None;
+                        tab.recompute_enclosing_symbols(cx);
+                    });
+                }
+                result => {
+                    if retries_left > 0 {
+                        let should_retry = tab
+                            .update(cx, |tab, _| tab.symbols.is_empty())
+                            .unwrap_or(false);
+                        if should_retry {
+                            let _ = tab.update(cx, |tab, cx| {
+                                tab.refresh_symbols_with_retry(
+                                    std::time::Duration::from_secs(2),
+                                    retries_left - 1,
+                                    cx,
+                                );
+                            });
+                            return;
+                        }
+                    }
+                    if let Ok(symbols) = result {
+                        let _ = tab.update(cx, |tab, cx| {
+                            tab.symbols = symbols;
+                            tab.symbols_cursor = None;
+                            tab.recompute_enclosing_symbols(cx);
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Recompute the cached enclosing symbol chain for the current cursor.
+    /// Notifies only when the chain actually changes.
+    fn recompute_enclosing_symbols(&mut self, cx: &mut Context<Self>) {
+        let (line, col) = self.cursor(cx);
+        let pos = (line as usize, col as usize);
+        if self.symbols.is_empty() {
+            self.symbols_cursor = Some(pos);
+            if !self.enclosing_symbols.is_empty() {
+                self.enclosing_symbols.clear();
+                cx.notify();
+            }
+            return;
+        }
+        if self.symbols_cursor == Some(pos) {
+            return;
+        }
+        self.symbols_cursor = Some(pos);
+        let base = self.symbols.as_ptr() as usize;
+        let stride = std::mem::size_of::<impulse_kit::document_symbols::OutlineSymbol>();
+        let indices: Vec<usize> =
+            impulse_kit::document_symbols::enclosing_chain(&self.symbols, pos.0, pos.1)
+                .into_iter()
+                .map(|sym| (sym as *const _ as usize - base) / stride)
+                .collect();
+        if indices != self.enclosing_symbols {
+            self.enclosing_symbols = indices;
+            cx.notify();
+        }
+    }
+
+    /// The outermost-to-innermost enclosing symbols at the current cursor.
+    pub(crate) fn enclosing_chain(&self) -> Vec<&impulse_kit::document_symbols::OutlineSymbol> {
+        self.enclosing_symbols
+            .iter()
+            .filter_map(|&i| self.symbols.get(i))
+            .collect()
+    }
+
+    /// Compact key of what the breadcrumb bar renders for this editor, so
+    /// `Workbench::follow_editor` redraws only when breadcrumbs change (not
+    /// on caret blinks or cursor movement within the same symbol).
+    pub(crate) fn breadcrumb_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.diff.is_some().hash(&mut hasher);
+        self.enclosing_symbols.len().hash(&mut hasher);
+        for &idx in &self.enclosing_symbols {
+            if let Some(sym) = self.symbols.get(idx) {
+                sym.name.hash(&mut hasher);
+                sym.kind.hash(&mut hasher);
+                sym.line.hash(&mut hasher);
+                sym.column.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    pub(crate) fn is_diff_open(&self) -> bool {
+        self.diff.is_some()
+    }
+
+    pub(crate) fn is_previewable(&self) -> bool {
+        !self.path.as_os_str().is_empty()
+            && impulse_kit::markdown_preview::is_previewable_file(&self.path.to_string_lossy())
     }
 
     /// The primary server's project symbols matching `query`; `None`
@@ -2108,6 +2267,8 @@ impl Render for EditorTab {
 
 /// How long the cursor rests before occurrences are marked.
 const MARK_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+/// Debounce before re-fetching document symbols after an edit.
+const SYMBOLS_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(400);
 
 impl EditorTab {
     /// The cursor or selection may have moved: mark the symbol's other
@@ -2118,6 +2279,7 @@ impl EditorTab {
         if self.marked_at.as_ref() == Some(&range) {
             return;
         }
+        self.recompute_enclosing_symbols(cx);
         if let Some(previous) = self.marked_at.replace(range.clone()) {
             self.selections.moved(previous);
         }

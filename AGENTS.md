@@ -43,7 +43,12 @@ impulse-kit/              pure logic (no UI, testable on any OS), its
                           project_replace (literal, whole-word and regex
                           match spans, previews and selective replace),
                           keybindings (Mac and Linux defaults), KeyEncoder
-                          (key_encoder), Monaco's line commands, LayoutTree,
+                          (key_encoder), Monaco's line commands, LayoutTree
+                          (including PaneDropZone, drop_zone and
+                          applying_drop for pane drag-and-drop),
+                          document_symbols (OutlineSymbol with full
+                          enclosing ranges, enclosing_chain and siblings_at
+                          for editor breadcrumbs),
                           palette + fuzzy matching, file tree patches,
                           previews (comrak; markdown_blocks for the native
                           preview, and markdown_page: the same flattened
@@ -107,9 +112,12 @@ impulse-lsp/              the language-server client
 impulse-app/              the app on GPUI + GPUI Kit for
                           macOS and Linux: workspaces (folder + Scratch)
                           with tabs of split panes (LayoutTree, draggable
-                          dividers, zoom; preview tabs from a single click
-                          in the file tree, pinned tabs, tabs dragged to
-                          reorder, the tab context menu), commands as one RunCommand
+                          dividers, 24pt per-pane headers controlled by
+                          pane_headers, drag-to-rearrange splits via
+                          DraggedPane and drop zones, extract-to-tab on the
+                          titlebar tab strip, zoom; preview tabs from a
+                          single click in the file tree, pinned tabs, tabs
+                          dragged to reorder, the tab context menu), commands as one RunCommand
                           action bound from impulse_kit::keybindings,
                           workbench chrome (the titlebar with full-bleed
                           drag_region, tab overflow fades/menu and duplicate
@@ -383,8 +391,16 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           TerminalView, found from the foreground process by
                           agent_process.rs and from `impulse hook`, driving
                           AgentStateMachine and the attention dots;
-                          agent_views.rs: tab glyphs, the inbox, Review Last
-                          Agent Turn, Next Agent; agent_hooks.rs: hook,
+                          agent_views.rs: tab glyphs, the upgraded inbox
+                          (workspace-led rows, agent badge, diff stats,
+                          turn count, AgentInbox keyboard nav, inline
+                          Compose/Review/Finish actions, Activity… link),
+                          Review Last Agent Turn, Next Agent;
+                          agent_activity.rs: Surface::AgentActivity
+                          (AgentActivityView showing active WaitGraph edges,
+                          running subagents and inter-agent messages from
+                          agent_messages::activity_snapshot);
+                          agent_hooks.rs: hook,
                           status, notify, turns, blocks and review requests
                           and the hook replies; agent_checkpoints.rs: turns
                           under refs/impulse/checkpoints/, saved in the
@@ -426,7 +442,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           project`; agent_messages.rs: messages between
                           agents, `tasks send|reply` and the inbox, over
                           impulse_kit::agents::task_messages),
-                          editor tabs (GPUI Kit's Editor, themed, file tree,
+                          editor tabs (GPUI Kit's Editor, themed, 24pt
+                          breadcrumb & symbol path bar controlled by
+                          editor_breadcrumbs and merged cleanly into the
+                          pane header row in splits with clickable path and
+                          LSP symbol dropdowns plus Diff/Preview/Copy
+                          actions, cached lazily via EditorTab::refresh_symbols
+                          and breadcrumb_key; file tree,
                           save through save_pipeline.rs: a "changed on
                           disk" question, the formatter and commands on
                           save in trusted folders with

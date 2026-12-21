@@ -205,6 +205,15 @@ A tab can show several surfaces at once: terminals next to each other, an editor
 
 The focused pane has an accent line along its top edge and the other panes are dimmed. The input bar moves into whichever terminal pane has focus.
 
+### Pane headers and rearranging splits
+
+By default, split tabs show a compact 24pt header bar above each pane (**Pane headers**, `pane_headers` in Settings ▸ General ▸ Window: `splits` by default, or `always` / `never`):
+
+- **Left:** the surface icon (or live coding-agent status glyph), a concise title (workspace-relative file path for editors, agent name and state or abbreviated folder for terminals), and a dirty or needs-attention indicator. On editor panes, when [breadcrumbs](editor.md#breadcrumbs) are also enabled, the pane header and breadcrumb bar merge into a single 24pt row so vertical height is never doubled.
+- **Right** (shown on focus or header hover): **Zoom / Unzoom**, **Split Right**, **Split Down**, and **Close Pane** buttons targeting that pane directly.
+- **Drag to rearrange:** drag a pane's header onto another pane in the same tab. Dropping on the outer edge (left, right, top or bottom) re-splits on that side; dropping in the center swaps the two panes in place.
+- **Extract to tab:** drag a pane's header onto the titlebar tab strip to move that live pane into its own tab without restarting its terminal or losing editor state.
+
 ### Splitting
 
 | Command         | Shortcut | Result                                                                  |

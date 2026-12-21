@@ -30,6 +30,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::WindowExt as _;
@@ -130,8 +131,234 @@ thread_local! {
     static STORE: RefCell<Store> = RefCell::new(Store::default());
 }
 
+static ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn activity_revision() -> u64 {
+    ACTIVITY_REV.load(Ordering::Relaxed)
+}
+
+fn bump_activity() {
+    ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
+}
+
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     STORE.with(|store| f(&mut store.borrow_mut()))
+}
+
+// MARK: Live activity snapshot (for AgentActivityView)
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MessageDeliveryStatus {
+    AwaitingApproval,
+    Queued,
+    WaitingOnDraft,
+    HandedOut,
+    Delivered,
+    Replied,
+    Declined,
+    Failed(String),
+}
+
+impl MessageDeliveryStatus {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::AwaitingApproval => "Awaiting approval",
+            Self::Queued => "Queued",
+            Self::WaitingOnDraft => "Waiting on draft",
+            Self::HandedOut => "Delivering",
+            Self::Delivered => "Delivered",
+            Self::Replied => "Replied",
+            Self::Declined => "Declined",
+            Self::Failed(_) => "Failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActivityMessage {
+    pub id: String,
+    pub sender_pane: String,
+    pub sender_label: String,
+    pub target_pane: String,
+    pub target_label: String,
+    pub target_agent: String,
+    pub body_preview: String,
+    pub reply_preview: Option<String>,
+    pub status: MessageDeliveryStatus,
+    pub waiting_for: Option<String>,
+    pub is_note: bool,
+    pub sent: SystemTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActivityWait {
+    pub wait_id: u64,
+    pub waiter_pane: String,
+    pub waiter_label: String,
+    pub target_pane: String,
+    pub target_label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ActivitySnapshot {
+    pub messages: Vec<ActivityMessage>,
+    pub waits: Vec<ActivityWait>,
+}
+
+fn compact_preview(text: &str, max_chars: usize) -> String {
+    let single = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+/// Concise human label for a pane id from open workspaces when available.
+fn pane_labels_from_app(cx: &App) -> HashMap<String, String> {
+    let mut labels = HashMap::new();
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = workbench.read(cx);
+        for workspace in &workbench.workspaces {
+            let ws_name = workspace.name();
+            for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
+                let tracker = &terminal.read(cx).agent;
+                let label = match &tracker.agent {
+                    Some(agent) => format!("{ws_name} ({})", agent.display_name),
+                    None => ws_name.clone(),
+                };
+                labels.insert(tracker.id.clone(), label);
+            }
+        }
+    }
+    labels
+}
+
+fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> ActivitySnapshot {
+    let label_for = |pane: &str, fallback: &str| -> String {
+        if let Some(live) = labels.get(pane) {
+            return live.clone();
+        }
+        if !fallback.is_empty() {
+            return fallback.to_string();
+        }
+        if pane.is_empty() {
+            "Impulse".to_string()
+        } else {
+            short(pane)
+        }
+    };
+
+    let messages = store
+        .mailbox
+        .all()
+        .iter()
+        .rev()
+        .map(|m| {
+            let status = match &m.state {
+                State::AwaitingApproval => MessageDeliveryStatus::AwaitingApproval,
+                State::Queued if store.held.contains(&m.target) => {
+                    MessageDeliveryStatus::WaitingOnDraft
+                }
+                State::Queued => MessageDeliveryStatus::Queued,
+                State::HandedOut => MessageDeliveryStatus::HandedOut,
+                State::Delivered => MessageDeliveryStatus::Delivered,
+                State::Answered(_) => MessageDeliveryStatus::Replied,
+                State::Declined => MessageDeliveryStatus::Declined,
+                State::Failed(why) => MessageDeliveryStatus::Failed(why.clone()),
+            };
+            let reply_preview = match &m.state {
+                State::Answered(reply) => {
+                    let described = reply.describe(&m.agent);
+                    let trimmed = compact_preview(&described, 180);
+                    (!trimmed.is_empty()).then_some(trimmed)
+                }
+                _ => None,
+            };
+            let target_fallback = if m.target_name.is_empty() {
+                m.agent.clone()
+            } else {
+                format!("{} ({})", m.target_name, m.agent)
+            };
+            let sender_fallback = if m.sender_label.is_empty() {
+                "Impulse".to_string()
+            } else {
+                m.sender_label.clone()
+            };
+            ActivityMessage {
+                id: m.id.clone(),
+                sender_pane: m.sender.clone(),
+                sender_label: label_for(&m.sender, &sender_fallback),
+                target_pane: m.target.clone(),
+                target_label: label_for(&m.target, &target_fallback),
+                target_agent: m.agent.clone(),
+                body_preview: compact_preview(&m.body, 180),
+                reply_preview,
+                status,
+                waiting_for: m.waiting_for.clone(),
+                is_note: m.note_about.is_some(),
+                sent: m.sent,
+            }
+        })
+        .collect();
+
+    let waits = store
+        .graph
+        .edges()
+        .iter()
+        .map(|(wait_id, waiter, target)| ActivityWait {
+            wait_id: *wait_id,
+            waiter_pane: waiter.clone(),
+            waiter_label: label_for(waiter, ""),
+            target_pane: target.clone(),
+            target_label: label_for(target, ""),
+        })
+        .collect();
+
+    ActivitySnapshot { messages, waits }
+}
+
+/// Read-only snapshot of recent inter-agent messages (newest first) and active
+/// `WaitGraph` edges, enriched with live workspace/agent labels.
+pub(crate) fn activity_snapshot(cx: &App) -> ActivitySnapshot {
+    let labels = pane_labels_from_app(cx);
+    STORE.with(|store| snapshot_with_labels(&store.borrow(), &labels))
+}
+
+/// Read-only snapshot without needing a GPUI `App` (used by unit tests).
+#[cfg(test)]
+pub(crate) fn activity_snapshot_raw() -> ActivitySnapshot {
+    let labels = HashMap::new();
+    STORE.with(|store| snapshot_with_labels(&store.borrow(), &labels))
+}
+
+/// Look up a live terminal by its agent tracker's pane id.
+pub(crate) fn terminal_for_pane(pane: &str, cx: &App) -> Option<Entity<TerminalView>> {
+    if pane.is_empty() {
+        return None;
+    }
+    if let Some(terminal) = STORE.with(|s| s.borrow().terminals.get(pane).and_then(|w| w.upgrade()))
+    {
+        return Some(terminal);
+    }
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = workbench.read(cx);
+        for workspace in &workbench.workspaces {
+            for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
+                if terminal.read(cx).agent.id == pane {
+                    return Some(terminal.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn send(reply: &ReplyTo, response: ControlResponse) {
@@ -419,6 +646,7 @@ impl Drop for Edge {
     fn drop(&mut self) {
         if let Some(edge) = self.0 {
             with(|s| s.graph.end(edge));
+            bump_activity();
         }
     }
 }
@@ -445,7 +673,10 @@ fn answer_when_replied(
             s.graph
                 .start(&caller, std::slice::from_ref(&message.target))
         }) {
-            Ok(edge) => Edge(Some(edge)),
+            Ok(edge) => {
+                bump_activity();
+                Edge(Some(edge))
+            }
             Err(_) => {
                 let note = circle_note(&message);
                 return send(&reply, message_answer(&message, Some(&note), json));
@@ -545,6 +776,7 @@ pub(crate) fn drop_revoked(pane: &str, cx: &App) {
             };
             if let Some(why) = why {
                 s.mailbox.fail(&id, why);
+                bump_activity();
             }
         }
         let Store {
@@ -565,6 +797,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
     drop_revoked(pane, cx);
     let Some(message) = with(|s| s.mailbox.next_for(pane).cloned()) else {
         if with(|s| s.held.remove(pane)) {
+            bump_activity();
             notify_terminal(pane, cx);
         }
         return;
@@ -597,6 +830,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
     if let Some(inbox) = with(|s| s.inbox.remove(pane)) {
         if !inbox.reply.is_closed() {
             if let Some(handed) = with(|s| s.mailbox.hand_out(pane)) {
+                bump_activity();
                 let line = hook_reply::inbox_message(
                     &handed.id,
                     &handed.text,
@@ -674,6 +908,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
                 s.typed.insert(pane.to_string(), Instant::now());
                 s.held.remove(pane);
             });
+            bump_activity();
             // Sent with Return only at a prompt the agent reported: at one
             // that's only guessed (silence, a stopped spinner) an approval
             // may be open, and the Return would answer it. Then it waits
@@ -701,6 +936,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
                 ),
             );
             if with(|s| s.held.insert(pane.to_string())) {
+                bump_activity();
                 notify_terminal(pane, cx);
             }
         }
@@ -739,9 +975,11 @@ fn ask_next(me: EntityId, workbench: WeakEntity<Workbench>, window: &mut Window,
 /// reply outlives this run.
 fn answer(s: &mut Store, pane: &str, reply: &Reply) {
     let now = SystemTime::now();
-    let saved: Vec<SavedReply> = s
-        .mailbox
-        .turn_ended(pane, reply)
+    let answered = s.mailbox.turn_ended(pane, reply);
+    if !answered.is_empty() {
+        bump_activity();
+    }
+    let saved: Vec<SavedReply> = answered
         .iter()
         .filter_map(|id| s.mailbox.get(id))
         .filter_map(|message| SavedReply::from_message(message, now))
@@ -795,6 +1033,7 @@ pub(crate) fn agent_gone(pane: &str, why: &str) {
         s.prompted.remove(pane);
         s.held.remove(pane);
     });
+    bump_activity();
 }
 
 /// The sender of the message held in `pane` for the user's draft, for the
@@ -983,6 +1222,7 @@ pub(crate) fn hook_event(
         for message in &queued {
             s.mailbox.delivered(&message.id);
         }
+        bump_activity();
         Some(
             queued
                 .iter()
@@ -1016,9 +1256,13 @@ pub(crate) fn inbox(
     remember(&pane, terminal);
     let serial = with(|s| {
         if let Some(id) = &ack {
-            s.mailbox.acknowledge(&pane, id);
+            if s.mailbox.acknowledge(&pane, id) {
+                bump_activity();
+            }
         }
-        s.mailbox.take_back(&pane);
+        if s.mailbox.take_back(&pane) > 0 {
+            bump_activity();
+        }
         s.inbox_seen.insert(pane.clone(), Instant::now());
         s.inbox_serial += 1;
         let serial = s.inbox_serial;
@@ -1114,6 +1358,7 @@ fn send_note(pane: &str, agent: &str, folder: &str, text: &str, cx: &mut App) {
             SystemTime::now(),
         )
     });
+    bump_activity();
     pump(pane, cx);
 }
 
@@ -1502,6 +1747,7 @@ impl Workbench {
                     }
                     id
                 });
+                bump_activity();
                 deliver(id, cx);
             }
             MessageDecision::Ask => {
@@ -1523,6 +1769,7 @@ impl Workbench {
                 }
                 let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
                 let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
+                bump_activity();
                 self.ask_about_message(id, sender, at_cap, deliver, reply, window, cx);
             }
         }
@@ -1598,6 +1845,7 @@ impl Workbench {
                         s.allowances.reset(&sender_pane, &folder);
                     }
                 });
+                bump_activity();
                 if let Some(deliver) = deliver.borrow_mut().take() {
                     deliver(id.clone(), cx);
                 }
@@ -1615,6 +1863,7 @@ impl Workbench {
                     s.asking.remove(&me);
                     s.mailbox.decide(&id, false);
                 });
+                bump_activity();
                 if let Some(message) = with(|s| s.mailbox.get(&id).cloned()) {
                     send(&reply_for_no, message_answer(&message, None, false));
                 }
@@ -2095,5 +2344,52 @@ mod tests {
             State::Delivered,
             "the notify after the Stop isn't the next turn's end"
         );
+    }
+
+    #[test]
+    fn activity_snapshot_reports_newest_messages_draft_hold_and_waits() {
+        let first = queue("act-target-1", "act-sender-1");
+        let second = queue("act-target-2", "act-sender-2");
+        with(|s| {
+            s.mailbox.delivered(&first);
+            s.mailbox.turn_ended(
+                "act-target-1",
+                &Reply {
+                    text: Some("All tests pass.\nReady to merge.".into()),
+                    ended: TurnEnd::Finished,
+                },
+            );
+            s.held.insert("act-target-2".into());
+        });
+        let wait_id = with(|s| {
+            s.graph
+                .start("act-sender-2", &["act-target-2".to_string()])
+                .unwrap()
+        });
+        let snap = activity_snapshot_raw();
+
+        let msg2 = snap.messages.iter().find(|m| m.id == second).unwrap();
+        let msg1 = snap.messages.iter().find(|m| m.id == first).unwrap();
+        let pos2 = snap.messages.iter().position(|m| m.id == second).unwrap();
+        let pos1 = snap.messages.iter().position(|m| m.id == first).unwrap();
+        assert!(pos2 < pos1, "messages are newest-first");
+        assert_eq!(msg2.status, MessageDeliveryStatus::WaitingOnDraft);
+        assert_eq!(msg1.status, MessageDeliveryStatus::Replied);
+        assert_eq!(
+            msg1.reply_preview.as_deref(),
+            Some("All tests pass. Ready to merge.")
+        );
+        assert!(snap.waits.iter().any(|w| {
+            w.wait_id == wait_id
+                && w.waiter_pane == "act-sender-2"
+                && w.target_pane == "act-target-2"
+        }));
+
+        with(|s| {
+            s.graph.end(wait_id);
+            s.held.remove("act-target-2");
+        });
+        let after = activity_snapshot_raw();
+        assert!(!after.waits.iter().any(|w| w.wait_id == wait_id));
     }
 }
