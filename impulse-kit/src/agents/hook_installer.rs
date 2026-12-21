@@ -1,9 +1,10 @@
 //! Edits agent configuration so the agent tells Impulse what it's doing:
 //! Claude Code hooks in settings.json, Codex's `notify` program and its
-//! Stop hook in config.toml, a plugin folder in opencode's plugins folder, and an
-//! extension file in Pi's extensions folder. Every hook calls the bundled
-//! CLI through $IMPULSE_CLI, which only Impulse terminals set: anywhere
-//! else the hook is a no-op.
+//! Stop hook in config.toml, a plugin folder in opencode's plugins folder, an
+//! extension file in Pi's extensions folder, and Antigravity's named hook
+//! in its global hooks.json. Every hook calls the bundled CLI through
+//! $IMPULSE_CLI, which only Impulse terminals set: anywhere else the hook is
+//! a no-op.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -644,6 +645,124 @@ pub fn installing_pi_extension(found: Option<&str>) -> Result<&'static str, Inst
     }
 }
 
+// Antigravity (~/.gemini/config/hooks.json)
+
+/// Antigravity's global hooks, under the home folder. (A project's
+/// `.agents/hooks.json` is the repository's, shared with everyone who
+/// clones it: Impulse never writes there.)
+pub const AGY_HOOKS_FILE: &str = ".gemini/config/hooks.json";
+
+/// The name Impulse's hooks go under in Antigravity's hooks.json, an object
+/// of named hooks, each an object of events.
+pub const AGY_HOOK_KEY: &str = "impulse";
+
+/// The command each of Antigravity's hooks runs. Antigravity reads its
+/// hooks' output strictly (JSON it knows, nothing else), so outside Impulse
+/// terminals, the Antigravity app's included, it answers `{}`.
+pub const AGY_COMMAND: &str =
+    r#"[ -n "$IMPULSE_CLI" ] && "$IMPULSE_CLI" hook agy || printf '{}\n'"#;
+
+/// The tools Impulse's PreToolUse and PostToolUse hooks run for: the shell
+/// (a merge asked about, dependencies changed), edits (notes about files
+/// other workspaces or subagents change) and subagents.
+pub const AGY_TOOL_MATCHER: &str = "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|invoke_subagent";
+
+/// Antigravity's events Impulse listens to, each with its tool matcher:
+/// tool events take matcher groups, the others plain handlers.
+pub const AGY_HOOKS: [(&str, Option<&str>); 5] = [
+    ("SessionStart", None),
+    ("PreInvocation", None),
+    ("PreToolUse", Some(AGY_TOOL_MATCHER)),
+    ("PostToolUse", Some(AGY_TOOL_MATCHER)),
+    ("Stop", None),
+];
+
+/// Impulse's entry, as it writes it.
+fn agy_entry() -> Value {
+    let handler = json!({ "type": "command", "command": AGY_COMMAND });
+    let events: Map<String, Value> = AGY_HOOKS
+        .iter()
+        .map(|(event, matcher)| {
+            let entries = match matcher {
+                Some(matcher) => json!([{ "matcher": matcher, "hooks": [handler.clone()] }]),
+                None => json!([handler.clone()]),
+            };
+            (event.to_string(), entries)
+        })
+        .collect();
+    Value::Object(events)
+}
+
+/// Whether an entry named `impulse` is Impulse's (this version's or an
+/// older one's): some command in it runs `impulse hook agy`.
+fn is_our_agy_entry(entry: &Value) -> bool {
+    fn mentions(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.contains("\"$IMPULSE_CLI\" hook agy"),
+            Value::Array(items) => items.iter().any(mentions),
+            Value::Object(object) => object.values().any(mentions),
+            _ => false,
+        }
+    }
+    entry.is_object() && mentions(entry)
+}
+
+/// Whether Antigravity's hooks.json (`None` when there's none) has
+/// Impulse's hooks: this version's, an older one's, or none (a hook of
+/// someone else's named `impulse` isn't Impulse's).
+pub fn agy_hook_status(json: Option<&[u8]>) -> Status {
+    let Some(entry) = settings_object(json).and_then(|hooks| hooks.get(AGY_HOOK_KEY).cloned())
+    else {
+        return Status::NotInstalled;
+    };
+    if entry == agy_entry() {
+        Status::Installed
+    } else if is_our_agy_entry(&entry) {
+        Status::Outdated
+    } else {
+        Status::NotInstalled
+    }
+}
+
+fn agy_hooks_object(json: Option<&[u8]>) -> Result<Map<String, Value>, InstallError> {
+    match json.filter(|j| !j.iter().all(u8::is_ascii_whitespace)) {
+        None => Ok(Map::new()),
+        Some(json) => settings_object(Some(json))
+            .ok_or_else(|| InstallError::Unreadable("hooks.json isn't a JSON object".into())),
+    }
+}
+
+/// hooks.json with Impulse's hooks under `impulse` (other hooks kept); an
+/// older version of them is replaced, someone else's `impulse` refused.
+pub fn installing_agy_hooks(json: Option<&[u8]>) -> Result<Vec<u8>, InstallError> {
+    let mut hooks = agy_hooks_object(json)?;
+    if let Some(existing) = hooks.get(AGY_HOOK_KEY) {
+        if !is_our_agy_entry(existing) {
+            return Err(InstallError::InUse(format!(
+                "hooks.json already has hooks named \"{AGY_HOOK_KEY}\" that aren't Impulse's; rename or remove them first"
+            )));
+        }
+    }
+    hooks.insert(AGY_HOOK_KEY.into(), agy_entry());
+    Ok(serialize(Value::Object(hooks)))
+}
+
+/// hooks.json without Impulse's hooks; someone else's `impulse` is refused.
+pub fn removing_agy_hooks(json: &[u8]) -> Result<Vec<u8>, InstallError> {
+    let mut hooks = agy_hooks_object(Some(json))?;
+    match hooks.get(AGY_HOOK_KEY) {
+        None => return Ok(json.to_vec()),
+        Some(entry) if !is_our_agy_entry(entry) => {
+            return Err(InstallError::InUse(format!(
+                "the hooks named \"{AGY_HOOK_KEY}\" in hooks.json aren't Impulse's"
+            )))
+        }
+        Some(_) => {}
+    }
+    hooks.remove(AGY_HOOK_KEY);
+    Ok(serialize(Value::Object(hooks)))
+}
+
 // Preview
 
 /// A unified-style line diff of a config change, for confirmation: kept
@@ -1214,6 +1333,87 @@ mod tests {
         for text in [server, tui] {
             assert_eq!(text.matches("export default").count(), 1);
         }
+    }
+
+    #[test]
+    fn antigravity_hooks_go_under_their_own_name() {
+        let fresh = installing_agy_hooks(None).unwrap();
+        assert_eq!(agy_hook_status(Some(&fresh)), Status::Installed);
+        assert_eq!(agy_hook_status(None), Status::NotInstalled);
+        let hooks = object(&fresh);
+        let ours = hooks["impulse"].as_object().unwrap();
+        let events: BTreeSet<&str> = ours.keys().map(String::as_str).collect();
+        assert_eq!(events, AGY_HOOKS.iter().map(|(event, _)| *event).collect());
+        // Plain handlers for the turn's events, matcher groups for tools.
+        assert_eq!(ours["Stop"][0]["type"], "command");
+        assert_eq!(ours["Stop"][0]["command"], AGY_COMMAND);
+        assert_eq!(ours["SessionStart"][0]["command"], AGY_COMMAND);
+        assert_eq!(ours["PreInvocation"][0]["command"], AGY_COMMAND);
+        assert_eq!(ours["PreToolUse"][0]["matcher"], AGY_TOOL_MATCHER);
+        assert_eq!(ours["PostToolUse"][0]["hooks"][0]["command"], AGY_COMMAND);
+        for tool in hook_events::AGY_EDIT_TOOLS.iter().chain([
+            &hook_events::AGY_SHELL_TOOL,
+            &hook_events::AGY_SUBAGENT_TOOL,
+        ]) {
+            assert!(AGY_TOOL_MATCHER.split('|').any(|t| t == *tool), "{tool}");
+        }
+        // The command is a no-op that still answers outside Impulse.
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(AGY_COMMAND)
+            .env_remove("IMPULSE_CLI")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "{}\n");
+        assert!(output.status.success());
+    }
+
+    #[test]
+    fn antigravity_keeps_others_hooks_and_refuses_a_foreign_impulse() {
+        let existing = br#"{"lint": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"type": "command", "command": "eslint"}]}]}}"#;
+        let once = installing_agy_hooks(Some(existing)).unwrap();
+        assert_eq!(installing_agy_hooks(Some(&once)).unwrap(), once);
+        let hooks = object(&once);
+        assert_eq!(
+            hooks["lint"]["PostToolUse"][0]["hooks"][0]["command"],
+            "eslint"
+        );
+        let removed = removing_agy_hooks(&once).unwrap();
+        assert_eq!(object(&removed), object(existing));
+        assert_eq!(agy_hook_status(Some(&removed)), Status::NotInstalled);
+        assert_eq!(removing_agy_hooks(existing).unwrap(), existing.to_vec());
+
+        // An older Impulse's (fewer events) is out of date and replaced.
+        let mut older = object(&once);
+        older["impulse"]
+            .as_object_mut()
+            .unwrap()
+            .remove("PreInvocation");
+        let older = serde_json::to_vec(&older).unwrap();
+        assert_eq!(agy_hook_status(Some(&older)), Status::Outdated);
+        let updated = installing_agy_hooks(Some(&older)).unwrap();
+        assert_eq!(agy_hook_status(Some(&updated)), Status::Installed);
+
+        // Someone else's hooks named impulse are theirs.
+        let foreign = br#"{"impulse": {"Stop": [{"type": "command", "command": "say done"}]}}"#;
+        assert_eq!(agy_hook_status(Some(foreign)), Status::NotInstalled);
+        assert!(matches!(
+            installing_agy_hooks(Some(foreign)),
+            Err(InstallError::InUse(_))
+        ));
+        assert!(matches!(
+            removing_agy_hooks(foreign),
+            Err(InstallError::InUse(_))
+        ));
+        assert!(matches!(
+            installing_agy_hooks(Some(b"[]")),
+            Err(InstallError::Unreadable(_))
+        ));
+        // An empty file is no hooks yet.
+        assert_eq!(
+            installing_agy_hooks(Some(b"\n")).unwrap(),
+            installing_agy_hooks(None).unwrap()
+        );
     }
 
     #[test]

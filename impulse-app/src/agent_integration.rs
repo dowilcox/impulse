@@ -28,17 +28,20 @@ pub enum Agent {
     Pi,
     /// Oh My Pi (`omp`, Pi's fork): the same extension, in its own folder.
     Omp,
+    /// Antigravity (`agy`): its global hooks.json and mcp_config.json.
+    Agy,
     /// Agents Impulse doesn't configure: the MCP entry to copy.
     Other,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 6] = [
+    pub const ALL: [Agent; 7] = [
         Agent::Claude,
         Agent::Codex,
         Agent::Opencode,
         Agent::Pi,
         Agent::Omp,
+        Agent::Agy,
         Agent::Other,
     ];
 
@@ -49,6 +52,7 @@ impl Agent {
             Agent::Opencode => "opencode",
             Agent::Pi => "Pi",
             Agent::Omp => "Oh My Pi",
+            Agent::Agy => "Antigravity",
             Agent::Other => "Other",
         }
     }
@@ -326,6 +330,9 @@ impl Model {
         if self.agent.takes_extension() {
             return self.reload_pi_extension();
         }
+        if self.agent == Agent::Agy {
+            return self.reload_agy_hooks();
+        }
         let path = match (self.agent, self.scope, &self.project_root) {
             (Agent::Claude, Scope::Project, Some(root)) => {
                 Path::new(root).join(".claude/settings.local.json")
@@ -421,6 +428,31 @@ impl Model {
                     .into(),
             );
         }
+    }
+
+    /// Antigravity's hooks: the `impulse` entry in its global hooks.json.
+    fn reload_agy_hooks(&mut self) {
+        let path = self.home.join(hooks::AGY_HOOKS_FILE);
+        self.path = path.to_string_lossy().into_owned();
+        let data = read(&path);
+        self.before = text(&data);
+        self.previewed = data.clone();
+        let status = hooks::agy_hook_status(data.as_deref());
+        self.installed = status == Status::Installed;
+        self.outdated = status == Status::Outdated;
+        let result = if self.installed {
+            hooks::removing_agy_hooks(data.as_deref().unwrap_or_default())
+        } else {
+            hooks::installing_agy_hooks(data.as_deref())
+        };
+        match result {
+            Ok(bytes) => self.after = Some(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(failure) => self.fail(failure),
+        }
+        self.notice = Some(
+            "Every Antigravity conversation runs these hooks, the Antigravity app's too; outside Impulse terminals they answer {} and change nothing. Start agy again to load them."
+                .into(),
+        );
     }
 
     /// Pi's hooks: Impulse's extension file, which also gives Pi Impulse's
@@ -570,6 +602,31 @@ impl Model {
                     "{} gets Impulse's tools from Impulse's extension, as tools of its own: install it under Hooks.",
                     self.agent.name()
                 ));
+            }
+            Agent::Agy => {
+                let path = self.home.join(mcp::AGY_MCP_FILE);
+                self.path = path.to_string_lossy().into_owned();
+                let data = read(&path);
+                self.before = text(&data);
+                self.previewed = data.clone();
+                let status = mcp::agy_status(data.as_deref(), &self.fallback_cli);
+                self.installed = status == Status::Installed;
+                self.outdated = status == Status::Outdated;
+                if self.installed {
+                    self.after = mcp::removing_agy_mcp(data.as_deref().unwrap_or_default())
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                } else {
+                    match mcp::installing_agy_mcp(data.as_deref(), &self.fallback_cli) {
+                        Ok(bytes) => {
+                            self.after = Some(String::from_utf8_lossy(&bytes).into_owned())
+                        }
+                        Err(failure) => self.fail(failure),
+                    }
+                }
+                self.notice = Some(
+                    "The server takes the terminal's own IMPULSE_ variables, so its entry has no env. Outside Impulse terminals it offers no tools. Start agy again to load it."
+                        .into(),
+                );
             }
             Agent::Other => {
                 self.path.clear();
@@ -942,8 +999,9 @@ impl Render for AgentIntegration {
                 .iter()
                 .position(|agent| *agent == m.agent)
                 .unwrap_or(0),
-            // Five fit beside Claude Code's scope.
-            if agents.len() > 4 { 88. } else { 100. },
+            // As wide as the longest name needs, in this system's font:
+            // the sheet is made wide enough for all of them.
+            agent_segment_width(window),
             light,
             false,
             {
@@ -1098,11 +1156,15 @@ impl Render for AgentIntegration {
                         Part::Mcp => "The MCP server gives the agent Impulse's tools: the repository's tasks (and starting one, which asks you first), your review comments, the language servers' problems, other terminals' output, unsaved files and the project's scripts. It only has tools inside Impulse terminals.",
                     }),
             )
+            // Claude Code's scope goes beside the agents where it fits, and
+            // under them where it doesn't.
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(12.))
+                    .gap_x(px(12.))
+                    .gap_y(px(8.))
                     .child(agent_picker)
                     .children(scope_picker),
             )
@@ -1273,12 +1335,12 @@ impl Workbench {
         crate::debug_snapshot::note_agent_sheet(&sheet);
         // The sheet's own color, as the Swift sheet's `overlay` background.
         let background = hsla(self.palette.overlay);
+        let width = sheet_width(window);
         crate::overlays::open_dialog(window, cx, move |dialog, _, _| {
             let on_enter = sheet.clone();
             dialog
-                .w(px(660.))
-                // The Swift sheet's 20 all round.
-                .p(px(20.))
+                .w(px(width))
+                .p(px(SHEET_PADDING))
                 .bg(background)
                 .close_button(false)
                 // Return is the primary button's (`.defaultAction`), not
@@ -1294,6 +1356,35 @@ impl Workbench {
                 .child(sheet.clone())
         });
     }
+}
+
+/// Room around a segment's label: AppKit's segmented control's.
+const SEGMENT_PADDING: f32 = 20.;
+
+/// The sheet's padding (the Swift sheet's 20 all round).
+const SHEET_PADDING: f32 = 20.;
+
+/// The width of each of the agent picker's segments: the longest agent's
+/// name, in the font the picker draws it in, with room around it.
+fn agent_segment_width(window: &mut Window) -> f32 {
+    Agent::ALL
+        .into_iter()
+        .map(|agent| crate::alert::text_width(&agent.name().into(), FontWeight::NORMAL, window))
+        .fold(0., f32::max)
+        .ceil()
+        + SEGMENT_PADDING
+}
+
+/// The sheet's width: the Swift sheet's 660, or more when every agent's
+/// segment (the MCP side's, with Other) needs it.
+fn sheet_width(window: &mut Window) -> f32 {
+    sheet_width_for(agent_segment_width(window))
+}
+
+fn sheet_width_for(segment: f32) -> f32 {
+    // The picker's track has a point of padding at each end.
+    let picker = segment * Agent::ALL.len() as f32 + 2.;
+    (picker + 2. * SHEET_PADDING).max(660.).ceil()
 }
 
 /// For the headless snapshots (`debug_snapshot`): choose, press Install or
@@ -1316,9 +1407,9 @@ impl AgentIntegration {
             });
         }
         if let Some(agent) = agent {
-            let found = Agent::ALL
-                .into_iter()
-                .find(|a| a.name().to_lowercase().starts_with(agent));
+            let found = Agent::ALL.into_iter().find(|a| {
+                a.name().to_lowercase().starts_with(agent) || (agent == "agy" && *a == Agent::Agy)
+            });
             self.model.set_agent(found.unwrap_or(Agent::Claude));
         }
         if project {
@@ -1555,6 +1646,110 @@ mod tests {
         sheet.set_part(Part::Hooks);
         assert_eq!(sheet.agent, Agent::Claude);
         assert!(!sheet.agents().contains(&Agent::Other));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_hooks_go_in_its_global_hooks_file() {
+        let home = home();
+        let mut sheet = model(Part::Hooks, &home);
+        sheet.set_agent(Agent::Agy);
+        let file = home.join(".gemini/config/hooks.json");
+        assert_eq!(sheet.path, file.to_string_lossy());
+        assert_eq!(sheet.what(), "hooks");
+        assert!(!sheet.installed);
+        assert!(sheet.diff().iter().any(|l| l.contains("hook agy")));
+        assert_eq!(sheet.apply(), Outcome::Written);
+        let written = std::fs::read(&file).unwrap();
+        assert_eq!(hooks::agy_hook_status(Some(&written)), Status::Installed);
+        sheet.reload();
+        assert!(sheet.installed);
+        assert_eq!(sheet.status_text(), "Installed");
+        assert_eq!(sheet.apply(), Outcome::Written);
+        let removed = std::fs::read(&file).unwrap();
+        assert_eq!(hooks::agy_hook_status(Some(&removed)), Status::NotInstalled);
+        assert!(home
+            .join(".gemini/config/hooks.json.impulse-backup")
+            .exists());
+        // Never the project's shared .agents/hooks.json.
+        assert!(!home.join(".agents").exists());
+        // Someone else's hooks named impulse are left alone.
+        std::fs::write(
+            &file,
+            r#"{"impulse": {"Stop": [{"type": "command", "command": "say"}]}}"#,
+        )
+        .unwrap();
+        sheet.reload();
+        assert!(sheet.after.is_none());
+        assert!(sheet.error.as_deref().unwrap().contains("aren't Impulse's"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_mcp_server_is_an_entry_without_env() {
+        let home = home();
+        let mut sheet = model(Part::Mcp, &home);
+        sheet.set_agent(Agent::Agy);
+        let file = home.join(".gemini/config/mcp_config.json");
+        assert_eq!(sheet.path, file.to_string_lossy());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"mcpServers": {"github": {"command": "gh-mcp"}}}"#,
+        )
+        .unwrap();
+        sheet.reload();
+        assert_eq!(sheet.apply(), Outcome::Written);
+        let text = std::fs::read(&file).unwrap();
+        assert_eq!(
+            mcp::agy_status(Some(&text), "/opt/impulse"),
+            Status::Installed
+        );
+        let config: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(config["mcpServers"]["github"]["command"], "gh-mcp");
+        assert!(config["mcpServers"]["impulse"].get("env").is_none());
+        // Another fallback path: out of date, and replaced.
+        let mut moved = Model::new(
+            Part::Mcp,
+            Agent::Agy,
+            None,
+            None,
+            "/elsewhere/impulse".into(),
+            home.clone(),
+            HashMap::new(),
+        );
+        assert!(moved.outdated);
+        assert_eq!(
+            moved.status_text(),
+            "Out of date: install again to update it"
+        );
+        assert_eq!(moved.apply(), Outcome::Written);
+        sheet.reload();
+        assert!(sheet.outdated);
+        // Removed, the other server stays.
+        moved.reload();
+        assert!(moved.installed);
+        assert_eq!(moved.apply(), Outcome::Written);
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(config["mcpServers"].get("impulse").is_none());
+        assert_eq!(config["mcpServers"]["github"]["command"], "gh-mcp");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn every_agent_is_offered_and_fits() {
+        let home = home();
+        let mut sheet = model(Part::Hooks, &home);
+        assert_eq!(sheet.agents().len(), 6);
+        assert!(sheet.agents().contains(&Agent::Agy));
+        sheet.set_part(Part::Mcp);
+        assert_eq!(sheet.agents().len(), 7);
+        // At the Swift sheet's width while the names are short; wider when
+        // seven segments need it.
+        assert_eq!(sheet_width_for(80.), 660.);
+        let wide = sheet_width_for(98.);
+        assert!(wide >= 98. * 7. + 2. + 2. * SHEET_PADDING);
         let _ = std::fs::remove_dir_all(&home);
     }
 

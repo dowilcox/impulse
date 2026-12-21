@@ -57,7 +57,7 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
                                         running commands, with Undo)
   impulse editor [--json]               the file open in this workspace's editor, its
                                         cursor and selection, and the other open files
-  impulse hook <claude|codex|opencode|pi|omp> [event]
+  impulse hook <claude|codex|opencode|pi|omp|agy> [event]
                                         for agent hooks (reads hook input on stdin)
   impulse hook <pi|omp|opencode> inbox [--ack <id>]
                                         for Impulse's extensions: wait for a message
@@ -455,7 +455,7 @@ pub fn request(
         "hook" => {
             let Some(agent) = rest.first().cloned() else {
                 return Err(UsageError::new(
-                    "usage: impulse hook <claude|codex|opencode|pi|omp> [event]",
+                    "usage: impulse hook <claude|codex|opencode|pi|omp|agy> [event]",
                 ));
             };
             arguments.insert("agent".into(), agent.clone());
@@ -491,8 +491,9 @@ pub fn request(
             // Codex's hooks (as against its notify program, which passes
             // its JSON as an argument) name their event and write their
             // input to stdin.
-            let reads_stdin = matches!(agent.as_str(), "claude" | "opencode" | "pi" | "omp")
-                || (agent == "codex" && event.is_some());
+            let reads_stdin =
+                matches!(agent.as_str(), "claude" | "opencode" | "pi" | "omp" | "agy")
+                    || (agent == "codex" && event.is_some());
             if payload.is_none() && reads_stdin {
                 payload = stdin();
             }
@@ -643,10 +644,13 @@ pub fn request(
                 if !notified.is_empty() {
                     arguments.insert("notified".into(), notified.join(","));
                 }
+                if agent == "agy" {
+                    event = agy_arguments(&object, event, &mut message, arguments);
+                }
             }
             let Some(event) = event.filter(|event| !event.is_empty()) else {
                 return Err(UsageError::new(
-                    "usage: impulse hook <claude|codex|opencode|pi|omp> <event>",
+                    "usage: impulse hook <claude|codex|opencode|pi|omp|agy> <event>",
                 ));
             };
             arguments.insert("event".into(), event);
@@ -664,6 +668,149 @@ pub fn request(
         }
     }
     Ok(request)
+}
+
+/// Antigravity's hook input (protojson: camelCase, 64-bit numbers maybe
+/// as strings) as the arguments Impulse reads for every agent's hooks:
+/// its conversation is the session, its tool call the tool and what it
+/// acts on (a relative file under the hook's folder), a PreInvocation's
+/// `invocation` and a Stop's `termination`, and the transcript the reply
+/// is read from. Returns the event.
+fn agy_arguments(
+    object: &serde_json::Map<String, serde_json::Value>,
+    event: Option<String>,
+    message: &mut Option<String>,
+    arguments: &mut std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    use serde_json::Value;
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+    };
+    let number = |value: Option<&Value>| match value? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    let event = event.or_else(|| text(object.get("hookEventName")));
+    if let Some(conversation) = text(object.get("conversationId")) {
+        arguments.insert("session".into(), conversation);
+    }
+    let cwd = text(object.get("cwd"));
+    if let Some(cwd) = &cwd {
+        arguments.insert("hookCwd".into(), cwd.clone());
+    }
+    if let Some(invocation) = number(object.get("invocationNum")) {
+        arguments.insert("invocation".into(), invocation.to_string());
+    }
+    if let Some(Value::Object(call)) = object.get("toolCall") {
+        let tool = text(call.get("name"));
+        if let Some(tool) = &tool {
+            arguments.insert("tool".into(), tool.clone());
+        }
+        if let Some(Value::Object(input)) = call.get("args") {
+            let field = |key: &str| text(input.get(key));
+            if let Some(command) = field("CommandLine") {
+                arguments.insert("toolCommand".into(), command);
+            }
+            if let Some(file) = field("Path").or_else(|| field("TargetFile")) {
+                let file = match &cwd {
+                    Some(cwd) if !file.starts_with('/') => absolute(&file, cwd),
+                    _ => file,
+                };
+                arguments.insert("toolFile".into(), file);
+            }
+            if tool.as_deref() == Some("invoke_subagent") {
+                if let Some(role) = field("Role") {
+                    arguments.insert("toolDescription".into(), role);
+                }
+                if let Some(kind) = field("TypeName") {
+                    arguments.insert("toolSubagentType".into(), kind);
+                }
+                // "inherit" works in the agent's checkout; "branch" and
+                // "share" in one of the subagent's own.
+                if matches!(field("Workspace").as_deref(), Some("branch" | "share")) {
+                    arguments.insert("toolIsolated".into(), "1".into());
+                }
+            }
+        }
+    }
+    if event.as_deref() == Some("Stop") {
+        if let Some(reason) = text(object.get("terminationReason")) {
+            arguments.insert("termination".into(), reason);
+        }
+        // An error says why the turn failed; otherwise the reply is the
+        // transcript's last response, which the CLI reads.
+        let error = match object.get("error") {
+            Some(Value::String(error)) => Some(error.clone()),
+            Some(Value::Object(error)) => text(error.get("message")),
+            _ => None,
+        }
+        .filter(|e| !e.trim().is_empty());
+        *message = error.clone();
+        if error.is_none() {
+            if let Some(path) = text(object.get("transcriptPath")) {
+                arguments.insert("transcriptPath".into(), path);
+            }
+        }
+        if object.get("continuationActive").and_then(Value::as_bool) == Some(true) {
+            arguments.insert("stopHookActive".into(), "1".into());
+        }
+        if let Some(idle) = object.get("fullyIdle").and_then(Value::as_bool) {
+            arguments.insert("fullyIdle".into(), if idle { "1" } else { "0" }.into());
+        }
+    }
+    event
+}
+
+/// The text of Antigravity's last response in a turn, from its
+/// transcript (`transcript.jsonl`, or the end of it): the content of the
+/// last `PLANNER_RESPONSE` after the last `USER_INPUT`, at most `limit`
+/// bytes. `None` when there's none (the turn ended in a tool call).
+pub fn agy_transcript_reply(transcript: &str, limit: usize) -> Option<String> {
+    use serde_json::Value;
+    let mut reply: Option<String> = None;
+    for line in transcript.lines() {
+        let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match entry.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => reply = None,
+            Some("PLANNER_RESPONSE") => {
+                let content = match entry.get("content") {
+                    Some(Value::String(text)) => Some(text.clone()),
+                    // Parts: their text, in order.
+                    Some(Value::Array(parts)) => Some(
+                        parts
+                            .iter()
+                            .filter_map(|part| match part {
+                                Value::String(text) => Some(text.as_str()),
+                                Value::Object(part) => part.get("text").and_then(Value::as_str),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join(""),
+                    ),
+                    _ => None,
+                };
+                if let Some(content) = content.filter(|c| !c.trim().is_empty()) {
+                    reply = Some(content);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut reply = reply?;
+    if reply.len() > limit {
+        let mut end = limit;
+        while !reply.is_char_boundary(end) {
+            end -= 1;
+        }
+        reply.truncate(end);
+    }
+    Some(reply)
 }
 
 /// Remove `flag` wherever it is among `words`, noting it as `key`.

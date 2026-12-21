@@ -99,6 +99,9 @@ struct Store {
     /// Panes whose Codex reports turns by Impulse's Stop hook (not only by
     /// its notify program).
     stop_hooks: HashSet<String>,
+    /// Panes whose Antigravity a Stop just kept going with messages: the
+    /// call to the model that carries on isn't a new turn of the user's.
+    continued: HashSet<String>,
     /// Panes where a prompt carried a message in, and the turn hasn't
     /// ended: another prompt there means that turn was stopped.
     prompted: HashSet<String>,
@@ -624,7 +627,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
     }
     let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
     let by_stop_hook = match agent_id.as_str() {
-        "claude" => reports_by_hook,
+        "claude" | "agy" => reports_by_hook,
         "codex" => with(|s| s.stop_hooks.contains(pane)),
         _ => false,
     };
@@ -788,6 +791,7 @@ pub(crate) fn agent_gone(pane: &str, why: &str) {
         s.inbox_seen.remove(pane);
         s.stop_blocks.remove(pane);
         s.stop_hooks.remove(pane);
+        s.continued.remove(pane);
         s.prompted.remove(pane);
         s.held.remove(pane);
     });
@@ -917,6 +921,15 @@ pub(crate) fn hook_event(
             "PostToolUse" => {
                 s.stop_blocks.remove(pane);
             }
+            // Antigravity's turn starts at its first call to the model.
+            // It reports a Stop for Esc too, so a second one needs no
+            // reading; and the call that carries on after its Stop hook
+            // delivered messages is that same run of blocks.
+            "PreInvocation" if agent == Some("agy") => {
+                if hook == Some(&AgentHook::PromptSubmitted) && !s.continued.remove(pane) {
+                    s.stop_blocks.remove(pane);
+                }
+            }
             "UserPromptSubmit" => {
                 s.stop_blocks.remove(pane);
                 // A second prompt while a message is still unanswered: the
@@ -946,7 +959,10 @@ pub(crate) fn hook_event(
                 s.prompted.remove(pane);
             }
         }
-        let stop_hook = matches!(agent, Some("claude" | "codex")) && event == "Stop";
+        let stop_hook = matches!(agent, Some("claude" | "codex" | "agy")) && event == "Stop";
+        if agent == Some("agy") && event == "Stop" {
+            s.continued.remove(pane);
+        }
         if !stop_hook || hook != Some(&AgentHook::Stopped) {
             return None;
         }
@@ -956,6 +972,9 @@ pub(crate) fn hook_event(
             return None;
         }
         s.stop_blocks.insert(pane.to_string(), blocks + 1);
+        if agent == Some("agy") {
+            s.continued.insert(pane.to_string());
+        }
         // As a prompt would: stopped with Esc, no Stop comes, and the
         // next prompt says so. Impulse's notes have no answer to miss.
         if queued.iter().any(|m| m.note_about.is_none()) {
@@ -1955,6 +1974,100 @@ mod tests {
                 ended: TurnEnd::Interrupted
             })
         );
+    }
+
+    #[test]
+    fn antigravitys_stop_continues_with_what_waits_and_the_next_stop_answers() {
+        let id = queue("agy-pane", "sender");
+        let stop = |message| {
+            hook_event(
+                "agy-pane",
+                Some("agy"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                message,
+            )
+        };
+        assert!(stop(Some("earlier work")).unwrap().contains("Check this"));
+        // The call to the model that carries on is no new turn: the
+        // message isn't taken for one that was stopped.
+        hook_event(
+            "agy-pane",
+            Some("agy"),
+            "PreInvocation",
+            Some(&AgentHook::PromptSubmitted),
+            None,
+        );
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Delivered
+        );
+        assert_eq!(stop(Some("Checked.")), None);
+        assert_eq!(
+            with(|s| s.mailbox.get(&id).unwrap().state.clone()),
+            State::Answered(Reply {
+                text: Some("Checked.".into()),
+                ended: TurnEnd::Finished
+            })
+        );
+        // Stopped with Esc: Antigravity's own Stop says so.
+        let second = queue("agy-pane", "sender");
+        with(|s| s.mailbox.delivered(&second));
+        hook_event(
+            "agy-pane",
+            Some("agy"),
+            "Stop",
+            Some(&AgentHook::Interrupted),
+            None,
+        );
+        assert_eq!(
+            with(|s| s.mailbox.get(&second).unwrap().state.clone()),
+            State::Answered(Reply {
+                text: None,
+                ended: TurnEnd::Interrupted
+            })
+        );
+    }
+
+    #[test]
+    fn antigravitys_blocks_count_until_the_user_starts_a_turn() {
+        let stop = || {
+            hook_event(
+                "agy-blocks",
+                Some("agy"),
+                "Stop",
+                Some(&AgentHook::Stopped),
+                None,
+            )
+        };
+        let carry_on = || {
+            hook_event(
+                "agy-blocks",
+                Some("agy"),
+                "PreInvocation",
+                Some(&AgentHook::PromptSubmitted),
+                None,
+            )
+        };
+        for _ in 0..STOP_BLOCKS {
+            queue("agy-blocks", "sender");
+            assert!(stop().is_some());
+            carry_on();
+        }
+        queue("agy-blocks", "sender");
+        assert_eq!(stop(), None, "left for typing once the agent stops");
+        // The user's next prompt starts the count over; a later call to
+        // the model in the turn doesn't.
+        hook_event(
+            "agy-blocks",
+            Some("agy"),
+            "PreInvocation",
+            Some(&AgentHook::UsedTool(None)),
+            None,
+        );
+        assert_eq!(stop(), None);
+        carry_on();
+        assert!(stop().is_some());
     }
 
     #[test]

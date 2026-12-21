@@ -826,6 +826,52 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_hooks_drive_the_state() {
+        let event = |name: &str, invocation: Option<u64>, termination: Option<&str>| {
+            hook_events::hook_with(
+                Some("agy"),
+                name,
+                None,
+                None,
+                hook_events::Details {
+                    invocation,
+                    termination,
+                },
+            )
+        };
+        let c = clock();
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        // A turn with two tool calls, one stopped with Esc, and one an
+        // error ends.
+        let turns = [
+            ("SessionStart", None, None),
+            ("PreInvocation", Some(0), None),
+            ("PostToolUse", None, None),
+            ("PreInvocation", Some(1), None),
+            ("PreInvocation", Some(2), None),
+            ("Stop", None, Some("NO_TOOL_CALL")),
+            ("PreInvocation", Some(0), None),
+            ("Stop", None, Some("USER_CANCELED")),
+            ("PreInvocation", Some(0), None),
+            ("Stop", None, Some("ERROR")),
+        ];
+        let mut states = Vec::new();
+        for (offset, (name, invocation, termination)) in turns.into_iter().enumerate() {
+            hook(
+                &mut machine,
+                event(name, invocation, termination).unwrap(),
+                c.at(offset as f64),
+            );
+            states.push(machine.state());
+        }
+        use AgentState::*;
+        assert_eq!(
+            states,
+            [Idle, Working, Working, Working, Working, Done, Working, Idle, Working, Done]
+        );
+    }
+
+    #[test]
     fn opencode_plugin_events_drive_the_state() {
         let event = |name: &str, tool: Option<&str>, message: Option<&str>| {
             hook_events::hook(Some("opencode"), name, tool, message)

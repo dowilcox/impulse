@@ -461,20 +461,39 @@ impl Workbench {
                 answer(status(request, terminal, cx));
             }
             "hook" => {
+                let agy = args.get("agent").map(String::as_str) == Some("agy");
+                // Antigravity reads every answer, and only JSON it knows.
+                let nothing = move || {
+                    if agy {
+                        ControlResponse::ok_message(hook_reply::agy_empty())
+                    } else {
+                        ControlResponse::ok()
+                    }
+                };
                 // Not ours: ignored quietly.
                 let Some(terminal) = terminal else {
-                    answer(ControlResponse::ok());
+                    answer(nothing());
                     return true;
                 };
-                let (clash, delivered) = apply_hook(request, terminal, cx);
+                let mut request = request.clone();
+                if agy {
+                    agy_subagent(&mut request, terminal, cx);
+                }
+                let args = &request.arguments;
+                let (clash, delivered) = apply_hook(&request, terminal, cx);
                 // Impulse's Stop hook keeps the agent going with another
                 // agent's message.
                 if let Some(message) = delivered {
-                    answer(ControlResponse::ok_message(hook_reply::block(&message)));
+                    answer(ControlResponse::ok_message(if agy {
+                        hook_reply::agy_continue(&message)
+                    } else {
+                        hook_reply::block(&message)
+                    }));
                     return true;
                 }
                 let agent = args.get("agent").map(String::as_str);
                 let event = args.get("event").map(String::as_str).unwrap_or("");
+                let subagent = args.contains_key("subagent");
                 if agent == Some("claude") {
                     self.follow_subagent_worktrees(terminal, cx);
                     if event == "SessionStart" {
@@ -485,12 +504,19 @@ impl Workbench {
                 if matches!(agent, Some("pi" | "omp")) && event == "SessionStart" {
                     self.check_pi_extension(agent == Some("omp"), window, cx);
                 }
+                if agy && event == "SessionStart" && !subagent {
+                    self.check_agy_hooks(window, cx);
+                }
                 let tool = args.get("tool").map(String::as_str);
-                let Some(reply) = hook_events::reply(agent, event, tool) else {
-                    answer(ControlResponse::ok());
+                let reply = if agy && subagent {
+                    agy_subagent_reply(event, tool, args.contains_key("agyNewSubagent"))
+                } else {
+                    hook_events::reply(agent, event, tool)
+                };
+                let Some(reply) = reply else {
+                    answer(nothing());
                     return true;
                 };
-                let mut request = request.clone();
                 // From outside the pane's shell, the hook's folder isn't
                 // where git runs: the pane's is.
                 if !from_shell {
@@ -653,8 +679,45 @@ impl Workbench {
         .detach();
     }
 
+    /// Antigravity's hooks as an older Impulse installed them, which Agent
+    /// Integration updates: said once a run, as a session starts.
+    fn check_agy_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        static CHECKED: AtomicBool = AtomicBool::new(false);
+        if CHECKED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let home = crate::workspace::home();
+        let outdated = cx.background_spawn(async move {
+            let file = home.join(hook_installer::AGY_HOOKS_FILE);
+            let data = impulse_kit::safe_fs::read_limited(&file, 16 * 1024 * 1024).ok();
+            hook_installer::agy_hook_status(data.as_deref()) == hook_installer::Status::Outdated
+        });
+        cx.spawn_in(window, async move |workbench, cx| {
+            if !outdated.await {
+                return;
+            }
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                let note = Toast::warning(
+                    "This version of Impulse listens to more of Antigravity's hooks. Update them to keep its state and subagents exact.",
+                )
+                .title("Antigravity's hooks are out of date")
+                .lifetime(None);
+                workbench.note_with_action(note, "Update…", window, cx, |workbench, window, cx| {
+                    workbench.present_agent_integration_for(
+                        crate::agent_integration::Part::Hooks,
+                        Some(crate::agent_integration::Agent::Agy),
+                        window,
+                        cx,
+                    )
+                });
+            });
+        })
+        .detach();
+    }
+
     /// What Impulse answers a Claude Code hook, or an event from its
-    /// opencode plugin or Pi extension, with (nothing: an empty ok).
+    /// opencode plugin or Pi extension, or an Antigravity hook, with
+    /// (nothing: an empty ok, or `{}` for Antigravity).
     /// `clash`: the note for an edit made beside a subagent editing the
     /// same file, or for one about to be, why it's stopped.
     fn agent_hook_reply(
@@ -673,9 +736,11 @@ impl Workbench {
             .cloned()
             .unwrap_or_else(|| terminal.read(cx).cwd.clone());
         let plugin = hook_events::reads_plugin_replies(args.get("agent").map(String::as_str));
+        let agy = args.get("agent").map(String::as_str) == Some("agy");
         // Claude Code takes a note as JSON (a SessionStart hook's plain
         // output is context already); the opencode plugin and the Pi
-        // extension, as their own JSON.
+        // extension, as their own JSON. Antigravity's are kept for its next
+        // call to the model (`Pending`).
         let context = move |text: &str| {
             if plugin {
                 hook_reply::plugin_context(text)
@@ -685,9 +750,19 @@ impl Workbench {
         };
         let reply_with = move |text: Option<String>| match text {
             Some(text) => answer(ControlResponse::ok_message(text)),
+            None if agy => answer(ControlResponse::ok_message(hook_reply::agy_empty())),
             None => answer(ControlResponse::ok()),
         };
+        // An Antigravity note, for the conversation the event came from.
+        let pending = Pending {
+            terminal: terminal.clone(),
+            conversation: args.get("subagent").cloned(),
+        };
         match reply {
+            Reply::FlushPendingNotes => {
+                let notes = pending.take(cx);
+                reply_with(notes.map(|n| hook_reply::agy_inject_system(&n)));
+            }
             Reply::SessionSummary if settings.agent_hook_task_summary => {
                 let task = cx.background_spawn(async move { build_listing(&cwd) });
                 cx.spawn(async move |_, cx| {
@@ -697,7 +772,15 @@ impl Workbench {
                         fill_agents(&mut listing, cx);
                         listing.session_summary()
                     });
-                    reply_with(text.map(|t| if plugin { context(&t) } else { t }));
+                    reply_with(text.map(|t| {
+                        if plugin {
+                            context(&t)
+                        } else if agy {
+                            hook_reply::agy_inject_system(&t)
+                        } else {
+                            t
+                        }
+                    }));
                 })
                 .detach();
             }
@@ -705,8 +788,18 @@ impl Workbench {
                 let kind = args.get("toolSubagentType").cloned();
                 let isolated = args.contains_key("toolIsolated");
                 let note = terminal.update(cx, |t, _| {
-                    t.agent.subagents.launch_note(kind.as_deref(), isolated)
+                    if agy {
+                        t.agent.subagents.agy_launch_note(kind.as_deref(), isolated)
+                    } else {
+                        t.agent.subagents.launch_note(kind.as_deref(), isolated)
+                    }
                 });
+                // Antigravity's PreToolUse only allows, asks or denies: the
+                // note goes with its next call to the model.
+                if agy {
+                    pending.add(note, cx);
+                    return reply_with(None);
+                }
                 // opencode's plugin adds it to the call's output.
                 reply_with(note.map(|n| {
                     if plugin {
@@ -720,9 +813,21 @@ impl Workbench {
                 let note = args
                     .get("subagent")
                     .and_then(|id| terminal.read(cx).agent.subagents.start_note(id));
+                // Antigravity's subagent: its first event, a SessionStart
+                // or PreInvocation, takes it with the notes it has.
+                let note = if agy {
+                    match (note, pending.take(cx)) {
+                        (Some(note), Some(more)) => Some(format!("{note}\n\n{more}")),
+                        (note, more) => note.or(more),
+                    }
+                } else {
+                    note
+                };
                 reply_with(note.map(|n| {
                     if plugin {
                         hook_reply::plugin_context(&n)
+                    } else if agy {
+                        hook_reply::agy_inject_system(&n)
                     } else {
                         hook_reply::context(&n, "SubagentStart")
                     }
@@ -733,6 +838,8 @@ impl Workbench {
                 reply_with(clash.map(|n| {
                     if plugin {
                         hook_reply::plugin_deny(&n)
+                    } else if agy {
+                        hook_reply::agy_deny(&n)
                     } else {
                         hook_reply::deny(&n)
                     }
@@ -740,11 +847,19 @@ impl Workbench {
             }
             Reply::EditedFile if !settings.agent_hook_shared_files => {
                 let clash = clash.filter(|_| settings.agent_hook_subagents);
+                if agy {
+                    pending.add(clash, cx);
+                    return reply_with(None);
+                }
                 reply_with(clash.map(|n| context(&n)));
             }
             Reply::EditedFile => {
                 let clash = clash.filter(|_| settings.agent_hook_subagents);
                 let Some(file) = args.get("toolFile").cloned() else {
+                    if agy {
+                        pending.add(clash, cx);
+                        return reply_with(None);
+                    }
                     return reply_with(clash.map(|n| context(&n)));
                 };
                 let pane = terminal.read(cx).cwd.clone();
@@ -782,6 +897,12 @@ impl Workbench {
                         (Some(clash), Some(text)) => Some(format!("{clash}\n{text}")),
                         (clash, text) => clash.or(text),
                     };
+                    // Kept for Antigravity before it hears back, so its
+                    // next call to the model has it.
+                    if agy {
+                        cx.update(|cx| pending.add(text, cx));
+                        return reply_with(None);
+                    }
                     reply_with(text.map(|t| context(&t)));
                 })
                 .detach();
@@ -802,8 +923,15 @@ impl Workbench {
                         .unwrap_or_default();
                     dependency_note(&changed, &rules)
                 });
-                cx.spawn(async move |_, _| reply_with(task.await.map(|t| context(&t))))
-                    .detach();
+                cx.spawn(async move |_, cx| {
+                    let note = task.await;
+                    if agy {
+                        cx.update(|cx| pending.add(note, cx));
+                        return reply_with(None);
+                    }
+                    reply_with(note.map(|t| context(&t)))
+                })
+                .detach();
             }
             Reply::BeforeShell if settings.agent_hook_merge_guard => {
                 let Some(command) = args.get("toolCommand").cloned() else {
@@ -835,6 +963,9 @@ impl Workbench {
                     reply_with(reason.map(|reason| {
                         if plugin {
                             hook_reply::plugin_ask(&reason)
+                        } else if agy {
+                            // Asked even if the user always allows it.
+                            hook_reply::agy_ask(&reason)
                         } else {
                             hook_reply::ask(&reason)
                         }
@@ -1030,6 +1161,115 @@ fn background_subagents(args: &BTreeMap<String, String>) -> Option<Vec<(String, 
     )
 }
 
+/// Notes Antigravity gets at its next call to the model, for one of its
+/// conversations in the pane: the agent's own (`None`) or a subagent's.
+struct Pending {
+    terminal: Entity<TerminalView>,
+    conversation: Option<String>,
+}
+
+impl Pending {
+    fn add(&self, note: Option<String>, cx: &mut App) {
+        let Some(note) = note else {
+            return;
+        };
+        let conversation = self.conversation.clone();
+        self.terminal.update(cx, |t, _| {
+            t.agent.pending_hook_notes.push((conversation, note));
+        });
+    }
+
+    /// The conversation's notes, taken: one text, `None` when there are
+    /// none.
+    fn take(&self, cx: &mut App) -> Option<String> {
+        let notes: Vec<String> = self.terminal.update(cx, |t, _| {
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut t.agent.pending_hook_notes)
+                .into_iter()
+                .partition(|(conversation, _)| *conversation == self.conversation);
+            t.agent.pending_hook_notes = rest;
+            mine.into_iter().map(|(_, note)| note).collect()
+        });
+        (!notes.is_empty()).then(|| notes.join("\n\n"))
+    }
+}
+
+/// Antigravity's subagents are conversations of their own, whose hooks run
+/// in the same terminal as its agent's: one that isn't the agent's, known
+/// or coming while the agent is launching or running a subagent, is a
+/// subagent's (`subagent` set to it, `agyNewSubagent` the first time, with
+/// the type its call asked for). Any other is a new session of the agent's.
+fn agy_subagent(request: &mut ControlRequest, terminal: &Entity<TerminalView>, cx: &App) {
+    let Some(conversation) = request.arguments.get("session").cloned() else {
+        return;
+    };
+    let tracker = &terminal.read(cx).agent;
+    let Some((_, parent)) = tracker.session.as_ref().filter(|(agent, _)| agent == "agy") else {
+        return;
+    };
+    if *parent == conversation {
+        return;
+    }
+    let known = tracker.agy_subagents.contains(&conversation);
+    let launching = tracker.state() == Some(AgentState::Working)
+        && (tracker.subagents.is_launching() || tracker.subagents.running_count() > 0);
+    if !known && !launching {
+        return;
+    }
+    if !known {
+        request
+            .arguments
+            .insert("agyNewSubagent".into(), "1".into());
+        let kind = tracker.subagents.launching_type().unwrap_or_default();
+        request
+            .arguments
+            .insert("subagentType".into(), kind.to_string());
+    }
+    request.arguments.insert("subagent".into(), conversation);
+}
+
+/// Whether this is Antigravity's Stop with work it started still going on
+/// (`fullyIdle: false`: subagents running in the background).
+fn agy_waits_for_subagents(
+    agent: Option<&str>,
+    event: &str,
+    args: &BTreeMap<String, String>,
+) -> bool {
+    agent == Some("agy")
+        && event == "Stop"
+        && args.get("fullyIdle").map(String::as_str) == Some("0")
+}
+
+/// What an Antigravity subagent's event may be answered with: its notes as
+/// it starts (the first event that can take them) and at each call to the
+/// model, and what its tools get as the agent's do. Never the session's
+/// summary, nor a turn's end.
+fn agy_subagent_reply(event: &str, tool: Option<&str>, new: bool) -> Option<Reply> {
+    match hook_events::reply(Some("agy"), event, tool)? {
+        Reply::SessionSummary | Reply::FlushPendingNotes if new => Some(Reply::SubagentStarted),
+        Reply::SessionSummary | Reply::BeforeSubagent => None,
+        reply => Some(reply),
+    }
+}
+
+/// The Claude Code hook event an Antigravity event stands for, as far as
+/// subagents go: its turn starts at its first call to the model, and a
+/// subagent's conversation ends at its Stop (it starts at its first event,
+/// which the caller knows).
+fn agy_subagent_event(event: &str, invocation: Option<u64>, subagent: bool) -> Option<&str> {
+    if subagent {
+        return match event {
+            "Stop" => Some("SubagentStop"),
+            "PreToolUse" | "PostToolUse" => Some(event),
+            _ => None,
+        };
+    }
+    Some(if hook_events::agy_starts_turn(event, invocation) {
+        "UserPromptSubmit"
+    } else {
+        event
+    })
+}
+
 /// What a hook says about the agent's state and its subagents. Returns the
 /// note for an edit made at the same time as another agent's edit of the
 /// same file in the checkout, or, before such an edit, why it's stopped.
@@ -1044,29 +1284,97 @@ fn apply_hook(
     let agent = args.get("agent").cloned();
     let event = args.get("event").map(String::as_str).unwrap_or("");
     let tool = args.get("tool").map(String::as_str);
-    let background = background_subagents(args);
-    let hook = hook_events::hook(
+    let mut background = background_subagents(args);
+    let invocation = args.get("invocation").and_then(|n| n.parse().ok());
+    let hook = hook_events::hook_with(
         agent.as_deref(),
         event,
         tool,
         args.get("message").map(String::as_str),
+        hook_events::Details {
+            invocation,
+            termination: args.get("termination").map(String::as_str),
+        },
     );
     let session = args.get("session").filter(|s| !s.is_empty()).cloned();
+    let agy_waits = agy_waits_for_subagents(agent.as_deref(), event, args);
+    if agent.as_deref() == Some("agy") {
+        let subagent = args.get("subagent").cloned();
+        let new = args.contains_key("agyNewSubagent");
+        if let Some(id) = &subagent {
+            // A subagent's conversation: its own events, which neither
+            // change the agent's state or session nor end its turn.
+            let clash = terminal.update(cx, |t, cx| {
+                if new {
+                    t.agent.agy_subagents.insert(id.clone());
+                    follow_subagents(
+                        args,
+                        agent.as_deref(),
+                        "SubagentStart",
+                        tool,
+                        None,
+                        &t.cwd,
+                        &mut t.agent.subagents,
+                    );
+                }
+                let clash = agy_subagent_event(event, invocation, true).and_then(|event| {
+                    follow_subagents(
+                        args,
+                        agent.as_deref(),
+                        event,
+                        tool,
+                        None,
+                        &t.cwd,
+                        &mut t.agent.subagents,
+                    )
+                });
+                // One finishing after the agent's turn ended: its report is
+                // waited for.
+                t.schedule_report_wait(cx);
+                cx.emit(crate::agent_tracker::AgentSignal::Changed);
+                cx.notify();
+                clash
+            });
+            return (clash, None);
+        }
+        // A Stop that's fully idle ends every subagent; one that isn't
+        // leaves them running in the background.
+        if event == "Stop" && !agy_waits {
+            background = Some(Vec::new());
+        }
+    }
+    let subagent_event = match agent.as_deref() {
+        Some("agy") => agy_subagent_event(event, invocation, false),
+        _ => Some(event),
+    };
     terminal.update(cx, |t, cx| {
-        let still_running = background.as_ref().is_some_and(|b| !b.is_empty());
-        let clash = matches!(agent.as_deref(), Some("claude" | "opencode" | "omp"))
-            .then(|| {
-                follow_subagents(
-                    args,
-                    agent.as_deref(),
-                    event,
-                    tool,
-                    background,
-                    &t.cwd,
-                    &mut t.agent.subagents,
-                )
-            })
-            .flatten();
+        let mut still_running = background.as_ref().is_some_and(|b| !b.is_empty());
+        let clash = matches!(
+            agent.as_deref(),
+            Some("claude" | "opencode" | "omp" | "agy")
+        )
+        .then_some(subagent_event)
+        .flatten()
+        .and_then(|event| {
+            follow_subagents(
+                args,
+                agent.as_deref(),
+                event,
+                tool,
+                background,
+                &t.cwd,
+                &mut t.agent.subagents,
+            )
+        });
+        if agent.as_deref() == Some("agy") && event == "SessionStart" {
+            // A new session: its subagents and notes aren't this one's.
+            t.agent.agy_subagents.clear();
+            t.agent.pending_hook_notes.clear();
+        }
+        if agy_waits {
+            let subagents = &t.agent.subagents;
+            still_running = subagents.running_count() > 0 || subagents.is_launching();
+        }
         // Subagents still running, or finished but not yet reported to the
         // agent, each bring it back for another turn.
         let now = std::time::Instant::now();
@@ -1133,12 +1441,23 @@ fn follow_subagents(
     let event = hook_events::subagent_event(agent, event);
     match event {
         "SessionStart" => subagents.clear(),
-        "UserPromptSubmit" => subagents.new_turn(),
+        "UserPromptSubmit" => {
+            subagents.new_turn();
+            if agent == Some("agy") {
+                subagents.all_reported();
+            }
+        }
+        "Stop" if agy_waits_for_subagents(agent, "Stop", args) => {
+            subagents.turn_ended_in_background(now)
+        }
         "Stop" => {
             if let Some(running) = background {
                 subagents.still_running(&running, now);
             }
             subagents.turn_ended(now);
+            if agent == Some("agy") {
+                subagents.all_reported();
+            }
         }
         "PreToolUse" if calls_agent => subagents.launching(
             arg("toolDescription"),
@@ -1357,6 +1676,239 @@ mod tests {
             merge_question("fix", "/r/app.worktrees/fix", "abcdef0", 1, None, &[]).as_deref(),
             Some("fix is still being worked on: The fix task has 1 uncommitted file. Merge abcdef0 anyway? Anything committed to fix after it won't be included.")
         );
+    }
+
+    #[test]
+    fn antigravity_subagents_answer_as_subagents() {
+        // Its first event that takes text gets the start note.
+        assert_eq!(
+            agy_subagent_reply("SessionStart", None, true),
+            Some(Reply::SubagentStarted)
+        );
+        assert_eq!(
+            agy_subagent_reply("PreInvocation", None, true),
+            Some(Reply::SubagentStarted)
+        );
+        // Later: its notes, and its tools' answers, but no summary of the
+        // repository's workspaces and no launch notes of its own.
+        assert_eq!(agy_subagent_reply("SessionStart", None, false), None);
+        assert_eq!(
+            agy_subagent_reply("PreInvocation", None, false),
+            Some(Reply::FlushPendingNotes)
+        );
+        assert_eq!(
+            agy_subagent_reply("PreToolUse", Some("edit_file"), false),
+            Some(Reply::BeforeEdit)
+        );
+        assert_eq!(
+            agy_subagent_reply("PostToolUse", Some("write_to_file"), false),
+            Some(Reply::EditedFile)
+        );
+        assert_eq!(
+            agy_subagent_reply("PreToolUse", Some("invoke_subagent"), false),
+            None
+        );
+        assert_eq!(agy_subagent_reply("Stop", None, false), None);
+    }
+
+    #[test]
+    fn antigravity_events_stand_for_claude_codes_for_subagents() {
+        let agent = |event, invocation| agy_subagent_event(event, invocation, false);
+        assert_eq!(agent("PreInvocation", Some(0)), Some("UserPromptSubmit"));
+        assert_eq!(agent("PreInvocation", Some(4)), Some("PreInvocation"));
+        assert_eq!(agent("SessionStart", None), Some("SessionStart"));
+        assert_eq!(agent("Stop", None), Some("Stop"));
+        assert_eq!(agent("PreToolUse", None), Some("PreToolUse"));
+        // A subagent's conversation never starts the agent's turn or ends
+        // it, nor clears its subagents.
+        let subagent = |event, invocation| agy_subagent_event(event, invocation, true);
+        assert_eq!(subagent("Stop", None), Some("SubagentStop"));
+        assert_eq!(subagent("PreInvocation", Some(0)), None);
+        assert_eq!(subagent("SessionStart", None), None);
+        assert_eq!(subagent("PostToolUse", None), Some("PostToolUse"));
+    }
+
+    #[test]
+    fn antigravity_subagents_are_followed_and_their_edits_clash() {
+        use impulse_kit::agents::subagents::Subagents;
+        let args = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut subagents = Subagents::default();
+        let follow = |subagents: &mut Subagents, pairs: &[(&str, &str)], event, tool| {
+            follow_subagents(
+                &args(pairs),
+                Some("agy"),
+                event,
+                tool,
+                None,
+                "/repo",
+                subagents,
+            )
+        };
+        // The agent's call, then the subagent's conversation starting.
+        follow(
+            &mut subagents,
+            &[
+                ("toolDescription", "write the parser"),
+                ("toolSubagentType", "coder"),
+            ],
+            "PreToolUse",
+            Some("invoke_subagent"),
+        );
+        assert!(subagents.is_launching());
+        assert_eq!(subagents.launching_type(), Some("coder"));
+        follow(
+            &mut subagents,
+            &[("subagent", "c1"), ("subagentType", "coder")],
+            "SubagentStart",
+            None,
+        );
+        assert_eq!(subagents.running_count(), 1);
+        assert_eq!(subagents.all()[0].label(), "write the parser");
+        // The subagent edits a file, then the agent does: a clash, noted.
+        assert_eq!(
+            follow(
+                &mut subagents,
+                &[("subagent", "c1"), ("toolFile", "/repo/a.rs")],
+                "PostToolUse",
+                Some("edit_file"),
+            ),
+            None
+        );
+        let warning = follow(
+            &mut subagents,
+            &[("toolFile", "/repo/a.rs")],
+            "PreToolUse",
+            Some("edit_file"),
+        )
+        .unwrap();
+        assert!(warning.contains("stopped this edit of a.rs"));
+        follow(
+            &mut subagents,
+            &[("subagent", "c1"), ("message", "Parser written.")],
+            "SubagentStop",
+            None,
+        );
+        assert_eq!(subagents.running_count(), 0);
+        assert_eq!(
+            subagents.all()[0].result.as_deref(),
+            Some("Parser written.")
+        );
+    }
+
+    #[test]
+    fn antigravitys_subagents_outlive_a_stop_that_isnt_fully_idle() {
+        use impulse_kit::agents::subagents::Subagents;
+        let args = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut subagents = Subagents::default();
+        let follow = |subagents: &mut Subagents,
+                      pairs: &[(&str, &str)],
+                      event,
+                      tool,
+                      background: Option<Vec<(String, String, String)>>| {
+            follow_subagents(
+                &args(pairs),
+                Some("agy"),
+                event,
+                tool,
+                background,
+                "/repo",
+                subagents,
+            )
+        };
+        assert!(!agy_waits_for_subagents(
+            Some("agy"),
+            "Stop",
+            &args(&[("fullyIdle", "1")])
+        ));
+        assert!(!agy_waits_for_subagents(Some("agy"), "Stop", &args(&[])));
+        assert!(!agy_waits_for_subagents(
+            Some("claude"),
+            "Stop",
+            &args(&[("fullyIdle", "0")])
+        ));
+        let waiting = [("fullyIdle", "0")];
+        assert!(agy_waits_for_subagents(
+            Some("agy"),
+            "Stop",
+            &args(&waiting)
+        ));
+        follow(&mut subagents, &[], "UserPromptSubmit", None, None);
+        follow(
+            &mut subagents,
+            &[
+                ("toolDescription", "write the parser"),
+                ("toolSubagentType", "coder"),
+            ],
+            "PreToolUse",
+            Some("invoke_subagent"),
+            None,
+        );
+        follow(
+            &mut subagents,
+            &[("subagent", "c1"), ("subagentType", "coder")],
+            "SubagentStart",
+            None,
+            None,
+        );
+        follow(
+            &mut subagents,
+            &[
+                ("toolDescription", "write the lexer"),
+                ("toolSubagentType", "coder"),
+            ],
+            "PreToolUse",
+            Some("invoke_subagent"),
+            None,
+        );
+        // The turn ends with both going on: c1 runs, c2 is yet to start.
+        follow(&mut subagents, &waiting, "Stop", None, None);
+        assert_eq!(subagents.running_count(), 1);
+        assert!(subagents.is_launching());
+        follow(
+            &mut subagents,
+            &[("subagent", "c2"), ("subagentType", "coder")],
+            "SubagentStart",
+            None,
+            None,
+        );
+        assert_eq!(subagents.running_count(), 2);
+        for id in ["c1", "c2"] {
+            follow(
+                &mut subagents,
+                &[("subagent", id)],
+                "SubagentStop",
+                None,
+                None,
+            );
+        }
+        let now = std::time::Instant::now();
+        assert_eq!(
+            subagents.awaiting_reports(now),
+            2,
+            "the agent's next turn gets them"
+        );
+        // That turn, ending fully idle.
+        follow(&mut subagents, &[], "UserPromptSubmit", None, None);
+        assert_eq!(subagents.awaiting_reports(now), 0);
+        follow(
+            &mut subagents,
+            &[("fullyIdle", "1")],
+            "Stop",
+            None,
+            Some(Vec::new()),
+        );
+        assert_eq!(subagents.running_count(), 0);
+        assert_eq!(subagents.awaiting_reports(now), 0);
     }
 
     #[test]

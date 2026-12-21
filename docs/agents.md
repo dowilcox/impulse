@@ -21,8 +21,9 @@ Impulse never calls an AI model itself. The agents are the command-line programs
 | Crush        | `crush`            |
 | Pi           | `pi`               |
 | Oh My Pi     | `omp`              |
+| Antigravity  | `agy`              |
 
-Run the agent the way you normally do, in any Impulse terminal. Nothing needs to be configured for Impulse to notice it. [Hooks](#agent-hooks) make the status exact for Claude Code, Codex, opencode, Pi and Oh My Pi.
+Run the agent the way you normally do, in any Impulse terminal. Nothing needs to be configured for Impulse to notice it. [Hooks](#agent-hooks) make the status exact for Claude Code, Codex, opencode, Pi, Oh My Pi and Antigravity.
 
 ## How Impulse recognizes an agent
 
@@ -78,8 +79,11 @@ With [hooks](#agent-hooks) installed, the agent tells Impulse directly and the g
 | `permission.replied`, `form.replied` or `form.cancelled` (opencode)               | **Working**: the request was answered (a rejected permission ends the turn, which opencode then reports).                                                                                                                                                                                                                   |
 | `session.execution.succeeded` or `session.execution.interrupted` (opencode)       | **Finished**, unless subagents it started in the background are still running, or finished but their results haven't reached it yet: then **Working**, as for Claude Code. A subagent's own session ending changes nothing.                                                                                                 |
 | `session.execution.failed` (opencode)                                             | **Finished**: an error ended the turn, and the notification says what went wrong.                                                                                                                                                                                                                                           |
+| `SessionStart` (Antigravity)                                                      | **Idle**                                                                                                                                                                                                                                                                                                                    |
+| `PreInvocation` (Antigravity, its first call to the model in a turn)              | **Working**: Antigravity has no prompt event, so the turn starts here. Its later calls, after tools, change nothing.                                                                                                                                                                                                        |
+| `Stop` (Antigravity)                                                              | **Finished**; **Idle** when you stopped it with Esc (`USER_CANCELED`), without a notification; **Finished** with the error in the notification when an error or one of its limits ended the turn (`ERROR`, `MAX_INVOCATIONS`, `MAX_TOKEN_BUDGET_EXCEEDED`…).                                                                |
 
-A turn you interrupt (Esc in Claude Code) sends no `Stop`, and neither does a question you dismiss. (opencode reports an interrupted turn as ended, so it shows **Finished**. Pi's extension reports one as interrupted, so Pi, and Oh My Pi, go back to **Idle** at once, without a notification.) Claude Code puts a spinner (◐ ◑) at the start of the terminal's title while it works, and ✳ when it stops, whether the turn ended or it's asking you something. So when the spinner stops and no hook event follows within 8 seconds (Claude Code reports a permission prompt after 6), the turn was interrupted: the agent goes back to **Idle**, without a notification. When the spinner starts again after a question, because you answered it, the agent is **Working** again. An agent whose title has no spinner (or Claude Code with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` set) goes back to **Idle** after 5 minutes without output or a hook event while **Working**, or 30 minutes while it **Needs your input**. A state reported with [`impulse status`](cli.md#impulse-status) stays until the next report.
+A turn you interrupt (Esc in Claude Code) sends no `Stop`, and neither does a question you dismiss. (opencode reports an interrupted turn as ended, so it shows **Finished**. Pi's extension reports one as interrupted, so Pi, and Oh My Pi, go back to **Idle** at once, without a notification, and so does Antigravity, whose `Stop` says it was canceled.) Claude Code puts a spinner (◐ ◑) at the start of the terminal's title while it works, and ✳ when it stops, whether the turn ended or it's asking you something. So when the spinner stops and no hook event follows within 8 seconds (Claude Code reports a permission prompt after 6), the turn was interrupted: the agent goes back to **Idle**, without a notification. When the spinner starts again after a question, because you answered it, the agent is **Working** again. An agent whose title has no spinner (or Claude Code with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` set) goes back to **Idle** after 5 minutes without output or a hook event while **Working**, or 30 minutes while it **Needs your input**. A state reported with [`impulse status`](cli.md#impulse-status) stays until the next report.
 
 ## Where the status shows
 
@@ -132,7 +136,7 @@ While an agent runs in the focused terminal, a bar under the terminal shows:
 - **Compose** (⌘I): opens the [composer](#the-composer).
 - **Review Turn**: reviews the agent's last turn. It's dimmed until a turn has been recorded.
 - **Turns**: a menu of the agent's 12 most recent turns, each with **Review Turn 3 · 3:42 PM** and **Restore Files to Before Turn 3 · 3:42 PM…**. A turn still in progress is marked "(running)". See [Checkpoints and turns](#checkpoints-and-turns).
-- **Subagents** (Claude Code and opencode with [hooks](#agent-hooks)): once the agent starts subagents, "Subagents · 2 running", or "Subagents · 5 done" once none run. Its menu lists each one by what it was asked to do, with its state and the last tool Impulse heard it use ("Fix the parser — running, Edit"). A finished one has **Copy Report** (its last message), and one working in a worktree of its own (Claude Code's) has **Open Worktree**. The list starts over when the agent starts subagents again after all of them finished.
+- **Subagents** (Claude Code, opencode, Oh My Pi and Antigravity with [hooks](#agent-hooks)): once the agent starts subagents, "Subagents · 2 running", or "Subagents · 5 done" once none run. Its menu lists each one by what it was asked to do, with its state and the last tool Impulse heard it use ("Fix the parser — running, Edit"). A finished one has **Copy Report** (its last message), and one working in a worktree of its own (Claude Code's) has **Open Worktree**. The list starts over when the agent starts subagents again after all of them finished.
 
 While the agent waits for subagents it left running in the background, the status reads "Waiting on 2 subagents · 40s" instead of "Finished", and the agent list says "2 subagents running".
 
@@ -231,7 +235,7 @@ You can also record a checkpoint yourself with `impulse checkpoint` (see [Comman
 
 ## Agent hooks
 
-Without hooks, Impulse infers an agent's state from its output, which is usually right but can lag or misread a pause. Claude Code and Codex can call a program at key moments ("hooks"), and opencode, Pi and Oh My Pi load plugins and extensions that can. Install Impulse's hooks (for opencode, its plugin; for Pi and Oh My Pi, its extension) and the agent tells Impulse exactly when it starts working, needs you and finishes. Hooks also let Impulse [resume](#resume-after-a-restart) the agent's session after a restart.
+Without hooks, Impulse infers an agent's state from its output, which is usually right but can lag or misread a pause. Claude Code, Codex and Antigravity can call a program at key moments ("hooks"), and opencode, Pi and Oh My Pi load plugins and extensions that can. Install Impulse's hooks (for opencode, its plugin; for Pi and Oh My Pi, its extension) and the agent tells Impulse exactly when it starts working, needs you and finishes. Hooks also let Impulse [resume](#resume-after-a-restart) the agent's session after a restart.
 
 The hooks call the `impulse` command-line tool through the `IMPULSE_CLI` environment variable, which only Impulse terminals set. In any other terminal, the hook does nothing and exits successfully, so it's safe to install them for all projects.
 
@@ -240,8 +244,8 @@ The hooks call the `impulse` command-line tool through the `IMPULSE_CLI` environ
 ![The Agent Integration sheet on Hooks, with Claude Code and "All projects" selected, "Not installed ~/.claude/settings.json", and a preview of the lines that will be added](images/agents-hooks-sheet.png)
 
 1. Run **Install Agent Hooks…** from the command palette, or click **Agent hooks give exact status…** at the bottom of the agent list. The Agent Integration sheet opens on **Hooks** (its other half sets up [Impulse's MCP server](#impulses-mcp-server)).
-2. Choose **Claude Code**, **Codex**, **opencode**, **Pi** or **Oh My Pi**.
-3. For Claude Code, choose **All projects** or **This project only** (only available when the window is in a git repository). Codex's, opencode's, Pi's and Oh My Pi's are for all projects.
+2. Choose **Claude Code**, **Codex**, **opencode**, **Pi**, **Oh My Pi** or **Antigravity**.
+3. For Claude Code, choose **All projects** or **This project only** (only available when the window is in a git repository). The others' are for all projects.
 4. Check the status line ("Installed" or "Not installed", and the file that will change) and the preview of the change: added lines are marked `+`, removed lines `-`.
 5. Click **Install Hooks**. Impulse shows "Installed Claude Code hooks. Restart running agents to pick them up."
 6. Quit and restart any agents that were already running.
@@ -278,7 +282,7 @@ Impulse rewrites the file pretty-printed with its keys sorted. Hooks that are al
 
 ### What the hooks tell agents
 
-In a repository with [tasks](tasks.md), Impulse's hooks for Claude Code, opencode, Pi and Oh My Pi also tell the agent about the other workspaces, which it otherwise can't see, and about subagents that share a checkout (Claude Code's, opencode's from its subagent tool, and Oh My Pi's from its task tool). Each can be turned off in Settings ▸ Terminal ▸ Agents.
+In a repository with [tasks](tasks.md), Impulse's hooks for Claude Code, opencode, Pi, Oh My Pi and Antigravity also tell the agent about the other workspaces, which it otherwise can't see, and about subagents that share a checkout (Claude Code's, opencode's from its subagent tool, Oh My Pi's from its task tool, and Antigravity's from `invoke_subagent`). Each can be turned off in Settings ▸ Terminal ▸ Agents.
 
 | When                                                                                                                                                                       | The agent is told                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Setting                   |
 | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
@@ -286,7 +290,7 @@ In a repository with [tasks](tasks.md), Impulse's hooks for Claude Code, opencod
 | It edits a file that another workspace also changes                                                                                                                        | "Impulse: src/lib/units.ts is also changed in the task fix-elevation, where Claude Code is working…" Once per file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `agent_hook_shared_files` |
 | The agent starts a subagent in its own checkout while other subagents that edit files are running there, or starting in the same message                                   | After the call: that they share the checkout and can overwrite each other's changes, and to give subagents that edit files their own worktree (`isolation: "worktree"`), which Impulse lists as [tasks](tasks.md#worktrees-claude-code-makes). Once per batch of subagents. opencode's subagents always share the checkout (its subagent tool has no worktree of their own to give), and its note comes after the subagent call's output. Oh My Pi's subagents share it too, and only the subagent is told, as it starts. The new subagent is told too, as it starts: to change only the files its task needs and read a file again right before editing it. Read-only subagents (Explore, Plan) don't count. | `agent_hook_subagents`    |
 | A subagent edits a file that another subagent, or the agent that started it, changed while it was running, in the same checkout                                            | Before the edit: it's stopped once, with "Impulse: stopped this edit of src/parser.rs: another subagent ("Fix the lexer") changed it while you were working, in this same checkout…" and to read the file again and make the edit against what it holds now. The retry goes through. The agent itself, about to edit a file a subagent that's still running edited, is stopped once and told to let it finish first. With Claude Code hooks from before Impulse stopped edits, the same is said after the edit instead. opencode's plugin stops the edit by failing the tool call with the same reason, and so does Oh My Pi's extension where it knows the file before the edit runs (a `write`, or an `edit` given a path; an edit made as a patch gets the note after it instead).                       | `agent_hook_subagents`    |
-| It runs `git merge`, `git rebase` or `git pull` on a task's branch while that task is still being worked on (its agent working or waiting for input, or uncommitted files) | Nothing: Claude Code, opencode, Pi and Oh My Pi stop and ask you first, showing the same reason as Impulse's own [merge question](tasks.md#merge-by-hand).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `agent_hook_merge_guard`  |
+| It runs `git merge`, `git rebase` or `git pull` on a task's branch while that task is still being worked on (its agent working or waiting for input, or uncommitted files) | Nothing: Claude Code, opencode, Pi, Oh My Pi and Antigravity stop and ask you first, showing the same reason as Impulse's own [merge question](tasks.md#merge-by-hand).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `agent_hook_merge_guard`  |
 | Its `git pull`, merge or checkout brought in a changed lock file or `Dockerfile`                                                                                           | Which files changed, and the commands from the project's [`[on_change]` rules](project-config.md#when-files-change) to run before testing. Until you've trusted the project settings, only the well-known dependency files it changed, and to reinstall dependencies.                                                                                                                                                                                                                                                                                                                                                         | `agent_hook_dependencies` |
 
 Nothing is written into your repository or its instruction files (`CLAUDE.md`, `AGENTS.md`): it all goes through the hooks. opencode's plugin puts the summary beside opencode's own instructions (its system prompt) for the rest of the session (a subagent's note, in its own session's), and a note after the output of the edit, shell command or subagent call it's about, which the agent reads next. Codex only tells Impulse when a turn ends, so it gets none of this; it can still run `impulse tasks`.
@@ -337,6 +341,39 @@ omp has no folder trust question to answer, so `agent_hook_project_trust` doesn'
 
 Because the file is Impulse's, it's replaced as a whole when a newer Impulse changes it ("Out of date"). A file of the same name that isn't Impulse's is left alone, and the sheet says so.
 
+**Antigravity:** `~/.gemini/config/hooks.json`, Antigravity's global hooks file, for every conversation (never a project's `.agents/hooks.json`, which is shared with everyone who clones the repository). Impulse adds hooks named `impulse` for `SessionStart`, `PreInvocation` and `Stop`, and for `PreToolUse` and `PostToolUse` on its shell, edit and subagent tools, keeping hooks of other names:
+
+```json
+{
+  "impulse": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook agy || printf '{}\\n'",
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|invoke_subagent"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook agy || printf '{}\\n'",
+        "type": "command"
+      }
+    ]
+  }
+}
+```
+
+Antigravity reads every hook's answer and refuses one it doesn't understand, so outside Impulse terminals (the Antigravity app's included), or when Impulse doesn't answer, the hook answers `{}`. Start `agy` again to load them. Hooks named `impulse` that aren't Impulse's are left alone: the sheet says to rename or remove them first.
+
+- **State,** from its events as in the table above, and **Resume** with `agy --resume <conversation>`.
+- **The notes and questions above.** The summary and notes go into the conversation as system messages. A note about an edit or a shell command can't go with the tool's result, so it comes with Antigravity's next call to the model, which follows it. The merge question uses `force_ask`, so Antigravity asks even about a command you always allow.
+- **Subagents.** A subagent `invoke_subagent` starts is a conversation of its own, reporting through the same hooks: Impulse follows it as a subagent (the toolbelt's **Subagents** menu, its edits for the clash notes), and it never changes the agent's state or session. One started with `Workspace: "inherit"` shares the agent's checkout; `"branch"` and `"share"` give it its own, and `research` subagents only read. When a turn ends with subagents still running (its `Stop` isn't `fullyIdle`), the agent stays **Working** until the turn that takes their results ends, or a minute after they finish if none comes.
+- **Messages** from other agents reach it through its `Stop` hook while it works, and its reply is the last response in its transcript. See [Messages between agents](#messages-between-agents).
+
 ### Remove hooks
 
 Open the sheet again, choose the same agent (and, for Claude Code, the same scope), check the preview of the lines that will be removed, and click **Remove Hooks**. Impulse shows "Removed Impulse's Claude Code hooks." (or Codex, or opencode), and keeps the previous version as `<file>.impulse-backup`, as when installing.
@@ -345,10 +382,11 @@ Open the sheet again, choose the same agent (and, for Claude Code, the same scop
 - **Codex:** Impulse removes its `notify` line and its Stop hook, the comment above each and the blank lines it added. A `notify` program or Stop hook that isn't Impulse's is left alone. If Impulse's lines were edited, the sheet says to remove them from `config.toml` by hand.
 - **opencode:** Impulse deletes its plugin's files, and the folder once it's empty.
 - **Pi**, **Oh My Pi:** Impulse deletes its extension file (one shared copy, when `PI_CODING_AGENT_DIR` makes it the same, is gone for both).
+- **Antigravity:** Impulse removes its `impulse` hooks from `hooks.json`, keeping the others.
 
 ## Resume after a restart
 
-With hooks installed, Claude Code, Codex, opencode, Pi and Oh My Pi report their session id to Impulse. When Impulse saves your session and later restores it, each terminal that was running one of them comes back with the command that resumes the conversation already typed into its input bar:
+With hooks installed, Claude Code, Codex, opencode, Pi, Oh My Pi and Antigravity report their session id to Impulse. When Impulse saves your session and later restores it, each terminal that was running one of them comes back with the command that resumes the conversation already typed into its input bar:
 
 ```
 claude --resume 4f1c2a9e-…
@@ -356,9 +394,10 @@ codex resume 7d0b…
 opencode --session ses_4a9f…
 pi --session 0193f5a2-…
 omp --resume 01a28984-…
+agy --resume 8b0e7c1a-…
 ```
 
-Press Return to resume, or clear it to start fresh. This only applies to Claude Code, Codex, opencode, Pi and Oh My Pi, and only once the agent has sent at least one hook event with its session (for opencode, a prompt: its subagents' sessions don't count, nor do Oh My Pi's). See [Workspaces and tabs](workspaces-and-tabs.md) for session restore.
+Press Return to resume, or clear it to start fresh. This only applies to Claude Code, Codex, opencode, Pi, Oh My Pi and Antigravity, and only once the agent has sent at least one hook event with its session (for opencode, a prompt: its subagents' sessions don't count, nor do Oh My Pi's or Antigravity's). See [Workspaces and tabs](workspaces-and-tabs.md) for session restore.
 
 ## The `impulse` command for agents
 
@@ -366,7 +405,7 @@ The `impulse` command-line tool, available in every Impulse terminal, has comman
 
 | Command                                                              | Use                                                                                                                                                                                                    |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `impulse hook <claude\|codex\|opencode> [event]`                     | What the installed hooks run. Reads the hook's JSON from standard input (Claude Code, opencode's plugin) or its last argument (Codex).                                                                 |
+| `impulse hook <claude\|codex\|opencode\|pi\|omp\|agy> [event]` | What the installed hooks run. Reads the hook's JSON from standard input (Claude Code, Antigravity, opencode's plugin, Pi's extension) or its last argument (Codex).                                                                                   |
 | `impulse status <working\|waiting\|done\|idle> [message…]`           | Report a state (and a message shown with it) from a program running in this pane: a wrapper around an agent without hooks, or your own long-running script.                                            |
 | `impulse notify <title> [message…]`                                  | Flag this pane and send a desktop notification.                                                                                                                                                        |
 | `impulse checkpoint [message…]`                                      | Snapshot the repository under `refs/impulse/checkpoints/manual/`.                                                                                                                                      |
@@ -379,14 +418,14 @@ The `impulse` command-line tool, available in every Impulse terminal, has comman
 
 ## Impulse's MCP server
 
-Hooks tell Impulse what an agent is doing. Impulse's MCP server works the other way: it gives the agent tools to ask Impulse about the work around it, and to start tasks. Any agent that loads [Model Context Protocol](https://modelcontextprotocol.io) servers can use it: Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor Agent, Goose, Amp and others. opencode, Pi and Oh My Pi get the same tools from Impulse's [plugin and extension](#what-gets-written) instead.
+Hooks tell Impulse what an agent is doing. Impulse's MCP server works the other way: it gives the agent tools to ask Impulse about the work around it, and to start tasks. Any agent that loads [Model Context Protocol](https://modelcontextprotocol.io) servers can use it: Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor Agent, Goose, Amp and others. opencode, Pi and Oh My Pi get the same tools from Impulse's [plugin and extension](#what-gets-written) instead. Agent Integration installs it for Claude Code, Codex and Antigravity.
 
 The server is the `impulse mcp` command, which the agent starts itself. Each tool is one of the [`impulse` commands](cli.md#commands), so the agent gets the same answers as you do in a terminal. The server keeps nothing between calls and decides nothing: Impulse checks every call as it checks the command. Outside an Impulse terminal it starts but offers no tools, so registering it for all projects is safe.
 
 ### Install the server
 
 1. Run **Install Impulse's MCP Server…** from the command palette. The Agent Integration sheet opens on **MCP Server**.
-2. Choose **Claude Code**, **Codex**, **opencode** or **Other**.
+2. Choose **Claude Code**, **Codex**, **opencode**, **Antigravity** or **Other** (Pi and Oh My Pi get the tools from the extension).
 3. For Claude Code, choose **All projects** or **This project only**.
 4. Check the preview, then click **Install MCP Server**. Restart running agents to pick it up.
 
@@ -395,6 +434,7 @@ The server is the `impulse mcp` command, which the agent starts itself. Each too
 | Claude Code | Runs `claude mcp add-json --scope user impulse …` (or `--scope local` for this project only), as the preview shows. Claude Code rewrites its own `~/.claude.json` while it runs, so Impulse never edits that file; it only reads it to show the status. Needs `claude` on your PATH.                                                                                                                                                                                                                                                                                                                                                                 |
 | Codex       | Adds an `[mcp_servers.impulse]` table to the end of `~/.codex/config.toml`, keeping the previous file as `config.toml.impulse-backup`, as for its hook. It sets `tool_timeout_sec = 3600`: Codex gives up on a tool after 5 minutes, and `create_task` and `finish_task` wait for you.                                                                                                                                                                                                                                                                                                                                                               |
 | opencode    | Nothing to install: Impulse's [opencode plugin](#what-gets-written) brings the tools. opencode 2 starts MCP servers in its background service, which every terminal shares, so a server there can't tell which pane is asking. If opencode's global config (`~/.config/opencode/opencode.json`, or the `opencode.jsonc` or `config.json` already there) still has the `impulse` entry older Impulses added under `mcp`, the sheet offers to remove it, keeping the previous file as `<file>.impulse-backup`. Only that entry goes (and an `mcp` object it leaves empty): your comments, trailing commas, key order and formatting stay as they were. |
+| Antigravity | Adds an `impulse` server to `mcpServers` in `~/.gemini/config/mcp_config.json`, keeping the other servers and the previous file as `mcp_config.json.impulse-backup`. Its entry has no `env`: Antigravity doesn't expand `${…}` there, and an empty value would hide the terminal's own `IMPULSE_*` variables, which `sh -c` passes on as they are.                                                                                                                                                                                                                                                                                                   |
 | Other       | Shows the entry to add to the agent's own MCP settings, and **Copy** puts it on the clipboard.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The entry runs the bundled `impulse` through `$IMPULSE_CLI`, and forwards `IMPULSE_SOCKET`, `IMPULSE_PANE_TOKEN` and `IMPULSE_CLI`, which tell it which window and pane it's called from:
@@ -487,6 +527,7 @@ When you ask an agent to split work up ("do these in parallel", "use subagents")
 | Codex       | `AGENTS.md` in the repository, or `~/.codex/AGENTS.md`                                                                                |
 | opencode    | `AGENTS.md` in the repository, or `~/.config/opencode/AGENTS.md`                                                                      |
 | Gemini CLI  | `GEMINI.md` in the repository, or `~/.gemini/GEMINI.md`                                                                               |
+| Antigravity | `GEMINI.md` or `AGENTS.md` in the repository, or `~/.gemini/config/rules/`                                                            |
 | Others      | Most read `AGENTS.md`; see your agent's documentation.                                                                                |
 
 Something like this works for any of them; adjust it to how you like to work:
@@ -552,6 +593,7 @@ A Pi started with a first prompt, as New Task starts it with the task's brief, g
 | opencode (with the plugin)    | Queued in the session the terminal shows, or steering it with `--now`. opencode shows a toast.                                               | The session starts a turn with it. |
 | Claude Code (with hooks)      | When its turn ends: Impulse's Stop hook hands it over and Claude Code carries on with it (shown as Stop hook feedback). `--now` is the same. | Typed into its prompt.             |
 | Codex (with the Stop hook)    | As Claude Code. Without the hook (install it from Agent Integration, then trust it in Codex's `/hooks`), typed in once the turn ends.        | Typed into its prompt.             |
+| Antigravity (with hooks)      | As Claude Code: its Stop hook hands it over and Antigravity carries on with it. Its reply is the last response in its transcript.            | Typed into its prompt.             |
 | Any other agent               | Typed in once the turn ends.                                                                                                                 | Typed into its prompt.             |
 
 Typing is a paste and Return, and only into an agent that's idle or finished: never while it's working or waiting for you (a permission question, which the Return would answer), and never over text you've typed into its prompt and not sent. The Return is added only when the agent itself reported the end of its turn (through Impulse's hooks or `impulse status`); when Impulse only guessed it from silence, the message is pasted for you to send, since a question no hook announced may be open. Then the message waits, and the agent's toolbelt shows **Message waiting · Insert**: send or clear what you typed and it goes in, or click Insert to add it after your text, for you to send. Without hooks, Impulse tells a turn's end only as well as it can tell the agent's state.
@@ -576,11 +618,11 @@ Claude Code's [channels](https://code.claude.com/docs/en/channels) would deliver
 
 ## Troubleshooting
 
-- **The agent isn't recognized.** Check that it's one of the [supported agents](#supported-agents) and that your shell is bash, zsh or fish with shell integration working. Agents launched through an unusual wrapper may not be recognized from the process; install [hooks](#agent-hooks) (Claude Code, Codex, opencode) or call `impulse status` from your wrapper.
-- **The state is wrong or late.** Without hooks, Impulse guesses from output. Install hooks for Claude Code, Codex or opencode, then restart the agent.
+- **The agent isn't recognized.** Check that it's one of the [supported agents](#supported-agents) and that your shell is bash, zsh or fish with shell integration working. Agents launched through an unusual wrapper may not be recognized from the process; install [hooks](#agent-hooks) (Claude Code, Codex, opencode, Pi, Oh My Pi, Antigravity) or call `impulse status` from your wrapper.
+- **The state is wrong or late.** Without hooks, Impulse guesses from output. Install hooks for Claude Code, Codex, opencode, Pi, Oh My Pi or Antigravity, then restart the agent.
 - **No desktop notifications.** They're only shown when Impulse is in the background, and macOS must allow notifications for Impulse (System Settings ▸ Notifications). On Linux, Impulse sends them with `notify-send` (from libnotify), which must be installed.
 - **Review Last Agent Turn finds nothing.** Turns are only recorded in a git repository, and after a restart they come back only for terminals restored with the session.
-- **The hooks sheet shows an error.** The settings file isn't the JSON object Impulse expects (for example, a syntax error), Codex already has a `notify` program, Impulse's own `notify` line can't be found to remove, or opencode's `plugins/impulse` folder holds a file that isn't Impulse's. Fix the file, then open the sheet again.
+- **The hooks sheet shows an error.** The settings file isn't the JSON object Impulse expects (for example, a syntax error), Codex already has a `notify` program, Impulse's own `notify` line can't be found to remove, opencode's `plugins/impulse` folder holds a file that isn't Impulse's, or Antigravity's `hooks.json` or `mcp_config.json` already has an `impulse` entry that isn't Impulse's. Fix the file, then open the sheet again.
 
 ## Related
 
