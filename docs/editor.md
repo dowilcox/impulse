@@ -60,6 +60,14 @@ When an editor tab is focused, the status bar shows the cursor position (`Ln 42,
 
 A dot on the tab means the file has unsaved changes.
 
+### Breadcrumbs
+
+A 24pt breadcrumb bar runs along the top of editor tabs (toggleable via **Breadcrumbs**, `editor_breadcrumbs`, in Settings ▸ Editor ▸ Display). In split tabs with [pane headers](workspaces-and-tabs.md#pane-headers-and-rearranging-splits) enabled, the breadcrumb bar and pane header merge into one single row.
+
+- **Path segments:** the workspace-relative path (`src › lib › cache.ts`). Click any folder segment to list and open sibling files in that directory, or click the filename to switch between files in the same folder.
+- **Symbol path:** when a language server is attached, the enclosing symbol chain at the cursor (`TTLCache › get`) follows the filename. Click any symbol segment to jump to sibling symbols at that nesting level.
+- **File actions** (on the right): toggle **Diff View**, toggle **Preview** (for Markdown and SVG files), and **Copy Relative Path**.
+
 ### Editor settings
 
 These are in Settings ▸ Editor (⌘,). The key is the name in `settings.json`; [Settings and themes](settings-and-themes.md) covers the file.
@@ -74,6 +82,7 @@ These are in Settings ▸ Editor (⌘,). The key is the name in `settings.json`;
 | Insert spaces instead of tabs                                                         | `use_spaces`                      | On                         |
 | Indent guides                                                                         | `indent_guides`                   | On                         |
 | Line numbers                                                                          | `show_line_numbers`               | On                         |
+| Breadcrumbs (clickable file path and enclosing symbol bar)                            | `editor_breadcrumbs`              | On                         |
 | Word wrap                                                                             | `word_wrap`                       | Off                        |
 | Minimap                                                                               | `minimap_enabled`                 | Off                        |
 | Highlight current line                                                                | `highlight_current_line`          | On                         |
