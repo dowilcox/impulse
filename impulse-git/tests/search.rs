@@ -8,7 +8,9 @@ use std::collections::HashSet;
 
 use common::{environment, run_git, temp_dir, RemoveOnDrop};
 use impulse_git::search::{
-    files_containing, search_contents, search_contents_until, search_filenames, Stop,
+    files_containing, files_containing_with_options, parse_globs, search_contents,
+    search_contents_until, search_contents_with_options, search_filenames, validate_search,
+    SearchOptions, Stop,
 };
 
 /// A git repository with nested .gitignore files, a negation, and hidden and
@@ -267,4 +269,115 @@ fn special_files_are_never_read() {
     assert!(files_containing(&root, "needle", true)
         .iter()
         .all(|p| !p.ends_with("needle.fifo")));
+}
+
+#[test]
+fn whole_word_and_regex_search_with_options() {
+    let root = temp_dir("impulse-search-opts");
+    let _cleanup = RemoveOnDrop(root.clone());
+    std::fs::write(
+        format!("{root}/sample.rs"),
+        "let foo = 1;\nlet foobar = 2;\nlet bar_foo = 3;\nfn test(foo: usize) -> usize { foo + 10 }\n",
+    )
+    .unwrap();
+
+    // Whole word: matches standalone `foo` on lines 1 and 4 (twice on line 4), not `foobar` or `bar_foo`.
+    let ww = SearchOptions {
+        whole_word: true,
+        ..Default::default()
+    };
+    let hits = search_contents_with_options(&root, "foo", 100, &ww).unwrap();
+    let lines: Vec<(u32, u32, u32)> = hits
+        .iter()
+        .map(|r| {
+            (
+                r.line_number.unwrap(),
+                r.column_start.unwrap(),
+                r.column_end.unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(lines, vec![(1, 4, 7), (4, 8, 11), (4, 31, 34)]);
+
+    // Regex search with character columns.
+    let rx = SearchOptions {
+        regex: true,
+        case_sensitive: true,
+        ..Default::default()
+    };
+    let hits = search_contents_with_options(&root, r"foo\w*", 100, &rx).unwrap();
+    assert_eq!(hits.len(), 5);
+    assert_eq!(hits[1].line_number, Some(2));
+    assert_eq!(
+        (hits[1].column_start, hits[1].column_end),
+        (Some(4), Some(10))
+    );
+
+    // Invalid regex returns Err cleanly instead of panicking.
+    assert!(validate_search("[unclosed", &rx).is_err());
+    assert!(search_contents_with_options(&root, "[unclosed", 100, &rx).is_err());
+
+    // Zero-length regex does not loop forever.
+    let empty_hits = search_contents_with_options(&root, "^", 100, &rx).unwrap();
+    assert!(empty_hits.is_empty());
+}
+
+#[test]
+fn include_and_exclude_globs_filter_files() {
+    let root = temp_dir("impulse-search-globs");
+    let _cleanup = RemoveOnDrop(root.clone());
+    let write = |rel: &str| {
+        let p = std::path::Path::new(&root).join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "needle match\n").unwrap();
+    };
+    write("src/lib.rs");
+    write("src/ui/panel.rs");
+    write("src/ui/panel.ts");
+    write("tests/integration.rs");
+    write("docs/notes.md");
+
+    let opts = SearchOptions {
+        include_globs: parse_globs("*.rs"),
+        ..Default::default()
+    };
+    let mut names: Vec<String> = search_contents_with_options(&root, "needle", 100, &opts)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["integration.rs", "lib.rs", "panel.rs"]);
+
+    // Include src/**, exclude *.ts
+    let opts2 = SearchOptions {
+        include_globs: parse_globs("src/**"),
+        exclude_globs: parse_globs("*.ts"),
+        ..Default::default()
+    };
+    let mut names2: Vec<String> = search_contents_with_options(&root, "needle", 100, &opts2)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    names2.sort();
+    assert_eq!(names2, vec!["lib.rs", "panel.rs"]);
+
+    // Exclude tests/** and docs/
+    let opts3 = SearchOptions {
+        exclude_globs: parse_globs("tests/**, docs/"),
+        ..Default::default()
+    };
+    let files3 = files_containing_with_options(&root, "needle", &opts3).unwrap();
+    assert_eq!(files3.len(), 3);
+    assert!(files3.iter().all(|p| p.contains("/src/")));
+
+    // Negation inside include globs and brace alternation
+    let opts4 = SearchOptions {
+        include_globs: parse_globs("*.{rs,ts}, !tests/**"),
+        ..Default::default()
+    };
+    let files4 = files_containing_with_options(&root, "needle", &opts4).unwrap();
+    assert_eq!(files4.len(), 3);
+    assert!(files4.iter().all(|p| !p.contains("/tests/")));
 }

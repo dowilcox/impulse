@@ -1,9 +1,13 @@
-//! Project-wide replace (the Swift `ProjectReplace`): the same literal,
-//! per-line matching as project search, applied to whole files, plus the
-//! before/after preview of a line.
+//! Project-wide replace (the Swift `ProjectReplace`): the same per-line
+//! matching as project search (literal, whole-word, or regex), applied to
+//! whole files, plus match span highlighting and before/after line previews.
 //!
-//! Case-insensitive matching compares characters by their lowercase forms,
-//! one character against one, as project search lowercases both sides.
+//! Case-insensitive literal matching compares characters by their lowercase
+//! forms, one character against one, as project search lowercases both sides.
+
+use std::collections::HashSet;
+
+use regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
@@ -12,11 +16,53 @@ pub enum Segment {
     Added(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn compile_regex(query: &str, options: &ReplaceOptions) -> Result<Regex, String> {
+    let pattern = if options.regex {
+        if options.whole_word {
+            format!(r"\b(?:{query})\b")
+        } else {
+            query.to_string()
+        }
+    } else {
+        let escaped = regex::escape(query);
+        if options.whole_word {
+            let prefix = if query.chars().next().is_some_and(is_word_char) {
+                r"\b"
+            } else {
+                ""
+            };
+            let suffix = if query.chars().next_back().is_some_and(is_word_char) {
+                r"\b"
+            } else {
+                ""
+            };
+            format!("{prefix}{escaped}{suffix}")
+        } else {
+            escaped
+        }
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
 fn chars_equal(a: char, b: char, case_sensitive: bool) -> bool {
     a == b || (!case_sensitive && a.to_lowercase().eq(b.to_lowercase()))
 }
 
-/// The byte range of the first match of `query` in `text` at or after
+/// The byte range of the first literal match of `query` in `text` at or after
 /// `from`.
 fn find(text: &str, query: &str, from: usize, case_sensitive: bool) -> Option<(usize, usize)> {
     if case_sensitive {
@@ -42,6 +88,45 @@ fn find(text: &str, query: &str, from: usize, case_sensitive: bool) -> Option<(u
     None
 }
 
+/// Byte ranges of all matches of `query` in a single `line`.
+pub fn match_ranges(
+    line: &str,
+    query: &str,
+    options: &ReplaceOptions,
+) -> Result<Vec<(usize, usize)>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    if options.regex || options.whole_word {
+        let re = compile_regex(query, options)?;
+        let mut ranges = Vec::new();
+        let mut cursor = 0;
+        while cursor <= line.len() {
+            let Some(m) = re.find_at(line, cursor) else {
+                break;
+            };
+            if m.start() == m.end() {
+                if let Some(ch) = line[m.end()..].chars().next() {
+                    cursor = m.end() + ch.len_utf8();
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            ranges.push((m.start(), m.end()));
+            cursor = m.end();
+        }
+        return Ok(ranges);
+    }
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, end)) = find(line, query, cursor, options.case_sensitive) {
+        ranges.push((start, end));
+        cursor = end;
+    }
+    Ok(ranges)
+}
+
 /// Replace every occurrence of `query` in `text`, with how many there were.
 /// Like search, matches never span lines, so a query containing a line
 /// break replaces nothing.
@@ -51,30 +136,185 @@ pub fn replace(
     replacement: &str,
     case_sensitive: bool,
 ) -> (String, usize) {
+    let options = ReplaceOptions {
+        case_sensitive,
+        ..Default::default()
+    };
+    replace_with_options(text, query, replacement, &options).unwrap_or_else(|_| (text.into(), 0))
+}
+
+/// Replace every occurrence of `query` in `text` using `options`.
+pub fn replace_with_options(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &ReplaceOptions,
+) -> Result<(String, usize), String> {
+    replace_selective(text, query, replacement, options, &HashSet::new())
+}
+
+/// Replace occurrences of `query` in `text` line-by-line, skipping any match
+/// whose `(1-based line_number, 0-based char column_start)` is in
+/// `excluded_matches`.
+pub fn replace_selective(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &ReplaceOptions,
+    excluded_matches: &HashSet<(u32, u32)>,
+) -> Result<(String, usize), String> {
     if query.is_empty() || query.contains(['\n', '\r']) {
-        return (text.to_string(), 0);
+        return Ok((text.to_string(), 0));
     }
+    let compiled = if options.regex || options.whole_word {
+        Some(compile_regex(query, options)?)
+    } else {
+        None
+    };
+
     let mut out = String::with_capacity(text.len());
     let mut count = 0;
-    let mut cursor = 0;
-    while let Some((start, end)) = find(text, query, cursor, case_sensitive) {
-        out.push_str(&text[cursor..start]);
-        out.push_str(replacement);
-        count += 1;
-        cursor = end;
+    let mut line_number: u32 = 1;
+    let mut offset = 0;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let (line_with_cr, ending_len) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], 1),
+            None => (rest, 0),
+        };
+        let (line, cr) = match line_with_cr.strip_suffix('\r') {
+            Some(stripped) => (stripped, "\r"),
+            None => (line_with_cr, ""),
+        };
+        let ending = if ending_len == 1 { "\n" } else { "" };
+
+        if let Some(re) = &compiled {
+            let mut cursor = 0;
+            let mut prev_byte = 0;
+            let mut prev_col = 0usize;
+            while cursor <= line.len() {
+                let Some(caps) = re.captures_at(line, cursor) else {
+                    break;
+                };
+                let m = caps.get(0).unwrap();
+                if m.start() == m.end() {
+                    if let Some(ch) = line[m.end()..].chars().next() {
+                        out.push_str(&line[cursor..m.end() + ch.len_utf8()]);
+                        cursor = m.end() + ch.len_utf8();
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                let col = prev_col + line[prev_byte..m.start()].chars().count();
+                prev_byte = m.start();
+                prev_col = col;
+                out.push_str(&line[cursor..m.start()]);
+                if excluded_matches.contains(&(line_number, col as u32)) {
+                    out.push_str(m.as_str());
+                } else {
+                    if options.regex {
+                        caps.expand(replacement, &mut out);
+                    } else {
+                        out.push_str(replacement);
+                    }
+                    count += 1;
+                }
+                cursor = m.end();
+            }
+            out.push_str(&line[cursor..]);
+        } else {
+            let mut cursor = 0;
+            let mut prev_byte = 0;
+            let mut prev_col = 0usize;
+            while let Some((start, end)) = find(line, query, cursor, options.case_sensitive) {
+                let col = prev_col + line[prev_byte..start].chars().count();
+                prev_byte = start;
+                prev_col = col;
+                out.push_str(&line[cursor..start]);
+                if excluded_matches.contains(&(line_number, col as u32)) {
+                    out.push_str(&line[start..end]);
+                } else {
+                    out.push_str(replacement);
+                    count += 1;
+                }
+                cursor = end;
+            }
+            out.push_str(&line[cursor..]);
+        }
+        out.push_str(cr);
+        out.push_str(ending);
+        offset += line_with_cr.len() + ending_len;
+        line_number += 1;
     }
-    out.push_str(&text[cursor..]);
-    (out, count)
+    Ok((out, count))
 }
 
 /// A line with each match shown removed and the replacement added.
 pub fn preview(line: &str, query: &str, replacement: &str, case_sensitive: bool) -> Vec<Segment> {
+    let options = ReplaceOptions {
+        case_sensitive,
+        ..Default::default()
+    };
+    preview_with_options(line, query, replacement, &options)
+}
+
+/// `preview` with full `ReplaceOptions` (case, whole-word, regex capture expansion).
+pub fn preview_with_options(
+    line: &str,
+    query: &str,
+    replacement: &str,
+    options: &ReplaceOptions,
+) -> Vec<Segment> {
     if query.is_empty() {
         return vec![Segment::Same(line.to_string())];
     }
+    if options.regex || options.whole_word {
+        let Ok(re) = compile_regex(query, options) else {
+            return vec![Segment::Same(line.to_string())];
+        };
+        let mut segments = Vec::new();
+        let mut cursor = 0;
+        while cursor <= line.len() {
+            let Some(caps) = re.captures_at(line, cursor) else {
+                break;
+            };
+            let m = caps.get(0).unwrap();
+            if m.start() == m.end() {
+                if let Some(ch) = line[m.end()..].chars().next() {
+                    let next = m.end() + ch.len_utf8();
+                    segments.push(Segment::Same(line[cursor..next].to_string()));
+                    cursor = next;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            if cursor < m.start() {
+                segments.push(Segment::Same(line[cursor..m.start()].to_string()));
+            }
+            segments.push(Segment::Removed(m.as_str().to_string()));
+            let added = if options.regex {
+                let mut buf = String::new();
+                caps.expand(replacement, &mut buf);
+                buf
+            } else {
+                replacement.to_string()
+            };
+            if !added.is_empty() {
+                segments.push(Segment::Added(added));
+            }
+            cursor = m.end();
+        }
+        if cursor < line.len() {
+            segments.push(Segment::Same(line[cursor..].to_string()));
+        }
+        return segments;
+    }
+
     let mut segments = Vec::new();
     let mut cursor = 0;
-    while let Some((start, end)) = find(line, query, cursor, case_sensitive) {
+    while let Some((start, end)) = find(line, query, cursor, options.case_sensitive) {
         if cursor < start {
             segments.push(Segment::Same(line[cursor..start].to_string()));
         }
@@ -149,5 +389,54 @@ mod tests {
             preview("remove me", " me", "", true),
             vec![Same("remove".into()), Removed(" me".into())]
         );
+    }
+
+    #[test]
+    fn whole_word_and_regex_replace_and_preview() {
+        let ww = ReplaceOptions {
+            case_sensitive: false,
+            whole_word: true,
+            regex: false,
+        };
+        assert_eq!(
+            replace_with_options("foo foobar bar_foo (foo)", "foo", "baz", &ww).unwrap(),
+            ("baz foobar bar_foo (baz)".to_string(), 2)
+        );
+        assert_eq!(
+            match_ranges("foo foobar (foo)", "foo", &ww).unwrap(),
+            vec![(0, 3), (12, 15)]
+        );
+
+        let rx = ReplaceOptions {
+            case_sensitive: true,
+            whole_word: false,
+            regex: true,
+        };
+        assert_eq!(
+            replace_with_options("let x1 = 10; let x2 = 20;", r"x(\d+)", "var_$1", &rx).unwrap(),
+            ("let var_1 = 10; let var_2 = 20;".to_string(), 2)
+        );
+        assert_eq!(
+            preview_with_options("x1 + x2", r"x(\d)", "v$1", &rx),
+            vec![
+                Removed("x1".into()),
+                Added("v1".into()),
+                Same(" + ".into()),
+                Removed("x2".into()),
+                Added("v2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn selective_replace_skips_excluded_matches() {
+        let mut excluded = HashSet::new();
+        excluded.insert((1, 0));
+        excluded.insert((2, 4));
+        let opts = ReplaceOptions::default();
+        let (out, count) =
+            replace_selective("foo foo\nbar foo\n", "foo", "baz", &opts, &excluded).unwrap();
+        assert_eq!(out, "foo baz\nbar foo\n");
+        assert_eq!(count, 1);
     }
 }

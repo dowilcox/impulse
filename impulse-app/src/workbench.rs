@@ -52,6 +52,7 @@ pub fn bind_keys(cx: &mut App) {
         cx.bind_keys([KeyBinding::new("cmd-z", UndoClose, Some("Workbench"))]);
     }
     crate::changes_panel::bind_keys(cx);
+    crate::search_panel::bind_keys(cx);
 }
 
 /// How long a close can be undone from its toast or with ⌘Z (Swift's).
