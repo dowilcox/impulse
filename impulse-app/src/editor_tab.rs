@@ -67,6 +67,8 @@ pub struct EditorTab {
     /// A Markdown or SVG preview: instead of the editor (false) or beside
     /// it (true). Set by `set_preview`.
     pub preview: Option<bool>,
+    /// Split ratio (`0.2..=0.8`) of the editor when preview is shown beside it.
+    pub preview_ratio: f32,
     /// The preview, once it's been opened: a view of its own that the pane
     /// draws (`Workbench::editor_pane`), kept while it's closed for its
     /// scroll position.
@@ -388,6 +390,7 @@ impl EditorTab {
             tab_size,
             use_spaces,
             preview: None,
+            preview_ratio: Self::PREVIEW_RATIO_DEFAULT,
             preview_view: None,
             untitled: None,
             reloading: false,
@@ -1240,6 +1243,21 @@ impl EditorTab {
         &self,
     ) -> Option<(Entity<crate::markdown_view::MarkdownPreview>, bool)> {
         self.preview_view.clone().zip(self.preview)
+    }
+
+    pub const PREVIEW_RATIO_DEFAULT: f32 = 0.5;
+    pub const PREVIEW_RATIO_MIN: f32 = 0.2;
+    pub const PREVIEW_RATIO_MAX: f32 = 0.8;
+
+    /// Set the side-by-side preview split ratio (clamped to `0.2..=0.8`).
+    /// Returns `true` if the value changed.
+    pub fn set_preview_ratio(&mut self, ratio: f32) -> bool {
+        let clamped = ratio.clamp(Self::PREVIEW_RATIO_MIN, Self::PREVIEW_RATIO_MAX);
+        if (clamped - self.preview_ratio).abs() < f32::EPSILON {
+            return false;
+        }
+        self.preview_ratio = clamped;
+        true
     }
 
     #[cfg(debug_assertions)]
