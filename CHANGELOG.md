@@ -2,6 +2,14 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.7.0
+
+This release adds Antigravity.
+
+### Improvements
+
+- Antigravity (`agy`) is a supported agent, like Claude Code. Agent Integration installs Impulse's hooks in `~/.gemini/config/hooks.json` and Impulse's MCP server in `~/.gemini/config/mcp_config.json`: Antigravity's state is exact (working from the turn's first model call, finished, stopped by an error or limit with the reason in the notification, back to idle on Esc without one), it gets the other tasks' summary, the notes about shared files and changed dependencies, the question before merging a busy task's branch (using `force_ask`), and other agents' messages through its `Stop` hook (with its reply read from its transcript). Subagents started with `invoke_subagent` show in the toolbelt's **Subagents** menu, keep the agent working while running in the background, and get the same clash checks when they share a checkout. Sessions resume after a restart with `agy --resume`, and New Task can start Antigravity with the task's brief (`--prompt-interactive=`).
+
 ## 1.6.0
 
 This release adds Oh My Pi.
