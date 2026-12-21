@@ -4,13 +4,14 @@
 //! agent's config first. What's written comes from `impulse_kit::agents`'
 //! installers; this is the model around them and its dialog.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{div, prelude::*, px, ClipboardItem, Context, FontWeight, Window};
 use impulse_kit::agents::hook_installer::{self as hooks, InstallError, OpencodePlugin, Status};
+use impulse_kit::agents::known_agents;
 use impulse_kit::agents::mcp_installer::{self as mcp, ClaudeScope};
 use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::shell::quoting::quoted;
@@ -19,7 +20,7 @@ use impulse_kit::shell::ShellType;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::{abbreviate_home, chrome_button, hsla, icon, ButtonKind};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Agent {
     Claude,
     Codex,
@@ -45,6 +46,16 @@ impl Agent {
         Agent::Other,
     ];
 
+    /// The named agents shown in the main left-column list (above `Other`).
+    pub const NAMED: [Agent; 6] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Opencode,
+        Agent::Pi,
+        Agent::Omp,
+        Agent::Agy,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Agent::Claude => "Claude Code",
@@ -57,10 +68,45 @@ impl Agent {
         }
     }
 
+    /// Matching `known_agents::AgentKind::id` for PATH detection.
+    pub fn known_id(self) -> Option<&'static str> {
+        match self {
+            Agent::Claude => Some("claude"),
+            Agent::Codex => Some("codex"),
+            Agent::Opencode => Some("opencode"),
+            Agent::Pi => Some("pi"),
+            Agent::Omp => Some("omp"),
+            Agent::Agy => Some("agy"),
+            Agent::Other => None,
+        }
+    }
+
     /// Pi and Oh My Pi, whose hooks are Impulse's extension.
     pub fn takes_extension(self) -> bool {
         matches!(self, Agent::Pi | Agent::Omp)
     }
+}
+
+/// Detect which supported agents have their CLI binary on `PATH`.
+/// Runs off the main thread because `login::which` may consult the login PATH.
+pub fn detect_agents_on_path() -> HashSet<Agent> {
+    let mut found = HashSet::new();
+    for agent in Agent::NAMED {
+        let Some(id) = agent.known_id() else {
+            continue;
+        };
+        let on_path = known_agents::built_in_kind(id)
+            .map(|kind| {
+                kind.names
+                    .iter()
+                    .any(|name| impulse_kit::shell::login::which(name).is_some())
+            })
+            .unwrap_or(false);
+        if on_path {
+            found.insert(agent);
+        }
+    }
+    found
 }
 
 /// What's being set up.
@@ -121,6 +167,8 @@ pub struct Model {
     opencode_plugin: OpencodePlugin,
     /// The plugin's files to write (`None` when removing).
     opencode_files: Option<BTreeMap<String, String>>,
+    /// Live status per agent for the currently selected `part` (powers the left-column dots).
+    pub statuses: HashMap<Agent, Status>,
 }
 
 /// A config file's bytes: a regular file of at most a few megabytes (a
@@ -173,6 +221,7 @@ impl Model {
             notice: None,
             opencode_plugin: OpencodePlugin::default(),
             opencode_files: None,
+            statuses: HashMap::new(),
         };
         model.reload();
         model
@@ -188,7 +237,118 @@ impl Model {
 
     pub fn set_agent(&mut self, agent: Agent) {
         self.agent = agent;
+        if agent == Agent::Other {
+            self.part = Part::Mcp;
+        }
         self.reload();
+    }
+
+    /// Status of `agent` for `part` on disk (read-only).
+    pub fn status_of(&self, agent: Agent, part: Part) -> Status {
+        match (agent, part) {
+            (Agent::Other, _) => Status::NotInstalled,
+            (Agent::Claude, Part::Hooks) => {
+                let path = match (self.scope, &self.project_root) {
+                    (Scope::Project, Some(root)) => {
+                        Path::new(root).join(".claude/settings.local.json")
+                    }
+                    _ => self.home.join(".claude/settings.json"),
+                };
+                hooks::claude_hook_status(read(&path).as_deref())
+            }
+            (Agent::Claude, Part::Mcp) => {
+                let data = read(&self.home.join(".claude.json"));
+                mcp::claude_status(
+                    data.as_deref(),
+                    self.claude_scope(),
+                    self.project_root.as_deref(),
+                    &self.fallback_cli,
+                )
+            }
+            (Agent::Codex, Part::Hooks) => {
+                let data = read(&self.home.join(".codex/config.toml"));
+                let content = text(&data);
+                hooks::codex_hook_status(Some(&content))
+            }
+            (Agent::Codex, Part::Mcp) => {
+                let data = read(&self.home.join(".codex/config.toml"));
+                let content = text(&data);
+                let existing = data.is_some().then_some(content.as_str());
+                mcp::codex_status(existing, &self.fallback_cli)
+            }
+            (Agent::Opencode, Part::Hooks) => {
+                hooks::opencode_plugin_status(&self.read_opencode_plugin())
+            }
+            (Agent::Opencode, Part::Mcp) => {
+                let path = mcp::opencode_config_file_on_disk(&self.opencode_directory());
+                let data = read(Path::new(&path));
+                let content = text(&data);
+                let existing = data.is_some().then_some(content.as_str());
+                if mcp::opencode_has_old_entry(existing) {
+                    // Deprecated MCP entry still present: surface amber dot so user sees it.
+                    Status::Outdated
+                } else {
+                    hooks::opencode_plugin_status(&self.read_opencode_plugin())
+                }
+            }
+            (Agent::Pi | Agent::Omp, Part::Hooks | Part::Mcp) => {
+                let path = self.pi_extension_for(agent);
+                let data = read(&path);
+                let content = text(&data);
+                hooks::pi_extension_status(data.is_some().then_some(content.as_str()))
+            }
+            (Agent::Agy, Part::Hooks) => {
+                let data = read(&self.home.join(hooks::AGY_HOOKS_FILE));
+                hooks::agy_hook_status(data.as_deref())
+            }
+            (Agent::Agy, Part::Mcp) => {
+                let data = read(&self.home.join(mcp::AGY_MCP_FILE));
+                mcp::agy_status(data.as_deref(), &self.fallback_cli)
+            }
+        }
+    }
+
+    fn refresh_statuses(&mut self) {
+        self.statuses.clear();
+        for agent in Agent::NAMED {
+            let status = self.status_of(agent, self.part);
+            self.statuses.insert(agent, status);
+        }
+    }
+
+    /// Which `(Agent, Part)` integrations are missing or outdated for `detected`
+    /// agents on PATH. Never includes opencode's deprecated MCP entry, and
+    /// skips MCP for Pi / Oh My Pi (whose extension provides tools).
+    pub fn pending_installs(&self, detected: &HashSet<Agent>) -> Vec<(Agent, Part)> {
+        let mut plan = Vec::new();
+        for agent in Agent::NAMED {
+            if !detected.contains(&agent) {
+                continue;
+            }
+            let parts: &[Part] = match agent {
+                Agent::Opencode | Agent::Pi | Agent::Omp => &[Part::Hooks],
+                Agent::Claude | Agent::Codex | Agent::Agy => &[Part::Hooks, Part::Mcp],
+                Agent::Other => &[],
+            };
+            for &part in parts {
+                if self.status_of(agent, part) != Status::Installed {
+                    plan.push((agent, part));
+                }
+            }
+        }
+        plan
+    }
+
+    /// Clone configuration needed to run sequential installs on a background thread.
+    fn batch_context(&self) -> BatchContext {
+        BatchContext {
+            scope: self.scope,
+            project_root: self.project_root.clone(),
+            main_checkout: self.main_checkout.clone(),
+            fallback_cli: self.fallback_cli.clone(),
+            home: self.home.clone(),
+            environment: self.environment.clone(),
+        }
     }
 
     pub fn set_scope(&mut self, scope: Scope) {
@@ -197,6 +357,7 @@ impl Model {
     }
 
     /// The agents the current part offers.
+    #[cfg(test)]
     pub fn agents(&self) -> Vec<Agent> {
         Agent::ALL
             .into_iter()
@@ -268,7 +429,11 @@ impl Model {
 
     /// Where Impulse's Pi extension goes: Pi's folder, or Oh My Pi's.
     fn pi_extension(&self) -> PathBuf {
-        let folder = if self.agent == Agent::Omp {
+        self.pi_extension_for(self.agent)
+    }
+
+    fn pi_extension_for(&self, agent: Agent) -> PathBuf {
+        let folder = if agent == Agent::Omp {
             hooks::omp_agent_directory(&self.environment, &self.home_str())
         } else {
             hooks::pi_agent_directory(&self.environment, &self.home_str())
@@ -320,6 +485,7 @@ impl Model {
         self.notice = None;
         self.error = None;
         self.refreshed = false;
+        self.refresh_statuses();
         // Other agents only have the MCP entry to copy.
         if self.part == Part::Mcp || self.agent == Agent::Other {
             return self.reload_mcp();
@@ -807,6 +973,83 @@ impl Model {
 /// The `claude` executable, its argument lists and the folder to run in.
 pub type ClaudeRun = (String, Vec<Vec<String>>, String);
 
+/// Configuration cloned onto a background thread for "Install All Detected".
+#[derive(Clone)]
+struct BatchContext {
+    scope: Scope,
+    project_root: Option<String>,
+    main_checkout: Option<String>,
+    fallback_cli: String,
+    home: PathBuf,
+    environment: HashMap<String, String>,
+}
+
+/// Summary of a batch install run.
+#[derive(Default, Debug)]
+struct BatchResult {
+    installed: Vec<String>,
+    skipped: usize,
+    failed: Vec<(String, String)>,
+}
+
+/// Install a list of `(Agent, Part)` targets sequentially, reading fresh disk
+/// state before each step so agents sharing a file (Codex hooks + MCP in
+/// `config.toml`) never collide.
+fn run_install_batch(ctx: &BatchContext, targets: &[(Agent, Part)]) -> BatchResult {
+    let mut result = BatchResult::default();
+    for &(agent, part) in targets {
+        // Never install opencode's deprecated MCP entry or Pi/Omp's MCP tab.
+        if part == Part::Mcp && matches!(agent, Agent::Opencode | Agent::Pi | Agent::Omp) {
+            result.skipped += 1;
+            continue;
+        }
+        if agent == Agent::Other {
+            result.skipped += 1;
+            continue;
+        }
+        let mut model = Model::new(
+            part,
+            agent,
+            ctx.project_root.clone(),
+            ctx.main_checkout.clone(),
+            ctx.fallback_cli.clone(),
+            ctx.home.clone(),
+            ctx.environment.clone(),
+        );
+        if agent == Agent::Claude {
+            model.set_scope(ctx.scope);
+        }
+        let label = format!("{} {}", agent.name(), model.what());
+        if model.installed {
+            result.skipped += 1;
+            continue;
+        }
+        let outcome = match model.claude_run() {
+            Some(Ok((executable, commands, directory))) => {
+                run_claude(&executable, &commands, &directory)
+            }
+            Some(Err(failure)) => Outcome::Failed(failure),
+            None => {
+                if model.error.is_some() || model.after.is_none() {
+                    result.skipped += 1;
+                    continue;
+                }
+                model.apply()
+            }
+        };
+        match outcome {
+            Outcome::Written => result.installed.push(label),
+            Outcome::Changed => {
+                result
+                    .failed
+                    .push((label, "file changed on disk while installing".into()));
+            }
+            Outcome::Failed(err) => result.failed.push((label, err)),
+        }
+    }
+    result
+}
+
 /// Run `claude` with each argument list in turn, stopping at a failure.
 fn run_claude(executable: &str, commands: &[Vec<String>], directory: &str) -> Outcome {
     let path = impulse_kit::shell::login::login_path();
@@ -845,6 +1088,9 @@ pub struct AgentIntegration {
     palette: ChromePalette,
     workbench: gpui_kit::WeakEntity<Workbench>,
     busy: bool,
+    /// Agents whose CLI binary was found on PATH (populated off the UI thread).
+    detected: HashSet<Agent>,
+    detecting: bool,
     /// Claude Code's scope, a pop-up as the Swift sheet's.
     scope: crate::settings_view::ChoiceSelect,
     _scope_changed: gpui_kit::Subscription,
@@ -862,6 +1108,70 @@ impl AgentIntegration {
     /// Whether the sheet shows Copy, Install or Remove (`primary`).
     fn has_primary(&self) -> bool {
         self.model.agent == Agent::Other || self.model.after.is_some()
+    }
+
+    fn install_all_detected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.detecting {
+            return;
+        }
+        let targets = self.model.pending_installs(&self.detected);
+        if targets.is_empty() {
+            crate::toasts::show(
+                window,
+                cx,
+                crate::toasts::Toast::info("All detected agents are already up to date."),
+            );
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let batch_ctx = self.model.batch_context();
+        let task = cx.background_spawn(async move { run_install_batch(&batch_ctx, &targets) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |sheet, window, cx| {
+                sheet.busy = false;
+                sheet.model.reload();
+                let toast = match (result.installed.is_empty(), result.failed.is_empty()) {
+                    (false, true) => {
+                        let summary = if result.installed.len() <= 3 {
+                            result.installed.join(", ")
+                        } else {
+                            format!("{} integrations", result.installed.len())
+                        };
+                        crate::toasts::Toast::success(format!(
+                            "Installed {summary}. Restart running agents to pick them up."
+                        ))
+                    }
+                    (false, false) => {
+                        let failed_names: Vec<&str> =
+                            result.failed.iter().map(|(l, _)| l.as_str()).collect();
+                        crate::toasts::Toast::warning(format!(
+                            "Installed {}; failed: {}.",
+                            result.installed.len(),
+                            failed_names.join(", ")
+                        ))
+                    }
+                    (true, false) => {
+                        let first = result
+                            .failed
+                            .first()
+                            .map(|(l, e)| format!("{l}: {e}"))
+                            .unwrap_or_default();
+                        crate::toasts::Toast::warning(format!(
+                            "Couldn't install detected integrations ({first})."
+                        ))
+                    }
+                    (true, true) => {
+                        crate::toasts::Toast::info("All detected agents are already up to date.")
+                    }
+                };
+                crate::toasts::show(window, cx, toast);
+                let _ = sheet.workbench.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -930,6 +1240,126 @@ impl AgentIntegration {
             }
         }
     }
+
+    fn agent_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let m = &self.model;
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(AGENT_LIST_WIDTH))
+            .flex_none()
+            .p(px(6.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.panel))
+            .border_1()
+            .border_color(hsla(p.hairline));
+        for (index, agent) in Agent::NAMED.into_iter().enumerate() {
+            let selected = m.agent == agent;
+            let status = m
+                .statuses
+                .get(&agent)
+                .copied()
+                .unwrap_or(Status::NotInstalled);
+            let dot = match status {
+                Status::Installed => p.success,
+                Status::Outdated => p.warning,
+                Status::NotInstalled => p.text_tertiary,
+            };
+            let detected = self.detected.contains(&agent);
+            column = column.child(
+                div()
+                    .id(("agent-row", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(metrics::RADIUS_SMALL + 1.))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(hsla(p.selection)))
+                    .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .on_click(cx.listener(move |sheet, _, _, cx| {
+                        sheet.model.set_agent(agent);
+                        cx.notify();
+                    }))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(hsla(dot)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text))
+                            .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(agent.name()),
+                    )
+                    .when(detected, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .bg(hsla(p.accent_soft))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.accent))
+                                .child("detected"),
+                        )
+                    }),
+            );
+        }
+        let other_selected = m.agent == Agent::Other;
+        column
+            .child(div().flex_1().min_h(px(6.)))
+            .child(div().h(px(1.)).my(px(4.)).bg(hsla(p.hairline)))
+            .child(
+                div()
+                    .id("agent-row-other")
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(metrics::RADIUS_SMALL + 1.))
+                    .cursor_pointer()
+                    .when(other_selected, |d| d.bg(hsla(p.selection)))
+                    .when(!other_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .on_click(cx.listener(|sheet, _, _, cx| {
+                        sheet.model.set_agent(Agent::Other);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        "code",
+                        11.,
+                        if other_selected {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text))
+                            .when(other_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .child(Agent::Other.name()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child("MCP"),
+                    ),
+            )
+    }
 }
 
 impl Render for AgentIntegration {
@@ -971,48 +1401,31 @@ impl Render for AgentIntegration {
         };
         let light = p.is_light;
         let parts = [Part::Hooks, Part::Mcp];
+        let is_other = m.agent == Agent::Other;
         let sheet = cx.entity().downgrade();
-        let part_picker = crate::workbench_chrome::native_segmented(
-            "agent-part",
-            vec!["Hooks".into(), "MCP Server".into()],
-            parts.iter().position(|part| *part == m.part).unwrap_or(0),
-            94.,
-            light,
-            false,
-            move |index, _, cx| {
-                let _ = sheet.update(cx, |sheet, cx| {
-                    sheet.model.set_part(parts[index]);
-                    cx.notify();
-                });
-            },
-        );
-        let agents = m.agents();
-        let sheet = cx.entity().downgrade();
-        let agent_picker = crate::workbench_chrome::native_segmented(
-            if m.part == Part::Hooks {
-                "agent-hooks-agents"
-            } else {
-                "agent-mcp-agents"
-            },
-            agents.iter().map(|agent| agent.name().into()).collect(),
-            agents
-                .iter()
-                .position(|agent| *agent == m.agent)
-                .unwrap_or(0),
-            // As wide as the longest name needs, in this system's font:
-            // the sheet is made wide enough for all of them.
-            agent_segment_width(window),
-            light,
-            false,
-            {
-                let agents = agents.clone();
+        let part_picker = div().when(is_other, |d| d.opacity(0.6)).child(
+            crate::workbench_chrome::native_segmented(
+                "agent-part",
+                vec!["Hooks".into(), "MCP Server".into()],
+                if is_other {
+                    1
+                } else {
+                    parts.iter().position(|part| *part == m.part).unwrap_or(0)
+                },
+                94.,
+                light,
+                false,
                 move |index, _, cx| {
                     let _ = sheet.update(cx, |sheet, cx| {
-                        sheet.model.set_agent(agents[index]);
+                        // Other agents only have an MCP snippet; keep Hooks disabled there.
+                        if sheet.model.agent == Agent::Other && parts[index] == Part::Hooks {
+                            return;
+                        }
+                        sheet.model.set_part(parts[index]);
                         cx.notify();
                     });
-                }
-            },
+                },
+            ),
         );
         // NSPopUpButton is as wide as its longest item, centered in the
         // Picker's 170 frame (46 around SF Pro's "This project only"), and
@@ -1023,11 +1436,9 @@ impl Render for AgentIntegration {
             .fold(0., f32::max);
         let scope_picker = (m.agent == Agent::Claude).then(|| {
             div()
-                .w(px(170.))
                 .h(px(24.))
                 .flex()
                 .items_center()
-                .justify_center()
                 .when(m.project_root.is_none(), |d| d.opacity(0.5))
                 .child(
                     crate::settings_view::popup_frame(&p)
@@ -1125,27 +1536,38 @@ impl Render for AgentIntegration {
                 } else {
                     ButtonKind::Primary
                 },
-                false,
+                self.busy,
                 &p,
             ))
         };
-        div()
+        let pending_count = if self.detecting {
+            0
+        } else {
+            m.pending_installs(&self.detected).len()
+        };
+        let install_all_disabled = self.busy || self.detecting || pending_count == 0;
+        let install_all_label = if self.busy {
+            "Installing…".to_string()
+        } else if pending_count > 0 {
+            format!("Install All Detected ({pending_count})")
+        } else {
+            "Install All Detected".to_string()
+        };
+        let detail = div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .text_color(hsla(p.text))
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Agent Integration"),
-                    )
-                    .child(part_picker),
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(part_picker)
+                    .children(scope_picker),
             )
             .child(
                 div()
@@ -1156,24 +1578,12 @@ impl Render for AgentIntegration {
                         Part::Mcp => "The MCP server gives the agent Impulse's tools: the repository's tasks (and starting one, which asks you first), your review comments, the language servers' problems, other terminals' output, unsaved files and the project's scripts. It only has tools inside Impulse terminals.",
                     }),
             )
-            // Claude Code's scope goes beside the agents where it fits, and
-            // under them where it doesn't.
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(px(12.))
-                    .gap_y(px(8.))
-                    .child(agent_picker)
-                    .children(scope_picker),
-            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().size(px(7.)).rounded_full().bg(hsla(dot)))
+                    .child(div().size(px(7.)).flex_none().rounded_full().bg(hsla(dot)))
                     .child(
                         div()
                             .flex_none()
@@ -1184,6 +1594,7 @@ impl Render for AgentIntegration {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -1224,15 +1635,61 @@ impl Render for AgentIntegration {
                     .font_family("JetBrains Mono")
                     .text_size(px(11.))
                     .child(preview),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .text_color(hsla(p.text))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Agent Integration"),
             )
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_stretch()
+                    .gap(px(14.))
+                    .child(self.agent_list(cx))
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .gap(px(8.))
                     .child(
-                        chrome_button("agent-close", "Close", None, ButtonKind::Secondary, false, &p)
-                            .on_click(cx.listener(|sheet, _, window, cx| sheet.close(None, window, cx))),
+                        chrome_button(
+                            "agent-install-all",
+                            install_all_label,
+                            Some("zap"),
+                            ButtonKind::Secondary,
+                            install_all_disabled,
+                            &p,
+                        )
+                        .when(!install_all_disabled, |d| {
+                            d.on_click(cx.listener(|sheet, _, window, cx| {
+                                sheet.install_all_detected(window, cx)
+                            }))
+                        }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        chrome_button(
+                            "agent-close",
+                            "Close",
+                            None,
+                            ButtonKind::Secondary,
+                            self.busy,
+                            &p,
+                        )
+                        .when(!self.busy, |d| {
+                            d.on_click(
+                                cx.listener(|sheet, _, window, cx| sheet.close(None, window, cx)),
+                            )
+                        }),
                     )
                     .children(primary.map(|button| {
                         button.on_click(cx.listener(|sheet, _, window, cx| {
@@ -1322,11 +1779,25 @@ impl Workbench {
                     }
                 },
             );
+            let detect = cx
+                .background_executor()
+                .spawn(async { detect_agents_on_path() });
+            cx.spawn(async move |this, cx| {
+                let detected = detect.await;
+                let _ = this.update(cx, |sheet, cx| {
+                    sheet.detected = detected;
+                    sheet.detecting = false;
+                    cx.notify();
+                });
+            })
+            .detach();
             AgentIntegration {
                 model,
                 palette,
                 workbench,
                 busy: false,
+                detected: HashSet::new(),
+                detecting: true,
                 scope: scope.clone(),
                 _scope_changed: changed,
             }
@@ -1335,11 +1806,10 @@ impl Workbench {
         crate::debug_snapshot::note_agent_sheet(&sheet);
         // The sheet's own color, as the Swift sheet's `overlay` background.
         let background = hsla(self.palette.overlay);
-        let width = sheet_width(window);
         crate::overlays::open_dialog(window, cx, move |dialog, _, _| {
             let on_enter = sheet.clone();
             dialog
-                .w(px(width))
+                .w(px(SHEET_WIDTH))
                 .p(px(SHEET_PADDING))
                 .bg(background)
                 .close_button(false)
@@ -1358,34 +1828,15 @@ impl Workbench {
     }
 }
 
-/// Room around a segment's label: AppKit's segmented control's.
-const SEGMENT_PADDING: f32 = 20.;
+/// Fixed comfortable dialog width for the two-column master-detail layout
+/// (no longer grows with the number of supported agents).
+const SHEET_WIDTH: f32 = 700.;
+
+/// Width of the left agent list column.
+const AGENT_LIST_WIDTH: f32 = 192.;
 
 /// The sheet's padding (the Swift sheet's 20 all round).
 const SHEET_PADDING: f32 = 20.;
-
-/// The width of each of the agent picker's segments: the longest agent's
-/// name, in the font the picker draws it in, with room around it.
-fn agent_segment_width(window: &mut Window) -> f32 {
-    Agent::ALL
-        .into_iter()
-        .map(|agent| crate::alert::text_width(&agent.name().into(), FontWeight::NORMAL, window))
-        .fold(0., f32::max)
-        .ceil()
-        + SEGMENT_PADDING
-}
-
-/// The sheet's width: the Swift sheet's 660, or more when every agent's
-/// segment (the MCP side's, with Other) needs it.
-fn sheet_width(window: &mut Window) -> f32 {
-    sheet_width_for(agent_segment_width(window))
-}
-
-fn sheet_width_for(segment: f32) -> f32 {
-    // The picker's track has a point of padding at each end.
-    let picker = segment * Agent::ALL.len() as f32 + 2.;
-    (picker + 2. * SHEET_PADDING).max(660.).ceil()
-}
 
 /// For the headless snapshots (`debug_snapshot`): choose, press Install or
 /// Remove, and say what the sheet shows.
@@ -1745,11 +2196,54 @@ mod tests {
         assert!(sheet.agents().contains(&Agent::Agy));
         sheet.set_part(Part::Mcp);
         assert_eq!(sheet.agents().len(), 7);
-        // At the Swift sheet's width while the names are short; wider when
-        // seven segments need it.
-        assert_eq!(sheet_width_for(80.), 660.);
-        let wide = sheet_width_for(98.);
-        assert!(wide >= 98. * 7. + 2. + 2. * SHEET_PADDING);
+        // Fixed comfortable two-column width regardless of agent count.
+        assert!((680.0..=720.0).contains(&SHEET_WIDTH));
+        assert!(SHEET_WIDTH - AGENT_LIST_WIDTH - 2. * SHEET_PADDING >= 440.);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn install_all_detected_skips_opencode_mcp_and_pi_mcp() {
+        let home = home();
+        let sheet = model(Part::Hooks, &home);
+        let detected: HashSet<Agent> = [
+            Agent::Codex,
+            Agent::Opencode,
+            Agent::Pi,
+            Agent::Omp,
+            Agent::Agy,
+            Agent::Other,
+        ]
+        .into_iter()
+        .collect();
+        let plan = sheet.pending_installs(&detected);
+        // Codex and Agy get both hooks and MCP.
+        assert!(plan.contains(&(Agent::Codex, Part::Hooks)));
+        assert!(plan.contains(&(Agent::Codex, Part::Mcp)));
+        assert!(plan.contains(&(Agent::Agy, Part::Hooks)));
+        assert!(plan.contains(&(Agent::Agy, Part::Mcp)));
+        // opencode, Pi, and Oh My Pi only get hooks/extension — never MCP.
+        assert!(plan.contains(&(Agent::Opencode, Part::Hooks)));
+        assert!(!plan.contains(&(Agent::Opencode, Part::Mcp)));
+        assert!(plan.contains(&(Agent::Pi, Part::Hooks)));
+        assert!(!plan.contains(&(Agent::Pi, Part::Mcp)));
+        assert!(plan.contains(&(Agent::Omp, Part::Hooks)));
+        assert!(!plan.contains(&(Agent::Omp, Part::Mcp)));
+        // Other is never batch-installed.
+        assert!(!plan.iter().any(|(a, _)| *a == Agent::Other));
+
+        // Running the batch installs every target cleanly (including Codex hooks + MCP
+        // sequentially in the same config.toml).
+        let result = run_install_batch(&sheet.batch_context(), &plan);
+        assert!(result.failed.is_empty(), "failures: {:?}", result.failed);
+        assert_eq!(result.installed.len(), plan.len());
+
+        // Everything is now installed: pending_installs is empty.
+        let after = model(Part::Hooks, &home);
+        assert!(after.pending_installs(&detected).is_empty());
+        // opencode has no deprecated MCP entry.
+        let opencode_cfg = mcp::opencode_config_file_on_disk(&after.opencode_directory());
+        assert!(!Path::new(&opencode_cfg).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
