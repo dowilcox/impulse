@@ -134,11 +134,11 @@ The tab strip in the titlebar shows the active workspace's tabs.
 A tab shows:
 
 - **An icon.** A terminal icon (drawn in a square while a program such as `vim` owns the terminal), the file's icon for an editor, an agent's status glyph while an agent runs in it, a progress ring while a program reports progress, or a colored dot when a program sets its own status.
-- **A title.** Italic for a [preview tab](#preview-tabs). A file with unsaved changes has `*` after its name.
+- **A title.** Italic for a [preview tab](#preview-tabs). When two or more open editor tabs in the same workspace share a filename (such as `src/api/mod.rs` and `src/ui/mod.rs`), Impulse automatically prepends the shortest unique parent directory (`api/` and `ui/`) in muted text. A file with unsaved changes has `*` after its name.
 - **A pane count** when the tab is split, with a different icon while one pane is [zoomed](#zooming-a-pane).
 - **On the right:** a close button while you hover, otherwise a dot when it needs attention (unless it's selected) or has unsaved changes.
 
-The selected tab has an accent underline. When the tabs don't fit, the strip scrolls sideways and keeps the selected tab in view. The **+** after the last tab opens a new terminal tab.
+The selected tab has an accent underline. When tabs extend past the strip's width, subtle edge fades indicate off-screen tabs and the strip scrolls sideways while keeping the selected tab in view. The **+** opens a new terminal tab, and the **⌄** button beside it opens a list of all open tabs in the workspace (with dirty/attention markers and a shortcut to the `t:` tab picker). Any empty pixel of the titlebar drags the window or zooms it on double-click.
 
 Hover over a tab for its full title, its folder and its branch.
 
@@ -360,12 +360,13 @@ The Search panel (⇧⌘F) searches the folder shown in the file tree. Type in *
 
 ![The Search panel with the query "forecastCache": 10 results, each with its file, line number and the matching line, in forecast.ts, metrics.ts, server.ts and metrics.test.ts](images/workspaces-and-tabs-search-panel.png)
 
-- It finds file names that contain the text, and lines that contain it, with each line's number. A file whose contents match is listed by its lines rather than by name.
-- **Aa** turns on matching case.
-- Click a result to open the file at that line.
+- Results are grouped under collapsible file headers showing the filename, relative folder path and match count, with compact match rows underneath and matched text highlighted.
+- **Aa** turns on matching case, **ab** matches whole words, and **.\*** enables regular expressions (invalid patterns show an inline message).
+- Click **⋯** to expand **Include** and **Exclude** comma-separated file glob filters (such as `*.rs, src/**` and `tests/**`).
+- Press **↓** from the search field to navigate results with the keyboard (**↑**/**↓** move, **←**/**→** collapse/expand file headers, **↩** opens the file/line, **Esc** returns to the search field or closes Search).
+- Hover a file header or match row and click **×** to exclude it from the current results and **Replace All** set.
 - Dot files and folders and files git ignores are skipped. Files over 1 MB and binary files aren't searched for text.
 - Results refresh when files in the project are created, deleted or renamed.
-- Escape clears the field; a second Escape, or the close button, goes back to the Files panel.
 
 The chevron at the left of the field shows a **Replace with…** field for replacing across files. See [Editor](editor.md) for project-wide replace.
 
@@ -466,10 +467,12 @@ Right side:
 | Item                     | Shows                                                                | Click to                        |
 | ------------------------ | -------------------------------------------------------------------- | ------------------------------- |
 | **Update X.Y.Z**         | A newer Impulse release exists.                                      | Open the release page.          |
-| `Ln 12, Col 4`           | The cursor position (editor tabs).                                   | Go to a line (⌘G).              |
-| Indentation, encoding    | Such as `Spaces: 4` and `UTF-8` (editor tabs).                       |                                 |
-| Language server progress | Work a language server reports, such as indexing, with a percentage. |                                 |
-| Language                 | The file's language (editor tabs).                                   |                                 |
+| `Ln 12, Col 4`           | The cursor position (editor tabs).                                   | Go to a line (⌘G).                                                               |
+| Indentation              | Such as `Spaces: 4` or `Tab Size: 4` (editor tabs).                  | Switch spaces/tabs, change tab width, or convert the file's indentation.         |
+| Line ending              | `LF` or `CRLF` (editor tabs).                                        | Switch the file's line ending sequence.                                          |
+| Encoding                 | `UTF-8` (editor tabs).                                               |                                                                                  |
+| Language server progress | Work a language server reports, such as indexing, with a percentage. |                                                                                  |
+| Language                 | The file's language (editor tabs).                                   | Override the syntax highlighting language mode for the session.                  |
 | **Preview**              | The file can be previewed (Markdown, SVG).                           | Show or hide the preview (⇧⌘M). |
 | Shell                    | The terminal's shell (terminal tabs).                                |                                 |
 

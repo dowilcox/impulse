@@ -319,6 +319,24 @@ pub(crate) fn window_workbench(window: &Window, cx: &App) -> Option<Entity<Workb
         .map(|(workbench, _)| workbench)
 }
 
+/// The best live agent in `window` (preferring one in the active workspace
+/// that wants input, then any in the active workspace, else any in the window).
+pub(crate) fn best_agent_in_window(
+    window: &Window,
+    cx: &App,
+) -> Option<(String, Entity<TerminalView>)> {
+    let workbench = window_workbench(window, cx)?;
+    let w = workbench.read(cx);
+    let workspace = w.workspace().name();
+    let candidates = w.agent_targets(cx);
+    let target = candidates
+        .iter()
+        .find(|a| a.workspace_name == workspace && a.state.wants_user())
+        .or_else(|| candidates.iter().find(|a| a.workspace_name == workspace))
+        .or(candidates.first())?;
+    Some((target.agent_name.clone(), target.terminal.clone()))
+}
+
 /// What a menu item sends: worked out when it's chosen.
 pub(crate) type Prompt = Rc<dyn Fn(&mut Window, &mut App) -> Option<String>>;
 

@@ -42,6 +42,7 @@ pub mod menus;
 pub mod minimap;
 pub mod monaco_theme;
 pub mod occurrences;
+pub mod path_labels;
 pub mod paths;
 pub mod problems;
 pub mod project;

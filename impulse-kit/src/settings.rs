@@ -258,6 +258,8 @@ settings! {
     terminal_allow_osc52_read: bool = "terminal_allow_osc52_read" => false,
     terminal_blocks: bool = "terminal_blocks" => true,
     terminal_context_bar: bool = "terminal_context_bar" => true,
+    /// divergent, all or hidden.
+    terminal_input_chips: String = "terminal_input_chips" => "divergent".into(),
     // -- Tabs --
     sidebar_tabs: bool = "sidebar_tabs" => false,
     // -- Editor (additional) --
@@ -1045,6 +1047,9 @@ pub fn catalog() -> Vec<SettingItem> {
             Some("Separate each command and its output, with status, actions and navigation.")),
         toggle("terminal_context_bar", "Input bar", Terminal, "Blocks & input",
             Some("Type commands in Impulse's editor below the output instead of at the shell prompt.")),
+        choice("terminal_input_chips", "Input bar context chips", Terminal, "Blocks & input",
+            &[("divergent", "Only when different from status bar"), ("all", "Always show all"), ("hidden", "Hidden")],
+            Some("In divergent mode, hide shell, folder, branch and diff chips that match the active workspace and collapse the chip row when empty.")),
         toggle("terminal_persistent_history", "Keep command history", Terminal, "Blocks & input",
             Some("Remember commands across sessions and terminals (stored locally).")),
         toggle("terminal_shell_completions", "Ask the shell for completions", Terminal, "Blocks & input",
@@ -1397,6 +1402,14 @@ mod tests {
         assert_eq!(
             schema["properties"]["default_task_agent"]["default"],
             json!("")
+        );
+        assert_eq!(
+            schema["properties"]["terminal_input_chips"]["default"],
+            json!("divergent")
+        );
+        assert_eq!(
+            schema["properties"]["terminal_input_chips"]["enum"],
+            json!(["divergent", "all", "hidden"])
         );
         assert!(schema["properties"]["color_scheme"]["enum"]
             .as_array()

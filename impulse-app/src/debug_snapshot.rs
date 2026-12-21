@@ -1017,6 +1017,26 @@ fn perform_now(action: &str, cx: &mut App) {
                 let search = workbench.search.clone();
                 search.update(cx, |s, cx| s.search_for(text, window, cx));
             }
+            ("search-opts", Some(spec)) => {
+                // search-opts=case,word,regex,filters|include|exclude
+                let mut parts = spec.split('|');
+                let flags = parts.next().unwrap_or("");
+                let include = parts.next().unwrap_or("");
+                let exclude = parts.next().unwrap_or("");
+                let search = workbench.search.clone();
+                search.update(cx, |s, cx| {
+                    s.configure_search(
+                        flags.contains("case"),
+                        flags.contains("word"),
+                        flags.contains("regex"),
+                        flags.contains("filters"),
+                        include,
+                        exclude,
+                        window,
+                        cx,
+                    )
+                });
+            }
             ("gallery", options) => {
                 // gallery, gallery=dark, gallery=light+contrast …
                 let options = options.unwrap_or("");

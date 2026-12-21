@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use git2::{Repository, RepositoryOpenFlags};
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 15;
@@ -93,28 +94,297 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Options for project content search.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub include_globs: Vec<String>,
+    pub exclude_globs: Vec<String>,
+}
+
+/// Split a comma-separated glob input string into trimmed, non-empty patterns,
+/// keeping commas inside `{a,b}` brace groups intact.
+pub fn parse_globs(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let part = input[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part.to_string());
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn short_regex_error(err: &regex::Error) -> String {
+    let text = err.to_string();
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_string())
+        .unwrap_or(text)
+}
+
+fn compile_search_regex(query: &str, options: &SearchOptions) -> Result<Regex, String> {
+    let pattern = if options.regex {
+        if options.whole_word {
+            format!(r"\b(?:{query})\b")
+        } else {
+            query.to_string()
+        }
+    } else {
+        let escaped = regex::escape(query);
+        if options.whole_word {
+            let prefix = if query.chars().next().is_some_and(is_word_char) {
+                r"\b"
+            } else {
+                ""
+            };
+            let suffix = if query.chars().next_back().is_some_and(is_word_char) {
+                r"\b"
+            } else {
+                ""
+            };
+            format!("{prefix}{escaped}{suffix}")
+        } else {
+            escaped
+        }
+    };
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .build()
+        .map_err(|e| short_regex_error(&e))
+}
+
+/// Validate `query` against `options` (for immediate inline feedback on invalid regexes).
+pub fn validate_search(query: &str, options: &SearchOptions) -> Result<(), String> {
+    if query.is_empty() {
+        return Ok(());
+    }
+    if options.regex || options.whole_word {
+        compile_search_regex(query, options).map(|_| ())
+    } else {
+        Ok(())
+    }
+}
+
+struct CompiledGlob {
+    regex: Regex,
+    match_basename: bool,
+}
+
+impl CompiledGlob {
+    fn new(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().replace('\\', "/");
+        let trimmed = trimmed.trim_start_matches("./").trim_start_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let dir_only = trimmed.ends_with('/');
+        let normalized = if dir_only {
+            format!("{trimmed}**")
+        } else {
+            trimmed.to_string()
+        };
+        let match_basename = !normalized.contains('/');
+        let regex = glob_to_regex(&normalized).ok()?;
+        Some(CompiledGlob {
+            regex,
+            match_basename,
+        })
+    }
+
+    fn matches(&self, rel_path: &str, name: &str) -> bool {
+        if self.match_basename {
+            self.regex.is_match(name)
+        } else {
+            self.regex.is_match(rel_path)
+        }
+    }
+}
+
+fn glob_to_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() * 2 + 2);
+    out.push('^');
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    // `**/` matches zero or more leading directories.
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        out.push_str("(?:.+/)?");
+                        i += 3;
+                    } else {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                i += 1;
+            }
+            '[' => {
+                if let Some(close) = chars[i + 1..].iter().position(|&c| c == ']') {
+                    out.push('[');
+                    let mut j = i + 1;
+                    if j < i + 1 + close && chars[j] == '!' {
+                        out.push('^');
+                        j += 1;
+                    }
+                    while j < i + 1 + close {
+                        out.push(chars[j]);
+                        j += 1;
+                    }
+                    out.push(']');
+                    i = i + 1 + close + 1;
+                } else {
+                    out.push_str(r"\[");
+                    i += 1;
+                }
+            }
+            '{' => {
+                if let Some(close) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    let inner: String = chars[i + 1..i + 1 + close].iter().collect();
+                    let parts: Vec<String> = inner
+                        .split(',')
+                        .map(|part| regex::escape(part.trim()))
+                        .collect();
+                    out.push_str("(?:");
+                    out.push_str(&parts.join("|"));
+                    out.push(')');
+                    i = i + 1 + close + 1;
+                } else {
+                    out.push_str(r"\{");
+                    i += 1;
+                }
+            }
+            c if ".+()|^$\\}".contains(c) => {
+                out.push('\\');
+                out.push(c);
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    Regex::new(&out)
+}
+
+struct GlobFilter {
+    include: Vec<CompiledGlob>,
+    exclude: Vec<CompiledGlob>,
+    root_prefix: String,
+}
+
+impl GlobFilter {
+    fn new(root: &str, include_globs: &[String], exclude_globs: &[String]) -> Self {
+        let canonical = crate::raw::canonical_path(root).unwrap_or_else(|| root.to_string());
+        let trimmed = crate::raw::trim_trailing_slash(&canonical);
+        let root_prefix = format!("{trimmed}/");
+        let mut include = Vec::new();
+        let mut exclude = Vec::new();
+        for pat in include_globs {
+            let trimmed = pat.trim();
+            if let Some(neg) = trimmed.strip_prefix('!') {
+                if let Some(g) = CompiledGlob::new(neg) {
+                    exclude.push(g);
+                }
+            } else if let Some(g) = CompiledGlob::new(trimmed) {
+                include.push(g);
+            }
+        }
+        for pat in exclude_globs {
+            let trimmed = pat.trim();
+            let trimmed = trimmed.strip_prefix('!').unwrap_or(trimmed);
+            if let Some(g) = CompiledGlob::new(trimmed) {
+                exclude.push(g);
+            }
+        }
+        GlobFilter {
+            include,
+            exclude,
+            root_prefix,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    fn matches(&self, full_path: &str, name: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let rel = full_path
+            .strip_prefix(&self.root_prefix)
+            .unwrap_or(full_path);
+        if self.exclude.iter().any(|g| g.matches(rel, name)) {
+            return false;
+        }
+        if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(rel, name)) {
+            return false;
+        }
+        true
+    }
+}
+
 /// What to look for in a file's contents.
-struct Needle {
-    /// The query, lowercased unless case counts.
-    text: String,
-    case_sensitive: bool,
-    /// The query's length in characters.
-    length: usize,
-    finder: memchr::memmem::Finder<'static>,
+enum Needle {
+    Literal {
+        /// The query, lowercased unless case counts.
+        text: String,
+        case_sensitive: bool,
+        /// The query's length in characters.
+        length: usize,
+        finder: memchr::memmem::Finder<'static>,
+    },
+    Regex(Regex),
 }
 
 impl Needle {
-    fn new(query: &str, case_sensitive: bool) -> Self {
-        let text = if case_sensitive {
-            query.to_string()
+    fn compile(query: &str, options: &SearchOptions) -> Result<Self, String> {
+        if options.regex || options.whole_word {
+            Ok(Needle::Regex(compile_search_regex(query, options)?))
         } else {
-            query.to_lowercase()
-        };
-        Needle {
-            finder: memchr::memmem::Finder::new(text.as_bytes()).into_owned(),
-            length: query.chars().count(),
-            case_sensitive,
-            text,
+            let text = if options.case_sensitive {
+                query.to_string()
+            } else {
+                query.to_lowercase()
+            };
+            Ok(Needle::Literal {
+                finder: memchr::memmem::Finder::new(text.as_bytes()).into_owned(),
+                length: query.chars().count(),
+                case_sensitive: options.case_sensitive,
+                text,
+            })
         }
     }
 
@@ -123,16 +393,25 @@ impl Needle {
     /// line. Ignoring case, only plain ASCII can be told this way: other
     /// characters can become ASCII in lowercase (the Kelvin sign is a `k`).
     fn may_be_in(&self, data: &[u8], copy: &mut Vec<u8>) -> bool {
-        if self.case_sensitive {
-            return self.finder.find(data).is_some();
+        match self {
+            Needle::Literal {
+                case_sensitive,
+                finder,
+                ..
+            } => {
+                if *case_sensitive {
+                    return finder.find(data).is_some();
+                }
+                if !data.is_ascii() {
+                    return true;
+                }
+                copy.clear();
+                copy.extend_from_slice(data);
+                copy.make_ascii_lowercase();
+                finder.find(copy).is_some()
+            }
+            Needle::Regex(_) => true,
         }
-        if !data.is_ascii() {
-            return true;
-        }
-        copy.clear();
-        copy.extend_from_slice(data);
-        copy.make_ascii_lowercase();
-        self.finder.find(copy).is_some()
     }
 
     /// Adds the matches in `line` to `found`, until it holds `limit`.
@@ -145,39 +424,86 @@ impl Needle {
         limit: usize,
         found: &mut Vec<SearchResult>,
     ) {
-        let lowered;
-        let haystack = if self.case_sensitive {
-            line
-        } else {
-            lowered = line.to_lowercase();
-            &lowered
-        };
         let mut content: Option<String> = None;
-        let mut search_from = 0;
-        let mut previous_byte = 0;
-        let mut previous_column = 0;
-        while found.len() < limit {
-            let Some(at) = haystack[search_from..].find(&self.text) else {
-                break;
-            };
-            let start = search_from + at;
-            // Character offsets, counted on from the previous match.
-            let column = previous_column + haystack[previous_byte..start].chars().count();
-            previous_byte = start;
-            previous_column = column;
-            let text = content
-                .get_or_insert_with(|| line.chars().take(MAX_LINE_CONTENT_CHARS).collect())
-                .clone();
-            found.push(SearchResult {
-                path: path.into(),
-                name: name.into(),
-                line_number: Some(number),
-                line_content: Some(text),
-                column_start: Some(column as u32),
-                column_end: Some((column + self.length) as u32),
-                match_type: "content".into(),
-            });
-            search_from = start + self.text.len();
+        match self {
+            Needle::Literal {
+                text,
+                case_sensitive,
+                length,
+                ..
+            } => {
+                let lowered;
+                let haystack = if *case_sensitive {
+                    line
+                } else {
+                    lowered = line.to_lowercase();
+                    &lowered
+                };
+                let mut search_from = 0;
+                let mut previous_byte = 0;
+                let mut previous_column = 0;
+                while found.len() < limit {
+                    let Some(at) = haystack[search_from..].find(text) else {
+                        break;
+                    };
+                    let start = search_from + at;
+                    // Character offsets, counted on from the previous match.
+                    let column = previous_column + haystack[previous_byte..start].chars().count();
+                    previous_byte = start;
+                    previous_column = column;
+                    let text_line = content
+                        .get_or_insert_with(|| line.chars().take(MAX_LINE_CONTENT_CHARS).collect())
+                        .clone();
+                    found.push(SearchResult {
+                        path: path.into(),
+                        name: name.into(),
+                        line_number: Some(number),
+                        line_content: Some(text_line),
+                        column_start: Some(column as u32),
+                        column_end: Some((column + *length) as u32),
+                        match_type: "content".into(),
+                    });
+                    search_from = start + text.len();
+                }
+            }
+            Needle::Regex(re) => {
+                let mut search_from = 0;
+                let mut previous_byte = 0;
+                let mut previous_column = 0;
+                while found.len() < limit && search_from <= line.len() {
+                    let Some(m) = re.find_at(line, search_from) else {
+                        break;
+                    };
+                    if m.start() == m.end() {
+                        // Skip zero-length matches and advance by one UTF-8 char.
+                        if let Some(ch) = line[m.end()..].chars().next() {
+                            search_from = m.end() + ch.len_utf8();
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                    let start = m.start();
+                    let end = m.end();
+                    let col_start = previous_column + line[previous_byte..start].chars().count();
+                    let match_chars = line[start..end].chars().count();
+                    previous_byte = end;
+                    previous_column = col_start + match_chars;
+                    let text_line = content
+                        .get_or_insert_with(|| line.chars().take(MAX_LINE_CONTENT_CHARS).collect())
+                        .clone();
+                    found.push(SearchResult {
+                        path: path.into(),
+                        name: name.into(),
+                        line_number: Some(number),
+                        line_content: Some(text_line),
+                        column_start: Some(col_start as u32),
+                        column_end: Some((col_start + match_chars) as u32),
+                        match_type: "content".into(),
+                    });
+                    search_from = end;
+                }
+            }
         }
     }
 
@@ -305,16 +631,30 @@ pub fn search_contents(
     limit: usize,
     case_sensitive: bool,
 ) -> Vec<SearchResult> {
+    let options = SearchOptions {
+        case_sensitive,
+        ..Default::default()
+    };
+    search_contents_with_options(root, query, limit, &options).unwrap_or_default()
+}
+
+/// `search_contents` with full `SearchOptions` (case, whole word, regex, include/exclude globs).
+pub fn search_contents_with_options(
+    root: &str,
+    query: &str,
+    limit: usize,
+    options: &SearchOptions,
+) -> Result<Vec<SearchResult>, String> {
     let mut results = Vec::new();
-    search_contents_until(
+    search_contents_until_with_options(
         root,
         query,
         limit,
-        case_sensitive,
+        options,
         &Stop::default(),
         &mut |mut found| results.append(&mut found),
-    );
-    results
+    )?;
+    Ok(results)
 }
 
 /// `search_contents`, its results handed to `found` as they come (in the
@@ -327,15 +667,37 @@ pub fn search_contents_until(
     stop: &Stop,
     found: &mut dyn FnMut(Vec<SearchResult>),
 ) {
+    let options = SearchOptions {
+        case_sensitive,
+        ..Default::default()
+    };
+    let _ = search_contents_until_with_options(root, query, limit, &options, stop, found);
+}
+
+/// `search_contents_until` with full `SearchOptions`.
+pub fn search_contents_until_with_options(
+    root: &str,
+    query: &str,
+    limit: usize,
+    options: &SearchOptions,
+    stop: &Stop,
+    found: &mut dyn FnMut(Vec<SearchResult>),
+) -> Result<(), String> {
     if query.is_empty() || limit == 0 {
-        return;
+        return Ok(());
     }
-    let needle = Needle::new(query, case_sensitive);
+    let needle = Needle::compile(query, options)?;
+    let filter = GlobFilter::new(root, &options.include_globs, &options.exclude_globs);
     let mut left = limit;
     search_files(
         root,
         stop,
-        |path, name, copy| needle.search_file(path, name, limit, copy),
+        |path, name, copy| {
+            if !filter.matches(path, name) {
+                return Vec::new();
+            }
+            needle.search_file(path, name, limit, copy)
+        },
         |mut results| {
             results.truncate(left);
             left -= results.len();
@@ -343,21 +705,39 @@ pub fn search_contents_until(
             left > 0
         },
     );
+    Ok(())
 }
 
 /// Every file `search_contents` would report at least one match in, with no
 /// limit (for replacing across the project, where the result list's cap
 /// would leave files out).
 pub fn files_containing(root: &str, query: &str, case_sensitive: bool) -> Vec<String> {
+    let options = SearchOptions {
+        case_sensitive,
+        ..Default::default()
+    };
+    files_containing_with_options(root, query, &options).unwrap_or_default()
+}
+
+/// `files_containing` with full `SearchOptions`.
+pub fn files_containing_with_options(
+    root: &str,
+    query: &str,
+    options: &SearchOptions,
+) -> Result<Vec<String>, String> {
     if query.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let needle = Needle::new(query, case_sensitive);
+    let needle = Needle::compile(query, options)?;
+    let filter = GlobFilter::new(root, &options.include_globs, &options.exclude_globs);
     let mut paths = Vec::new();
     search_files(
         root,
         &Stop::default(),
         |path, name, copy| {
+            if !filter.matches(path, name) {
+                return Vec::new();
+            }
             needle
                 .search_file(path, name, 1, copy)
                 .into_iter()
@@ -369,7 +749,7 @@ pub fn files_containing(root: &str, query: &str, case_sensitive: bool) -> Vec<St
             true
         },
     );
-    paths
+    Ok(paths)
 }
 
 /// Depth-first walk of `root`, in name order, skipping hidden entries,

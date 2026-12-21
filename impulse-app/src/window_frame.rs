@@ -35,12 +35,14 @@ fn drags(window: &Window) -> bool {
     cfg!(target_os = "macos") || is_ours(window)
 }
 
-/// The titlebar's empty stretch, filling what's left: a drag moves the
-/// window and a double click zooms it (on the Mac as the system setting
-/// says); on Linux with our own frame a right click opens the window
-/// manager's menu.
+/// Full-bleed background drag layer behind the entire titlebar: any
+/// non-control pixel moves the window on drag and zooms on double-click (on
+/// macOS per the system setting); on Linux with our own frame, right-click
+/// opens the window manager's menu. Interactive controls above it use
+/// `.block_mouse_except_scroll()` so clicks/drags never fall through while
+/// horizontal wheel scrolling still reaches the tab strip.
 pub(crate) fn drag_region(window: &Window) -> gpui_kit::Stateful<gpui_kit::Div> {
-    drag_area("titlebar-drag", window).flex_1().h_full()
+    drag_area("titlebar-drag", window).absolute().inset_0()
 }
 
 /// An empty part of the titlebar that moves the window, sized by the caller.
@@ -100,6 +102,7 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
             .text_color(hsla(p.text_secondary))
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
+            .block_mouse_except_scroll()
             // Not a drag of the window.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();

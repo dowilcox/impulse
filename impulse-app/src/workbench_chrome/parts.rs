@@ -302,8 +302,13 @@ impl Workbench {
             editor,
             |e, _| {
                 (
-                    (e.title.clone(), e.path.clone(), e.notice.clone()),
-                    (e.dirty, e.preview, e.tab_size, e.use_spaces),
+                    (
+                        e.title.clone(),
+                        e.path.clone(),
+                        e.notice.clone(),
+                        e.display_language.clone(),
+                    ),
+                    (e.dirty, e.preview, e.tab_size, e.use_spaces, e.line_ending),
                 )
             },
             cx,
@@ -337,7 +342,45 @@ impl Workbench {
             });
         }
         self.follow_cursor(cx);
+        self.sync_terminal_chip_context(cx);
         self.start_spinner(window, cx);
+    }
+
+    /// Pass the active workspace's status-bar context into its visible
+    /// terminals so `terminal_input_chips = "divergent"` omits redundant chips.
+    fn sync_terminal_chip_context(&self, cx: &mut Context<Self>) {
+        let workspace = self.workspace();
+        let diff = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
+            .filter(|r| r.changed > 0)
+            .map(|r| (r.changed, r.added, r.removed));
+        let context = crate::terminal_input_bar::WorkspaceChipContext {
+            root: if workspace.kind == crate::workspace::Kind::Folder {
+                workspace.root.to_string_lossy().into_owned()
+            } else {
+                String::new()
+            },
+            branch: workspace.branch.clone(),
+            default_shell: crate::workspace::shell_name(),
+            diff,
+        };
+        let Some(tab) = workspace.active_tab() else {
+            return;
+        };
+        let to_update: Vec<_> = tab
+            .panes
+            .values()
+            .filter_map(crate::workspace::Surface::terminal)
+            .filter(|t| t.read(cx).workspace_context != context)
+            .cloned()
+            .collect();
+        if !to_update.is_empty() {
+            App::defer(cx, move |cx| {
+                for terminal in to_update {
+                    let context = context.clone();
+                    terminal.update(cx, |t, cx| t.set_workspace_context(context, cx));
+                }
+            });
+        }
     }
 
     /// The status bar's cursor and Vim mode, which move with every key:

@@ -509,6 +509,36 @@ pub(crate) fn status_button(
         .hover(|s| s.bg(hsla(p.hover)))
 }
 
+/// A clickable status bar item that opens a platform dropdown menu (`NSMenu`
+/// on macOS, `PopupMenu` on Linux).
+fn status_dropdown(
+    id: impl Into<gpui_kit::ElementId>,
+    icon_name: Option<&str>,
+    label: String,
+    help: &str,
+    p: &impulse_kit::chrome::ChromePalette,
+    build: impl Fn(&mut Window, &mut gpui_kit::App) -> MenuSpec + 'static,
+) -> AnyElement {
+    use crate::context_menu::DropdownMenuButton as _;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::Sizable as _;
+    let mut btn = Button::new(id)
+        .ghost()
+        .compact()
+        .xsmall()
+        .label(label)
+        .tooltip(help.to_string())
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(metrics::RADIUS_SMALL))
+        .text_size(px(11.))
+        .text_color(hsla(p.text_secondary));
+    if let Some(name) = icon_name {
+        btn = btn.icon(gpui_kit::component::Icon::empty().path(format!("icons/{name}.svg")));
+    }
+    btn.dropdown(build)
+}
+
 /// A status item's label that gives way, with an ellipsis, when the bar
 /// runs out of room (a long branch or folder); its item shrinks with it.
 fn shrinking(
@@ -800,16 +830,22 @@ impl Workbench {
         } else {
             metrics::TRAFFIC_LIGHT_INSET
         };
-        // The titlebar's empty parts move the window (Swift's
-        // `TitlebarDragArea` behind the bar). They sit beside the controls,
-        // never behind them: a press reaches every hitbox under the pointer.
-        let space = |id: &'static str, width: f32| {
-            crate::window_frame::drag_area(id, window)
-                .flex_none()
-                .w(px(width))
-                .h_full()
-        };
+        // Transparent spacing over the full-bleed background drag layer so
+        // every non-control pixel of the titlebar drags and double-click-zooms.
+        let space = |width: f32| div().flex_none().w(px(width)).h_full();
         let workspace = self.workspace();
+        let tab_paths: Vec<Option<std::path::PathBuf>> = workspace
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.focused_surface()
+                    .editor()
+                    .map(|e| e.read(cx).path.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
+            })
+            .collect();
+        let tab_path_refs: Vec<Option<&Path>> = tab_paths.iter().map(|p| p.as_deref()).collect();
+        let disambiguations = impulse_kit::path_labels::disambiguate_paths(&tab_path_refs);
         let shortcut = impulse_kit::keybindings::display_for(
             "command_palette",
             &SettingsStore::get(cx).keybinding_overrides,
@@ -841,8 +877,13 @@ impl Workbench {
             let compact = tab.pinned;
             let drop_color = hsla(p.selection);
             let title = surface.title(cx);
+            let disambig = disambiguations.get(index).cloned().flatten();
+            let full_label = match &disambig {
+                Some(dir) => format!("{dir}{title}"),
+                None => title.clone(),
+            };
             // The title, the preview hint and a program's status.
-            let help = std::iter::once(title.clone())
+            let help = std::iter::once(full_label.clone())
                 .chain(
                     tab.preview
                         .then(|| "Preview: double-click to keep".to_string()),
@@ -857,7 +898,7 @@ impl Workbench {
             // Read out as the title, then whether it's unsaved, waiting or
             // a preview (Swift's tab accessibility label).
             let spoken = [
-                Some(title.clone()),
+                Some(full_label),
                 dirty.then(|| "unsaved".to_string()),
                 attention.then(|| "needs attention".to_string()),
                 tab.preview.then(|| "preview".to_string()),
@@ -869,6 +910,7 @@ impl Workbench {
             let mut t = div()
                 .id(("tab", tab.id))
                 .flex_none()
+                .block_mouse_except_scroll()
                 .role(gpui_kit::Role::Tab)
                 .aria_label(spoken)
                 .aria_selected(active)
@@ -920,14 +962,36 @@ impl Workbench {
                 t = t
                     .child(
                         div()
-                            .max_w(px(180.))
+                            .flex()
+                            .items_center()
+                            .max_w(px(195.))
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_ellipsis_middle()
                             .text_size(px(12.))
                             .when(active, |d| d.font_weight(gpui_kit::FontWeight::MEDIUM))
                             .when(tab.preview, |d| d.italic())
-                            .child(title.clone()),
+                            .when_some(disambig, |d, dir| {
+                                d.child(
+                                    div()
+                                        .flex_shrink(1.)
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_start()
+                                        .font_weight(FontWeight::NORMAL)
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(dir),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink(0.)
+                                    .max_w(px(180.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .child(title.clone()),
+                            ),
                     )
                     .when(panes > 1, |d| {
                         d.child(
@@ -1028,6 +1092,7 @@ impl Workbench {
         let branch_part = (!workspace.branch.is_empty()).then(|| {
             div()
                 .id("titlebar-branch")
+                .block_mouse_except_scroll()
                 .flex()
                 // The branch truncates before the workspace's name.
                 .flex_shrink(10.)
@@ -1067,9 +1132,10 @@ impl Workbench {
                 .overflow_hidden()
                 .when_some(leading_width, |d, width| d.w(px(width)))
                 // The inset and the 6 after it.
-                .child(space("titlebar-inset", leading + 6.))
+                .child(space(leading + 6.))
                 .when_some(menu_button, |d, button| {
-                    d.child(button).child(space("titlebar-menu-gap", 6.))
+                    d.child(div().flex_none().block_mouse_except_scroll().child(button))
+                        .child(space(6.))
                 })
                 .child(
                     icon_button(
@@ -1081,14 +1147,16 @@ impl Workbench {
                         sidebar_visible,
                         p,
                     )
+                    .block_mouse_except_scroll()
                     .on_click(
                         cx.listener(|w, _, window, cx| w.run_command("toggle_sidebar", window, cx)),
                     ),
                 )
-                .child(space("titlebar-toggle-gap", 6.))
+                .child(space(6.))
                 .child(
                     div()
                         .id("titlebar-workspace")
+                        .block_mouse_except_scroll()
                         // Whole, as Swift's breadcrumb shows it: the branch
                         // gives way instead, and only a very long name
                         // truncates.
@@ -1112,15 +1180,10 @@ impl Workbench {
                 )
                 .when_some(branch_part, |d, branch| {
                     // Swift's breadcrumb puts 5 between the name and the branch.
-                    d.child(space("titlebar-name-gap", 5.)).child(branch)
+                    d.child(space(5.)).child(branch)
                 })
                 // What's left of the sidebar's width, at least its 8 of padding.
-                .child(
-                    crate::window_frame::drag_area("titlebar-leading-fill", window)
-                        .flex_1()
-                        .min_w(px(8.))
-                        .h_full(),
-                );
+                .child(div().flex_1().min_w(px(8.)).h_full());
         let diff_pill = repo.filter(|r| r.changed > 0).map(|r| {
             let help = with_shortcut(
                 &format!(
@@ -1133,6 +1196,7 @@ impl Workbench {
             );
             div()
                 .id("diff-pill")
+                .block_mouse_except_scroll()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1164,6 +1228,7 @@ impl Workbench {
         });
         let palette_button = div()
             .id("search-field")
+            .block_mouse_except_scroll()
             .flex()
             .flex_none()
             .items_center()
@@ -1202,55 +1267,183 @@ impl Workbench {
                     .child(shortcut),
             )
             .into_any_element();
-        // The window-level actions 4 apart, the gaps moving the window too.
+        // The window-level actions 4 apart; gaps fall through to the drag layer.
         let mut trailing = div().flex().flex_none().items_center().h_full();
-        let actions = self
-            .agent_inbox_button(cx)
-            .into_iter()
-            .chain([palette_button])
-            .chain(diff_pill);
+        let inbox = self.agent_inbox_button(cx).map(|el| {
+            div()
+                .flex_none()
+                .block_mouse_except_scroll()
+                .child(el)
+                .into_any_element()
+        });
+        let actions = inbox.into_iter().chain([palette_button]).chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
-                trailing = trailing.child(
-                    crate::window_frame::drag_area(("titlebar-trailing-gap", n), window)
-                        .flex_none()
-                        .w(px(4.))
-                        .h_full(),
-                );
+                trailing = trailing.child(space(4.));
             }
             trailing = trailing.child(action);
         }
+        let tab_count = workspace.tabs.len();
+        let tab_strip_fade = {
+            let scroll = self.tab_scroll.clone();
+            let chrome = p.chrome;
+            gpui_kit::canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    if tab_count == 0 {
+                        return;
+                    }
+                    let strip = scroll.bounds();
+                    let offset = scroll.offset().x;
+                    let slack = px(1.);
+                    let left_overflow = scroll
+                        .bounds_for_item(0)
+                        .is_some_and(|first| first.left() + offset < strip.left() - slack);
+                    let right_overflow = scroll
+                        .bounds_for_item(tab_count - 1)
+                        .is_some_and(|last| last.right() + offset > strip.right() + slack);
+                    const STEPS: [f32; 6] = [0.92, 0.72, 0.50, 0.30, 0.14, 0.05];
+                    let step_w = px(3.);
+                    if left_overflow {
+                        for (i, &alpha) in STEPS.iter().enumerate() {
+                            let b = gpui_kit::Bounds::new(
+                                gpui_kit::point(
+                                    bounds.origin.x + step_w * i as f32,
+                                    bounds.origin.y,
+                                ),
+                                gpui_kit::size(step_w, bounds.size.height),
+                            );
+                            window.paint_quad(gpui_kit::fill(b, hsla(chrome.opacity(alpha))));
+                        }
+                    }
+                    if right_overflow {
+                        for (i, &alpha) in STEPS.iter().enumerate() {
+                            let x = bounds.right() - step_w * (i as f32 + 1.);
+                            let b = gpui_kit::Bounds::new(
+                                gpui_kit::point(x, bounds.origin.y),
+                                gpui_kit::size(step_w, bounds.size.height),
+                            );
+                            window.paint_quad(gpui_kit::fill(b, hsla(chrome.opacity(alpha))));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+        };
+        let tab_list_button = {
+            use crate::context_menu::DropdownMenuButton as _;
+            use gpui_kit::component::button::{Button, ButtonVariants as _};
+            use gpui_kit::component::Sizable as _;
+            let workbench = cx.entity().downgrade();
+            div().flex_none().block_mouse_except_scroll().child(
+                Button::new("tab-list-menu")
+                    .ghost()
+                    .compact()
+                    .xsmall()
+                    .size(px(24.))
+                    .tooltip("Show All Tabs")
+                    .icon(gpui_kit::component::Icon::empty().path("icons/chevron-down.svg"))
+                    .dropdown(move |_, cx| {
+                        let mut menu = MenuSpec::new();
+                        let Some(wb) = workbench.upgrade() else {
+                            return menu;
+                        };
+                        let items: Vec<(usize, String, bool)> = {
+                            let w = wb.read(cx);
+                            let ws = w.workspace();
+                            let paths: Vec<Option<std::path::PathBuf>> = ws
+                                .tabs
+                                .iter()
+                                .map(|tab| {
+                                    tab.focused_surface()
+                                        .editor()
+                                        .map(|e| e.read(cx).path.clone())
+                                        .filter(|p| !p.as_os_str().is_empty())
+                                })
+                                .collect();
+                            let refs: Vec<Option<&Path>> =
+                                paths.iter().map(|p| p.as_deref()).collect();
+                            let prefixes = impulse_kit::path_labels::disambiguate_paths(&refs);
+                            ws.tabs
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, tab)| {
+                                    let active = idx == ws.active;
+                                    let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
+                                    let attention = !active && Self::tab_needs_attention(tab, cx);
+                                    let base = tab.focused_surface().title(cx);
+                                    let name = match prefixes.get(idx).and_then(|p| p.as_deref()) {
+                                        Some(dir) => format!("{dir}{base}"),
+                                        None => base,
+                                    };
+                                    let label = if attention {
+                                        format!("● {name}")
+                                    } else if dirty {
+                                        format!("• {name}")
+                                    } else {
+                                        name
+                                    };
+                                    (idx, label, active)
+                                })
+                                .collect()
+                        };
+                        for (idx, label, active) in items {
+                            let wb = workbench.clone();
+                            menu = menu.item_checked(label, active, move |window, cx| {
+                                let _ = wb.update(cx, |w, cx| w.activate_tab(idx, window, cx));
+                            });
+                        }
+                        let wb_pick = workbench.clone();
+                        menu.separator().item("Search Tabs…", move |window, cx| {
+                            let _ =
+                                wb_pick.update(cx, |w, cx| w.run_command("switch_tab", window, cx));
+                        })
+                    }),
+            )
+        };
         div()
+            .relative()
             .flex()
             .items_center()
             .h(px(metrics::TITLEBAR_HEIGHT))
             .bg(hsla(p.chrome))
             .border_b_1()
             .border_color(hsla(p.hairline))
+            // Full-bleed drag layer behind every control in the titlebar.
+            .child(crate::window_frame::drag_region(window))
             .child(leading_part)
             // With `sidebar_tabs`, the sidebar lists the tabs while it's open.
             .when(!tabs_in_sidebar, |d| {
                 d.child(
-                    tabs.child(
-                        chrome_icon_button(
-                            "new-tab",
-                            "plus",
-                            with_shortcut("New Tab", "new_tab", cx),
-                            p,
-                        )
-                        .on_click(
-                            cx.listener(|w, _, window, cx| w.run_command("new_tab", window, cx)),
-                        ),
-                    ),
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .child(tabs)
+                        .child(tab_strip_fade),
                 )
+                .child(space(2.))
+                .child(
+                    chrome_icon_button(
+                        "new-tab",
+                        "plus",
+                        with_shortcut("New Tab", "new_tab", cx),
+                        p,
+                    )
+                    .block_mouse_except_scroll()
+                    .on_click(cx.listener(|w, _, window, cx| w.run_command("new_tab", window, cx))),
+                )
+                .child(tab_list_button)
                 // After the strip, so it's been laid out by then.
                 .child(self.active_tab_keeper(cx))
             })
             // At least the trailing actions' 8 of padding (Swift's).
-            .child(crate::window_frame::drag_region(window).min_w(px(8.)))
+            .child(div().flex_1().min_w(px(8.)).h_full())
             .child(trailing)
             .children(crate::window_frame::controls(window, p))
-            .child(space("titlebar-end", 8.))
+            .child(space(8.))
     }
 
     /// Keeps the active tab in view as it or the strip changes size: a
@@ -1570,11 +1763,24 @@ impl Workbench {
             });
         column = column.child(row.right_click_menu(self.workspace_menu(index, cx)));
         if expanded {
+            let ws_paths: Vec<Option<std::path::PathBuf>> = workspace
+                .tabs
+                .iter()
+                .map(|tab| {
+                    tab.focused_surface()
+                        .editor()
+                        .map(|e| e.read(cx).path.clone())
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .collect();
+            let ws_refs: Vec<Option<&Path>> = ws_paths.iter().map(|p| p.as_deref()).collect();
+            let ws_disambig = impulse_kit::path_labels::disambiguate_paths(&ws_refs);
             for (t, tab) in workspace.tabs.iter().enumerate() {
                 let surface = tab.focused_surface();
                 let active_tab = selected && t == workspace.active;
                 let menu = self.tab_menu(index, t, cx);
                 let title = surface.title(cx);
+                let disambig = ws_disambig.get(t).cloned().flatten();
                 let attention = !active_tab && Self::tab_needs_attention(tab, cx);
                 let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
                 column = column.child(
@@ -1616,13 +1822,33 @@ impl Workbench {
                         ))
                         .child(
                             div()
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
+                                .items_center()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_ellipsis_middle()
                                 .when(tab.preview, |d| d.italic())
-                                .child(title.clone()),
+                                .when_some(disambig, |d, dir| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink(1.)
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis_start()
+                                            .text_color(hsla(p.text_tertiary))
+                                            .child(dir),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink(0.)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
+                                        .child(title.clone()),
+                                ),
                         )
                         // As the titlebar's tab has it, but smaller.
                         .child(self.tab_close_slot(
@@ -2380,9 +2606,19 @@ impl Workbench {
             );
         }
         match self.focused_surface() {
-            Some(Surface::Editor(editor)) => {
-                let editor = editor.read(cx);
+            Some(Surface::Editor(editor_entity)) => {
+                let editor_entity = editor_entity.clone();
+                let editor = editor_entity.read(cx);
                 let (line, column) = editor.cursor(cx);
+                let use_spaces = editor.use_spaces;
+                let tab_size = editor.tab_size;
+                let line_ending = editor.line_ending;
+                let display_language = editor.display_language.clone();
+                let read_only = editor.read_only;
+                let previewable = impulse_kit::markdown_preview::is_previewable_file(
+                    &editor.path.to_string_lossy(),
+                );
+                let previewing = editor.preview.is_some();
                 if let Some(status) = editor.vim_status(cx) {
                     right.push(
                         div()
@@ -2413,31 +2649,149 @@ impl Workbench {
                     .child(format!("Ln {line}, Col {column}"))
                     .into_any_element(),
                 );
-                let indent = if editor.use_spaces {
-                    format!("Spaces: {}", editor.tab_size)
+                let indent = if use_spaces {
+                    format!("Spaces: {tab_size}")
                 } else {
-                    format!("Tab Size: {}", editor.tab_size)
+                    format!("Tab Size: {tab_size}")
                 };
-                right.push(
-                    status_item("status-indent", None, "Indentation", None, &p)
-                        .child(indent)
-                        .into_any_element(),
-                );
+                {
+                    let weak = editor_entity.downgrade();
+                    right.push(status_dropdown(
+                        "status-indent",
+                        None,
+                        indent,
+                        "Select Indentation",
+                        &p,
+                        move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            let w1 = weak.clone();
+                            menu = menu.item_checked(
+                                "Indent Using Spaces",
+                                use_spaces,
+                                move |_, cx| {
+                                    let _ = w1
+                                        .update(cx, |e, cx| e.set_indentation(tab_size, true, cx));
+                                },
+                            );
+                            let w2 = weak.clone();
+                            menu = menu.item_checked(
+                                "Indent Using Tabs",
+                                !use_spaces,
+                                move |_, cx| {
+                                    let _ = w2
+                                        .update(cx, |e, cx| e.set_indentation(tab_size, false, cx));
+                                },
+                            );
+                            menu = menu.separator();
+                            for width in [2usize, 4, 8] {
+                                let w = weak.clone();
+                                menu = menu.item_checked(
+                                    format!("Tab Width: {width}"),
+                                    tab_size == width,
+                                    move |_, cx| {
+                                        let _ = w.update(cx, |e, cx| {
+                                            e.set_indentation(width, use_spaces, cx)
+                                        });
+                                    },
+                                );
+                            }
+                            menu = menu.separator();
+                            let w3 = weak.clone();
+                            menu = menu.item_enabled(
+                                "Convert Indentation to Spaces",
+                                !read_only,
+                                move |window, cx| {
+                                    let _ = w3.update(cx, |e, cx| {
+                                        e.convert_indentation_to_spaces(window, cx)
+                                    });
+                                },
+                            );
+                            let w4 = weak.clone();
+                            menu = menu.item_enabled(
+                                "Convert Indentation to Tabs",
+                                !read_only,
+                                move |window, cx| {
+                                    let _ = w4.update(cx, |e, cx| {
+                                        e.convert_indentation_to_tabs(window, cx)
+                                    });
+                                },
+                            );
+                            menu
+                        },
+                    ));
+                }
+                {
+                    let weak = editor_entity.downgrade();
+                    right.push(status_dropdown(
+                        "status-eol",
+                        None,
+                        line_ending.label().to_string(),
+                        "Select End of Line Sequence",
+                        &p,
+                        move |_, _| {
+                            use impulse_kit::text_file::LineEnding;
+                            let w_lf = weak.clone();
+                            let w_crlf = weak.clone();
+                            MenuSpec::new()
+                                .entry(
+                                    "LF",
+                                    read_only,
+                                    line_ending == LineEnding::Lf,
+                                    std::rc::Rc::new(move |_, cx| {
+                                        let _ = w_lf.update(cx, |e, cx| {
+                                            e.set_line_ending(LineEnding::Lf, cx)
+                                        });
+                                    }),
+                                )
+                                .entry(
+                                    "CRLF",
+                                    read_only,
+                                    line_ending == LineEnding::Crlf,
+                                    std::rc::Rc::new(move |_, cx| {
+                                        let _ = w_crlf.update(cx, |e, cx| {
+                                            e.set_line_ending(LineEnding::Crlf, cx)
+                                        });
+                                    }),
+                                )
+                        },
+                    ));
+                }
                 right.push(
                     status_item("status-encoding", None, "Encoding", None, &p)
                         .child("UTF-8")
                         .into_any_element(),
                 );
                 right.extend(progress.take());
-                right.push(
-                    status_item("status-language", Some("code"), "Language", None, &p)
-                        .child(impulse_kit::uri::editor_language_for_path(&editor.path))
-                        .into_any_element(),
-                );
-                if impulse_kit::markdown_preview::is_previewable_file(
-                    &editor.path.to_string_lossy(),
-                ) {
-                    let previewing = editor.preview.is_some();
+                {
+                    let weak = editor_entity.downgrade();
+                    let current = display_language.clone();
+                    right.push(status_dropdown(
+                        "status-language",
+                        Some("code"),
+                        display_language,
+                        "Select Language Mode",
+                        &p,
+                        move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            for &(label, display_id, grammar_id) in
+                                crate::editor_tab::LANGUAGE_MODES
+                            {
+                                let w = weak.clone();
+                                menu = menu.item_checked(
+                                    label,
+                                    current == display_id,
+                                    move |_, cx| {
+                                        let _ = w.update(cx, |e, cx| {
+                                            e.set_language_mode(display_id, grammar_id, cx)
+                                        });
+                                    },
+                                );
+                            }
+                            menu
+                        },
+                    ));
+                }
+                if previewable {
                     right.push(
                         status_button(
                             "status-preview",

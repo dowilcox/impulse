@@ -10,6 +10,7 @@
 //! comments are in `comments`.
 
 mod comments;
+mod find;
 mod navigator;
 mod reads;
 mod selection;
@@ -40,6 +41,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 /// More context than any file shown has lines: the whole file.
 const WHOLE_FILE: i32 = 100_000;
 const NAVIGATOR_WIDTH: f32 = 250.0;
+const NAVIGATOR_MIN_USER_WIDTH: f32 = 180.0;
+const NAVIGATOR_MAX_USER_WIDTH: f32 = 420.0;
+const NAVIGATOR_DIVIDER_GRIP: f32 = 7.0;
 const CARD_INSET: f32 = 12.0;
 /// `ReviewMetrics.fileHeaderHeight`: the floating header's room too.
 const FILE_HEADER_HEIGHT: f32 = 34.0;
@@ -483,8 +487,20 @@ pub struct ReviewView {
     nav_filter: Option<gpui_kit::Entity<gpui_kit::component::input::InputState>>,
     _nav_filter_events: Option<gpui_kit::Subscription>,
     navigator: navigator::Navigator,
+    /// User-resizable navigator width (`180..=420`, default `250`).
+    pub(super) navigator_width: f32,
+    /// User toggle for showing or collapsing the navigator.
+    navigator_open: bool,
     /// The view's width in the last frame (whether the navigator fits).
     width: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
+    /// In-diff Find bar (`⌘F`), open on demand.
+    find: Option<crate::find_bar::FindBar>,
+    /// Last Find query & toggles, remembered across closes and F3.
+    last_find: impulse_kit::terminal_find::TerminalFindQuery,
+    /// All matches in loaded diffs, sorted by `(file, hunk, line, start)`.
+    find_matches: Vec<find::DiffMatch>,
+    /// Currently focused match index in `find_matches`.
+    find_current: Option<usize>,
     pub scope: DiffScope,
     options: DiffOptions,
     default_context: i32,
@@ -599,7 +615,13 @@ impl ReviewView {
             nav_filter: None,
             _nav_filter_events: None,
             navigator: Default::default(),
+            navigator_width: NAVIGATOR_WIDTH,
+            navigator_open: true,
             width: Default::default(),
+            find: None,
+            last_find: Default::default(),
+            find_matches: Vec::new(),
+            find_current: None,
             editing: None,
             stale: false,
             reviewed: None,
@@ -649,6 +671,7 @@ impl ReviewView {
                 self.default_context = context;
             }
         }
+        self.retheme_find(theme, cx);
         cx.notify();
     }
 
@@ -773,6 +796,9 @@ impl ReviewView {
             self.fill(part.diffs, theme);
         }
         self.rebuild_rows();
+        if self.find.is_some() {
+            self.run_find(false, cx);
+        }
         // The file waited for is there.
         if let Some(path) = &self.pending_reveal {
             let relative = path.strip_prefix(&self.root).unwrap_or(path);
@@ -1218,7 +1244,20 @@ impl ReviewView {
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         let m = &k.modifiers;
-        // Keys typed into a comment are the comment's.
+        // F3 / Shift+F3 step matches whether focus is in the Find bar or the diff list.
+        if k.key == "f3" && !m.control && !m.alt && !m.platform {
+            if self.find.is_some() {
+                self.step_find(!m.shift, cx);
+            } else if !self.last_find.text.is_empty() {
+                self.open_find(window, cx);
+                if m.shift {
+                    self.step_find(false, cx);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Keys typed into a comment or find field belong to that field.
         if !self.focus.is_focused(window) {
             return;
         }
@@ -1260,7 +1299,10 @@ impl ReviewView {
             return;
         }
         if k.key == "escape" {
-            if self.clear_selections(cx) {
+            if self.find.is_some() {
+                self.close_find(window, cx);
+                cx.stop_propagation();
+            } else if self.clear_selections(cx) {
                 cx.stop_propagation();
             }
             return;
@@ -1391,6 +1433,13 @@ impl ReviewView {
                 .focused
                 .ok_or("review: composer needs a focused hunk")?;
             self.open_composer(f, h, None, window, cx);
+        } else if let Some(query) = action.strip_prefix("find=") {
+            self.debug_find(query, window, cx);
+        } else if action == "nav-toggle" {
+            self.navigator_open = !self.navigator_open;
+        } else if let Some(w) = action.strip_prefix("nav-width=") {
+            let px_val: f32 = w.parse().map_err(|_| format!("review: nav-width={w}"))?;
+            self.navigator_width = px_val.clamp(NAVIGATOR_MIN_USER_WIDTH, NAVIGATOR_MAX_USER_WIDTH);
         } else if action == "scope=uncommitted" {
             self.set_scope(DiffScope::Uncommitted, cx);
         } else if let Some(base) = action.strip_prefix("scope=branch:") {
@@ -1516,7 +1565,7 @@ impl ReviewView {
 
     // MARK: Drawing
 
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let (added, removed) = self.files.iter().fold((0, 0), |(a, r), f| {
             let (fa, fr) = f
@@ -1631,6 +1680,25 @@ impl ReviewView {
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.hairline))
+            .child(
+                crate::workbench_chrome::icon_button(
+                    "toggle-navigator",
+                    "panel-left",
+                    if self.navigator_open {
+                        "Hide file list"
+                    } else {
+                        "Show file list"
+                    },
+                    24.,
+                    metrics::ICON,
+                    self.navigator_open,
+                    p,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.navigator_open = !view.navigator_open;
+                    cx.notify();
+                })),
+            )
             .child(title)
             .when(count > 0, |d| {
                 d.child(
@@ -1725,7 +1793,7 @@ impl ReviewView {
                     ))
                     .dropdown(context_menu),
             )
-            .child(self.comments_menu(cx))
+            .child(self.comments_menu(window, cx))
             .child(
                 crate::workbench_chrome::icon_button(
                     "show-changes",
@@ -2367,6 +2435,9 @@ impl ReviewView {
                 );
             }
             // `ReviewMetrics.codeTrailing`: 12 after the code on each side.
+            let find_spans = index
+                .map(|l| self.find_spans_for(f, h, l))
+                .unwrap_or_default();
             column = column.child(gutter).child(
                 div().flex_1().min_w_0().pr(px(12.)).child(code_text(
                     line,
@@ -2375,6 +2446,8 @@ impl ReviewView {
                     px(line_height),
                     colors.text,
                     word,
+                    colors.accent,
+                    &find_spans,
                     index
                         .and_then(|l| self.files[f].syntax.as_ref()?.hunks.get(h)?.get(l))
                         .map_or(&[][..], |colors| colors.as_slice()),
@@ -2456,6 +2529,7 @@ enum Side {
 /// content), its word-level changes highlighted (spans are UTF-16 offsets)
 /// unless they cover most of it, tabs as four spaces, wrapped at any
 /// character (`CodeText`).
+#[allow(clippy::too_many_arguments)]
 fn code_text(
     line: &DiffLine,
     family: &SharedString,
@@ -2463,6 +2537,8 @@ fn code_text(
     line_height: Pixels,
     text: KitRgba,
     word: KitRgba,
+    accent: KitRgba,
+    find_spans: &[(std::ops::Range<usize>, bool)],
     syntax: &[(std::ops::Range<usize>, Hsla)],
 ) -> CodeText {
     let font = gpui_kit::font(family.clone());
@@ -2491,8 +2567,16 @@ fn code_text(
             .peek()
             .filter(|(r, _)| r.start <= byte)
             .map_or(plain, |(_, c)| *c);
+        let find_hit = find_spans
+            .iter()
+            .find(|(r, _)| r.start <= byte && byte < r.end)
+            .map(|(_, current)| *current);
         let changed = spans.iter().any(|s| s.start <= units && units < s.end);
-        let background = changed.then(|| hsla(word));
+        let background = match find_hit {
+            Some(true) => Some(hsla(accent.opacity(0.48))),
+            Some(false) => Some(hsla(accent.opacity(0.22))),
+            None => changed.then(|| hsla(word)),
+        };
         units += ch.len_utf16() as u32;
         let before = shown.len();
         if ch == '\t' {
@@ -2862,6 +2946,7 @@ impl Render for ReviewView {
                 .vertical_scrollbar(&self.list)
                 .into_any_element(),
         };
+        let show_nav = self.navigator_open && wide && !self.files.is_empty();
         div()
             .id("review")
             .key_context("Review")
@@ -2873,14 +2958,17 @@ impl Render for ReviewView {
             .size_full()
             .bg(hsla(self.colors.page))
             .child(measure)
-            .child(self.header(cx))
+            .child(self.header(window, cx))
+            .when_some(self.find.as_ref(), |d, find| d.child(find.render(&p, cx)))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .when(wide && !self.files.is_empty(), |d| {
+                    .on_drag_move(cx.listener(Self::drag_navigator))
+                    .when(show_nav, |d| {
                         d.child(self.navigator(window, cx))
+                            .child(self.navigator_divider(cx))
                     })
                     .child(body),
             )
@@ -2897,6 +2985,75 @@ impl Render for ReviewView {
                     )
                 },
             )
+    }
+}
+
+struct NavDivider;
+
+struct NoNavPreview;
+
+impl Render for NoNavPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl ReviewView {
+    /// Resizable 1pt hairline with a 7px drag grip between the file navigator
+    /// and the diff body. Double-click resets width to `NAVIGATOR_WIDTH`.
+    fn navigator_divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .relative()
+            .flex_none()
+            .w(px(1.))
+            .h_full()
+            .group("review-nav-divider")
+            .bg(hsla(p.hairline))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-0.5))
+                    .w(px(2.))
+                    .bg(hsla(p.accent.opacity(0.8)))
+                    .invisible()
+                    .group_hover("review-nav-divider", |s| s.visible()),
+            )
+            .child(
+                div()
+                    .id("review-nav-divider")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-(NAVIGATOR_DIVIDER_GRIP / 2.)))
+                    .w(px(NAVIGATOR_DIVIDER_GRIP))
+                    .cursor_col_resize()
+                    .on_drag(NavDivider, |_, _, _, cx| cx.new(|_| NoNavPreview))
+                    .on_click(cx.listener(|view, event: &gpui_kit::ClickEvent, _, cx| {
+                        if event.click_count() == 2 {
+                            view.navigator_width = NAVIGATOR_WIDTH;
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    fn drag_navigator(
+        &mut self,
+        event: &gpui_kit::DragMoveEvent<NavDivider>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = f32::from(event.event.position.x - event.bounds.left());
+        let width = wanted
+            .clamp(NAVIGATOR_MIN_USER_WIDTH, NAVIGATOR_MAX_USER_WIDTH)
+            .round();
+        if (self.navigator_width - width).abs() >= 1.0 {
+            self.navigator_width = width;
+            cx.notify();
+        }
     }
 }
 

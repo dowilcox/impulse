@@ -4,10 +4,11 @@
 //! open editors the new text, and offer Undo while the files still hold
 //! what was written.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::{Context, Entity, Window};
+use impulse_kit::project_replace::ReplaceOptions;
 use impulse_kit::text_file;
 
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
@@ -52,15 +53,10 @@ impl Workbench {
             SearchPanelEvent::ReplaceAll {
                 query,
                 replacement,
-                case_sensitive,
+                options,
+                files,
+                excluded_matches,
             } => {
-                let files: BTreeSet<PathBuf> = panel
-                    .read(cx)
-                    .results
-                    .iter()
-                    .filter(|r| r.match_type == "content")
-                    .map(|r| PathBuf::from(&r.path))
-                    .collect();
                 if files.is_empty() {
                     return;
                 }
@@ -72,8 +68,13 @@ impl Workbench {
                 };
                 let message =
                     format!("Every \u{201c}{query}\u{201d} becomes \u{201c}{replacement}\u{201d}.");
-                let (query, replacement, case_sensitive) =
-                    (query.clone(), replacement.clone(), *case_sensitive);
+                let (query, replacement, options, files, excluded_matches) = (
+                    query.clone(),
+                    replacement.clone(),
+                    *options,
+                    files.clone(),
+                    excluded_matches.clone(),
+                );
                 self.git_confirm(
                     title,
                     message,
@@ -84,9 +85,10 @@ impl Workbench {
                     move |this, window, cx| {
                         this.replace_in_files(
                             &files,
+                            &excluded_matches,
                             &query,
                             &replacement,
-                            case_sensitive,
+                            options,
                             &panel,
                             window,
                             cx,
@@ -121,20 +123,26 @@ impl Workbench {
     fn replace_in_files(
         &mut self,
         files: &BTreeSet<PathBuf>,
+        excluded_matches: &HashMap<PathBuf, HashSet<(u32, u32)>>,
         query: &str,
         replacement: &str,
-        case_sensitive: bool,
+        options: ReplaceOptions,
         panel: &Entity<SearchPanel>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let dirty = self.dirty_paths(cx);
-        let (files, query, replacement) =
-            (files.clone(), query.to_string(), replacement.to_string());
+        let (files, excluded_matches, query, replacement) = (
+            files.clone(),
+            excluded_matches.clone(),
+            query.to_string(),
+            replacement.to_string(),
+        );
         let panel = panel.clone();
         // The files are read and written off the main thread.
         let work = cx.background_executor().spawn(async move {
             let (mut rewritten, mut matches, mut skipped, mut failed) = (Vec::new(), 0, 0, 0);
+            let empty_excluded = HashSet::new();
             for path in &files {
                 if dirty.contains(path) {
                     skipped += 1;
@@ -144,12 +152,17 @@ impl Workbench {
                     failed += 1;
                     continue;
                 };
-                let (after, count) = impulse_kit::project_replace::replace(
+                let excluded = excluded_matches.get(path).unwrap_or(&empty_excluded);
+                let Ok((after, count)) = impulse_kit::project_replace::replace_selective(
                     &file.text,
                     &query,
                     &replacement,
-                    case_sensitive,
-                );
+                    &options,
+                    excluded,
+                ) else {
+                    failed += 1;
+                    continue;
+                };
                 if count == 0 {
                     continue;
                 }

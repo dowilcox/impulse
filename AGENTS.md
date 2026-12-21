@@ -38,6 +38,10 @@ impulse-kit/              pure logic (no UI, testable on any OS), its
                           Settings + the settings catalog (settings.json,
                           settings::catalog's SettingItems; its
                           schema checked by settings_schema),
+                          path_labels (shortest unique trailing parent
+                          prefixes for duplicate editor tab basenames),
+                          project_replace (literal, whole-word and regex
+                          match spans, previews and selective replace),
                           keybindings (Mac and Linux defaults), KeyEncoder
                           (key_encoder), Monaco's line commands, LayoutTree,
                           palette + fuzzy matching, file tree patches,
@@ -78,7 +82,9 @@ impulse-git/              git: libgit2 (git2,
                           the git CLI for writes, safety snapshots, task
                           landing, change moves, operation abort, search
                           (read on several threads, streamed in order,
-                          ended by a search::StopOnDrop),
+                          ended by a search::StopOnDrop; SearchOptions with
+                          case, whole-word, regex, and self-contained
+                          include/exclude globs),
                           watcher; checked against the golden fixtures in
                           tests/fixtures/
 impulse-protocol/         control-socket messages (the same bytes the
@@ -105,9 +111,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           in the file tree, pinned tabs, tabs dragged to
                           reorder, the tab context menu), commands as one RunCommand
                           action bound from impulse_kit::keybindings,
-                          workbench chrome (the titlebar, workspace rows
+                          workbench chrome (the titlebar with full-bleed
+                          drag_region, tab overflow fades/menu and duplicate
+                          basename disambiguation, workspace rows
                           with their chips, the status bar's items:
-                          status_item, each part a view kept as drawn:
+                          status_item and interactive editor dropdowns for
+                          indentation, line endings and language mode,
+                          each part a view kept as drawn:
                           workbench_chrome/parts.rs; the sidebar's edge dragged:
                           SidebarDrag, the Workspaces section's handle:
                           Workbench::workspaces_handle), listening ports (port_scan.rs over
@@ -169,22 +179,24 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           scopes, unified and split diffs with word-level
                           changes and syntax colors (review_view/syntax.rs:
                           each side through GPUI Kit's tree-sitter
-                          highlighter), stage/unstage/revert of files, hunks and
-                          selected lines (review_view/selection.rs: gutter
-                          click, Shift extends, ⌘C, Esc, the line menu),
+                          highlighter), in-diff Find via FindBar
+                          (review_view/find.rs), stage/unstage/revert of files,
+                          hunks and selected lines (review_view/selection.rs:
+                          gutter click, Shift extends, ⌘C, Esc, the line menu),
                           viewed marks, the j/k/n/p/s/u/x/v/c/o/t keys and
                           ⌘Y ⇧⌘Y ⌥⌘Z; the scope and context menus in the
                           header, Edit Diff and Open on each file
                           (ReviewEvent::OpenDiff, ShowChanges handled by
-                          Workbench::review_event); the navigator in
-                          review_view/navigator.rs: filter, viewed bar,
-                          files by folder; the snapshot's review-… actions
-                          through ReviewView::debug_action; review comments
-                          in review_view/comments.rs, spanning a selection:
-                          the composer from a line's +, a hunk's Comment or
-                          c, comments under their lines and outdated ones
-                          on top, edit, delete, an agent's resolution with
-                          Accept and Reopen, Copy as Prompt, kept by
+                          Workbench::review_event); the resizable and
+                          toggleable navigator in review_view/navigator.rs:
+                          filter, viewed bar, files by folder; the snapshot's
+                          review-… actions through ReviewView::debug_action;
+                          review comments in review_view/comments.rs, spanning
+                          a selection: the composer from a line's +, a hunk's
+                          Comment or c, comments under their lines and outdated
+                          ones on top, edit, delete, an agent's resolution with
+                          Accept and Reopen, prominent Send/Copy header pill
+                          and Copy as Prompt, kept by
                           impulse_kit::review_comments::CommentStore in the
                           data directory's review/<digest>.json), Problems
                           (problems_view.rs: ProblemStore with every
@@ -196,7 +208,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           ref chips, paging, Current branch / All branches,
                           the filter with author:, path:, since: and until:
                           and its presets, unpushed and unpulled marks, the
-                          fork point, refs refreshed in place, the commit's
+                          fork point, refs refreshed in place, two-commit
+                          range compare via Shift-click or context menu with
+                          a compare banner, the commit's
                           details over its Review list; history_view/menu.rs:
                           the commit's and each ref's menus, carried out by
                           history_actions.rs), right-click menus and
@@ -241,7 +255,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           material icons from icon-mapping.json, served as
                           material/<file>.svg), the terminal input bar
                           (terminal_input_bar.rs over command_editor.rs:
-                          SF Mono on macOS; chips, shell
+                          SF Mono on macOS; adaptive chips controlled by
+                          terminal_input_chips (divergent/all/hidden) with
+                          inline history button when collapsed, shell
                           colors, ghost suggestions, Tab menu, commands
                           fish can't parse kept in the bar with its error
                           and Run with bash (run_checked), long text
@@ -268,10 +284,14 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           TerminalView::perform_block_command), the sticky
                           block header (Frame::paint_sticky_header), the
                           Search panel
-                          (search_panel.rs, whose SearchResults the
-                          palette's % takes too; workbench_search.rs opens
-                          results and runs Replace All with Undo, reloading
-                          clean editors with EditorTab::reload_from_disk),
+                          (search_panel.rs: file-grouped virtualized tree with
+                          match highlights, case/whole-word/regex toggles,
+                          collapsible include/exclude glob filters, keyboard
+                          navigation and per-file/match dismissal; its
+                          SearchResults the palette's % takes too;
+                          workbench_search.rs opens results and runs selective
+                          Replace All with Undo, reloading clean editors with
+                          EditorTab::reload_from_disk),
                           tasks (tasks.rs: registry, identity, trust, prep;
                           task_sheet.rs New Task, with CommandEditor Brief,
                           @file mentions, default_task_agent and

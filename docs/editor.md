@@ -56,7 +56,7 @@ The editor behaves like the one in VS Code, with a few changes so it fits with t
 - Right-click for the editor's context menu (Go to Definition, Go to References, Peek Definition, Rename Symbol, Format Document, Show Code Actions, Command Palette and so on). Impulse adds **Show Commit for This Line**.
 - **⌘=**, **⌘-** and **⌘0** make the editor and terminal text bigger, smaller, or back to 14 pt.
 
-When an editor tab is focused, the status bar shows the cursor position (`Ln 42, Col 7`; click it to go to a line), the indentation (`Spaces: 4` or `Tab Size: 4`), the encoding, and the language. For Markdown and SVG files it also has a **Preview** button.
+When an editor tab is focused, the status bar shows the cursor position (`Ln 42, Col 7`; click it to go to a line), the indentation (`Spaces: 4` or `Tab Size: 4`; click to switch spaces/tabs, change tab width or convert indentation), the line ending (`LF` or `CRLF`; click to switch), the encoding (`UTF-8`), and the language (click to override the syntax highlighting mode for the session). For Markdown and SVG files it also has a **Preview** button.
 
 A dot on the tab means the file has unsaved changes.
 
