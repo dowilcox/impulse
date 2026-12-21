@@ -21,12 +21,23 @@ Live check and fix plan from running `agy` inside an Impulse task worktree (`agy
 
    This shows the phantom first-turn bug is **not** limited to interactive `Return` (`AgentEvent::Submit`): under `--prompt-interactive=`, pre-hook terminal signals (`Output` streak, spinning `Title`, or OSC `9;4` `Progress`) can also transition `Idle -> Working` before `SessionStart` fires, and `SessionStart` then transitions `Working -> Idle` right before `PreInvocation(0)` starts the real turn.
 
-4. **Subagent tracking (`fullyIdle` proto3 omission) — premature turn end reproduced.**
+4. **Subagent tracking (`fullyIdle` proto3 omission) — premature turn end.**
    After launching a read-only `research` subagent via `invoke_subagent` and ending the parent turn to wait for its reply, `list_turns` showed:
-   - Turn 2 ended at `1797856734926-turn-end` (**35 s before** the subagent returned at `2026-12-21T12:39:29Z`).
+   - Turn 2 ended at `1797856734926-turn-end` (`2026-12-21T12:38:54Z`, 35 s before the subagent returned at `2026-12-21T12:39:29Z`).
    - Resuming on the subagent's reply started Turn 3 (`1797856770609-turn-start`, `2026-12-21T12:39:30Z`).
 
-   This confirms `agy` omits `fullyIdle` in its `Stop` hook JSON when `fullyIdle` is `false` (default proto3 JSON behavior), causing `agy_waits_for_subagents` to return `false`, clear running subagents, and prematurely close the turn.
+   Code inspection confirmed `agy` omits `fullyIdle` when `false` (default proto3 JSON behavior), so `agy_waits_for_subagents` (`== Some("0")`) returns `false` on a mid-subagent `Stop`; see also finding 1 below for why Turn 2 ended at the 300 s mark.
+
+### Additional live-test findings
+
+1. **5-minute `silence_with_hooks` timeout while a subagent is active.**
+   Turn 2 ended at `1797856734926` (`12:38:54Z`, exactly 300 s after the parent turn paused at `12:33:54Z`) even while the `research` subagent was actively firing hooks. `apply_hook` (`impulse-app/src/agent_hooks.rs:1325-1356`) returns early for `agy` subagent hooks without refreshing `last_hook` on the parent `AgentStateMachine`, so `AgentStateMachine::next_deadline` (`impulse-kit/src/agents/state_machine.rs:438-440`) still expires after `silence_with_hooks` (300 s). Fixing `fullyIdle` omission alone is not enough when a subagent runs longer than 5 minutes.
+2. **`git` fails inside `agy`'s sandbox in Impulse worktrees.**
+   Running `git status` in the task worktree failed with `fatal: not a git repository: (null)` because a git worktree's `.git` file points into `<main-repo>/.git/worktrees/<task>`, outside the worktree workspace permitted by `agy`'s sandbox.
+3. **`impulse` CLI blocked by `agy`'s sandbox.**
+   Running `impulse tasks send` inside the sandbox failed with `impulse: couldn't reach Impulse (is it still running?)` because the sandbox blocks access to `$IMPULSE_SOCKET`. Impulse's MCP tools (`send_to_task`, `list_tasks`, `list_workspaces`, `list_turns`, etc.) worked normally inside the sandbox.
+4. **`agy` MCP client 3m0s timeout and missing `NeedsInput` on approval prompts.**
+   Calling `wait_for_task` with `timeout_seconds: 180` hit `agy`'s 3-minute MCP client request deadline. Separately, when `agy` pauses for a tool or MCP approval prompt (hiding its input bar), Impulse continues showing `working` because `agy` has no `Notification` hook.
 
 ---
 
@@ -133,5 +144,17 @@ Give `agy`'s lazy conversation start its own `AgentHook` semantics rather than o
 #### 3c. Minor follow-ups (lower priority)
 - **Stale `pending_hook_notes` for finished `agy` subagents (`impulse-app/src/agent_hooks.rs:1325-1356`):** On a subagent's `Stop`, remove its `conversationId` entry from `t.agent.pending_hook_notes` instead of holding it until the parent's next `SessionStart` or `end_agent`.
 - **`agy_subagent` misclassification & denied `invoke_subagent` (`impulse-app/src/agent_hooks.rs:1217-1219`):** If a `PreToolUse` for `invoke_subagent` is denied or fails without starting a subagent, `self.pending` keeps the `Call` until the next turn or a fully-idle `Stop`, leaving `is_launching()` true. Clearing a matching pending call on `PostToolUse` error (or tightening `launching`) avoids misclassifying a new conversation as a subagent.
-- **Merge guard `force_ask` does not enter `NeedsInput` (`impulse-kit/src/agents/hook_installer.rs:672-678`, `impulse-app/src/agent_hooks.rs:969`):** `AGY_HOOKS` has no `Notification` event, so returning `hook_reply::agy_ask` (`{"decision":"force_ask",...}`) leaves the tab in `Working` until answered unless Impulse transitions to `NeedsInput` when issuing `agy_ask` (clearing back to `Working` on `PostToolUse` / `PreInvocation`).
+- **Merge guard `force_ask` and approval prompts do not enter `NeedsInput` (`impulse-kit/src/agents/hook_installer.rs:672-678`, `impulse-app/src/agent_hooks.rs:969`):** `AGY_HOOKS` has no `Notification` event, so Impulse stays in `Working` both when `agy` pauses for a general tool/MCP approval prompt (hiding its input bar) and when Impulse returns `hook_reply::agy_ask` (`{"decision":"force_ask",...}`). General approval prompts depend on upstream `agy` adding a `Notification` hook; Impulse-initiated `agy_ask` can transition to `NeedsInput` locally (clearing back to `Working` on `PostToolUse` / `PreInvocation`).
 - **`run_command` `Cwd` parameter ignored (`impulse-protocol/src/args.rs:710-712`):** `agy_arguments` only reads top-level `cwd` (`hookCwd`), not `toolCall.args.Cwd`, so a `run_command` targeting another repo via `Cwd` evaluates merge/dependency checks against the workspace root.
+
+#### 3d. Additional fixes from live-test findings
+- **Keep parent `AgentStateMachine` alive during long-running subagents (`impulse-kit/src/agents/state_machine.rs:438-440, 469-474`, `impulse-app/src/agent_hooks.rs:1325-1356`):**
+  - Add a `touch_hook(&mut self, now: Instant)` helper on `AgentStateMachine` (updating `self.last_hook = Some(now)` without changing `state` or clearing `awaiting_subagents`).
+  - Call `t.agent.machine.touch_hook(Instant::now())` and `t.schedule_agent_tick(cx)` inside `apply_hook`'s early-return branch for `agy` subagent hooks (and similarly when non-`agy` subagent lifecycle hooks arrive while `Working`), so active subagents running longer than `silence_with_hooks` (300 s) don't expire the parent turn.
+  - **Tests to add (`impulse-kit/src/agents/state_machine.rs`):** Enter `AwaitingSubagents`, advance 200 s, call `touch_hook`, advance another 200 s (400 s total > `silence_with_hooks`), and assert `tick` returns `false` and state remains `Working` (`awaiting_subagents() == true`), then expires 300 s after the last `touch_hook`.
+- **Pass `--add-dir <common-git-dir>` when launching `agy` in a task worktree (`impulse-kit/src/agents/task_requests.rs:244-256`, `impulse-app/src/task_sheet.rs:1311-1321`):**
+  - Extend `task_requests::command` (or pass an optional extra directory for `agy`, using `common` already computed in `task_sheet.rs`) to append `--add-dir <quoted common-git-dir>` when starting `agy` in a worktree task, so `git` commands inside `agy`'s sandbox can read/write `<main-repo>/.git/worktrees/<task>` without bypassing the sandbox. (Verify `agy --add-dir` CLI support and add a `task_requests::command` unit test covering bash/zsh/fish quoting.)
+- **Document MCP-over-CLI guidance for `agy` sandbox (`docs/agents.md`):**
+  - Note under Antigravity in `docs/agents.md` that `agy`'s sandbox blocks access to `$IMPULSE_SOCKET` (causing `impulse` CLI commands such as `impulse tasks send` to fail with `couldn't reach Impulse`), so `agy` should prefer Impulse's MCP tools (`send_to_task`, `list_tasks`, `list_workspaces`, `list_turns`, etc.), which work inside the sandbox.
+- **Avoid `agy`'s 3m0s MCP client timeout on `wait_for_task` (`impulse-protocol/src/mcp/tools.rs:96, 154`, `docs/agents.md`):**
+  - Document (and/or recommend in `wait_for_task`'s tool description) keeping `timeout_seconds` comfortably below 180 s (e.g. `<= 120`–`150` s) when called from `agy`, so `wait_for_task` returns cleanly before `agy`'s 3-minute MCP client deadline expires.
