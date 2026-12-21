@@ -216,25 +216,43 @@ fn antigravity_hooks_read_their_camel_case_input() {
     // Only a Stop's transcript is read.
     assert_eq!(start.argument("transcriptPath"), None);
 
-    // 64-bit numbers may come as strings.
+    // 64-bit numbers may come as strings, and proto3 omits 0.
     let first = hook(format!(
         r#"{{"hookEventName":"PreInvocation","invocationNum":0,"initialNumSteps":4,{common}}}"#
     ));
     assert_eq!(first.argument("invocation"), Some("0"));
+    let omitted_invocation = hook(format!(
+        r#"{{"hookEventName":"PreInvocation","initialNumSteps":4,{common}}}"#
+    ));
+    assert_eq!(omitted_invocation.argument("invocation"), None);
     let later = hook(format!(
         r#"{{"hookEventName":"PreInvocation","invocationNum":"2",{common}}}"#
     ));
     assert_eq!(later.argument("invocation"), Some("2"));
 
     let shell = hook(format!(
-        r#"{{"hookEventName":"PreToolUse","toolCall":{{"id":"t1","name":"run_command","args":{{"CommandLine":"git merge upgrade","Cwd":"/repo"}}}},"stepIdx":3,{common}}}"#
+        r#"{{"hookEventName":"PreToolUse","toolCall":{{"id":"t1","name":"run_command","args":{{"CommandLine":"git merge upgrade","Cwd":"/other/repo"}}}},"stepIdx":3,{common}}}"#
     ));
     assert_eq!(shell.argument("tool"), Some("run_command"));
     assert_eq!(shell.argument("toolCommand"), Some("git merge upgrade"));
+    assert_eq!(shell.argument("hookCwd"), Some("/other/repo"));
+    let shell_rel = hook(format!(
+        r#"{{"hookEventName":"PreToolUse","toolCall":{{"id":"t1b","name":"run_command","args":{{"CommandLine":"git merge upgrade","Cwd":"../other"}}}},{common}}}"#
+    ));
+    assert_eq!(shell_rel.argument("hookCwd"), Some("/other"));
     let edit = hook(format!(
         r#"{{"hookEventName":"PostToolUse","toolCall":{{"id":"t2","name":"edit_file","args":{{"Path":"src/a.ts"}}}},{common}}}"#
     ));
     assert_eq!(edit.argument("toolFile"), Some("/repo/src/a.ts"));
+    assert_eq!(edit.argument("toolError"), None);
+    let failed_tool = hook(format!(
+        r#"{{"hookEventName":"PostToolUse","toolCall":{{"id":"t3","name":"invoke_subagent","args":{{"Role":"write it","TypeName":"coder"}}}},"error":"denied",{common}}}"#
+    ));
+    assert_eq!(failed_tool.argument("toolError"), Some("1"));
+    let failed_tool_obj = hook(format!(
+        r#"{{"hookEventName":"PostToolUse","toolCall":{{"id":"t4","name":"invoke_subagent","args":{{"Role":"write it"}}}},"error":{{"message":"rejected"}},{common}}}"#
+    ));
+    assert_eq!(failed_tool_obj.argument("toolError"), Some("1"));
     let write = hook(format!(
         r#"{{"hookEventName":"PostToolUse","toolCall":{{"name":"write_to_file","args":{{"TargetFile":"/repo/b.md"}}}},{common}}}"#
     ));
@@ -265,6 +283,14 @@ fn antigravity_hooks_read_their_camel_case_input() {
     assert_eq!(stop.argument("stopHookActive"), Some("1"));
     assert_eq!(stop.argument("fullyIdle"), Some("1"));
     assert_eq!(stop.argument("message"), None);
+    let stop_false = hook(format!(
+        r#"{{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,{common}}}"#
+    ));
+    assert_eq!(stop_false.argument("fullyIdle"), Some("0"));
+    let stop_omitted = hook(format!(
+        r#"{{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL",{common}}}"#
+    ));
+    assert_eq!(stop_omitted.argument("fullyIdle"), None);
     let failed = hook(format!(
         r#"{{"hookEventName":"Stop","terminationReason":"ERROR","error":"429: quota exhausted",{common}}}"#
     ));

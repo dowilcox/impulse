@@ -108,7 +108,7 @@ fn agy_hook(
     details: Details,
 ) -> Option<AgentHook> {
     Some(match event {
-        "SessionStart" => AgentHook::SessionStarted,
+        "SessionStart" => AgentHook::ConversationStarted,
         "PreInvocation" if agy_starts_turn(event, details.invocation) => AgentHook::PromptSubmitted,
         "PreInvocation" => AgentHook::UsedTool(None),
         "PostToolUse" => AgentHook::UsedTool(tool.map(String::from)),
@@ -542,10 +542,15 @@ mod tests {
         };
         assert_eq!(
             agy("SessionStart", None, None, None),
-            Some(AgentHook::SessionStarted)
+            Some(AgentHook::ConversationStarted)
         );
         assert_eq!(
             agy("PreInvocation", Some(0), None, None),
+            Some(AgentHook::PromptSubmitted)
+        );
+        // Proto3 JSON omits invocationNum when 0: still starts the turn.
+        assert_eq!(
+            agy("PreInvocation", None, None, None),
             Some(AgentHook::PromptSubmitted)
         );
         assert_eq!(
@@ -591,6 +596,7 @@ mod tests {
         // PreInvocation means nothing from other agents.
         assert_eq!(hook(Some("claude"), "PreInvocation", None, None), None);
         assert!(agy_starts_turn("PreInvocation", Some(0)));
+        assert!(agy_starts_turn("PreInvocation", None));
         assert!(!agy_starts_turn("PreInvocation", Some(1)));
         assert!(!agy_starts_turn("SessionStart", Some(0)));
     }

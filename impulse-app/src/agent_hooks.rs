@@ -941,11 +941,12 @@ impl Workbench {
                 if refs.is_empty() {
                     return reply_with(None);
                 }
+                let is_subagent = args.contains_key("subagent");
                 let task = cx.background_spawn(async move { merge_candidates(&refs, &cwd) });
                 cx.spawn(async move |_, cx| {
                     let candidates = task.await;
-                    let reason = cx.update(|cx| {
-                        candidates.into_iter().find_map(|c| {
+                    let response = cx.update(|cx| {
+                        let reason = candidates.into_iter().find_map(|c| {
                             let agents: Vec<_> = agents_in_folder(&c.path, cx)
                                 .into_iter()
                                 .filter(|(_, s)| busy(*s))
@@ -958,18 +959,25 @@ impl Workbench {
                                 c.last_commit,
                                 &agents,
                             )
-                        })
-                    });
-                    reply_with(reason.map(|reason| {
-                        if plugin {
+                        })?;
+                        Some(if plugin {
                             hook_reply::plugin_ask(&reason)
                         } else if agy {
                             // Asked even if the user always allows it.
+                            // Antigravity has no Notification hook, so mark
+                            // it waiting locally until the tool or next
+                            // model call runs.
+                            if !is_subagent {
+                                terminal.update(cx, |t, cx| {
+                                    t.agent_hook(agy_merge_ask_hook(), Some("agy"), cx);
+                                });
+                            }
                             hook_reply::agy_ask(&reason)
                         } else {
                             hook_reply::ask(&reason)
-                        }
-                    }));
+                        })
+                    });
+                    reply_with(response);
                 })
                 .detach();
             }
@@ -1227,8 +1235,20 @@ fn agy_subagent(request: &mut ControlRequest, terminal: &Entity<TerminalView>, c
     request.arguments.insert("subagent".into(), conversation);
 }
 
+/// Drop queued notes for a finished Antigravity subagent conversation.
+fn drop_pending_notes(notes: &mut Vec<(Option<String>, String)>, conversation: &str) {
+    notes.retain(|(owner, _)| owner.as_deref() != Some(conversation));
+}
+
+/// The local `NeedsInput` hook event emitted when Impulse answers an
+/// Antigravity `run_command` PreToolUse with `force_ask`.
+fn agy_merge_ask_hook() -> AgentHook {
+    AgentHook::Notification("Antigravity needs your permission to use run_command".into())
+}
+
 /// Whether this is Antigravity's Stop with work it started still going on
-/// (`fullyIdle: false`: subagents running in the background).
+/// (`fullyIdle: false`, which proto3 JSON omits as its default value:
+/// subagents running in the background).
 fn agy_waits_for_subagents(
     agent: Option<&str>,
     event: &str,
@@ -1236,7 +1256,7 @@ fn agy_waits_for_subagents(
 ) -> bool {
     agent == Some("agy")
         && event == "Stop"
-        && args.get("fullyIdle").map(String::as_str) == Some("0")
+        && args.get("fullyIdle").map(String::as_str) != Some("1")
 }
 
 /// What an Antigravity subagent's event may be answered with: its notes as
@@ -1328,6 +1348,13 @@ fn apply_hook(
                         &mut t.agent.subagents,
                     )
                 });
+                if event == "Stop" {
+                    drop_pending_notes(&mut t.agent.pending_hook_notes, id);
+                }
+                // Keep the parent's silence_with_hooks timer alive while
+                // subagents are actively firing hooks.
+                t.agent.machine.touch_hook(std::time::Instant::now());
+                t.schedule_agent_tick(cx);
                 // One finishing after the agent's turn ended: its report is
                 // waited for.
                 t.schedule_report_wait(cx);
@@ -1400,6 +1427,15 @@ fn apply_hook(
         }
         if let Some(hook) = hook {
             t.agent_hook(hook, agent.as_deref(), cx);
+        } else if t.agent.machine.state() == AgentState::Working
+            && (args.contains_key("subagent")
+                || matches!(
+                    subagent_event.map(|e| hook_events::subagent_event(agent.as_deref(), e)),
+                    Some("SubagentStart" | "SubagentStop")
+                ))
+        {
+            t.agent.machine.touch_hook(now);
+            t.schedule_agent_tick(cx);
         }
         t.schedule_report_wait(cx);
         t.agent.reports_by_hook = true;
@@ -1465,7 +1501,9 @@ fn follow_subagents(
             args.contains_key("toolIsolated"),
         ),
         "PostToolUse" if calls_agent => {
-            if let Some(id) = arg("launched") {
+            if args.contains_key("toolError") {
+                subagents.launch_failed(arg("toolDescription"), arg("toolSubagentType"));
+            } else if let Some(id) = arg("launched") {
                 subagents.launched(
                     id,
                     arg("toolDescription"),
@@ -1830,85 +1868,224 @@ mod tests {
             "Stop",
             &args(&[("fullyIdle", "1")])
         ));
-        assert!(!agy_waits_for_subagents(Some("agy"), "Stop", &args(&[])));
+        // Proto3 JSON omits fullyIdle when false.
+        assert!(agy_waits_for_subagents(Some("agy"), "Stop", &args(&[])));
         assert!(!agy_waits_for_subagents(
             Some("claude"),
             "Stop",
             &args(&[("fullyIdle", "0")])
         ));
-        let waiting = [("fullyIdle", "0")];
+        assert!(!agy_waits_for_subagents(
+            Some("agy"),
+            "PreInvocation",
+            &args(&[])
+        ));
+        let explicit_false = [("fullyIdle", "0")];
         assert!(agy_waits_for_subagents(
             Some("agy"),
             "Stop",
-            &args(&waiting)
+            &args(&explicit_false)
         ));
-        follow(&mut subagents, &[], "UserPromptSubmit", None, None);
-        follow(
-            &mut subagents,
-            &[
-                ("toolDescription", "write the parser"),
-                ("toolSubagentType", "coder"),
-            ],
-            "PreToolUse",
-            Some("invoke_subagent"),
-            None,
-        );
-        follow(
-            &mut subagents,
-            &[("subagent", "c1"), ("subagentType", "coder")],
-            "SubagentStart",
-            None,
-            None,
-        );
-        follow(
-            &mut subagents,
-            &[
-                ("toolDescription", "write the lexer"),
-                ("toolSubagentType", "coder"),
-            ],
-            "PreToolUse",
-            Some("invoke_subagent"),
-            None,
-        );
-        // The turn ends with both going on: c1 runs, c2 is yet to start.
-        follow(&mut subagents, &waiting, "Stop", None, None);
-        assert_eq!(subagents.running_count(), 1);
-        assert!(subagents.is_launching());
-        follow(
-            &mut subagents,
-            &[("subagent", "c2"), ("subagentType", "coder")],
-            "SubagentStart",
-            None,
-            None,
-        );
-        assert_eq!(subagents.running_count(), 2);
-        for id in ["c1", "c2"] {
+        // Exercise both omitted (proto3 default) and explicit false on Stop.
+        for stop_args in [&[][..], &explicit_false[..]] {
+            subagents.clear();
+            follow(&mut subagents, &[], "UserPromptSubmit", None, None);
             follow(
                 &mut subagents,
-                &[("subagent", id)],
-                "SubagentStop",
+                &[
+                    ("toolDescription", "write the parser"),
+                    ("toolSubagentType", "coder"),
+                ],
+                "PreToolUse",
+                Some("invoke_subagent"),
+                None,
+            );
+            follow(
+                &mut subagents,
+                &[("subagent", "c1"), ("subagentType", "coder")],
+                "SubagentStart",
                 None,
                 None,
             );
+            follow(
+                &mut subagents,
+                &[
+                    ("toolDescription", "write the lexer"),
+                    ("toolSubagentType", "coder"),
+                ],
+                "PreToolUse",
+                Some("invoke_subagent"),
+                None,
+            );
+            // The turn ends with both going on: c1 runs, c2 is yet to start.
+            follow(&mut subagents, stop_args, "Stop", None, None);
+            assert_eq!(subagents.running_count(), 1);
+            assert!(subagents.is_launching());
+            follow(
+                &mut subagents,
+                &[("subagent", "c2"), ("subagentType", "coder")],
+                "SubagentStart",
+                None,
+                None,
+            );
+            assert_eq!(subagents.running_count(), 2);
+            for id in ["c1", "c2"] {
+                follow(
+                    &mut subagents,
+                    &[("subagent", id)],
+                    "SubagentStop",
+                    None,
+                    None,
+                );
+            }
+            let now = std::time::Instant::now();
+            assert_eq!(
+                subagents.awaiting_reports(now),
+                2,
+                "the agent's next turn gets them"
+            );
+            // That turn, ending fully idle.
+            follow(&mut subagents, &[], "UserPromptSubmit", None, None);
+            assert_eq!(subagents.awaiting_reports(now), 0);
+            follow(
+                &mut subagents,
+                &[("fullyIdle", "1")],
+                "Stop",
+                None,
+                Some(Vec::new()),
+            );
+            assert_eq!(subagents.running_count(), 0);
+            assert_eq!(subagents.awaiting_reports(now), 0);
         }
-        let now = std::time::Instant::now();
-        assert_eq!(
-            subagents.awaiting_reports(now),
-            2,
-            "the agent's next turn gets them"
-        );
-        // That turn, ending fully idle.
-        follow(&mut subagents, &[], "UserPromptSubmit", None, None);
-        assert_eq!(subagents.awaiting_reports(now), 0);
-        follow(
+    }
+
+    #[test]
+    fn antigravity_stop_without_fully_idle_and_no_subagents_ends_cleanly() {
+        use impulse_kit::agents::subagents::Subagents;
+        let args = BTreeMap::new();
+        let mut subagents = Subagents::default();
+        follow_subagents(
+            &args,
+            Some("agy"),
+            "UserPromptSubmit",
+            None,
+            None,
+            "/repo",
             &mut subagents,
-            &[("fullyIdle", "1")],
+        );
+        follow_subagents(
+            &args,
+            Some("agy"),
             "Stop",
             None,
-            Some(Vec::new()),
+            None,
+            "/repo",
+            &mut subagents,
         );
+        let now = std::time::Instant::now();
         assert_eq!(subagents.running_count(), 0);
+        assert!(!subagents.is_launching());
         assert_eq!(subagents.awaiting_reports(now), 0);
+    }
+
+    #[test]
+    fn finished_antigravity_subagent_drops_its_pending_notes() {
+        let mut notes = vec![
+            (None, "parent note".into()),
+            (Some("c1".into()), "c1 note 1".into()),
+            (Some("c2".into()), "c2 note".into()),
+            (Some("c1".into()), "c1 note 2".into()),
+        ];
+        drop_pending_notes(&mut notes, "c1");
+        assert_eq!(
+            notes,
+            vec![
+                (None, "parent note".into()),
+                (Some("c2".into()), "c2 note".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_antigravity_subagent_call_clears_pending_launch() {
+        use impulse_kit::agents::subagents::Subagents;
+        let args = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut subagents = Subagents::default();
+        follow_subagents(
+            &args(&[
+                ("toolDescription", "write parser"),
+                ("toolSubagentType", "coder"),
+            ]),
+            Some("agy"),
+            "PreToolUse",
+            Some("invoke_subagent"),
+            None,
+            "/repo",
+            &mut subagents,
+        );
+        assert!(subagents.is_launching());
+        follow_subagents(
+            &args(&[
+                ("toolDescription", "write parser"),
+                ("toolSubagentType", "coder"),
+                ("toolError", "1"),
+            ]),
+            Some("agy"),
+            "PostToolUse",
+            Some("invoke_subagent"),
+            None,
+            "/repo",
+            &mut subagents,
+        );
+        assert!(!subagents.is_launching());
+    }
+
+    #[test]
+    fn antigravity_merge_ask_enters_needs_input_and_clears_on_tool_or_invocation() {
+        use impulse_kit::agents::state_machine::{AgentEvent, AgentStateMachine};
+        let t0 = std::time::Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut machine = AgentStateMachine::new(t0);
+        machine.handle(AgentEvent::Hook(AgentHook::PromptSubmitted), at(1));
+        assert_eq!(machine.state(), AgentState::Working);
+
+        // Impulse returns agy_ask for run_command.
+        assert!(machine.handle(AgentEvent::Hook(agy_merge_ask_hook()), at(2)));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+
+        // Another tool finishing doesn't clear it.
+        let edit_done =
+            hook_events::hook(Some("agy"), "PostToolUse", Some("edit_file"), None).unwrap();
+        assert!(!machine.handle(AgentEvent::Hook(edit_done), at(3)));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+
+        // Approved run_command finishing clears it back to Working.
+        let cmd_done =
+            hook_events::hook(Some("agy"), "PostToolUse", Some("run_command"), None).unwrap();
+        assert!(machine.handle(AgentEvent::Hook(cmd_done), at(4)));
+        assert_eq!(machine.state(), AgentState::Working);
+
+        // Denied run_command moving to the next PreInvocation also clears it.
+        assert!(machine.handle(AgentEvent::Hook(agy_merge_ask_hook()), at(5)));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+        let next_call = hook_events::hook_with(
+            Some("agy"),
+            "PreInvocation",
+            None,
+            None,
+            hook_events::Details {
+                invocation: Some(1),
+                termination: None,
+            },
+        )
+        .unwrap();
+        assert!(machine.handle(AgentEvent::Hook(next_call), at(6)));
+        assert_eq!(machine.state(), AgentState::Working);
     }
 
     #[test]
