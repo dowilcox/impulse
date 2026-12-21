@@ -785,6 +785,7 @@ impl SettingsView {
             .flex_col()
             .w_full()
             .max_w(px(820.))
+            .mx_auto()
             .px(px(28.))
             .py(px(22.));
         let body = if !searching && self.category == Category::Advanced {

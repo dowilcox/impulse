@@ -57,21 +57,201 @@ impl Rgba {
         )
     }
 
-    /// Black or white, whichever reads better on `self` (WCAG luminance).
+    /// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+    pub fn relative_luminance(self) -> f32 {
+        0.2126 * srgb_to_linear(self.r)
+            + 0.7152 * srgb_to_linear(self.g)
+            + 0.0722 * srgb_to_linear(self.b)
+    }
+
+    /// WCAG 2.1 contrast ratio against `other`, in `[1.0, 21.0]`.
+    pub fn contrast_ratio(self, other: Rgba) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (lighter + 0.05) / (darker + 0.05)
+    }
+
+    /// Dark ink or white, whichever reads better on `self` (always >= 4.5:1 WCAG AA).
     pub fn readable_text(self) -> Self {
-        fn lin(v: f32) -> f32 {
-            if v <= 0.03928 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        let l = 0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b);
-        if l > 0.4 {
-            Self::new(0.08, 0.08, 0.1, 1.0)
+        let dark_ink = Self::new(0.08, 0.08, 0.1, 1.0);
+        let white_ratio = Self::WHITE.contrast_ratio(self);
+        let ink_ratio = dark_ink.contrast_ratio(self);
+        if ink_ratio >= white_ratio && ink_ratio >= 4.5 {
+            dark_ink
+        } else if white_ratio >= 4.5 {
+            Self::WHITE
+        } else if Self::BLACK.contrast_ratio(self) >= white_ratio {
+            Self::BLACK
         } else {
             Self::WHITE
         }
+    }
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f64) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    let out = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    out as f32
+}
+
+/// Perceptual OKLCH color (Björn Ottosson's OKLab in polar form).
+#[derive(Clone, Copy, Debug)]
+struct Oklch {
+    l: f64,
+    c: f64,
+    h: f64,
+}
+
+impl Oklch {
+    fn from_rgba(color: Rgba) -> Self {
+        let r = f64::from(srgb_to_linear(color.r));
+        let g = f64::from(srgb_to_linear(color.g));
+        let b = f64::from(srgb_to_linear(color.b));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        let ok_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        let ok_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let ok_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        Self {
+            l: ok_l.clamp(0.0, 1.0),
+            c: (ok_a * ok_a + ok_b * ok_b).sqrt(),
+            h: ok_b.atan2(ok_a),
+        }
+    }
+
+    fn to_linear_rgb(self) -> (f64, f64, f64) {
+        let ok_a = self.c * self.h.cos();
+        let ok_b = self.c * self.h.sin();
+        let l_ = self.l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+        let m_ = self.l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+        let s_ = self.l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+        let l = l_ * l_ * l_;
+        let m = m_ * m_ * m_;
+        let s = s_ * s_ * s_;
+        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+        (r, g, b)
+    }
+
+    /// Gamut-safe conversion to opaque sRGB, reducing chroma if needed while
+    /// keeping perceptual lightness and hue intact.
+    fn to_rgba(self) -> Rgba {
+        let l = self.l.clamp(0.0, 1.0);
+        let in_gamut = |c: f64| {
+            let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+            (-1e-6..=1.000001).contains(&r)
+                && (-1e-6..=1.000001).contains(&g)
+                && (-1e-6..=1.000001).contains(&b)
+        };
+        let c = if in_gamut(self.c) {
+            self.c
+        } else {
+            let (mut lo, mut hi) = (0.0f64, self.c);
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                if in_gamut(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+        Rgba::new(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), 1.0)
+    }
+
+    fn with_lightness(self, l: f64) -> Self {
+        Self {
+            l: l.clamp(0.0, 1.0),
+            ..self
+        }
+    }
+
+    /// Step lightness by `delta` while preserving hue; dark shades scale
+    /// proportionally near black so darker surfaces still recede cleanly.
+    fn step_lightness(self, delta: f64) -> Rgba {
+        let next = if delta < 0.0 && self.l + delta < 0.04 {
+            (self.l * (1.0 + delta * 6.0).clamp(0.35, 0.95)).max(0.0)
+        } else {
+            (self.l + delta).clamp(0.0, 1.0)
+        };
+        self.with_lightness(next).to_rgba()
+    }
+}
+
+/// Interpolate two opaque colors in OKLab (perceptually uniform lightness and hue).
+fn oklch_mix(from: Rgba, toward: Rgba, amount: f32) -> Rgba {
+    let t = f64::from(amount.clamp(0.0, 1.0));
+    let a = Oklch::from_rgba(from);
+    let b = Oklch::from_rgba(toward);
+    let aa = a.c * a.h.cos();
+    let ab = a.c * a.h.sin();
+    let ba = b.c * b.h.cos();
+    let bb = b.c * b.h.sin();
+    let ok_l = a.l + (b.l - a.l) * t;
+    let ok_a = aa + (ba - aa) * t;
+    let ok_b = ab + (bb - ab) * t;
+    Oklch {
+        l: ok_l,
+        c: (ok_a * ok_a + ok_b * ok_b).sqrt(),
+        h: ok_b.atan2(ok_a),
+    }
+    .to_rgba()
+}
+
+/// Ensure `color` achieves at least `min_ratio` WCAG contrast against every
+/// surface in `surfaces` by stepping its OKLCH lightness (darker on light
+/// themes, lighter on dark themes). Returns `color` unchanged if it already passes.
+fn ensure_contrast(color: Rgba, surfaces: &[Rgba], min_ratio: f32, is_light: bool) -> Rgba {
+    let worst = |candidate: Rgba| {
+        surfaces
+            .iter()
+            .map(|&s| candidate.contrast_ratio(s))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(color) >= min_ratio {
+        return color;
+    }
+    let seed = Oklch::from_rgba(color);
+    let target_l = if is_light { 0.0 } else { 1.0 };
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        let l = seed.l + (target_l - seed.l) * mid;
+        let candidate = seed.with_lightness(l).to_rgba();
+        if worst(candidate) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let l = seed.l + (target_l - seed.l) * hi;
+    let adjusted = seed.with_lightness(l).to_rgba();
+    if worst(adjusted) >= min_ratio {
+        return adjusted;
+    }
+    // Extreme edge case: fall back to pure black or white.
+    if is_light {
+        Rgba::BLACK
+    } else {
+        Rgba::WHITE
     }
 }
 
@@ -126,7 +306,9 @@ pub struct ChromePalette {
 impl ChromePalette {
     /// `increase_contrast` is the platform's Increase Contrast setting:
     /// firmer edges, stronger selection, and secondary text closer to the
-    /// foreground.
+    /// foreground. Surfaces and text contrast are derived in perceptual OKLCH
+    /// space so every built-in theme meets WCAG AA contrast targets without
+    /// altering `ResolvedTheme` hex values.
     pub fn new(theme: &ResolvedTheme, increase_contrast: bool) -> Self {
         let bg = Rgba::from_hex(&theme.bg);
         let fg = Rgba::from_hex(&theme.fg);
@@ -134,33 +316,61 @@ impl ChromePalette {
         let boost = if increase_contrast { 1.0 } else { 0.0 };
         let light_or = |light: f32, dark: f32| if is_light { light } else { dark };
 
-        let chrome = bg.mix(Rgba::BLACK, light_or(0.035, 0.22));
+        let bg_lch = Oklch::from_rgba(bg);
+        let chrome = bg_lch.step_lightness(f64::from(light_or(-0.032, -0.045)));
+        let panel = bg_lch.step_lightness(f64::from(light_or(-0.018, -0.025)));
+        let content = bg;
+        let raised = bg_lch.step_lightness(f64::from(light_or(-0.045, 0.045)));
+        let overlay = bg_lch.step_lightness(f64::from(light_or(0.018, 0.025)));
+        let surfaces = [content, panel, chrome, raised, overlay];
+
         let accent = Rgba::from_hex(&theme.accent);
         let muted = Rgba::from_hex(&theme.fg_muted);
         let comment = Rgba::from_hex(&theme.fg_comment);
         let git_added = Rgba::from_hex(&theme.git_added);
 
+        let text = ensure_contrast(
+            fg,
+            &surfaces,
+            if increase_contrast { 5.5 } else { 4.5 },
+            is_light,
+        );
+        let secondary_seed = if increase_contrast {
+            oklch_mix(muted, text, 0.5)
+        } else {
+            muted
+        };
+        let text_secondary = ensure_contrast(
+            secondary_seed,
+            &surfaces,
+            if increase_contrast { 4.5 } else { 3.5 },
+            is_light,
+        );
+        let tertiary_seed = if increase_contrast { muted } else { comment };
+        let text_tertiary = ensure_contrast(
+            tertiary_seed,
+            &surfaces,
+            if increase_contrast { 4.5 } else { 3.0 },
+            is_light,
+        );
+
         Self {
             window: chrome,
             chrome,
-            panel: bg.mix(Rgba::BLACK, light_or(0.02, 0.14)),
-            content: bg,
-            raised: bg.mix(fg, light_or(0.06, 0.07)),
-            overlay: bg.mix(fg, light_or(0.02, 0.05)),
-            hairline: bg.mix(fg, 0.12 + 0.2 * boost),
-            hairline_strong: bg.mix(fg, 0.2 + 0.25 * boost),
+            panel,
+            content,
+            raised,
+            overlay,
+            hairline: oklch_mix(bg, fg, 0.14 + 0.18 * boost),
+            hairline_strong: oklch_mix(bg, fg, 0.24 + 0.22 * boost),
             hover: fg.opacity(light_or(0.06, 0.07) + 0.06 * boost),
             pressed: fg.opacity(light_or(0.1, 0.12) + 0.08 * boost),
             selection: accent.opacity(light_or(0.14, 0.18) + 0.14 * boost),
             selection_strong: accent.opacity(light_or(0.24, 0.3) + 0.15 * boost),
             focus_ring: accent.opacity(0.75 + 0.25 * boost),
-            text: fg,
-            text_secondary: if increase_contrast {
-                muted.mix(fg, 0.5)
-            } else {
-                muted
-            },
-            text_tertiary: if increase_contrast { muted } else { comment },
+            text,
+            text_secondary,
+            text_tertiary,
             text_on_accent: accent.readable_text(),
             accent,
             accent_soft: accent.opacity(0.16 + 0.12 * boost),
@@ -286,5 +496,46 @@ mod tests {
         let firm = ChromePalette::new(&theme, true);
         assert_ne!(normal.hairline, firm.hairline);
         assert!(firm.selection.a > normal.selection.a);
+    }
+
+    #[test]
+    fn all_builtin_themes_meet_wcag_aa_contrast() {
+        let names = crate::theme::available_themes();
+        assert_eq!(names.len(), 19, "expected all 19 built-in themes");
+        for name in names {
+            let theme = crate::theme::builtin_theme(&name).unwrap();
+            for increase_contrast in [false, true] {
+                let p = ChromePalette::new(&theme, increase_contrast);
+                let surfaces = [
+                    ("content", p.content),
+                    ("panel", p.panel),
+                    ("chrome", p.chrome),
+                    ("raised", p.raised),
+                    ("overlay", p.overlay),
+                ];
+                let accent_ratio = p.text_on_accent.contrast_ratio(p.accent);
+                assert!(
+                    accent_ratio >= 4.5,
+                    "{name} (contrast={increase_contrast}): text_on_accent on accent is {accent_ratio:.2} < 4.5"
+                );
+                for (surface_name, surface) in surfaces {
+                    let primary = p.text.contrast_ratio(surface);
+                    assert!(
+                        primary >= 4.5,
+                        "{name} (contrast={increase_contrast}): text on {surface_name} is {primary:.2} < 4.5"
+                    );
+                    let secondary = p.text_secondary.contrast_ratio(surface);
+                    assert!(
+                        secondary >= 3.0,
+                        "{name} (contrast={increase_contrast}): text_secondary on {surface_name} is {secondary:.2} < 3.0"
+                    );
+                    let tertiary = p.text_tertiary.contrast_ratio(surface);
+                    assert!(
+                        tertiary >= 3.0,
+                        "{name} (contrast={increase_contrast}): text_tertiary on {surface_name} is {tertiary:.2} < 3.0"
+                    );
+                }
+            }
+        }
     }
 }

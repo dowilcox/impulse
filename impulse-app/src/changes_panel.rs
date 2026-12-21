@@ -1820,24 +1820,14 @@ impl Workbench {
         cx: &mut Context<Self>,
         act: impl Fn(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
     ) -> AnyElement {
-        let p = &self.palette;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .on_click(cx.listener(move |workbench, _, window, cx| act(workbench, window, cx)))
-            .child(icon(
-                if on { "circle-check" } else { "circle" },
-                12.,
-                if on { p.accent } else { p.text_tertiary },
-            ))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(hsla(p.text_secondary))
-                    .child(title),
-            )
+        crate::workbench_chrome::ChromeCheckbox::new(id)
+            .checked(on)
+            .label(title)
+            .small()
+            .label_style(11., self.palette.text_secondary)
+            .on_change(cx.listener(move |workbench, _: &bool, window, cx| {
+                act(workbench, window, cx);
+            }))
             .into_any_element()
     }
 
