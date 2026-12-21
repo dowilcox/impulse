@@ -50,7 +50,7 @@ use crate::terminal_blocks::{
     Blocks, FileChecks, Hints, HoverLink, LinkTarget, RowText, ToolbarButton,
 };
 use crate::terminal_images::{self, FrameImages, ImageCell, Textures};
-use crate::terminal_input_bar::InputBar;
+use crate::terminal_input_bar::{InputBar, WorkspaceChipContext};
 
 /// Same inset as the Swift renderer's `padding`.
 const PADDING: f32 = 12.0;
@@ -756,6 +756,8 @@ pub struct TerminalView {
     // The input bar.
     pub(crate) editor: Entity<CommandEditor>,
     pub(crate) bar: InputBar,
+    /// Active workspace's status-bar context for adaptive (`divergent`) input chips.
+    pub(crate) workspace_context: WorkspaceChipContext,
     /// How the shell quotes (completions, inserted paths).
     pub(crate) shell: ShellType,
     pub(crate) shell_name: String,
@@ -1085,6 +1087,7 @@ impl TerminalView {
             controls,
             editor,
             bar: InputBar::default(),
+            workspace_context: WorkspaceChipContext::default(),
             shell: ShellType::detect(&shell_path),
             shell_name: impulse_kit::shell::login::default_shell_name(),
             shell_path: launch.shell.clone(),
@@ -4439,6 +4442,18 @@ impl TerminalView {
     /// what only they show. `cx.notify()` draws all of it.
     pub(crate) fn notify_controls(&self, cx: &mut Context<Self>) {
         self.controls.update(cx, |_, cx| cx.notify());
+    }
+
+    /// Update the workspace context used by adaptive (`divergent`) input bar chips.
+    pub(crate) fn set_workspace_context(
+        &mut self,
+        context: WorkspaceChipContext,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace_context != context {
+            self.workspace_context = context;
+            self.notify_controls(cx);
+        }
     }
 }
 

@@ -44,6 +44,52 @@ use crate::workbench_chrome::{abbreviate_home, chrome_button, hsla, icon_button,
 /// the space under it: padding, the chip row, the gap and the input row's
 /// padding and border.
 const BAR_CHROME_HEIGHT: f32 = 8.0 + 22.0 + 6.0 + 14.0 + 8.0;
+/// Same height when the chip row is collapsed (reclaiming 28px).
+const BAR_CHROME_HEIGHT_COMPACT: f32 = 8.0 + 14.0 + 8.0;
+
+/// Workspace-level status shown in the window's status bar, used by
+/// `terminal_input_chips = "divergent"` to omit redundant chips.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorkspaceChipContext {
+    pub root: String,
+    pub branch: String,
+    pub default_shell: String,
+    /// Workspace git diff summary: `(changed, added, removed)` when `changed > 0`.
+    pub diff: Option<(usize, usize, usize)>,
+}
+
+fn normalized_path(path: &str) -> &str {
+    if path == "/" {
+        "/"
+    } else {
+        path.trim_end_matches('/')
+    }
+}
+
+/// Which context chips should be displayed for the given mode and terminal/workspace state.
+fn chip_visibility(
+    mode: &str,
+    shell_name: &str,
+    cwd: &str,
+    branch: Option<&str>,
+    diff: Option<(usize, usize, usize)>,
+    ctx: &WorkspaceChipContext,
+) -> (bool, bool, bool, bool, bool) {
+    match mode {
+        "hidden" => (false, false, false, false, false),
+        "all" => (true, true, true, true, true),
+        // "divergent" (default)
+        _ => {
+            let show_shell = !ctx.default_shell.is_empty() && shell_name != ctx.default_shell;
+            let show_cwd = !cwd.is_empty()
+                && (ctx.root.is_empty() || normalized_path(cwd) != normalized_path(&ctx.root));
+            let branch = branch.unwrap_or("");
+            let show_branch = !branch.is_empty() && branch != ctx.branch;
+            let show_diff = diff.is_some() && diff != ctx.diff;
+            (show_shell, show_cwd, show_branch, show_diff, true)
+        }
+    }
+}
 /// The editor's tallest, in lines: 30% of the window within these.
 const MIN_EDITOR_LINES: usize = 8;
 const MAX_EDITOR_LINES: usize = 16;
@@ -169,6 +215,37 @@ impl TerminalView {
         ACTIVE.with(|a| a.set(Some(self.entity_id)));
     }
 
+    /// Whether the chip row needs its own line above the input box.
+    pub(crate) fn has_chip_row(&self, cx: &mut gpui_kit::App) -> bool {
+        let mode = SettingsStore::get(cx).terminal_input_chips.clone();
+        if mode == "all" {
+            return true;
+        }
+        if mode == "hidden" {
+            return false;
+        }
+        let diff = (!self.cwd.is_empty())
+            .then(|| {
+                crate::repository_state::RepositoryStore::summary(
+                    std::path::Path::new(&self.cwd),
+                    cx,
+                )
+            })
+            .flatten()
+            .filter(|r| r.changed > 0)
+            .map(|r| (r.changed, r.added, r.removed));
+        let (show_shell, show_cwd, show_branch, show_diff, show_exit) = chip_visibility(
+            &mode,
+            &self.shell_name,
+            &self.cwd,
+            self.branch.as_deref(),
+            diff,
+            &self.workspace_context,
+        );
+        let has_exit = show_exit && !self.command_running && self.last_exit.is_some();
+        show_shell || show_cwd || show_branch || show_diff || has_exit
+    }
+
     /// The bar's height with one line of text, so stand-ins match it.
     pub(crate) fn bar_height(&self, window: &mut Window, cx: &mut gpui_kit::App) -> Pixels {
         // A stand-in's editor isn't drawn: it takes the bar's font here,
@@ -180,7 +257,12 @@ impl TerminalView {
             editor.fixed_line_height = Some(line_height);
         });
         let line = self.editor.read(cx).height(window);
-        px(BAR_CHROME_HEIGHT) + line
+        let chrome = if self.has_chip_row(cx) {
+            BAR_CHROME_HEIGHT
+        } else {
+            BAR_CHROME_HEIGHT_COMPACT
+        };
+        px(chrome) + line
     }
 
     /// Text that belongs in the bar (typed in the grid at a prompt, a hint
@@ -971,6 +1053,8 @@ impl TerminalView {
         let text_lines = self.editor.read(cx).text().trim_end().lines().count();
         let accent = c(&theme.accent);
         let width = self.bar.width.clone();
+        let chip_row = self.chip_row(cx);
+        let inline_history = chip_row.is_none();
         div()
             .flex()
             .flex_col()
@@ -986,7 +1070,7 @@ impl TerminalView {
                     .absolute()
                     .size_full(),
             )
-            .child(self.chip_row(cx))
+            .children(chip_row)
             .when_some(self.rejection_panel(cx), |d, panel| d.child(panel))
             .child(
                 div()
@@ -1041,7 +1125,8 @@ impl TerminalView {
                                     "⏎ run".to_string()
                                 }),
                         )
-                    }),
+                    })
+                    .when(inline_history, |d| d.child(self.history_button(cx))),
             )
             .into_any_element()
     }
@@ -1166,24 +1251,43 @@ impl TerminalView {
             .into_any_element()
     }
 
-    /// Shell, folder, branch and the last command's status, as many as fit,
-    /// with the history button at the end.
-    fn chip_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn history_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
-        let mut chips: Vec<(Option<&'static str>, String, bool, Option<bool>)> = Vec::new();
-        chips.push((
-            Some("square-terminal"),
-            self.shell_name.clone(),
-            false,
-            None,
-        ));
-        if !self.cwd.is_empty() {
-            chips.push((Some("folder"), abbreviate_home(&self.cwd), false, None));
+        div()
+            .id("command-history")
+            .size(px(20.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(c(&theme.fg).opacity(0.08))))
+            .child(crate::workbench_chrome::icon(
+                "history",
+                13.,
+                c(&theme.fg_muted),
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(TerminalViewEvent::RunCommand("command_history".into()));
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// Shell, folder, branch and the last command's status, as many as fit,
+    /// with the history button at the end. Returns `None` when collapsed
+    /// (in `"divergent"` with no differences or `"hidden"`), so the history
+    /// button moves inline beside the input box.
+    fn chip_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mode = SettingsStore::get(cx).terminal_input_chips.clone();
+        if mode == "hidden" {
+            return None;
         }
-        if let Some(branch) = self.branch.as_ref().filter(|b| !b.is_empty()) {
-            chips.push((Some("split"), branch.clone(), true, None));
-        }
-        // The repository's changes (Swift's ReviewChip), opening Review.
+        let theme = &self.theme;
         let review = (!self.cwd.is_empty())
             .then(|| {
                 crate::repository_state::RepositoryStore::summary(
@@ -1193,29 +1297,66 @@ impl TerminalView {
             })
             .flatten()
             .filter(|r| r.changed > 0);
-        let review_at = review.as_ref().map(|r| {
+        let diff = review.as_ref().map(|r| (r.changed, r.added, r.removed));
+        let (show_shell, show_cwd, show_branch, show_diff, show_exit) = chip_visibility(
+            &mode,
+            &self.shell_name,
+            &self.cwd,
+            self.branch.as_deref(),
+            diff,
+            &self.workspace_context,
+        );
+
+        let mut chips: Vec<(Option<&'static str>, String, bool, Option<bool>)> = Vec::new();
+        if show_shell {
             chips.push((
-                Some("file"),
-                format!("{} \u{2022} +{} -{}", r.changed, r.added, r.removed),
+                Some("square-terminal"),
+                self.shell_name.clone(),
                 false,
                 None,
             ));
-            chips.len() - 1
-        });
-        if let (false, Some(code)) = (self.command_running, self.last_exit) {
-            let mut parts = Vec::new();
-            if code != 0 {
-                parts.push(format!("exit {code}"));
+        }
+        if show_cwd && !self.cwd.is_empty() {
+            chips.push((Some("folder"), abbreviate_home(&self.cwd), false, None));
+        }
+        if show_branch {
+            if let Some(branch) = self.branch.as_ref().filter(|b| !b.is_empty()) {
+                chips.push((Some("split"), branch.clone(), true, None));
             }
-            if let Some(ms) = self.last_duration_ms {
-                parts.push(format_block_duration(ms));
+        }
+        // The repository's changes (Swift's ReviewChip), opening Review.
+        let review_at = if show_diff {
+            review.as_ref().map(|r| {
+                chips.push((
+                    Some("file"),
+                    format!("{} \u{2022} +{} -{}", r.changed, r.added, r.removed),
+                    false,
+                    None,
+                ));
+                chips.len() - 1
+            })
+        } else {
+            None
+        };
+        if show_exit {
+            if let (false, Some(code)) = (self.command_running, self.last_exit) {
+                let mut parts = Vec::new();
+                if code != 0 {
+                    parts.push(format!("exit {code}"));
+                }
+                if let Some(ms) = self.last_duration_ms {
+                    parts.push(format_block_duration(ms));
+                }
+                let text = if parts.is_empty() {
+                    "ok".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                chips.push((None, text, false, Some(code != 0)));
             }
-            let text = if parts.is_empty() {
-                "ok".to_string()
-            } else {
-                parts.join(" · ")
-            };
-            chips.push((None, text, false, Some(code != 0)));
+        }
+        if mode != "all" && chips.is_empty() {
+            return None;
         }
         // Chips that don't fit drop off the end whole.
         let available = f32::from(self.bar.width.get()) - 24. - 22. - 6.;
@@ -1353,37 +1494,16 @@ impl TerminalView {
                         .into_any_element()
                 },
             ));
-        div()
-            .flex()
-            .items_center()
-            .h(px(22.))
-            .gap(px(6.))
-            .child(row)
-            .child(
-                div()
-                    .id("command-history")
-                    .size(px(22.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    // SF Symbols' clock.arrow.circlepath at 11 points medium
-                    // is about 12pt across.
-                    .child(crate::workbench_chrome::icon(
-                        "history",
-                        14.,
-                        c(&theme.fg_muted),
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.emit(TerminalViewEvent::RunCommand("command_history".into()));
-                        }),
-                    ),
-            )
-            .into_any_element()
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .h(px(22.))
+                .gap(px(6.))
+                .child(row)
+                .child(self.history_button(cx))
+                .into_any_element(),
+        )
     }
 
     /// The menu above the editor, while it's open.
@@ -1747,5 +1867,67 @@ mod tests {
         assert_eq!(matched_prefix("ls src/ma", span(3, 9)), "ma");
         assert_eq!(matched_prefix("git che", span(4, 7)), "che");
         assert_eq!(matched_prefix("x", span(3, 9)), "");
+    }
+
+    #[test]
+    fn divergent_chip_visibility_hides_matching_workspace_context() {
+        let ctx = WorkspaceChipContext {
+            root: "/repo".into(),
+            branch: "main".into(),
+            default_shell: "zsh".into(),
+            diff: Some((3, 10, 2)),
+        };
+        // Exact match with workspace: all redundant chips hidden.
+        assert_eq!(
+            chip_visibility(
+                "divergent",
+                "zsh",
+                "/repo",
+                Some("main"),
+                Some((3, 10, 2)),
+                &ctx
+            ),
+            (false, false, false, false, true)
+        );
+        // Trailing slash normalized.
+        assert_eq!(
+            chip_visibility(
+                "divergent",
+                "zsh",
+                "/repo/",
+                Some("main"),
+                Some((3, 10, 2)),
+                &ctx
+            ),
+            (false, false, false, false, true)
+        );
+        // Subdirectory & different branch/diff/shell show only what diverged.
+        assert_eq!(
+            chip_visibility(
+                "divergent",
+                "fish",
+                "/repo/sub",
+                Some("feat"),
+                Some((1, 2, 0)),
+                &ctx
+            ),
+            (true, true, true, true, true)
+        );
+        // "all" shows everything; "hidden" hides everything.
+        assert_eq!(
+            chip_visibility("all", "zsh", "/repo", Some("main"), Some((3, 10, 2)), &ctx),
+            (true, true, true, true, true)
+        );
+        assert_eq!(
+            chip_visibility(
+                "hidden",
+                "fish",
+                "/repo/sub",
+                Some("feat"),
+                Some((1, 2, 0)),
+                &ctx
+            ),
+            (false, false, false, false, false)
+        );
     }
 }

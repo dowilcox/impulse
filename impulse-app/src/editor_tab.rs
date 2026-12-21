@@ -55,8 +55,12 @@ pub struct EditorTab {
     /// `path` is empty meanwhile.
     pub untitled: Option<PathBuf>,
     pub title: String,
-    /// Impulse's language id (`language_from_uri`), shown in the status bar.
+    /// Impulse's language id (`language_from_uri`), used for LSP/comments.
     pub language: String,
+    /// Display language id shown in the status bar (overridable per session).
+    pub display_language: String,
+    /// Session-local indentation override `(tab_size, use_spaces)`.
+    indentation_override: Option<(usize, bool)>,
     pub dirty: bool,
     pub read_only: bool,
     pub tab_size: usize,
@@ -384,6 +388,8 @@ impl EditorTab {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             path: path.to_path_buf(),
+            display_language: impulse_kit::uri::editor_language_for_path(path).to_string(),
+            indentation_override: None,
             language,
             dirty: false,
             read_only: opened.large,
@@ -468,8 +474,11 @@ impl EditorTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (tab_size, use_spaces) = settings.indentation(&self.path.to_string_lossy());
-        self.tab_size = tab_size.max(1) as usize;
+        let (tab_size, use_spaces) = self.indentation_override.unwrap_or_else(|| {
+            let (size, spaces) = settings.indentation(&self.path.to_string_lossy());
+            (size.max(1) as usize, spaces)
+        });
+        self.tab_size = tab_size;
         self.use_spaces = use_spaces;
         let tab = TabSize {
             tab_size: self.tab_size,
@@ -1745,6 +1754,77 @@ impl EditorTab {
         });
     }
 
+    /// Override indentation settings (`tab_size`, `use_spaces`) for this editor tab.
+    pub fn set_indentation(&mut self, tab_size: usize, use_spaces: bool, cx: &mut Context<Self>) {
+        let tab_size = tab_size.max(1);
+        self.tab_size = tab_size;
+        self.use_spaces = use_spaces;
+        self.indentation_override = Some((tab_size, use_spaces));
+        let tab = TabSize {
+            tab_size,
+            hard_tabs: !use_spaces,
+        };
+        self.state
+            .update(cx, |state, cx| state.set_tab_size(tab, cx));
+        cx.emit(EditorTabChanged);
+        cx.notify();
+    }
+
+    /// Convert leading indentation of every line to spaces as one undoable edit.
+    pub fn convert_indentation_to_spaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let current = self.text(cx);
+        let converted = reindent_to_spaces(&current, self.tab_size);
+        if converted != current {
+            self.replace_range(0..current.len(), &converted, window, cx);
+        }
+        self.set_indentation(self.tab_size, true, cx);
+    }
+
+    /// Convert leading indentation of every line to tabs as one undoable edit.
+    pub fn convert_indentation_to_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
+        let current = self.text(cx);
+        let converted = reindent_to_tabs(&current, self.tab_size);
+        if converted != current {
+            self.replace_range(0..current.len(), &converted, window, cx);
+        }
+        self.set_indentation(self.tab_size, false, cx);
+    }
+
+    /// Switch the buffer's line ending (`LF` / `CRLF`) and mark it modified.
+    pub fn set_line_ending(&mut self, ending: LineEnding, cx: &mut Context<Self>) {
+        if self.read_only || self.line_ending == ending {
+            return;
+        }
+        self.line_ending = ending;
+        self.dirty = true;
+        cx.emit(EditorTabChanged);
+        cx.notify();
+    }
+
+    /// Override this tab's syntax language mode for the session.
+    pub fn set_language_mode(
+        &mut self,
+        display_id: &str,
+        grammar_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.display_language = display_id.to_string();
+        self.language = display_id.to_string();
+        let grammar = crate::base_rules::editor_grammar(grammar_id).to_string();
+        self.state.update(cx, |state, cx| {
+            state.set_highlighter(grammar, cx);
+            state.set_snippet_variables(snippet_variables(&self.path, &self.language));
+        });
+        cx.emit(EditorTabChanged);
+        cx.notify();
+    }
+
     /// Replace the buffer with `text` as one undoable edit that isn't the
     /// user's.
     fn replace_buffer(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2758,5 +2838,131 @@ impl CompletionProvider for WordCompletions {
             && new_text
                 .chars()
                 .all(impulse_kit::word_completions::is_word_char)
+    }
+}
+
+/// Session-overridable syntax language modes shown in the status bar menu:
+/// `(human label, display id, GPUI Kit grammar id)`.
+pub const LANGUAGE_MODES: &[(&str, &str, &str)] = &[
+    ("Plain Text", "plaintext", "plaintext"),
+    ("Bash / Shell", "shell", "bash"),
+    ("C", "c", "c"),
+    ("C++", "cpp", "cpp"),
+    ("CSS", "css", "css"),
+    ("Diff", "diff", "diff"),
+    ("Dockerfile", "dockerfile", "dockerfile"),
+    ("Go", "go", "go"),
+    ("GraphQL", "graphql", "graphql"),
+    ("HTML", "html", "html"),
+    ("INI", "ini", "ini"),
+    ("Java", "java", "java"),
+    ("JavaScript", "javascript", "javascript"),
+    ("JSON", "json", "json"),
+    ("Markdown", "markdown", "markdown"),
+    ("PHP", "php", "php"),
+    ("Python", "python", "python"),
+    ("Ruby", "ruby", "ruby"),
+    ("Rust", "rust", "rust"),
+    ("SCSS", "scss", "scss"),
+    ("SQL", "sql", "sql"),
+    ("Swift", "swift", "swift"),
+    ("TOML", "toml", "toml"),
+    ("TSX", "tsx", "tsx"),
+    ("TypeScript", "typescript", "typescript"),
+    ("XML", "xml", "xml"),
+    ("YAML", "yaml", "yaml"),
+    ("Zig", "zig", "zig"),
+];
+
+/// Convert leading indentation of every line to spaces using `tab_size` column stops.
+pub fn reindent_to_spaces(text: &str, tab_size: usize) -> String {
+    let tab_size = tab_size.max(1);
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let mut col = 0usize;
+        let mut rest_idx = 0usize;
+        for (idx, ch) in line.char_indices() {
+            match ch {
+                ' ' => {
+                    col += 1;
+                    rest_idx = idx + 1;
+                }
+                '\t' => {
+                    let advance = tab_size - (col % tab_size);
+                    col += advance;
+                    rest_idx = idx + 1;
+                }
+                _ => break,
+            }
+        }
+        for _ in 0..col {
+            out.push(' ');
+        }
+        out.push_str(&line[rest_idx..]);
+        out.push_str(nl);
+    }
+    out
+}
+
+/// Convert leading indentation of every line to tabs (plus remainder spaces)
+/// using `tab_size` column stops.
+pub fn reindent_to_tabs(text: &str, tab_size: usize) -> String {
+    let tab_size = tab_size.max(1);
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let mut col = 0usize;
+        let mut rest_idx = 0usize;
+        for (idx, ch) in line.char_indices() {
+            match ch {
+                ' ' => {
+                    col += 1;
+                    rest_idx = idx + 1;
+                }
+                '\t' => {
+                    let advance = tab_size - (col % tab_size);
+                    col += advance;
+                    rest_idx = idx + 1;
+                }
+                _ => break,
+            }
+        }
+        for _ in 0..(col / tab_size) {
+            out.push('\t');
+        }
+        for _ in 0..(col % tab_size) {
+            out.push(' ');
+        }
+        out.push_str(&line[rest_idx..]);
+        out.push_str(nl);
+    }
+    out
+}
+
+#[cfg(test)]
+mod indentation_tests {
+    use super::*;
+
+    #[test]
+    fn converts_tabs_to_spaces_preserving_inner_tabs() {
+        assert_eq!(
+            reindent_to_spaces("\tlet x = \"\t\";\n\t\tbar\n  \tbaz", 4),
+            "    let x = \"\t\";\n        bar\n    baz"
+        );
+    }
+
+    #[test]
+    fn converts_spaces_to_tabs_with_remainder() {
+        assert_eq!(
+            reindent_to_tabs("    a\n      b\n        c\n", 4),
+            "\ta\n\t  b\n\t\tc\n"
+        );
     }
 }

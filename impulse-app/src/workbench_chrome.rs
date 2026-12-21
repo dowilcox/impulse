@@ -509,6 +509,36 @@ pub(crate) fn status_button(
         .hover(|s| s.bg(hsla(p.hover)))
 }
 
+/// A clickable status bar item that opens a platform dropdown menu (`NSMenu`
+/// on macOS, `PopupMenu` on Linux).
+fn status_dropdown(
+    id: impl Into<gpui_kit::ElementId>,
+    icon_name: Option<&str>,
+    label: String,
+    help: &str,
+    p: &impulse_kit::chrome::ChromePalette,
+    build: impl Fn(&mut Window, &mut gpui_kit::App) -> MenuSpec + 'static,
+) -> AnyElement {
+    use crate::context_menu::DropdownMenuButton as _;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::Sizable as _;
+    let mut btn = Button::new(id)
+        .ghost()
+        .compact()
+        .xsmall()
+        .label(label)
+        .tooltip(help.to_string())
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(metrics::RADIUS_SMALL))
+        .text_size(px(11.))
+        .text_color(hsla(p.text_secondary));
+    if let Some(name) = icon_name {
+        btn = btn.icon(gpui_kit::component::Icon::empty().path(format!("icons/{name}.svg")));
+    }
+    btn.dropdown(build)
+}
+
 /// A status item's label that gives way, with an ellipsis, when the bar
 /// runs out of room (a long branch or folder); its item shrinks with it.
 fn shrinking(
@@ -2380,9 +2410,19 @@ impl Workbench {
             );
         }
         match self.focused_surface() {
-            Some(Surface::Editor(editor)) => {
-                let editor = editor.read(cx);
+            Some(Surface::Editor(editor_entity)) => {
+                let editor_entity = editor_entity.clone();
+                let editor = editor_entity.read(cx);
                 let (line, column) = editor.cursor(cx);
+                let use_spaces = editor.use_spaces;
+                let tab_size = editor.tab_size;
+                let line_ending = editor.line_ending;
+                let display_language = editor.display_language.clone();
+                let read_only = editor.read_only;
+                let previewable = impulse_kit::markdown_preview::is_previewable_file(
+                    &editor.path.to_string_lossy(),
+                );
+                let previewing = editor.preview.is_some();
                 if let Some(status) = editor.vim_status(cx) {
                     right.push(
                         div()
@@ -2413,31 +2453,149 @@ impl Workbench {
                     .child(format!("Ln {line}, Col {column}"))
                     .into_any_element(),
                 );
-                let indent = if editor.use_spaces {
-                    format!("Spaces: {}", editor.tab_size)
+                let indent = if use_spaces {
+                    format!("Spaces: {tab_size}")
                 } else {
-                    format!("Tab Size: {}", editor.tab_size)
+                    format!("Tab Size: {tab_size}")
                 };
-                right.push(
-                    status_item("status-indent", None, "Indentation", None, &p)
-                        .child(indent)
-                        .into_any_element(),
-                );
+                {
+                    let weak = editor_entity.downgrade();
+                    right.push(status_dropdown(
+                        "status-indent",
+                        None,
+                        indent,
+                        "Select Indentation",
+                        &p,
+                        move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            let w1 = weak.clone();
+                            menu = menu.item_checked(
+                                "Indent Using Spaces",
+                                use_spaces,
+                                move |_, cx| {
+                                    let _ = w1
+                                        .update(cx, |e, cx| e.set_indentation(tab_size, true, cx));
+                                },
+                            );
+                            let w2 = weak.clone();
+                            menu = menu.item_checked(
+                                "Indent Using Tabs",
+                                !use_spaces,
+                                move |_, cx| {
+                                    let _ = w2
+                                        .update(cx, |e, cx| e.set_indentation(tab_size, false, cx));
+                                },
+                            );
+                            menu = menu.separator();
+                            for width in [2usize, 4, 8] {
+                                let w = weak.clone();
+                                menu = menu.item_checked(
+                                    format!("Tab Width: {width}"),
+                                    tab_size == width,
+                                    move |_, cx| {
+                                        let _ = w.update(cx, |e, cx| {
+                                            e.set_indentation(width, use_spaces, cx)
+                                        });
+                                    },
+                                );
+                            }
+                            menu = menu.separator();
+                            let w3 = weak.clone();
+                            menu = menu.item_enabled(
+                                "Convert Indentation to Spaces",
+                                !read_only,
+                                move |window, cx| {
+                                    let _ = w3.update(cx, |e, cx| {
+                                        e.convert_indentation_to_spaces(window, cx)
+                                    });
+                                },
+                            );
+                            let w4 = weak.clone();
+                            menu = menu.item_enabled(
+                                "Convert Indentation to Tabs",
+                                !read_only,
+                                move |window, cx| {
+                                    let _ = w4.update(cx, |e, cx| {
+                                        e.convert_indentation_to_tabs(window, cx)
+                                    });
+                                },
+                            );
+                            menu
+                        },
+                    ));
+                }
+                {
+                    let weak = editor_entity.downgrade();
+                    right.push(status_dropdown(
+                        "status-eol",
+                        None,
+                        line_ending.label().to_string(),
+                        "Select End of Line Sequence",
+                        &p,
+                        move |_, _| {
+                            use impulse_kit::text_file::LineEnding;
+                            let w_lf = weak.clone();
+                            let w_crlf = weak.clone();
+                            MenuSpec::new()
+                                .entry(
+                                    "LF",
+                                    read_only,
+                                    line_ending == LineEnding::Lf,
+                                    std::rc::Rc::new(move |_, cx| {
+                                        let _ = w_lf.update(cx, |e, cx| {
+                                            e.set_line_ending(LineEnding::Lf, cx)
+                                        });
+                                    }),
+                                )
+                                .entry(
+                                    "CRLF",
+                                    read_only,
+                                    line_ending == LineEnding::Crlf,
+                                    std::rc::Rc::new(move |_, cx| {
+                                        let _ = w_crlf.update(cx, |e, cx| {
+                                            e.set_line_ending(LineEnding::Crlf, cx)
+                                        });
+                                    }),
+                                )
+                        },
+                    ));
+                }
                 right.push(
                     status_item("status-encoding", None, "Encoding", None, &p)
                         .child("UTF-8")
                         .into_any_element(),
                 );
                 right.extend(progress.take());
-                right.push(
-                    status_item("status-language", Some("code"), "Language", None, &p)
-                        .child(impulse_kit::uri::editor_language_for_path(&editor.path))
-                        .into_any_element(),
-                );
-                if impulse_kit::markdown_preview::is_previewable_file(
-                    &editor.path.to_string_lossy(),
-                ) {
-                    let previewing = editor.preview.is_some();
+                {
+                    let weak = editor_entity.downgrade();
+                    let current = display_language.clone();
+                    right.push(status_dropdown(
+                        "status-language",
+                        Some("code"),
+                        display_language,
+                        "Select Language Mode",
+                        &p,
+                        move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            for &(label, display_id, grammar_id) in
+                                crate::editor_tab::LANGUAGE_MODES
+                            {
+                                let w = weak.clone();
+                                menu = menu.item_checked(
+                                    label,
+                                    current == display_id,
+                                    move |_, cx| {
+                                        let _ = w.update(cx, |e, cx| {
+                                            e.set_language_mode(display_id, grammar_id, cx)
+                                        });
+                                    },
+                                );
+                            }
+                            menu
+                        },
+                    ));
+                }
+                if previewable {
                     right.push(
                         status_button(
                             "status-preview",
