@@ -243,18 +243,36 @@ pub const TAKES_PROMPT: [&str; 6] = ["claude", "codex", "opencode", "pi", "omp",
 /// kept in its history), after `--` or as an option's `=` value so a brief
 /// that starts with a dash (a Markdown list) isn't taken for an option,
 /// with `command cat` so a function or alias called cat (`cat=bat`) can't
-/// change or lose it. `None` when the agent's command takes no prompt: the
-/// brief is typed into the agent once it's up.
-pub fn command(agent: &AgentKind, brief_path: Option<&str>, shell: ShellType) -> Option<String> {
+/// change or lose it. For Antigravity (`agy`) in a task worktree, passing
+/// `common_git_dir` adds `--add-dir <common_git_dir>` so `git` commands
+/// inside `agy`'s sandbox can reach the shared `.git/worktrees/` metadata.
+/// `None` when the agent's command takes no prompt: the brief is typed
+/// into the agent once it's up.
+pub fn command(
+    agent: &AgentKind,
+    brief_path: Option<&str>,
+    common_git_dir: Option<&str>,
+    shell: ShellType,
+) -> Option<String> {
     let name = agent.names.first()?;
+    let prefix = if agent.id == "agy" {
+        match common_git_dir.filter(|dir| !dir.is_empty()) {
+            Some(dir) => format!("{name} --add-dir {}", quoted(dir, shell)),
+            None => name.clone(),
+        }
+    } else {
+        name.clone()
+    };
     let Some(brief_path) = brief_path else {
-        return Some(name.clone());
+        return Some(prefix);
     };
     let prompt = prompt_argument(&agent.id)?;
     let file = quoted(brief_path, shell);
     Some(match shell {
-        ShellType::Fish => format!("{name} {prompt}(command cat {file} | string collect)"),
-        ShellType::Bash | ShellType::Zsh => format!("{name} {prompt}\"$(command cat {file})\""),
+        ShellType::Fish => format!("{prefix} {prompt}(command cat {file} | string collect)"),
+        ShellType::Bash | ShellType::Zsh => {
+            format!("{prefix} {prompt}\"$(command cat {file})\"")
+        }
     })
 }
 
@@ -457,20 +475,21 @@ mod tests {
         let claude = built_in_kind("claude").unwrap();
         let aider = built_in_kind("aider").unwrap();
         let path = "/repo/.git/impulse/tasks/fix it/brief.md";
+        let common = "/repo/.git";
         assert_eq!(
-            command(claude, Some(path), ShellType::Zsh).as_deref(),
+            command(claude, Some(path), Some(common), ShellType::Zsh).as_deref(),
             Some(r#"claude -- "$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#)
         );
         assert_eq!(
-            command(claude, Some(path), ShellType::Fish).as_deref(),
+            command(claude, Some(path), Some(common), ShellType::Fish).as_deref(),
             Some("claude -- (command cat '/repo/.git/impulse/tasks/fix it/brief.md' | string collect)")
         );
         assert_eq!(
-            command(claude, None, ShellType::Zsh).as_deref(),
+            command(claude, None, Some(common), ShellType::Zsh).as_deref(),
             Some("claude")
         );
         assert_eq!(
-            command(aider, Some(path), ShellType::Zsh),
+            command(aider, Some(path), Some(common), ShellType::Zsh),
             None,
             "typed in once it's up"
         );
@@ -478,36 +497,94 @@ mod tests {
         // --prompt's value.
         let opencode = built_in_kind("opencode").unwrap();
         assert_eq!(
-            command(opencode, Some(path), ShellType::Bash).as_deref(),
+            command(opencode, Some(path), Some(common), ShellType::Bash).as_deref(),
             Some(
                 r#"opencode --prompt="$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#
             )
         );
         assert_eq!(
-            command(opencode, Some(path), ShellType::Fish).as_deref(),
+            command(opencode, Some(path), Some(common), ShellType::Fish).as_deref(),
             Some("opencode --prompt=(command cat '/repo/.git/impulse/tasks/fix it/brief.md' | string collect)")
         );
         // Antigravity's interactive prompt is an option's value too, so a
         // brief starting with a dash (or spanning lines) stays one word.
         let agy = built_in_kind("agy").unwrap();
         assert_eq!(
-            command(agy, Some(path), ShellType::Zsh).as_deref(),
+            command(agy, Some(path), None, ShellType::Zsh).as_deref(),
             Some(
                 r#"agy --prompt-interactive="$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#
             )
         );
         assert_eq!(
-            command(agy, Some(path), ShellType::Bash).as_deref(),
+            command(agy, Some(path), None, ShellType::Bash).as_deref(),
             Some(
                 r#"agy --prompt-interactive="$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#
             )
         );
         assert_eq!(
-            command(agy, Some(path), ShellType::Fish).as_deref(),
+            command(agy, Some(path), None, ShellType::Fish).as_deref(),
             Some("agy --prompt-interactive=(command cat '/repo/.git/impulse/tasks/fix it/brief.md' | string collect)")
         );
-        assert_eq!(command(agy, None, ShellType::Fish).as_deref(), Some("agy"));
+        assert_eq!(
+            command(agy, None, None, ShellType::Fish).as_deref(),
+            Some("agy")
+        );
         assert!(TAKES_PROMPT.iter().all(|id| prompt_argument(id).is_some()));
+    }
+
+    #[test]
+    fn antigravity_worktree_command_adds_common_git_dir() {
+        let agy = built_in_kind("agy").unwrap();
+        let brief = "/repo/.git/impulse/tasks/fix/brief.md";
+        let plain = "/repo/.git";
+        assert_eq!(
+            command(agy, None, Some(plain), ShellType::Bash).as_deref(),
+            Some("agy --add-dir /repo/.git")
+        );
+        assert_eq!(
+            command(agy, Some(brief), Some(plain), ShellType::Zsh).as_deref(),
+            Some(
+                r#"agy --add-dir /repo/.git --prompt-interactive="$(command cat /repo/.git/impulse/tasks/fix/brief.md)""#
+            )
+        );
+        assert_eq!(
+            command(agy, Some(brief), Some(plain), ShellType::Fish).as_deref(),
+            Some("agy --add-dir /repo/.git --prompt-interactive=(command cat /repo/.git/impulse/tasks/fix/brief.md | string collect)")
+        );
+
+        // Paths with spaces, quotes and backslashes are quoted per shell.
+        let tricky = r"/Users/me/it's\repo/.git";
+        let tricky_brief = r"/Users/me/it's\repo/.git/impulse/tasks/t/brief.md";
+        assert_eq!(
+            command(agy, None, Some(tricky), ShellType::Bash).as_deref(),
+            Some(r"agy --add-dir '/Users/me/it'\''s\repo/.git'")
+        );
+        assert_eq!(
+            command(agy, None, Some(tricky), ShellType::Zsh).as_deref(),
+            Some(r"agy --add-dir '/Users/me/it'\''s\repo/.git'")
+        );
+        assert_eq!(
+            command(agy, None, Some(tricky), ShellType::Fish).as_deref(),
+            Some(r"agy --add-dir '/Users/me/it\'s\\repo/.git'")
+        );
+        assert_eq!(
+            command(agy, Some(tricky_brief), Some(tricky), ShellType::Bash).as_deref(),
+            Some(
+                r#"agy --add-dir '/Users/me/it'\''s\repo/.git' --prompt-interactive="$(command cat '/Users/me/it'\''s\repo/.git/impulse/tasks/t/brief.md')""#
+            )
+        );
+        assert_eq!(
+            command(agy, Some(tricky_brief), Some(tricky), ShellType::Zsh).as_deref(),
+            Some(
+                r#"agy --add-dir '/Users/me/it'\''s\repo/.git' --prompt-interactive="$(command cat '/Users/me/it'\''s\repo/.git/impulse/tasks/t/brief.md')""#
+            )
+        );
+        assert_eq!(
+            command(agy, Some(tricky_brief), Some(tricky), ShellType::Fish).as_deref(),
+            Some(
+                r"agy --add-dir '/Users/me/it\'s\\repo/.git' --prompt-interactive=(command cat '/Users/me/it\'s\\repo/.git/impulse/tasks/t/brief.md' | string collect)"
+            )
+        );
     }
 
     #[test]

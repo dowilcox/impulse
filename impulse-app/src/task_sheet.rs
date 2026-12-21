@@ -1022,6 +1022,9 @@ struct Created {
     move_failure: Option<String>,
     /// Where the brief was saved, when there's one.
     brief_path: Option<String>,
+    /// The repository's common `.git` directory, passed to `agy --add-dir`
+    /// so `git` works inside its sandbox in a worktree task.
+    common_git_dir: Option<String>,
     /// The commit it started at (Undo deletes the branch only from there).
     start: Option<String>,
 }
@@ -1188,23 +1191,24 @@ impl Workbench {
                 if let Some(failure) = failure {
                     return Err(failure);
                 }
+                let common_git_dir = impulse_git::branches::common_git_directory(&root);
                 // Started from someone else's work (a remote branch no
                 // local one or its upstream reaches): kept restricted, as
                 // New Task from Branch keeps such a branch. The local
                 // branches New Task from Branch made to track someone
                 // else's don't count as the user's own.
                 let from_elsewhere = !base.is_empty() && {
-                    let not_own: Vec<String> =
-                        impulse_git::branches::common_git_directory(&root)
-                            .map(|common| {
-                                impulse_kit::git::task_registry::TaskRegistry::load(&common)
-                                    .tasks
-                                    .into_iter()
-                                    .filter(|t| t.from_remote == Some(true))
-                                    .map(|t| t.branch)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
+                    let not_own: Vec<String> = common_git_dir
+                        .as_deref()
+                        .map(|common| {
+                            impulse_kit::git::task_registry::TaskRegistry::load(common)
+                                .tasks
+                                .into_iter()
+                                .filter(|t| t.from_remote == Some(true))
+                                .map(|t| t.branch)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     !impulse_git::branches::is_own_commit_except(&root, &base, &not_own)
                 };
                 // Read (not yet trusted) only to pick a slot whose ports are free.
@@ -1230,12 +1234,12 @@ impl Workbench {
                 );
                 // Beside the task's other files, outside its folder.
                 let brief_path = (!brief.is_empty())
-                    .then(|| impulse_git::branches::common_git_directory(&root))
+                    .then_some(common_git_dir.as_deref())
                     .flatten()
                     .and_then(|common| {
                         let name = Path::new(&path).file_name()?.to_string_lossy().into_owned();
-                        task_requests::write_brief(&brief, &name, &common).ok()?;
-                        Some(task_requests::brief_path(&name, &common))
+                        task_requests::write_brief(&brief, &name, common).ok()?;
+                        Some(task_requests::brief_path(&name, common))
                     });
                 let (mut moved, mut move_failure) = (None, None);
                 if moving {
@@ -1252,6 +1256,7 @@ impl Workbench {
                     moved,
                     move_failure,
                     brief_path,
+                    common_git_dir,
                     start: record.and_then(|r| r.start),
                 })
             })
@@ -1308,16 +1313,15 @@ impl Workbench {
                                     .find(|k| k.names.first() == Some(&command));
                                 let mut start = command.clone();
                                 let mut type_brief = false;
-                                if let (Some(agent), Some(brief_path)) =
-                                    (agent, &created.brief_path)
-                                {
+                                if let Some(agent) = agent {
                                     match task_requests::command(
                                         agent,
-                                        Some(brief_path),
+                                        created.brief_path.as_deref(),
+                                        created.common_git_dir.as_deref(),
                                         login_shell_type(),
                                     ) {
-                                        Some(with_brief) => start = with_brief,
-                                        None => type_brief = true,
+                                        Some(cmd) => start = cmd,
+                                        None => type_brief = created.brief_path.is_some(),
                                     }
                                 }
                                 let first: Vec<String> =
