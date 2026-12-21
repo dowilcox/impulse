@@ -276,6 +276,7 @@ impl TerminalView {
             // Files or an image: their paths, as the terminal pastes them
             // (Swift's bar inserts them too).
             CommandEditorEvent::PasteOther => self.paste_clipboard(window, cx),
+            CommandEditorEvent::CursorMoved => {}
         }
     }
 

@@ -23,21 +23,62 @@ use crate::workbench_chrome::{hsla, icon};
 
 /// Messages kept for ↑/↓.
 const HISTORY_LIMIT: usize = 50;
+/// Maximum per-pane drafts kept in memory (LRU eviction).
+const DRAFT_LIMIT: usize = 64;
 /// Files a mention lists.
 const MENTION_LIMIT: usize = 6;
 
-/// The word being typed, when it starts with "@" (the last space-separated
-/// one, on the last line).
-pub fn mention_query(text: &str) -> Option<&str> {
-    let last = text.rsplit(' ').next()?;
-    (last.starts_with('@') && !last.contains('\n')).then(|| &last[1..])
+fn is_mention_boundary_before(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | '[')
 }
 
-/// `text` with the mention being typed replaced by `@path` and a space.
-pub fn accept_mention(text: &str, path: &str) -> Option<String> {
-    let query = mention_query(text)?;
-    let kept = &text[..text.len() - query.len() - 1];
-    Some(format!("{kept}@{path} "))
+fn is_mention_boundary_after(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ')' | ']')
+}
+
+/// The byte range of the active `@...` token at `cursor`, returning
+/// `(at_start, query_end, token_end)`.
+fn mention_span(text: &str, cursor: usize) -> Option<(usize, usize, usize)> {
+    let mut at = cursor.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| is_mention_boundary_before(*c))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    if !before[start..].starts_with('@') {
+        return None;
+    }
+    let end = text[at..]
+        .char_indices()
+        .find(|(_, c)| is_mention_boundary_after(*c))
+        .map(|(i, _)| at + i)
+        .unwrap_or(text.len());
+    Some((start, at, end))
+}
+
+/// The `@` mention query being typed at `cursor` (after whitespace, `\n`, `(`,
+/// `[`, or the start of text).
+pub fn mention_query(text: &str, cursor: usize) -> Option<&str> {
+    let (start, at, _) = mention_span(text, cursor)?;
+    Some(&text[start + 1..at])
+}
+
+/// `text` with the active `@` token at `cursor` replaced by `@path `,
+/// returning the updated text and the cursor byte offset right after `@path `.
+pub fn accept_mention(text: &str, cursor: usize, path: &str) -> Option<(String, usize)> {
+    let (start, _, end) = mention_span(text, cursor)?;
+    let insertion = format!("@{path} ");
+    let new_cursor = start + insertion.len();
+    let mut out = String::with_capacity(text.len() - (end - start) + insertion.len());
+    out.push_str(&text[..start]);
+    out.push_str(&insertion);
+    out.push_str(&text[end..]);
+    Some((out, new_cursor))
 }
 
 /// Messages sent from the composer, oldest first, with ↑/↓ moving through
@@ -79,9 +120,39 @@ impl History {
     }
 }
 
+/// Per-pane drafts (keyed by terminal `agent.id`, bounded LRU) and shared
+/// sent-message history.
+#[derive(Default)]
+struct KeptState {
+    drafts: Vec<(String, String)>,
+    history: History,
+}
+
+impl KeptState {
+    fn draft(&self, key: &str) -> String {
+        self.drafts
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_draft(&mut self, key: &str, text: String) {
+        if let Some(pos) = self.drafts.iter().position(|(k, _)| k == key) {
+            self.drafts.remove(pos);
+        }
+        if !text.is_empty() {
+            self.drafts.push((key.to_string(), text));
+            if self.drafts.len() > DRAFT_LIMIT {
+                self.drafts.remove(0);
+            }
+        }
+    }
+}
+
 thread_local! {
-    /// The draft and the sent messages, kept while the composer is closed.
-    static KEPT: RefCell<(String, History)> = RefCell::new(Default::default());
+    /// Per-pane drafts and the shared sent messages, kept while a composer is closed.
+    static KEPT: RefCell<KeptState> = RefCell::new(Default::default());
 }
 
 pub enum ComposerEvent {
@@ -101,6 +172,8 @@ pub struct AgentComposer {
     pub editor: Entity<CommandEditor>,
     palette: ChromePalette,
     theme: ResolvedTheme,
+    /// Stable terminal `agent.id` used to isolate drafts per pane.
+    pane_id: String,
     /// The agent's name, for "Message Claude Code".
     target: String,
     /// The workspace whose files @ mentions.
@@ -117,6 +190,7 @@ pub struct AgentComposer {
 
 impl AgentComposer {
     pub fn new(
+        pane_id: String,
         target: String,
         root: String,
         trusted: bool,
@@ -125,6 +199,7 @@ impl AgentComposer {
         cx: &mut Context<Self>,
     ) -> Self {
         let font_size = (SettingsStore::get(cx).terminal_font_size - 1).max(6) as f32;
+        let initial_draft = KEPT.with(|k| k.borrow().draft(&pane_id));
         let editor = cx.new(|cx| {
             let mut editor = CommandEditor::new(false, &theme, cx);
             editor.shell_syntax = false;
@@ -132,24 +207,32 @@ impl AgentComposer {
             editor.placeholder = "Describe the change… (@ mentions a file)".into();
             editor.font = gpui_kit::font(crate::workbench::UI_FONT);
             editor.font_size = px(font_size);
-            let draft = KEPT.with(|k| k.borrow().0.clone());
-            editor.set_text(draft, cx);
+            editor.set_text(initial_draft, cx);
             editor
         });
         let subscription = cx.subscribe(&editor, |composer, _, event, cx| match event {
             CommandEditorEvent::Changed => {
                 let text = composer.text(cx);
-                KEPT.with(|k| k.borrow_mut().0 = text.clone());
-                composer.update_mentions(&text, cx);
+                let cursor = composer.cursor(cx);
+                let pane_id = composer.pane_id.clone();
+                KEPT.with(|k| k.borrow_mut().set_draft(&pane_id, text.clone()));
+                composer.update_mentions(&text, cursor, cx);
+            }
+            CommandEditorEvent::CursorMoved => {
+                let text = composer.text(cx);
+                let cursor = composer.cursor(cx);
+                composer.update_mentions(&text, cursor, cx);
             }
             CommandEditorEvent::Submit { .. } => composer.send(true, cx),
             CommandEditorEvent::Key(key) => composer.key(*key, cx),
+            CommandEditorEvent::PasteOther => composer.paste_other(cx),
             _ => {}
         });
         AgentComposer {
             editor,
             palette,
             theme,
+            pane_id,
             target,
             root,
             trusted,
@@ -166,17 +249,43 @@ impl AgentComposer {
         self.editor.read(cx).text().to_string()
     }
 
+    fn cursor(&self, cx: &gpui_kit::App) -> usize {
+        self.editor.read(cx).cursor()
+    }
+
     pub(crate) fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        KEPT.with(|k| k.borrow_mut().0 = text.clone());
-        self.editor.update(cx, |e, cx| e.set_text(text.clone(), cx));
-        self.update_mentions(&text, cx);
+        let end = text.len();
+        self.set_text_at(text, end, cx);
+    }
+
+    fn set_text_at(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
+        let pane_id = self.pane_id.clone();
+        KEPT.with(|k| k.borrow_mut().set_draft(&pane_id, text.clone()));
+        self.editor
+            .update(cx, |e, cx| e.set_text_at(text.clone(), cursor, cx));
+        self.update_mentions(&text, cursor, cx);
+    }
+
+    fn paste_other(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let shell = impulse_kit::shell::login::default_shell_type();
+        if let Some(payload) = crate::terminal_view::clipboard_paths_payload(&item, shell) {
+            self.editor
+                .update(cx, |editor, cx| editor.insert_text(&payload, cx));
+        }
     }
 
     fn key(&mut self, key: EditorKey, cx: &mut Context<Self>) {
         let listing = !self.mentions.is_empty();
         match key {
             EditorKey::AlternateSubmit => self.send(false, cx),
-            EditorKey::Escape if listing => self.mentions.clear(),
+            EditorKey::Escape if listing => {
+                self.mentions.clear();
+                self.editor
+                    .update(cx, |e, _| e.capture_vertical_arrows = false);
+            }
             EditorKey::Escape => cx.emit(ComposerEvent::Close),
             EditorKey::Up if listing => {
                 self.selected = (self.selected + self.mentions.len() - 1) % self.mentions.len()
@@ -184,14 +293,14 @@ impl AgentComposer {
             EditorKey::Down if listing => self.selected = (self.selected + 1) % self.mentions.len(),
             EditorKey::Up => {
                 let empty = self.text(cx).is_empty();
-                let back = KEPT.with(|k| k.borrow().1.back(self.history_index, empty));
+                let back = KEPT.with(|k| k.borrow().history.back(self.history_index, empty));
                 if let Some((index, text)) = back {
                     self.history_index = Some(index);
                     self.set_text(text, cx);
                 }
             }
             EditorKey::Down => {
-                let forward = KEPT.with(|k| k.borrow().1.forward(self.history_index));
+                let forward = KEPT.with(|k| k.borrow().history.forward(self.history_index));
                 if let Some((index, text)) = forward {
                     self.history_index = index;
                     self.set_text(text, cx);
@@ -213,7 +322,7 @@ impl AgentComposer {
         if message.is_empty() {
             return;
         }
-        KEPT.with(|k| k.borrow_mut().1.push(&message));
+        KEPT.with(|k| k.borrow_mut().history.push(&message));
         self.history_index = None;
         self.set_text(String::new(), cx);
         cx.emit(ComposerEvent::Send {
@@ -224,9 +333,11 @@ impl AgentComposer {
 
     // MARK: @ mentions
 
-    fn update_mentions(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(query) = mention_query(text).map(str::to_string) else {
+    fn update_mentions(&mut self, text: &str, cursor: usize, cx: &mut Context<Self>) {
+        let Some(query) = mention_query(text, cursor).map(str::to_string) else {
             self.mentions.clear();
+            self.editor
+                .update(cx, |e, _| e.capture_vertical_arrows = false);
             return cx.notify();
         };
         if self.root.is_empty() {
@@ -249,7 +360,8 @@ impl AgentComposer {
                     let _ = this.update(cx, |composer, cx| {
                         composer.files = Some((composer.root.clone(), Arc::new(files)));
                         let text = composer.text(cx);
-                        composer.update_mentions(&text, cx);
+                        let cursor = composer.cursor(cx);
+                        composer.update_mentions(&text, cursor, cx);
                     });
                 }));
                 return;
@@ -260,14 +372,21 @@ impl AgentComposer {
             .map(|(path, _)| path.clone())
             .collect();
         self.selected = 0;
+        let has_mentions = !self.mentions.is_empty();
+        self.editor
+            .update(cx, |e, _| e.capture_vertical_arrows = has_mentions);
         cx.notify();
     }
 
     fn accept(&mut self, path: &str, cx: &mut Context<Self>) {
-        if let Some(text) = accept_mention(&self.text(cx), path) {
-            self.set_text(text, cx);
+        let text = self.text(cx);
+        let cursor = self.cursor(cx);
+        if let Some((updated, new_cursor)) = accept_mention(&text, cursor, path) {
+            self.set_text_at(updated, new_cursor, cx);
         }
         self.mentions.clear();
+        self.editor
+            .update(cx, |e, _| e.capture_vertical_arrows = false);
         cx.notify();
     }
 
@@ -407,6 +526,7 @@ impl TerminalView {
             self.agent.composer_focus_pending = true;
             return cx.notify();
         }
+        let pane_id = self.agent.id.clone();
         let target = self
             .agent
             .agent
@@ -414,7 +534,8 @@ impl TerminalView {
             .map(|a| a.display_name.clone())
             .unwrap_or_default();
         let (theme, palette) = (self.theme.clone(), self.palette.clone());
-        let composer = cx.new(|cx| AgentComposer::new(target, root, trusted, theme, palette, cx));
+        let composer =
+            cx.new(|cx| AgentComposer::new(pane_id, target, root, trusted, theme, palette, cx));
         cx.subscribe(
             &composer,
             |view, _, event: &ComposerEvent, cx| match event {
@@ -473,17 +594,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mentions_are_the_last_word() {
-        assert_eq!(mention_query("look at @src/ma"), Some("src/ma"));
-        assert_eq!(mention_query("@"), Some(""));
-        assert_eq!(mention_query("look at src"), None);
-        assert_eq!(mention_query("a\n@b"), None);
-        assert_eq!(mention_query("@a done "), None);
+    fn mentions_work_at_cursor_across_lines_and_delimiters() {
+        assert_eq!(mention_query("look at @src/ma", 15), Some("src/ma"));
+        assert_eq!(mention_query("@", 1), Some(""));
+        assert_eq!(mention_query("look at src", 11), None);
+        // After newline, (, [, or start of text.
+        assert_eq!(mention_query("a\n@b", 4), Some("b"));
+        assert_eq!(mention_query("see (@src/ma)", 12), Some("src/ma"));
+        assert_eq!(mention_query("see [@src/ma]", 12), Some("src/ma"));
+        // Email address / mid-word @ does not trigger.
+        assert_eq!(mention_query("user@example.com", 16), None);
+        assert_eq!(mention_query("@a done ", 8), None);
+        // Mid-text editing: cursor sits on an earlier mention while more text follows.
+        let mid = "fix @ma and check tests";
+        assert_eq!(mention_query(mid, 7), Some("ma"));
+        assert_eq!(mention_query(mid, 11), None);
         assert_eq!(
-            accept_mention("fix @ma", "src/main.rs").as_deref(),
-            Some("fix @src/main.rs ")
+            accept_mention("fix @ma", 7, "src/main.rs"),
+            Some(("fix @src/main.rs ".into(), 17))
         );
-        assert_eq!(accept_mention("fix", "src/main.rs"), None);
+        assert_eq!(
+            accept_mention("fix @ma\nnext line", 7, "src/main.rs"),
+            Some(("fix @src/main.rs \nnext line".into(), 17))
+        );
+        assert_eq!(
+            accept_mention("see (@ma)", 8, "src/main.rs"),
+            Some(("see (@src/main.rs )".into(), 18))
+        );
+        assert_eq!(
+            accept_mention(
+                "fix @ma|in.rs rest".replace('|', "").as_str(),
+                7,
+                "src/main.rs"
+            ),
+            Some(("fix @src/main.rs  rest".into(), 17))
+        );
+        assert_eq!(accept_mention("fix", 3, "src/main.rs"), None);
+    }
+
+    #[test]
+    fn kept_drafts_are_isolated_per_pane_and_bounded() {
+        let mut kept = KeptState::default();
+        kept.set_draft("pane-a", "draft a".into());
+        kept.set_draft("pane-b", "draft b".into());
+        assert_eq!(kept.draft("pane-a"), "draft a");
+        assert_eq!(kept.draft("pane-b"), "draft b");
+        assert_eq!(kept.draft("pane-c"), "");
+        // Clearing removes the entry.
+        kept.set_draft("pane-a", String::new());
+        assert_eq!(kept.draft("pane-a"), "");
+        assert_eq!(kept.draft("pane-b"), "draft b");
+        // Bounded LRU eviction.
+        for i in 0..(DRAFT_LIMIT + 10) {
+            kept.set_draft(&format!("pane-{i}"), format!("text-{i}"));
+        }
+        assert_eq!(kept.drafts.len(), DRAFT_LIMIT);
+        assert_eq!(kept.draft("pane-0"), "");
+        assert_eq!(
+            kept.draft(&format!("pane-{}", DRAFT_LIMIT + 9)),
+            format!("text-{}", DRAFT_LIMIT + 9)
+        );
     }
 
     #[test]

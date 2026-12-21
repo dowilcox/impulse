@@ -2297,28 +2297,9 @@ impl TerminalView {
         };
         let payload = match item.text() {
             Some(text) => text.trim_end_matches(['\n', '\r']).to_string(),
-            None => match item.entries().first() {
-                Some(gpui_kit::ClipboardEntry::Image(image)) => {
-                    let millis = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let path = std::env::temp_dir().join(format!(
-                        "impulse-clipboard-{millis}.{}",
-                        image.format.extension()
-                    ));
-                    if let Err(error) =
-                        impulse_kit::settings::write_private_file(&path, &image.bytes)
-                    {
-                        log::error!("couldn't save the clipboard's image: {error}");
-                        return;
-                    }
-                    path.to_string_lossy().into_owned()
-                }
-                Some(gpui_kit::ClipboardEntry::ExternalPaths(paths)) => {
-                    self.quoted_paths(paths.paths())
-                }
-                _ => return,
+            None => match clipboard_paths_payload(&item, self.shell) {
+                Some(payload) => payload,
+                None => return,
             },
         };
         if !payload.is_empty() {
@@ -2329,11 +2310,7 @@ impl TerminalView {
     /// Paths for the shell's line, quoted for this terminal's shell, with a
     /// space after (files dropped on the terminal, or copied ones pasted).
     fn quoted_paths(&self, paths: &[std::path::PathBuf]) -> String {
-        let quoted: Vec<String> = paths
-            .iter()
-            .map(|p| impulse_kit::shell::quoting::escaped(&p.to_string_lossy(), self.shell))
-            .collect();
-        format!("{} ", quoted.join(" "))
+        quote_paths(paths, self.shell)
     }
 
     /// Text pasted or dropped: into the bar when it owns input (in the
@@ -4643,6 +4620,51 @@ impl SessionStatus {
                 .iter()
                 .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok()))
         .then(|| format!("#{}", parts.concat()))
+    }
+}
+
+/// Format filesystem paths for shell / prompt insertion, escaped for `shell`
+/// with a trailing space.
+fn quote_paths(paths: &[std::path::PathBuf], shell: impulse_kit::shell::ShellType) -> String {
+    let quoted: Vec<String> = paths
+        .iter()
+        .map(|p| impulse_kit::shell::quoting::escaped(&p.to_string_lossy(), shell))
+        .collect();
+    if quoted.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", quoted.join(" "))
+    }
+}
+
+/// Convert a non-text clipboard item (an image or copied file paths) into a
+/// path string to paste into a terminal or agent composer. Images are written
+/// to a private temporary file.
+pub(crate) fn clipboard_paths_payload(
+    item: &gpui_kit::ClipboardItem,
+    shell: impulse_kit::shell::ShellType,
+) -> Option<String> {
+    match item.entries().first() {
+        Some(gpui_kit::ClipboardEntry::Image(image)) => {
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "impulse-clipboard-{millis}.{}",
+                image.format.extension()
+            ));
+            if let Err(error) = impulse_kit::settings::write_private_file(&path, &image.bytes) {
+                log::error!("couldn't save the clipboard's image: {error}");
+                return None;
+            }
+            Some(path.to_string_lossy().into_owned())
+        }
+        Some(gpui_kit::ClipboardEntry::ExternalPaths(paths)) => {
+            let payload = quote_paths(paths.paths(), shell);
+            (!payload.is_empty()).then_some(payload)
+        }
+        _ => None,
     }
 }
 
