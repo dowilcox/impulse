@@ -232,6 +232,8 @@ The top row shows where the next command will run:
 
 The clock button at the right opens [history search](#searching-history) (⌃R). In a narrow pane, chips drop off from the right, whole, to make room.
 
+By default (**Input bar context chips**, `terminal_input_chips`, set to `divergent`), Impulse hides the shell, folder, branch and changes chips whenever they already match the active workspace and status bar—showing only pane-specific differences (such as a subdirectory, sub-repository or different shell) and the last command's status. When no chips need their own row, the row collapses and the history button moves inline beside the input field to give the terminal more vertical space. Set `terminal_input_chips` to `all` to always show every chip, or `hidden` to keep the chip row hidden.
+
 ### Typing and running commands
 
 Type a command and press Return to run it. The terminal scrolls to the bottom and the command's block appears above the bar.
@@ -584,6 +586,7 @@ All of these are in Settings ▸ Terminal, and in `settings.json` under the keys
 | Blinking cursor                                           | `terminal_cursor_blink`              | On                        |
 | Command blocks                                            | `terminal_blocks`                    | On                        |
 | Input bar                                                 | `terminal_context_bar`               | On                        |
+| Input bar context chips                                   | `terminal_input_chips`               | Only when different (`divergent`) |
 | Keep command history                                      | `terminal_persistent_history`        | On                        |
 | Ask the shell for completions                             | `terminal_shell_completions`         | Off                       |
 | Use Impulse as $EDITOR                                    | `terminal_editor_integration`        | Off                       |

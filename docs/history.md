@@ -117,10 +117,10 @@ Comparisons open in the repository's [Review](review.md) tab, where you get the 
 
 - **Compare a commit with your working tree.** Right-click it ▸ **Compare with Working Tree**. Review shows everything that changed since that commit, uncommitted work included.
 - **Compare two commits.**
-  1. Right-click the first commit ▸ **Select for Compare**. A compare marker appears on it.
-  2. Right-click the second commit ▸ **Compare with 4e1b9c2 · Cache forecast responses** (the first commit's ID and subject).
+  - **Shift-click** a second commit while another commit is selected to open the range from the older commit to the newer one in Review right away.
+  - Or right-click another commit ▸ **Compare with selected commit (…)**, or use **Select for Compare** then **Compare with …** on a second commit.
 
-  Review shows the changes from the older commit to the newer one, whichever you picked first. To cancel, right-click the marked commit ▸ **Clear Compare Selection**.
+  While a compare base is active, both commits are marked and a banner at the top of the graph offers **Open in Review** and **Clear** (Esc also clears it). Review always compares from the older commit to the newer one, whichever you picked first.
 
 - **Compare two branches.** Do the same on the commits the two branches' chips are on (use **All branches** to see both). Or, to see what your current branch changed relative to another branch, use **Compare with Current Branch** in the Branch Manager (see [Git](git.md#managing-branches)).
 

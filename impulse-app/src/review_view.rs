@@ -2529,6 +2529,7 @@ enum Side {
 /// content), its word-level changes highlighted (spans are UTF-16 offsets)
 /// unless they cover most of it, tabs as four spaces, wrapped at any
 /// character (`CodeText`).
+#[allow(clippy::too_many_arguments)]
 fn code_text(
     line: &DiffLine,
     family: &SharedString,

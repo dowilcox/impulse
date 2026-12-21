@@ -66,13 +66,14 @@ Notes:
 
 From left to right:
 
+- **Toggle file list** (the left-panel icon): show or collapse the file navigator so wide diffs can use the full viewport width.
 - **The scope menu.** Shows the current scope; click to change it.
 - **File count and line counts**, such as "4 files +58 −12", and a spinner while changes are read.
 - **"2/4 viewed"**: how many files you've marked viewed. It turns green when all are.
 - **Unified / Split**: the layout of the diff.
 - **Whitespace** (the space-bar icon): hide changes that only touch whitespace. Click again to show them.
 - **Context** (the up-and-down chevrons): how many unchanged lines show around each change: 3, 10 or 25 lines, or the whole file. It starts from **Context lines** in Settings ▸ Git (`review_context_lines`, 3 by default); a choice here lasts for this tab.
-- **Comments** (the speech-bubble icon, with the number of comments on the files in this view): send, copy, import or delete comments. See [Comments](#comments).
+- **Comments**: when this view has comments, an accent pill button (**Send N comments to &lt;Agent&gt;** when a live agent is running, or **Copy N comments** otherwise) hands them off in one click, beside a dropdown for choosing another agent, copying as prompt or deleting all comments. See [Comments](#comments).
 - **Show Changes panel to commit** (the branch icon): show the [Changes panel](git.md#the-changes-panel), where you commit (⌃⇧G does the same).
 - **Refresh**: read the changes again now.
 
@@ -87,7 +88,7 @@ The column on the left lists the changed files, grouped by folder.
 - Each row has a **viewed checkbox** (click it to mark or unmark the file), the status letter (`M`, `A`, `D`, `R`, `T`, `U` for untracked, `C` for conflicted), the file name, a yellow dot if the file changed since you viewed it, its comment count, and its lines added and removed.
 - Click a row to scroll the diff to that file (expanding it if it was collapsed). The file at the top of the diff is highlighted as you scroll.
 
-When Review is narrower than about 620 points (in a split pane, or in History's lower half), the navigator is hidden to give the diff the room.
+When Review is narrower than about 620 points (in a split pane, or in History's lower half), the navigator is hidden to give the diff the room. Drag the divider between the navigator and the diff to resize it (double-click to reset to 250 pt), or use the panel toggle in the header to collapse it manually.
 
 ## Reading diffs
 
@@ -287,7 +288,9 @@ These work when the diff has the keyboard; click anywhere in the diff first.
 | C          | Comment on the focused hunk or its selected lines           |
 | O          | Open the file at the focused hunk                           |
 | T or /     | Jump to the file filter (when the navigator is showing)     |
-| Esc        | Clear the line selection                                    |
+| ⌘F         | Find in diff lines (with case, whole-word and regex toggles)|
+| F3 / ⇧F3   | Next / previous diff find match                             |
+| Esc        | Close Find (if open) or clear the line selection            |
 | ⌘C         | Copy the selected lines                                     |
 | ⌘↩         | Save a comment (in the composer)                            |
 
