@@ -7,15 +7,20 @@
 //! are trusted, and its first terminal running the setup script and the
 //! chosen agent.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::SelectEvent;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Subscription, WeakEntity, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, MouseButton, Subscription, Task,
+    WeakEntity, Window,
 };
 use impulse_git::change_move::{self, Moved};
 use impulse_git::{operations, scoped_diff, snapshot};
@@ -26,10 +31,82 @@ use impulse_kit::git::worktree_tasks;
 use impulse_kit::project::config::ProjectConfig;
 use impulse_kit::project::{detector, task_environment};
 
+use crate::agent_composer::{accept_mention, key_hint, mention_query};
+use crate::command_editor::{CommandEditor, CommandEditorEvent, EditorKey};
+use crate::settings_store::SettingsStore;
 use crate::settings_view::{choice_select, Choice, ChoiceSelect};
 use crate::tasks::{self, toast, ToastKind};
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{abbreviate_home, chrome_button, hsla, ButtonKind, ChromeCheckbox};
+use crate::workbench_chrome::{
+    abbreviate_home, chrome_button, hsla, icon, ButtonKind, ChromeCheckbox,
+};
+
+const MENTION_LIMIT: usize = 6;
+
+thread_local! {
+    /// Cached last-chosen `Start` command in this process (loaded from disk on first read).
+    static LAST_TASK_AGENT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+}
+
+fn last_agent_file() -> std::path::PathBuf {
+    impulse_kit::paths::data_dir(cfg!(debug_assertions)).join("last-task-agent.json")
+}
+
+fn load_last_agent() -> Option<String> {
+    if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
+        return None;
+    }
+    LAST_TASK_AGENT.with(|cell| {
+        let mut cached = cell.borrow_mut();
+        if let Some(value) = cached.as_ref() {
+            return value.clone();
+        }
+        let loaded = std::fs::read(last_agent_file())
+            .ok()
+            .and_then(|data| serde_json::from_slice::<String>(&data).ok());
+        *cached = Some(loaded.clone());
+        loaded
+    })
+}
+
+fn save_last_agent(command: &str) {
+    if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
+        return;
+    }
+    LAST_TASK_AGENT.with(|cell| {
+        *cell.borrow_mut() = Some(Some(command.to_string()));
+    });
+    if let Ok(data) = serde_json::to_vec(&command) {
+        let _ = impulse_kit::settings::write_private_file(&last_agent_file(), &data);
+    }
+}
+
+/// Decide which `Start` option New Task pre-selects once PATH agents are known:
+/// (1) explicit command from an agent request or `debug_fill`,
+/// (2) `default_task_agent` setting if non-empty and found on PATH,
+/// (3) last-chosen `Start` option (empty = "Just a terminal", or found on PATH),
+/// (4) "" ("Just a terminal").
+fn resolve_initial_command(
+    explicit: Option<&str>,
+    setting_default: &str,
+    last_chosen: Option<&str>,
+    available: &[(String, String)],
+) -> String {
+    if let Some(cmd) = explicit {
+        return cmd.to_string();
+    }
+    let is_available = |cmd: &str| available.iter().any(|(_, c)| c == cmd);
+    let setting = setting_default.trim();
+    if !setting.is_empty() && is_available(setting) {
+        return setting.to_string();
+    }
+    if let Some(last) = last_chosen {
+        if last.is_empty() || is_available(last) {
+            return last.to_string();
+        }
+    }
+    String::new()
+}
 
 /// The agent that asked for a task (the Swift `AgentTaskRequest`): who,
 /// and from which folder.
@@ -98,9 +175,18 @@ pub struct TaskSheet {
     /// The agent that asked for the task, when one did.
     pub(crate) agent_request: Option<AgentRequest>,
     /// What the task is for, kept with it: the agent's first prompt.
-    brief: Entity<TextareaState>,
+    brief: Entity<CommandEditor>,
+    /// User explicitly opened the Brief / note editor while "Just a terminal" is selected.
+    show_brief: bool,
+    /// `@file` mention suggestions for the Brief editor.
+    mentions: Vec<String>,
+    selected_mention: usize,
+    files: Option<Arc<Vec<String>>>,
+    _index: Option<Task<()>>,
     /// Start chooses this command once the agents are looked up.
     pub(crate) command: String,
+    /// Explicit command from an agent request or `debug_fill` (overrides settings / last choice).
+    pub(crate) explicit_command: Option<String>,
     /// Who hears how an agent's request ended.
     pub(crate) outcome: Option<async_channel::Sender<Outcome>>,
     /// Made without the sheet (`agent_task_creation = trusted_projects`):
@@ -108,6 +194,7 @@ pub struct TaskSheet {
     pub(crate) without_asking: bool,
     /// An agent working in the main checkout: its files can't move mid-turn.
     pub(crate) move_blocker: Option<String>,
+    _agent_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -225,13 +312,33 @@ impl TaskSheet {
         let title =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Fix the flaky login test"));
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("base branch"));
-        let brief = cx.new(|cx| TextareaState::new(window, cx));
-        // Return reaches the dialog's `on_ok` (a single-line field passes
-        // Enter on), which creates the task: handling it here too would
-        // create it twice.
+        let theme = impulse_kit::theme::get_theme(&SettingsStore::get(cx).color_scheme);
+        let brief = cx.new(|cx| {
+            let mut editor = CommandEditor::new(false, &theme, cx);
+            editor.shell_syntax = false;
+            editor.return_submits = false;
+            editor.max_lines = 6;
+            editor.placeholder = "Describe the task… (@ mentions a file)".into();
+            editor.font = gpui_kit::font(crate::workbench::UI_FONT);
+            editor.font_size = px(12.);
+            editor
+        });
+        // Return in title/base reaches the dialog's `on_ok` (a single-line
+        // field passes Enter on), which creates the task: handling it here
+        // too would create it twice. In Brief, Return adds a newline and
+        // Cmd+Return / Ctrl+Return emits Submit.
         let subscriptions = vec![
             cx.subscribe_in(&title, window, |_, _, _: &InputEvent, _, cx| cx.notify()),
             cx.subscribe_in(&base, window, |_, _, _: &InputEvent, _, cx| cx.notify()),
+            cx.subscribe_in(&brief, window, |sheet, _, event, window, cx| match event {
+                CommandEditorEvent::Changed | CommandEditorEvent::CursorMoved => {
+                    sheet.update_mentions(cx);
+                }
+                CommandEditorEvent::Submit { .. } => sheet.create(window, cx),
+                CommandEditorEvent::Key(key) => sheet.brief_key(*key, window, cx),
+                CommandEditorEvent::PasteOther => sheet.paste_other_into_brief(cx),
+                _ => {}
+            }),
         ];
         let mut sheet = TaskSheet {
             palette,
@@ -265,10 +372,17 @@ impl TaskSheet {
             initial_focus: true,
             agent_request: None,
             brief,
+            show_brief: false,
+            mentions: Vec::new(),
+            selected_mention: 0,
+            files: None,
+            _index: None,
             command: String::new(),
+            explicit_command: None,
             outcome: None,
             without_asking: false,
             move_blocker: None,
+            _agent_subscription: None,
             _subscriptions: subscriptions,
         };
         sheet.load(window, cx);
@@ -320,8 +434,36 @@ impl TaskSheet {
                 .map(|(name, command)| Choice::new(command.clone(), name.clone())),
         );
         self.agent_names = found.agents;
-        let command = self.command.clone();
-        self.agent = Some(choice_select(choices, &command, false, window, cx));
+        let setting_default = SettingsStore::get(cx).default_task_agent.clone();
+        let last_chosen = load_last_agent();
+        let explicit = self
+            .explicit_command
+            .as_deref()
+            .or_else(|| self.agent_request.as_ref().map(|_| self.command.as_str()));
+        let command = resolve_initial_command(
+            explicit,
+            &setting_default,
+            last_chosen.as_deref(),
+            &self.agent_names,
+        );
+        self.command = command.clone();
+        let select = choice_select(choices, &command, false, window, cx);
+        self._agent_subscription = Some(cx.subscribe(
+            &select,
+            |sheet: &mut TaskSheet,
+             _,
+             event: &SelectEvent<gpui_kit::component::select::SearchableVec<Choice>>,
+             cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    sheet.command = value.clone();
+                    if sheet.agent_request.is_none() {
+                        save_last_agent(value);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
+        self.agent = Some(select);
         self.is_loading = false;
         // Start from what's on the remote now; creating doesn't wait.
         if self.fetches_on_its_own {
@@ -384,8 +526,7 @@ impl TaskSheet {
                 .update(cx, |input, cx| input.set_value(base, window, cx));
         }
         let brief = brief.to_string();
-        self.brief
-            .update(cx, |input, cx| input.set_value(brief, window, cx));
+        self.brief.update(cx, |input, cx| input.set_text(brief, cx));
     }
 
     pub(crate) fn is_loading(&self) -> bool {
@@ -393,7 +534,146 @@ impl TaskSheet {
     }
 
     fn brief_text(&self, cx: &gpui_kit::App) -> String {
-        self.brief.read(cx).value().trim().to_string()
+        self.brief.read(cx).text().trim().to_string()
+    }
+
+    fn brief_key(&mut self, key: EditorKey, window: &mut Window, cx: &mut Context<Self>) {
+        let listing = !self.mentions.is_empty();
+        match key {
+            EditorKey::Escape if listing => {
+                self.mentions.clear();
+                self.brief
+                    .update(cx, |e, _| e.capture_vertical_arrows = false);
+            }
+            EditorKey::Escape if !self.is_creating => {
+                window.close_dialog(cx);
+                return;
+            }
+            EditorKey::Up if listing => {
+                self.selected_mention =
+                    (self.selected_mention + self.mentions.len() - 1) % self.mentions.len();
+            }
+            EditorKey::Down if listing => {
+                self.selected_mention = (self.selected_mention + 1) % self.mentions.len();
+            }
+            EditorKey::Tab if listing => {
+                if let Some(path) = self.mentions.get(self.selected_mention).cloned() {
+                    self.accept_brief_mention(&path, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn paste_other_into_brief(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let shell = impulse_kit::shell::login::default_shell_type();
+        if let Some(payload) = crate::terminal_view::clipboard_paths_payload(&item, shell) {
+            self.brief
+                .update(cx, |editor, cx| editor.insert_text(&payload, cx));
+        }
+    }
+
+    fn update_mentions(&mut self, cx: &mut Context<Self>) {
+        let text = self.brief.read(cx).text().to_string();
+        let cursor = self.brief.read(cx).cursor();
+        let Some(query) = mention_query(&text, cursor).map(str::to_string) else {
+            if !self.mentions.is_empty() {
+                self.mentions.clear();
+                self.brief
+                    .update(cx, |e, _| e.capture_vertical_arrows = false);
+                cx.notify();
+            }
+            return;
+        };
+        let files = match &self.files {
+            Some(files) => files.clone(),
+            None => {
+                self.files = Some(Arc::default());
+                let (root, trusted) = (self.repo_root.clone(), self.fetches_on_its_own);
+                let listing = cx.background_executor().spawn(async move {
+                    impulse_git::file_index::files(
+                        &root,
+                        impulse_git::file_index::DEFAULT_LIMIT,
+                        trusted,
+                    )
+                });
+                self._index = Some(cx.spawn(async move |this, cx| {
+                    let files = listing.await;
+                    let _ = this.update(cx, |sheet, cx| {
+                        sheet.files = Some(Arc::new(files));
+                        sheet.update_mentions(cx);
+                    });
+                }));
+                return;
+            }
+        };
+        self.mentions = impulse_kit::fuzzy::rank(&files, &query, MENTION_LIMIT, true, |f| f)
+            .into_iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.selected_mention = 0;
+        let has_mentions = !self.mentions.is_empty();
+        self.brief
+            .update(cx, |e, _| e.capture_vertical_arrows = has_mentions);
+        cx.notify();
+    }
+
+    fn accept_brief_mention(&mut self, path: &str, cx: &mut Context<Self>) {
+        let text = self.brief.read(cx).text().to_string();
+        let cursor = self.brief.read(cx).cursor();
+        if let Some((updated, new_cursor)) = accept_mention(&text, cursor, path) {
+            self.brief
+                .update(cx, |e, cx| e.set_text_at(updated, new_cursor, cx));
+        }
+        self.mentions.clear();
+        self.brief
+            .update(cx, |e, _| e.capture_vertical_arrows = false);
+        cx.notify();
+    }
+
+    fn mention_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        div()
+            .flex()
+            .flex_col()
+            .p(px(4.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.raised))
+            .border_1()
+            .border_color(hsla(p.hairline))
+            .children(self.mentions.iter().enumerate().map(|(index, path)| {
+                let chosen = path.clone();
+                div()
+                    .id(("task-brief-mention", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(px(4.))
+                    .when(index == self.selected_mention, |d| d.bg(hsla(p.selection)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |sheet, _, _, cx| {
+                        sheet.accept_brief_mention(&chosen, cx);
+                    }))
+                    .child(icon("file", 11., p.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text))
+                            .child(path.clone()),
+                    )
+            }))
     }
 
     fn title_text(&self, cx: &gpui_kit::App) -> String {
@@ -544,6 +824,7 @@ impl TaskSheet {
         if let Some(command) = command {
             // The agent list may still be loading; it starts on `command`.
             self.command = command.to_string();
+            self.explicit_command = Some(command.to_string());
             if let Some(agent) = &self.agent {
                 let command = command.to_string();
                 agent.update(cx, |state, cx| {
@@ -730,34 +1011,37 @@ impl Render for TaskSheet {
         let creating = self.is_creating;
         let can_create = self.can_create(cx);
         let head = self.head_name.clone();
-        div()
+        let selected_command = self
+            .agent
+            .as_ref()
+            .and_then(|a| a.read(cx).selected_value().cloned())
+            .unwrap_or_else(|| self.command.clone());
+        let agent_chosen = !selected_command.is_empty();
+        let brief_visible = agent_chosen
+            || self.show_brief
+            || self.agent_request.is_some()
+            || !self.brief_text(cx).is_empty();
+        let brief_focused = self.brief.read(cx).focus_handle().is_focused(window);
+        let submit_hint = if cfg!(target_os = "macos") {
+            "⌘↩"
+        } else {
+            "Ctrl+↩"
+        };
+        let body_max_h = (f32::from(window.viewport_size().height) - 210.).clamp(220., 520.);
+        let body = div()
+            .id("task-sheet-body")
             .flex()
             .flex_col()
             .gap(px(14.))
-            .line_height(gpui_kit::relative(crate::workbench::UI_LINE_HEIGHT))
-            .text_color(hsla(p.text))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("New Task"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(hsla(p.text_secondary))
-                    .whitespace_normal()
-                    .child(
-                        "A branch checked out in its own folder, opened as a workspace — work on it \
-                         (or let an agent) without touching your current checkout.",
-                    ),
-            )
+            .pr(px(4.))
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .children(self.agent_request.as_ref().map(|request| {
                 div()
                     .flex()
                     .items_start()
                     .gap(px(6.))
-                    .child(div().pt(px(2.)).child(crate::workbench_chrome::icon("bot", 11., p.accent)))
+                    .child(div().pt(px(2.)).child(icon("bot", 11., p.accent)))
                     .child(
                         div()
                             .flex_1()
@@ -771,7 +1055,7 @@ impl Render for TaskSheet {
                             )),
                     )
             }))
-            .child(self.field("Task", ns_field(&self.title, 386.)))
+            .child(self.field("Task", ns_field(&self.title, 380.)))
             .child(self.field("From", base_row))
             .children(
                 self.fetch_error
@@ -780,39 +1064,83 @@ impl Render for TaskSheet {
                     .map(|note| self.note(note, p.text_tertiary)),
             )
             .child(self.field("Start", start))
-            .when(
-                self.agent_request.is_some() || !self.brief_text(cx).is_empty(),
-                |d| {
-                    let agent_chosen = self
-                        .agent
-                        .as_ref()
-                        .and_then(|a| a.read(cx).selected_value().cloned())
-                        .is_some_and(|c| !c.is_empty());
-                    d.child(
-                        div()
-                            .pl(px(54.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(hsla(p.text_tertiary))
-                                    .child(if agent_chosen {
-                                        "Brief (the agent's first prompt)"
-                                    } else {
-                                        "Brief (kept with the task; no agent starts)"
-                                    }),
+            .when(!brief_visible, |d| {
+                d.child(
+                    div()
+                        .pl(px(54.))
+                        .flex()
+                        .child(
+                            chrome_button(
+                                "task-add-brief",
+                                "Add note / brief",
+                                Some("message-square-plus"),
+                                ButtonKind::Ghost,
+                                false,
+                                &p,
                             )
-                            .child(
-                                div()
-                                    .font_family("JetBrains Mono")
-                                    .text_size(px(11.))
-                                    .child(Textarea::new(&self.brief).h(px(110.))),
-                            ),
-                    )
-                },
-            )
+                            .ml(px(-9.))
+                            .on_click(cx.listener(|sheet, _, window, cx| {
+                                sheet.show_brief = true;
+                                let handle = sheet.brief.read(cx).focus_handle().clone();
+                                window.focus(&handle, cx);
+                                cx.notify();
+                            })),
+                        ),
+                )
+            })
+            .when(brief_visible, |d| {
+                let brief_handle = self.brief.read(cx).focus_handle().clone();
+                d.child(
+                    div()
+                        .pl(px(54.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(if agent_chosen {
+                                            "Brief (the agent's first prompt)"
+                                        } else {
+                                            "Brief (kept with the task; no agent starts)"
+                                        }),
+                                )
+                                .child(key_hint(submit_hint, &p))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child("create"),
+                                ),
+                        )
+                        .when(!self.mentions.is_empty(), |d| d.child(self.mention_list(cx)))
+                        .child(
+                            div()
+                                .id("task-brief-box")
+                                .min_h(px(68.))
+                                .p(px(8.))
+                                .rounded(px(metrics::RADIUS))
+                                .bg(hsla(p.content))
+                                .border_1()
+                                .border_color(hsla(if brief_focused {
+                                    p.focus_ring
+                                } else {
+                                    p.hairline_strong
+                                }))
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    window.focus(&brief_handle, cx);
+                                })
+                                .child(self.brief.clone()),
+                        ),
+                )
+            })
             .when(self.offers_move(), |d| {
                 d.child(
                     div()
@@ -977,7 +1305,30 @@ impl Render for TaskSheet {
                                 }),
                         ),
                 )
-            })
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .line_height(gpui_kit::relative(crate::workbench::UI_LINE_HEIGHT))
+            .text_color(hsla(p.text))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("New Task"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_secondary))
+                    .whitespace_normal()
+                    .child(
+                        "A branch checked out in its own folder, opened as a workspace — work on it \
+                         (or let an agent) without touching your current checkout.",
+                    ),
+            )
+            .child(body)
             .children(self.error.clone().map(|error| {
                 div()
                     .text_size(px(11.5))
@@ -1147,6 +1498,9 @@ impl Workbench {
             let s = sheet.read(cx);
             (s.brief_text(cx), s.agent_request.clone(), s.without_asking)
         };
+        if request.is_none() && !without_asking {
+            save_last_agent(&command);
+        }
         let outcome = sheet.update(cx, |s, _| s.outcome.take());
         // An agent may have started working there since the sheet opened.
         if let Some(blocker) = moving.then(|| self.move_blocker(&root, cx)).flatten() {
@@ -1607,4 +1961,49 @@ fn move_note(moved: &Moved, main: &str) -> Option<(String, String)> {
         });
     }
     (!parts.is_empty()).then(|| (format!("Some changes stayed in {main}."), parts.join(" ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_command_precedence() {
+        let agents = vec![
+            ("Claude Code".to_string(), "claude".to_string()),
+            ("Antigravity".to_string(), "agy".to_string()),
+        ];
+        // (1) Explicit command wins over setting and last-chosen, including "" for terminal.
+        assert_eq!(
+            resolve_initial_command(Some(""), "claude", Some("agy"), &agents),
+            ""
+        );
+        assert_eq!(
+            resolve_initial_command(Some("agy"), "claude", Some(""), &agents),
+            "agy"
+        );
+        // (2) Setting wins over last-chosen when found on PATH.
+        assert_eq!(
+            resolve_initial_command(None, "claude", Some("agy"), &agents),
+            "claude"
+        );
+        // Setting not on PATH falls through to last-chosen.
+        assert_eq!(
+            resolve_initial_command(None, "codex", Some("agy"), &agents),
+            "agy"
+        );
+        // (3) Last-chosen works for both an available agent and "" ("Just a terminal").
+        assert_eq!(
+            resolve_initial_command(None, "", Some("agy"), &agents),
+            "agy"
+        );
+        assert_eq!(resolve_initial_command(None, "", Some(""), &agents), "");
+        // Last-chosen no longer on PATH falls back to "".
+        assert_eq!(
+            resolve_initial_command(None, "", Some("codex"), &agents),
+            ""
+        );
+        // (4) Default fallback is "".
+        assert_eq!(resolve_initial_command(None, "", None, &agents), "");
+    }
 }
