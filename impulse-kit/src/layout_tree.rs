@@ -35,6 +35,45 @@ pub enum PaneDirection {
     Down,
 }
 
+/// Which region of a target pane a dragged pane header is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaneDropZone {
+    /// Center of the target pane: swap the two panes in place.
+    Center,
+    /// Outer edge of the target pane: move and re-split on that side.
+    Edge(PaneDirection),
+}
+
+/// Map a cursor position `(x, y)` inside `rect` to a [`PaneDropZone`].
+/// `edge_fraction` (e.g. `0.28`) is the outer band on each side that triggers
+/// a re-split rather than a center swap. Returns `None` outside `rect`.
+pub fn drop_zone(rect: LayoutRect, x: f64, y: f64, edge_fraction: f64) -> Option<PaneDropZone> {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    if x < rect.x || x > rect.max_x() || y < rect.y || y > rect.max_y() {
+        return None;
+    }
+    let edge = edge_fraction.clamp(0.0, 0.5);
+    let nx = (x - rect.x) / rect.width;
+    let ny = (y - rect.y) / rect.height;
+    let distances = [
+        (PaneDirection::Left, nx),
+        (PaneDirection::Right, 1.0 - nx),
+        (PaneDirection::Up, ny),
+        (PaneDirection::Down, 1.0 - ny),
+    ];
+    let (closest_dir, closest_dist) = distances
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    if closest_dist < edge {
+        Some(PaneDropZone::Edge(closest_dir))
+    } else {
+        Some(PaneDropZone::Center)
+    }
+}
+
 impl PaneDirection {
     pub const ALL: [PaneDirection; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
 
@@ -311,6 +350,19 @@ impl<Id: Clone + PartialEq> LayoutTree<Id> {
             return self.clone();
         };
         without.splitting(next_to, id.clone(), side.axis(), !side.is_forward())
+    }
+
+    /// Rearrange `dragged` onto `target` according to `zone`: swap in place for
+    /// [`PaneDropZone::Center`], or move/re-split on that side for
+    /// [`PaneDropZone::Edge`].
+    pub fn applying_drop(&self, dragged: &Id, target: &Id, zone: PaneDropZone) -> Self {
+        if dragged == target || !self.contains(dragged) || !self.contains(target) {
+            return self.clone();
+        }
+        match zone {
+            PaneDropZone::Center => self.swapping(dragged, target),
+            PaneDropZone::Edge(side) => self.moving(dragged, target, side),
+        }
     }
 
     /// Every split's children share its space equally.
@@ -995,5 +1047,59 @@ mod tests {
         // An empty split is an error.
         let empty = r#"{"axis":"vertical","children":[]}"#;
         assert!(serde_json::from_str::<Tree>(empty).is_err());
+    }
+
+    #[test]
+    fn drop_zone_classifies_edges_and_center() {
+        use PaneDirection::*;
+        let frame = rect(100.0, 50.0, 400.0, 200.0);
+        // Outside returns None.
+        assert_eq!(drop_zone(frame, 99.0, 100.0, 0.28), None);
+        assert_eq!(drop_zone(frame, 501.0, 100.0, 0.28), None);
+        // Center region.
+        assert_eq!(
+            drop_zone(frame, 300.0, 150.0, 0.28),
+            Some(PaneDropZone::Center)
+        );
+        // Outer 28% on each edge.
+        assert_eq!(
+            drop_zone(frame, 120.0, 150.0, 0.28),
+            Some(PaneDropZone::Edge(Left))
+        );
+        assert_eq!(
+            drop_zone(frame, 480.0, 150.0, 0.28),
+            Some(PaneDropZone::Edge(Right))
+        );
+        assert_eq!(
+            drop_zone(frame, 300.0, 70.0, 0.28),
+            Some(PaneDropZone::Edge(Up))
+        );
+        assert_eq!(
+            drop_zone(frame, 300.0, 230.0, 0.28),
+            Some(PaneDropZone::Edge(Down))
+        );
+    }
+
+    #[test]
+    fn applying_drop_swaps_or_resplits() {
+        use PaneDirection::*;
+        let pair = Tree::Leaf(1).splitting(&1, 2, Horizontal, false);
+        // Center swap.
+        assert_eq!(
+            pair.applying_drop(&1, &2, PaneDropZone::Center).leaves(),
+            vec![2, 1]
+        );
+        // Re-split vertically below pane 2.
+        let stacked = pair.applying_drop(&1, &2, PaneDropZone::Edge(Down));
+        assert_eq!(
+            stacked,
+            split(Vertical, vec![Tree::Leaf(2), Tree::Leaf(1)], vec![0.5, 0.5])
+        );
+        // Re-split horizontally to the left of pane 2.
+        let three = pair.splitting(&2, 3, Vertical, false);
+        let moved = three.applying_drop(&3, &1, PaneDropZone::Edge(Left));
+        assert_eq!(moved.leaves(), vec![3, 1, 2]);
+        // Self-drop is a no-op.
+        assert_eq!(pair.applying_drop(&1, &1, PaneDropZone::Center), pair);
     }
 }

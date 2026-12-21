@@ -491,4 +491,26 @@ mod tests {
         let tab = bare.iter().find(|c| c.label == "tab_width").unwrap();
         assert!(tab.insert.starts_with("\"tab_width\": "));
     }
+
+    #[test]
+    fn pane_headers_and_editor_breadcrumbs_are_checked_by_schema() {
+        assert!(problems(r#"{"pane_headers": "splits", "editor_breadcrumbs": true}"#).is_empty());
+        assert!(problems(r#"{"pane_headers": "always", "editor_breadcrumbs": false}"#).is_empty());
+        assert!(problems(r#"{"pane_headers": "never"}"#).is_empty());
+
+        let bad_pane = problems(r#"{"pane_headers": "sometimes"}"#);
+        assert_eq!(bad_pane.len(), 1);
+        assert!(!bad_pane[0].error);
+        assert!(bad_pane[0].message.contains("\"splits\""));
+        assert!(bad_pane[0].message.contains("\"always\""));
+        assert!(bad_pane[0].message.contains("\"never\""));
+
+        let bad_crumbs = problems(r#"{"editor_breadcrumbs": "yes"}"#);
+        assert_eq!(bad_crumbs.len(), 1);
+        assert!(bad_crumbs[0].error);
+        assert_eq!(
+            bad_crumbs[0].message,
+            "Incorrect type. Expected \"boolean\"."
+        );
+    }
 }

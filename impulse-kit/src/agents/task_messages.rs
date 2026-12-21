@@ -318,6 +318,11 @@ impl Mailbox {
         self.messages.iter().find(|m| m.id == id)
     }
 
+    /// All messages kept for this run, oldest first.
+    pub fn all(&self) -> &[Message] {
+        &self.messages
+    }
+
     fn get_mut(&mut self, id: &str) -> Option<&mut Message> {
         self.messages.iter_mut().find(|m| m.id == id)
     }
@@ -612,6 +617,11 @@ impl WaitGraph {
     /// Whether anything waits.
     pub fn is_empty(&self) -> bool {
         self.edges.is_empty()
+    }
+
+    /// Every active wait edge `(wait_id, waiter_pane, target_pane)`.
+    pub fn edges(&self) -> &[(u64, String, String)] {
+        &self.edges
     }
 
     /// The panes `pane` waits on now.
