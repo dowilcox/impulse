@@ -47,6 +47,8 @@ pub fn resume_command(agent_id: &str, session: &str) -> Option<String> {
         "opencode" => Some(format!("opencode --session {session}")),
         "pi" => Some(format!("pi --session {session}")),
         "omp" => Some(format!("omp --resume {session}")),
+        // `--resume` is Antigravity's alias for `--conversation`.
+        "agy" => Some(format!("agy --resume {session}")),
         _ => None,
     }
 }
@@ -83,6 +85,9 @@ static BUILT_IN: LazyLock<Vec<AgentKind>> = LazyLock::new(|| {
         // Oh My Pi, a fork of Pi: its single binary (Homebrew's, its
         // releases') or the npm package run by Bun.
         AgentKind::new("omp", "Oh My Pi", &["omp"], &["@oh-my-pi/pi-coding-agent"]),
+        // Google's Antigravity CLI: a native binary (~/.local/bin/agy,
+        // Homebrew's).
+        AgentKind::new("agy", "Antigravity", &["agy"], &[]),
     ]
 });
 
@@ -337,6 +342,24 @@ mod tests {
     }
 
     #[test]
+    fn matches_antigravity_as_its_installer_puts_it() {
+        for path in [
+            "/Users/me/.local/bin/agy",
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ] {
+            assert_eq!(id(path, &["agy"]).as_deref(), Some("agy"));
+        }
+        let kind = match_process("/usr/local/bin/agy", &["agy".to_string()], &[]).unwrap();
+        assert_eq!(kind.display_name, "Antigravity");
+        // Gemini CLI is its own agent.
+        assert_eq!(
+            id("/usr/local/bin/gemini", &["gemini"]).as_deref(),
+            Some("gemini")
+        );
+    }
+
+    #[test]
     fn ignores_ordinary_programs() {
         assert_eq!(id("/usr/bin/vim", &["vim", "claude.md"]), None);
         assert_eq!(id("/usr/local/bin/node", &["node", "server.js"]), None);
@@ -365,6 +388,11 @@ mod tests {
             resume_command("pi", "0193f5a2-7c1e-7b3d-9a4f-2e8c1d6b5a90").as_deref(),
             Some("pi --session 0193f5a2-7c1e-7b3d-9a4f-2e8c1d6b5a90")
         );
+        assert_eq!(
+            resume_command("agy", "8b0e7c1a-4f2d-4e9b-a1c3-5d6e7f809a1b").as_deref(),
+            Some("agy --resume 8b0e7c1a-4f2d-4e9b-a1c3-5d6e7f809a1b")
+        );
+        assert_eq!(resume_command("agy", "$(touch x)"), None);
         assert_eq!(resume_command("claude", "x; rm -rf ~"), None);
         assert_eq!(resume_command("aider", "s"), None);
     }

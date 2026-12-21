@@ -16,6 +16,11 @@
 //! left here is taking out the `impulse` entry under `mcp` that older
 //! Impulses added to opencode's config (JSON, or JSONC with comments),
 //! edited in place so nothing else in the file changes.
+//!
+//! Antigravity keeps its servers in ~/.gemini/config/mcp_config.json, which
+//! gets an `impulse` entry under `mcpServers` with no `env`: Antigravity
+//! doesn't expand `${…}` there, and an empty value would hide the
+//! terminal's own, which `sh -c` passes on as it is.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -452,6 +457,112 @@ pub fn removing_opencode_mcp(text: &str) -> Option<String> {
     String::from_utf8(result).ok()
 }
 
+// Antigravity (~/.gemini/config/mcp_config.json)
+
+/// Antigravity's MCP servers, under the home folder.
+pub const AGY_MCP_FILE: &str = ".gemini/config/mcp_config.json";
+
+/// Antigravity's entry: the launcher, run by `sh`, with the terminal's
+/// environment as it is (no `env`, see the module's notes).
+pub fn agy_server(fallback_cli: &str) -> Value {
+    json!({
+        "command": "sh",
+        "args": ["-c", launcher(fallback_cli)],
+    })
+}
+
+fn agy_config(json: Option<&[u8]>) -> Result<Map<String, Value>, InstallError> {
+    let Some(json) = json.filter(|j| !j.iter().all(u8::is_ascii_whitespace)) else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_slice(json) {
+        Ok(Value::Object(config)) => Ok(config),
+        _ => Err(InstallError::Unreadable(
+            "mcp_config.json isn't a JSON object".into(),
+        )),
+    }
+}
+
+/// An entry an Impulse wrote (with any fallback path, or with the `env` an
+/// earlier build gave it), rather than another server named impulse.
+fn is_our_agy_entry(entry: &Value) -> bool {
+    let args: Option<Vec<&str>> = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(Value::as_str).collect());
+    entry.get("command").and_then(Value::as_str) == Some("sh")
+        && args.is_some_and(|args| {
+            args.len() == 2
+                && args[0] == "-c"
+                && args[1].contains("IMPULSE_CLI")
+                && args[1].ends_with(" mcp")
+        })
+}
+
+/// Whether Antigravity's mcp_config.json (`None` when there's none) has
+/// Impulse's server: as this Impulse writes it, an older entry (another
+/// fallback path, an `env`), or none (someone else's `impulse` included).
+pub fn agy_status(json: Option<&[u8]>, fallback_cli: &str) -> Status {
+    let Ok(config) = agy_config(json) else {
+        return Status::NotInstalled;
+    };
+    let Some(entry) = config.get("mcpServers").and_then(|s| s.get(SERVER_NAME)) else {
+        return Status::NotInstalled;
+    };
+    if *entry == agy_server(fallback_cli) {
+        Status::Installed
+    } else if is_our_agy_entry(entry) {
+        Status::Outdated
+    } else {
+        Status::NotInstalled
+    }
+}
+
+/// mcp_config.json with Impulse's server (other servers and keys kept); an
+/// older entry is replaced, someone else's `impulse` refused.
+pub fn installing_agy_mcp(
+    json: Option<&[u8]>,
+    fallback_cli: &str,
+) -> Result<Vec<u8>, InstallError> {
+    let mut config = agy_config(json)?;
+    let mut servers = match config.remove("mcpServers") {
+        None => Map::new(),
+        Some(Value::Object(servers)) => servers,
+        Some(_) => {
+            return Err(InstallError::Unreadable(
+                "\"mcpServers\" isn't an object".into(),
+            ))
+        }
+    };
+    if let Some(existing) = servers.get(SERVER_NAME) {
+        if !is_our_agy_entry(existing) {
+            return Err(InstallError::InUse(format!(
+                "mcp_config.json already has a server named \"{SERVER_NAME}\" that isn't Impulse's; rename or remove it first"
+            )));
+        }
+    }
+    servers.insert(SERVER_NAME.into(), agy_server(fallback_cli));
+    config.insert("mcpServers".into(), Value::Object(servers));
+    Ok(super::hook_installer::serialize(Value::Object(config)))
+}
+
+/// mcp_config.json without Impulse's server (and without an `mcpServers`
+/// it leaves empty); `None` when the entry isn't Impulse's or isn't there.
+pub fn removing_agy_mcp(json: &[u8]) -> Option<Vec<u8>> {
+    let mut config = agy_config(Some(json)).ok()?;
+    let Some(Value::Object(servers)) = config.get_mut("mcpServers") else {
+        return None;
+    };
+    if !servers.get(SERVER_NAME).is_some_and(is_our_agy_entry) {
+        return None;
+    }
+    servers.remove(SERVER_NAME);
+    if servers.is_empty() {
+        config.remove("mcpServers");
+    }
+    Some(super::hook_installer::serialize(Value::Object(config)))
+}
+
 // Other agents
 
 /// The entry for agents Impulse doesn't configure itself, in the
@@ -511,6 +622,66 @@ mod tests {
     /// The testdata files are what the Swift app's `AgentMCPInstaller` gave
     /// for the same fallback CLI: the same `claude mcp add-json` argument
     /// and the same snippet to copy.
+    #[test]
+    fn antigravity_gets_the_launcher_without_an_env() {
+        let fresh = installing_agy_mcp(None, CLI).unwrap();
+        assert_eq!(agy_status(Some(&fresh), CLI), Status::Installed);
+        assert_eq!(agy_status(None, CLI), Status::NotInstalled);
+        let config: Value = serde_json::from_slice(&fresh).unwrap();
+        let entry = &config["mcpServers"]["impulse"];
+        assert_eq!(entry["command"], "sh");
+        assert_eq!(entry["args"][0], "-c");
+        assert_eq!(entry["args"][1], launcher(CLI));
+        // `${IMPULSE_SOCKET:-}` would reach the server as written: the
+        // terminal's variables are inherited instead.
+        assert!(entry.get("env").is_none());
+        assert!(!String::from_utf8_lossy(&fresh).contains("${IMPULSE_SOCKET"));
+
+        // Other servers and keys stay; installing twice changes nothing.
+        let existing = br#"{"mcpServers": {"github": {"command": "gh-mcp"}}, "theme": "dark"}"#;
+        let once = installing_agy_mcp(Some(existing), CLI).unwrap();
+        assert_eq!(installing_agy_mcp(Some(&once), CLI).unwrap(), once);
+        let config: Value = serde_json::from_slice(&once).unwrap();
+        assert_eq!(config["mcpServers"]["github"]["command"], "gh-mcp");
+        assert_eq!(config["theme"], "dark");
+        let removed = removing_agy_mcp(&once).unwrap();
+        let config: Value = serde_json::from_slice(&removed).unwrap();
+        assert_eq!(config, serde_json::from_slice::<Value>(existing).unwrap());
+        // Only Impulse's server: `mcpServers` goes with it.
+        let alone: Value = serde_json::from_slice(&removing_agy_mcp(&fresh).unwrap()).unwrap();
+        assert_eq!(alone, json!({}));
+        assert_eq!(removing_agy_mcp(existing), None);
+    }
+
+    #[test]
+    fn antigravity_entries_out_of_date_or_someone_elses() {
+        // Another fallback path, or the env an earlier build wrote.
+        let moved = installing_agy_mcp(None, "/old/impulse").unwrap();
+        assert_eq!(agy_status(Some(&moved), CLI), Status::Outdated);
+        let updated = installing_agy_mcp(Some(&moved), CLI).unwrap();
+        assert_eq!(agy_status(Some(&updated), CLI), Status::Installed);
+        let mut with_env: Value = serde_json::from_slice(&updated).unwrap();
+        with_env["mcpServers"]["impulse"]["env"] = json!({"IMPULSE_SOCKET": "${IMPULSE_SOCKET:-}"});
+        let with_env = serde_json::to_vec(&with_env).unwrap();
+        assert_eq!(agy_status(Some(&with_env), CLI), Status::Outdated);
+        let fixed: Value =
+            serde_json::from_slice(&installing_agy_mcp(Some(&with_env), CLI).unwrap()).unwrap();
+        assert!(fixed["mcpServers"]["impulse"].get("env").is_none());
+
+        let foreign =
+            br#"{"mcpServers": {"impulse": {"command": "npx", "args": ["impulse-mcp"]}}}"#;
+        assert_eq!(agy_status(Some(foreign), CLI), Status::NotInstalled);
+        assert!(matches!(
+            installing_agy_mcp(Some(foreign), CLI),
+            Err(InstallError::InUse(_))
+        ));
+        assert_eq!(removing_agy_mcp(foreign), None);
+        assert!(matches!(
+            installing_agy_mcp(Some(b"{\"mcpServers\": []}"), CLI),
+            Err(InstallError::Unreadable(_))
+        ));
+    }
+
     #[test]
     fn writes_entries_as_the_swift_app_does() {
         assert_eq!(

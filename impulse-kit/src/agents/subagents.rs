@@ -21,7 +21,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// Subagent types that only read: they don't change a checkout they share.
-pub const READ_ONLY_TYPES: [&str; 3] = ["Explore", "Plan", "claude-code-guide"];
+/// Antigravity's own read-only one is "research".
+pub const READ_ONLY_TYPES: [&str; 4] = ["Explore", "Plan", "claude-code-guide", "research"];
 
 /// The folder Claude Code makes a subagent's own worktree in
 /// (`isolation: "worktree"`): `<repo>/.claude/worktrees/<name>`.
@@ -245,6 +246,31 @@ impl Subagents {
         }
     }
 
+    /// The agent's turn ended while its subagents go on without it
+    /// (Antigravity's Stop that isn't fully idle): the running ones, and
+    /// those its calls are yet to start, run in the background, and their
+    /// reports take the agent another turn.
+    pub fn turn_ended_in_background(&mut self, now: Instant) {
+        for subagent in &mut self.list {
+            if subagent.is_running() {
+                subagent.background = true;
+            }
+        }
+        let pending = std::mem::take(&mut self.pending);
+        self.turn_ended(now);
+        self.pending = pending;
+    }
+
+    /// The agent has every finished subagent's result: Antigravity hands
+    /// them to its next turn, and its Stop says when nothing is left.
+    pub fn all_reported(&mut self) {
+        for subagent in &mut self.list {
+            if !subagent.is_running() {
+                subagent.reported = true;
+            }
+        }
+    }
+
     /// Calls that returned long ago and whose subagent never started.
     fn forget_early_launches(&mut self, now: Instant) {
         self.launched_early
@@ -307,6 +333,18 @@ impl Subagents {
         });
     }
 
+    /// Whether an Agent call's subagent is yet to start: Antigravity's
+    /// subagents are conversations of their own, told from a new one the
+    /// user starts by coming while the agent launches one.
+    pub fn is_launching(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// The type of subagent the oldest call still to start asked for.
+    pub fn launching_type(&self) -> Option<&str> {
+        self.pending.front().map(|call| call.agent_type.as_str())
+    }
+
     /// A subagent started (SubagentStart), in `cwd`. One starting with
     /// none running, nor any finished one still to be reported, begins a
     /// new batch.
@@ -324,7 +362,12 @@ impl Subagents {
             .position(|(early, ..)| early == id);
         let (description, background) = match early.map(|at| self.launched_early.remove(at)) {
             Some((_, call, background, _)) => (call.description, background),
-            None => (self.pending.pop_front().and_then(|c| c.description), false),
+            // Starting between the agent's turns, it runs in the
+            // background.
+            None => (
+                self.pending.pop_front().and_then(|c| c.description),
+                self.turn_ended.is_some(),
+            ),
         };
         if let Some(existing) = self.find_mut(id) {
             // Resumed (SendMessage to a subagent that finished).
@@ -488,6 +531,29 @@ impl Subagents {
     /// or are being started beside it. The call is already the newest
     /// pending one (`launching`). Once per batch.
     pub fn launch_note(&mut self, agent_type: Option<&str>, isolated: bool) -> Option<String> {
+        self.launch_note_advising(
+            agent_type,
+            isolated,
+            "Give subagents that edit files their own worktree with isolation: \"worktree\" on the Agent call: Impulse lists those worktrees as tasks the user can review and merge.",
+        )
+    }
+
+    /// `launch_note` for Antigravity, whose subagents get a checkout of
+    /// their own by `invoke_subagent`'s `Workspace`.
+    pub fn agy_launch_note(&mut self, agent_type: Option<&str>, isolated: bool) -> Option<String> {
+        self.launch_note_advising(
+            agent_type,
+            isolated,
+            "Give subagents that edit files a checkout of their own with Workspace: \"branch\" on the invoke_subagent call.",
+        )
+    }
+
+    fn launch_note_advising(
+        &mut self,
+        agent_type: Option<&str>,
+        isolated: bool,
+        advice: &str,
+    ) -> Option<String> {
         if isolated || self.told || is_read_only(agent_type.unwrap_or("general-purpose")) {
             return None;
         }
@@ -496,7 +562,7 @@ impl Subagents {
             return None;
         }
         let note = format!(
-            "Impulse: this subagent shares the checkout with {} other subagent{} still running ({}). Subagents editing one checkout at the same time can overwrite each other's changes. Give subagents that edit files their own worktree with isolation: \"worktree\" on the Agent call: Impulse lists those worktrees as tasks the user can review and merge.",
+            "Impulse: this subagent shares the checkout with {} other subagent{} still running ({}). Subagents editing one checkout at the same time can overwrite each other's changes. {advice}",
             others.len(),
             if others.len() == 1 { "" } else { "s" },
             quoted_list(&others),
@@ -963,6 +1029,61 @@ mod tests {
             "Impulse: this subagent shares the checkout with 1 other subagent still running (\"write b\")."
         ));
         assert_eq!(list.launch_note(None, false), None);
+    }
+
+    #[test]
+    fn antigravity_launches_are_told_of_its_own_isolation() {
+        let start = Instant::now();
+        let mut list = Subagents::default();
+        assert!(!list.is_launching());
+        list.launching(Some("write b"), Some("coder"), false);
+        assert!(list.is_launching());
+        assert_eq!(list.launching_type(), Some("coder"));
+        list.started("b", "coder", None, start);
+        assert!(!list.is_launching());
+        list.launching(Some("write c"), None, false);
+        let note = list.agy_launch_note(None, false).unwrap();
+        assert!(note.contains("(\"write b\")"));
+        assert!(note.ends_with("Workspace: \"branch\" on the invoke_subagent call."));
+        assert_eq!(list.agy_launch_note(None, false), None, "once a batch");
+    }
+
+    #[test]
+    fn antigravitys_research_subagents_only_read() {
+        assert!(is_read_only("research"));
+        let mut list = Subagents::default();
+        list.launching(Some("look around"), Some("research"), false);
+        assert_eq!(list.agy_launch_note(Some("research"), false), None);
+        list.started("r", "research", None, Instant::now());
+        assert!(!list.all()[0].edits_shared_checkout());
+    }
+
+    #[test]
+    fn antigravitys_turn_can_end_with_subagents_going_on() {
+        let start = Instant::now();
+        let mut list = Subagents::default();
+        list.launching(Some("write b"), Some("coder"), false);
+        list.started("b", "coder", None, start);
+        list.launching(Some("write c"), Some("coder"), false);
+        // Its Stop isn't fully idle: b runs on, c is yet to start.
+        list.turn_ended_in_background(start + Duration::from_secs(1));
+        assert_eq!(list.running_count(), 1);
+        assert!(list.is_launching(), "c's call is kept for it");
+        list.started("c", "coder", None, start + Duration::from_secs(2));
+        assert_eq!(list.all()[1].description.as_deref(), Some("write c"));
+        assert!(list.all().iter().all(|s| s.background));
+        list.stopped("b", Some("b done"), start + Duration::from_secs(3));
+        list.stopped("c", Some("c done"), start + Duration::from_secs(4));
+        assert_eq!(list.running_count(), 0);
+        assert_eq!(
+            list.awaiting_reports(start + Duration::from_secs(5)),
+            2,
+            "their results are for another turn"
+        );
+        // The agent's next turn takes them.
+        list.new_turn();
+        list.all_reported();
+        assert_eq!(list.awaiting_reports(start + Duration::from_secs(5)), 0);
     }
 
     #[test]

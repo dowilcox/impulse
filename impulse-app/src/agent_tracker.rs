@@ -108,6 +108,13 @@ pub(crate) struct AgentTracker {
     pub composer_focus_pending: bool,
     /// Redraws the toolbelt's elapsed time while it shows.
     pub toolbelt_tick: Option<Task<()>>,
+    /// Notes for Antigravity that its tool events left (a PostToolUse can't
+    /// add one), given at its next call to the model (PreInvocation): by
+    /// conversation, `None` the pane's agent's own, else a subagent's.
+    pub pending_hook_notes: Vec<(Option<String>, String)>,
+    /// Antigravity's subagents: conversations of their own that report
+    /// through the same hooks, which change the subagents, not the agent.
+    pub agy_subagents: HashSet<String>,
 }
 
 impl Default for AgentTracker {
@@ -139,6 +146,8 @@ impl Default for AgentTracker {
             composer: None,
             composer_focus_pending: false,
             toolbelt_tick: None,
+            pending_hook_notes: Vec::new(),
+            agy_subagents: HashSet::new(),
         }
     }
 }
@@ -540,6 +549,8 @@ impl TerminalView {
         tracker.session = None;
         tracker.status_message = None;
         tracker.subagents.clear();
+        tracker.pending_hook_notes.clear();
+        tracker.agy_subagents.clear();
         tracker.tick = None;
         tracker.report_wait = None;
         // Text queued for this agent isn't for whatever runs next.

@@ -221,17 +221,20 @@ pub enum ShellType {
 
 /// How the command lines that take a first prompt and stay interactive
 /// take it: after `--` (Claude Code, Codex, Pi, Oh My Pi), or as the value of
-/// opencode's `--prompt` (its bare argument is the folder to open).
+/// opencode's `--prompt` (its bare argument is the folder to open) or
+/// Antigravity's `--prompt-interactive` (its plain `--prompt` runs one turn
+/// and exits).
 pub fn prompt_argument(agent_id: &str) -> Option<&'static str> {
     match agent_id {
         "claude" | "codex" | "pi" | "omp" => Some("-- "),
         "opencode" => Some("--prompt="),
+        "agy" => Some("--prompt-interactive="),
         _ => None,
     }
 }
 
 /// Agents whose command line takes a first prompt and stays interactive.
-pub const TAKES_PROMPT: [&str; 5] = ["claude", "codex", "opencode", "pi", "omp"];
+pub const TAKES_PROMPT: [&str; 6] = ["claude", "codex", "opencode", "pi", "omp", "agy"];
 
 /// The first terminal's command for a task started with `agent`, with the
 /// brief saved at `brief_path` as its first prompt for the agents whose
@@ -484,6 +487,26 @@ mod tests {
             command(opencode, Some(path), ShellType::Fish).as_deref(),
             Some("opencode --prompt=(command cat '/repo/.git/impulse/tasks/fix it/brief.md' | string collect)")
         );
+        // Antigravity's interactive prompt is an option's value too, so a
+        // brief starting with a dash (or spanning lines) stays one word.
+        let agy = built_in_kind("agy").unwrap();
+        assert_eq!(
+            command(agy, Some(path), ShellType::Zsh).as_deref(),
+            Some(
+                r#"agy --prompt-interactive="$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#
+            )
+        );
+        assert_eq!(
+            command(agy, Some(path), ShellType::Bash).as_deref(),
+            Some(
+                r#"agy --prompt-interactive="$(command cat '/repo/.git/impulse/tasks/fix it/brief.md')""#
+            )
+        );
+        assert_eq!(
+            command(agy, Some(path), ShellType::Fish).as_deref(),
+            Some("agy --prompt-interactive=(command cat '/repo/.git/impulse/tasks/fix it/brief.md' | string collect)")
+        );
+        assert_eq!(command(agy, None, ShellType::Fish).as_deref(), Some("agy"));
         assert!(TAKES_PROMPT.iter().all(|id| prompt_argument(id).is_some()));
     }
 

@@ -1558,6 +1558,186 @@ def check_omp_messages(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Antigravity (agy): Agent Integration replaces an older Impulse's hooks in
+# ~/.gemini/config/hooks.json and adds the MCP server to mcp_config.json
+# (with no env: the terminal's own variables reach it), then removes both.
+# A stand-in agy (agy-agent.mjs) runs those hooks and that server as agy
+# does, reading each answer as strictly as agy: the states (Esc is idle, an
+# error ends the turn), the summary, an edit's note given at the next call
+# to the model, the merge question, a subagent's own conversation that
+# leaves the agent's turn and session alone, a message delivered by its
+# Stop hook and answered from its transcript, and the session to resume.
+
+AGY_CONFIG = HOME / ".gemini" / "config"
+AGY_OUT = HOME / "agy"
+AGY_COMMAND = r"""[ -n "$IMPULSE_CLI" ] && "$IMPULSE_CLI" hook agy || printf '{}\n'"""
+# An older Impulse's hooks: fewer events, so Impulse says they're out of
+# date.
+AGY_OLD_HOOKS = {
+    "impulse": {
+        "SessionStart": [{"type": "command", "command": AGY_COMMAND}],
+        "Stop": [{"type": "command", "command": AGY_COMMAND}],
+    },
+    # Someone else's hook, which answers as agy needs.
+    "lint": {"PostToolUse": [{"matcher": "edit_file", "hooks": [{"type": "command", "command": "printf '{}'"}]}]},
+}
+
+
+def setup_agy() -> None:
+    write(AGY_CONFIG / "hooks.json", json.dumps(AGY_OLD_HOOKS, indent=2))
+    write(AGY_CONFIG / "mcp_config.json", json.dumps({"mcpServers": {"other": {"command": "true"}}}))
+    stand_in = HOME / "bin" / "agy"
+    write(stand_in, (Path(__file__).parent / "agy-agent.mjs").read_text())
+    stand_in.chmod(0o755)
+    AGY_OUT.mkdir(parents=True, exist_ok=True)
+
+
+def agy_sheet(part: str, label: str, apply: bool) -> list[str]:
+    actions = [f"agent-sheet={part}:agy", "sleep=1", f"dump={label}"]
+    if apply:
+        actions += ["agent-sheet-apply", "sleep=1"]
+    else:
+        actions += ["agent-sheet-close", "sleep=1"]
+    return actions
+
+
+AGY_ACTIONS = [
+    "until=prompt", "run=agy idle", f"until=40:file:{AGY_OUT / 'idle.json'}", "sleep=2", "dump=agy-outdated",
+    *agy_sheet("hooks", "agy-hooks-preview", True),
+    *agy_sheet("hooks", "agy-hooks-installed", False),
+    *agy_sheet("mcp", "agy-mcp-preview", True),
+    *agy_sheet("mcp", "agy-mcp-installed", False),
+    # A message for it while it works: its Stop hook delivers it, and the
+    # answer it carries on to is the reply.
+    "until=prompt", "run=agy inbox", f"until=40:file:{AGY_OUT / 'inbox-working'}", "sleep=1",
+    "newtab", "until=prompt",
+    f"run=impulse tasks send --main --wait --timeout 60 'Say hello to the smoke test.' "
+    f"> {AGY_OUT / 'sent.txt'} 2>&1; touch {AGY_OUT / 'sent-done'}",
+    "until=20:sheet", "sheet-button=Send", "sleep=2", "dump=agy-message-waiting",
+    "write-file=~/agy/inbox-go|", f"until=60:file:{AGY_OUT / 'sent-done'}", "sleep=1", "dump=agy-message-answered",
+    "newtab", "until=prompt", "run=agy turn", "until=40:agent:done", f"until=40:file:{AGY_OUT / 'turn.json'}",
+    "sleep=1", "dump=agy-turn",
+    "newtab", "until=prompt", "run=agy merge", f"until=40:file:{AGY_OUT / 'merge.json'}",
+    "until=20:agent:done", "dump=agy-merge",
+    "newtab", "until=prompt", "run=agy canceled", "until=30:agent:working", "dump=agy-canceling",
+    f"until=40:file:{AGY_OUT / 'canceled.json'}", "sleep=1", "dump=agy-canceled",
+    "newtab", "until=prompt", "run=agy failed", f"until=40:file:{AGY_OUT / 'failed.json'}",
+    "until=20:agent:done", "dump=agy-failed",
+    "newtab", "until=prompt", "run=agy subagent", f"until=40:file:{AGY_OUT / 'subagent-ready'}", "sleep=1",
+    "dump=agy-subagent-running",
+    "write-file=~/agy/subagent-go|", f"until=40:file:{AGY_OUT / 'subagent.json'}", "sleep=1",
+    "dump=agy-subagent-done",
+    # A turn that stops with its subagent still running, which a turn of
+    # its own later takes the result of.
+    "newtab", "until=prompt", "run=agy background", f"until=40:file:{AGY_OUT / 'background-waiting'}", "sleep=1",
+    "dump=agy-background-running",
+    "write-file=~/agy/background-go|", f"until=40:file:{AGY_OUT / 'background.json'}", "sleep=1",
+    "dump=agy-background-done",
+    # Removed again: the other hooks and servers stay.
+    *agy_sheet("hooks", "agy-hooks-removing", True),
+    *agy_sheet("mcp", "agy-mcp-removing", True),
+]
+
+
+def check_agy(run) -> None:
+    toasts = toast_messages(run.dump("agy-outdated"))
+    run.expect(any("Antigravity's hooks are out of date" in t for t in toasts),
+               "an agy with an older Impulse's hooks gets the out-of-date note", toasts)
+
+    preview = run.dump("agy-hooks-preview").get("agentSheet") or {}
+    run.expect(preview.get("agent") == "Antigravity" and preview.get("outdated")
+               and preview.get("path", "").endswith("/.gemini/config/hooks.json"),
+               "the sheet offers Antigravity's global hooks, over older ones", preview)
+    installed = run.dump("agy-hooks-installed").get("agentSheet") or {}
+    run.expect(installed.get("installed") is True, "reopened, the hooks are installed", installed)
+    mcp_preview = run.dump("agy-mcp-preview").get("agentSheet") or {}
+    run.expect(mcp_preview.get("path", "").endswith("/.gemini/config/mcp_config.json")
+               and not mcp_preview.get("installed"), "the MCP side edits mcp_config.json", mcp_preview)
+    mcp_installed = run.dump("agy-mcp-installed").get("agentSheet") or {}
+    run.expect(mcp_installed.get("installed") is True, "reopened, the MCP server is installed", mcp_installed)
+
+    def output(mode: str) -> dict:
+        file = AGY_OUT / f"{mode}.json"
+        return json.loads(file.read_text()) if file.exists() else {}
+
+    for mode in ("turn", "merge", "canceled", "failed", "subagent", "background", "inbox"):
+        run.expect(output(mode).get("invalid") == [],
+                   f"every answer is JSON agy accepts ({mode})", output(mode).get("invalid"))
+
+    def stand_in(dump: dict, mode: str) -> dict | None:
+        return next((t for t in surfaces(dump, "terminal")
+                     if f"Antigravity (stand-in): {mode}" in plain(t["transcript"])), None)
+
+    for name, mode, state in (("agy-turn", "turn", "done"), ("agy-merge", "merge", "done"),
+                              ("agy-canceling", "canceled", "working"), ("agy-canceled", "canceled", "idle"),
+                              ("agy-failed", "failed", "done"), ("agy-subagent-running", "subagent", "working"),
+                              ("agy-subagent-done", "subagent", "done"),
+                              ("agy-background-running", "background", "working"),
+                              ("agy-background-done", "background", "done"),
+                              ("agy-message-waiting", "inbox", "working")):
+        found = stand_in(run.dump(name), mode)
+        if run.expect(found is not None and found["agent"] == "agy", f"it's recognized as Antigravity ({name})",
+                      found and found["agent"]):
+            run.expect(found["agentState"] == state, f"its hooks report {state} ({name})", found["agentState"])
+
+    turn = output("turn")
+    found = stand_in(run.dump("agy-turn"), "turn") or {}
+    run.expect(found.get("resume") == "agy --resume 8b0e7c1a-smoke-turn",
+               "the conversation to resume comes from its hooks", found.get("resume"))
+    run.expect("add-trail-photos" in (turn.get("start") or ""),
+               "a new session gets the other tasks' summary as a system message", turn.get("start"))
+    run.expect(turn.get("afterEdit") == {}, "PostToolUse answers {} only", turn.get("afterEdit"))
+    run.expect("src/photos.ts is also changed in the task add-trail-photos" in (turn.get("nextCall") or ""),
+               "the edit's note comes with the next call to the model", turn.get("nextCall"))
+    run.expect("add-trail-photos" in (turn.get("listTasks") or ""),
+               "the MCP server's tools work from the terminal's own environment", turn.get("listTasks"))
+    run.expect(turn.get("stop") == {}, "a Stop with nothing waiting answers {}", turn.get("stop"))
+
+    merge = output("merge").get("merge") or {}
+    run.expect(merge.get("decision") == "force_ask" and "add-trail-photos" in merge.get("reason", ""),
+               "a merge of a busy task's branch is asked about, even if always allowed", merge)
+
+    running = stand_in(run.dump("agy-subagent-running"), "subagent") or {}
+    run.expect([(s["label"], s["running"]) for s in running.get("subagents", [])] == [("write the notes", True)],
+               "the subagent's conversation is followed as a subagent", running.get("subagents"))
+    run.expect(running.get("resume") == "agy --resume 8b0e7c1a-smoke-subagent",
+               "and leaves the agent's session alone", running.get("resume"))
+    done = stand_in(run.dump("agy-subagent-done"), "subagent") or {}
+    run.expect([(s["running"], s["result"]) for s in done.get("subagents", [])] == [(False, "Notes written.")],
+               "its Stop finishes it with its last response", done.get("subagents"))
+    run.expect(done.get("resume") == "agy --resume 8b0e7c1a-smoke-subagent",
+               "the agent's session is still its own", done.get("resume"))
+
+    waiting = stand_in(run.dump("agy-background-running"), "background") or {}
+    run.expect([(s["label"], s["running"]) for s in waiting.get("subagents", [])] == [("survey the code", True)],
+               "a Stop that isn't fully idle leaves its subagent running", waiting.get("subagents"))
+    finished = stand_in(run.dump("agy-background-done"), "background") or {}
+    run.expect([s["running"] for s in finished.get("subagents", [])] == [False]
+               and finished.get("resume") == "agy --resume 8b0e7c1a-smoke-background",
+               "the agent's own turn after it ends fully idle, its session its own",
+               (finished.get("subagents"), finished.get("resume")))
+
+    inbox = output("inbox")
+    first = inbox.get("firstStop") or {}
+    run.expect(first.get("decision") == "continue" and "Say hello to the smoke test." in first.get("reason", ""),
+               "the Stop hook keeps agy going with the waiting message", first)
+    run.expect(inbox.get("secondStop") == {}, "and the turn it carries on ends normally", inbox.get("secondStop"))
+    sent = (AGY_OUT / "sent.txt").read_text() if (AGY_OUT / "sent.txt").exists() else ""
+    run.expect("Hello from Antigravity." in sent, "send --wait answers with the transcript's reply", sent)
+
+    hooks = json.loads((AGY_CONFIG / "hooks.json").read_text())
+    run.expect("impulse" not in hooks and hooks.get("lint") == AGY_OLD_HOOKS["lint"],
+               "Remove takes Impulse's hooks out and keeps the others", hooks)
+    servers = json.loads((AGY_CONFIG / "mcp_config.json").read_text()).get("mcpServers", {})
+    run.expect("impulse" not in servers and "other" in servers,
+               "and Impulse's MCP server, keeping the others", servers)
+    removing = run.dump("agy-mcp-removing").get("agentSheet") or {}
+    added = [line for line in removing.get("diff", []) if line.startswith("- ")]
+    run.expect(added and not any('"env"' in line or "${IMPULSE_SOCKET" in line for line in added),
+               "the server it wrote had no env", added)
+
+
+# ---------------------------------------------------------------------------
 # Messages between agents: a terminal in the main checkout sends the Pi in
 # another tab of it a message (`impulse tasks send --main --wait`), the
 # user allows it, Pi's extension takes it from the inbox (the first time
@@ -2291,6 +2471,11 @@ SCENARIOS = [
                              "events drive states (an approval, Esc), its task tool's subagent is followed as one, "
                              "the summary, notes, the merge question, Impulse's tools, nested omps and resume",
      "session": ONE, "setup": setup_omp, "actions": OMP_ACTIONS, "check": check_omp},
+    {"name": "agy", "about": "Agent Integration replaces older Antigravity hooks and adds its MCP server; the hooks "
+                             "drive states (Esc, an error), the summary, an edit's note at the next model call, the "
+                             "merge question, a subagent's own conversation, a message by its Stop hook, resume, "
+                             "and Remove",
+     "session": ONE, "setup": setup_agy, "actions": AGY_ACTIONS, "check": check_agy},
     {"name": "omp-messages", "about": "impulse tasks send to a stand-in Oh My Pi: delivered through its extension's "
                                       "inbox as a prompt, and its answer comes back as the reply",
      "session": ONE, "setup": setup_omp_messages, "actions": OMP_MESSAGE_ACTIONS, "check": check_omp_messages},

@@ -6,11 +6,12 @@
 //!
 //! Agent hooks are configured for an agent everywhere but only mean
 //! something inside Impulse, so `impulse hook` is silent and successful
-//! outside it, or when Impulse doesn't answer.
+//! outside it, or when Impulse doesn't answer. Antigravity reads every
+//! hook's output, so `impulse hook agy` answers `{}` then.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::Arc;
@@ -24,6 +25,9 @@ use impulse_protocol::{ControlClient, Failure};
 /// The most `impulse open` copies of something that can only be read here
 /// (the editor's own limit).
 const OPEN_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// The most of the end of Antigravity's transcript read for its reply.
+const TRANSCRIPT_TAIL: u64 = 4 * 1024 * 1024;
 
 fn main() {
     let arguments: Vec<String> = std::env::args_os()
@@ -42,6 +46,9 @@ fn main() {
         .map(|dir| dir.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "/".to_string());
     let is_hook = arguments.first().map(String::as_str) == Some("hook");
+    // Antigravity fails a hook whose output isn't JSON it knows: whatever
+    // happens, it gets `{}` at least.
+    let is_agy_hook = is_hook && arguments.get(1).map(String::as_str) == Some("agy");
 
     // `impulse mcp`: serve MCP on stdin/stdout until the agent closes
     // stdin. Outside Impulse it still answers (with no tools), so a server
@@ -62,6 +69,10 @@ fn main() {
     };
     let mut request = match args::request(&arguments, &environment, &cwd, &mut stdin) {
         Ok(request) => request,
+        Err(UsageError { message, .. }) if is_agy_hook => {
+            let _ = writeln!(io::stderr(), "{message}");
+            agy_nothing();
+        }
         Err(UsageError { message, is_help }) => {
             let wants_help = is_help
                 || arguments
@@ -76,6 +87,9 @@ fn main() {
     };
 
     let Some(socket_path) = environment.get(SOCKET_KEY) else {
+        if is_agy_hook {
+            agy_nothing();
+        }
         if is_hook {
             exit(0);
         }
@@ -134,10 +148,26 @@ fn main() {
         }
     }
 
+    // Antigravity's Stop names its transcript: what it said last is the
+    // reply to a message another agent sent it. Read here, where the file
+    // is the agent's (the app may not see the same one).
+    if let Some(path) = request.arguments.remove("transcriptPath") {
+        if !request.arguments.contains_key("message") {
+            if let Some(reply) = transcript_tail(&path)
+                .and_then(|text| args::agy_transcript_reply(&text, BRIEF_LIMIT))
+            {
+                request.arguments.insert("message".into(), reply);
+            }
+        }
+    }
+
     // An `edit` (or a `tasks wait`) waits here until it completes.
     let reply = match ControlClient::new(socket_path.clone()).send(&request) {
         Ok(reply) => reply,
         Err(failure) => {
+            if is_agy_hook {
+                agy_nothing();
+            }
             if is_hook {
                 exit(0);
             }
@@ -149,6 +179,19 @@ fn main() {
             }
         }
     };
+    if is_agy_hook {
+        match reply.message.as_deref().filter(|m| !m.is_empty()) {
+            Some(message) if reply.ok => {
+                say(message);
+                exit(0);
+            }
+            Some(message) => {
+                let _ = writeln!(io::stderr(), "{message}");
+                agy_nothing();
+            }
+            None => agy_nothing(),
+        }
+    }
     if let Some(message) = reply.message.as_deref().filter(|m| !m.is_empty()) {
         if reply.ok {
             say(message);
@@ -157,6 +200,32 @@ fn main() {
         }
     }
     exit(if reply.ok { 0 } else { 1 });
+}
+
+/// Antigravity's hook answer when Impulse has nothing to say.
+fn agy_nothing() -> ! {
+    say("{}");
+    exit(0);
+}
+
+/// The end of a transcript (all of it when it's short enough), from the
+/// first whole line, as text.
+fn transcript_tail(path: &str) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let length = file.metadata().ok()?.len();
+    let start = length.saturating_sub(TRANSCRIPT_TAIL);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut data = Vec::new();
+    file.take(TRANSCRIPT_TAIL).read_to_end(&mut data).ok()?;
+    if start > 0 {
+        // Partway into a line: it starts after the next newline.
+        let first = data.iter().position(|b| *b == b'\n')? + 1;
+        data.drain(..first);
+    }
+    Some(String::from_utf8_lossy(&data).into_owned())
 }
 
 /// A line on standard output.

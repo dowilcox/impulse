@@ -298,7 +298,71 @@ pub mod hook_reply {
         encode(json!({"trusted": if trusted { "yes" } else { "no" }}))
     }
 
+    /// For Antigravity, which reads its hooks' output strictly (a key it
+    /// doesn't know fails the hook): nothing to say.
+    pub fn agy_empty() -> String {
+        "{}".into()
+    }
+
+    /// For Antigravity's SessionStart and PreInvocation: text added to the
+    /// conversation as a system message.
+    pub fn agy_inject_system(text: &str) -> String {
+        encode(json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}))
+    }
+
+    /// For Antigravity's PreToolUse: ask the user before the tool runs,
+    /// even one they always allow, with the reason.
+    pub fn agy_ask(reason: &str) -> String {
+        encode(json!({"decision": "force_ask", "reason": reason}))
+    }
+
+    /// For Antigravity's PreToolUse: stop the tool call, telling the agent
+    /// why.
+    pub fn agy_deny(reason: &str) -> String {
+        encode(json!({"decision": "deny", "reason": reason}))
+    }
+
+    /// For Antigravity's Stop: carry on with `reason` (messages from other
+    /// agents) rather than end the turn.
+    pub fn agy_continue(reason: &str) -> String {
+        encode(json!({"decision": "continue", "reason": reason}))
+    }
+
     fn encode(value: serde_json::Value) -> String {
         json::write(&value, Style::COMPACT)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn parsed(text: &str) -> serde_json::Value {
+            serde_json::from_str(text).unwrap()
+        }
+
+        #[test]
+        fn antigravity_replies_are_only_the_keys_it_knows() {
+            assert_eq!(agy_empty(), "{}");
+            assert_eq!(
+                parsed(&agy_inject_system("Other tasks: fix-parser")),
+                json!({"injectSteps": [{"systemMessage": {"systemMessage": "Other tasks: fix-parser"}}]})
+            );
+            assert_eq!(
+                parsed(&agy_ask("fix-parser is still being worked on")),
+                json!({"decision": "force_ask", "reason": "fix-parser is still being worked on"})
+            );
+            assert_eq!(
+                parsed(&agy_deny("read the file again")),
+                json!({"decision": "deny", "reason": "read the file again"})
+            );
+            assert_eq!(
+                parsed(&agy_continue("Message from Pi: check this")),
+                json!({"decision": "continue", "reason": "Message from Pi: check this"})
+            );
+            // One line, quotes and newlines escaped.
+            let text = agy_continue("a \"b\"\nc");
+            assert!(!text.contains('\n'));
+            assert_eq!(parsed(&text)["reason"], "a \"b\"\nc");
+        }
     }
 }

@@ -52,7 +52,7 @@ If your shell startup files replace `PATH` outright (rather than adding to it), 
 | `impulse workspaces [--json]`                                                           | This window's workspaces: folders, branches, agents, ports.                                     |
 | `impulse workspaces open <folder> [--focus]`, `impulse workspaces close <folder\|name>` | Open a folder as a workspace in the background, or close one (asking first).                    |
 | `impulse editor [--json]`                                                               | The file open in this workspace's editor, its cursor and selection, and the other open files.   |
-| `impulse hook <claude\|codex\|opencode> [event]`                                        | Used by agent hooks (and Impulse's opencode plugin).                                            |
+| `impulse hook <claude\|codex\|opencode\|pi\|omp\|agy> [event]` | Used by agent hooks (and Impulse's opencode plugin and Pi extension).                                                                                             |
 | `impulse mcp`                                                                           | Impulse's MCP server, for agents. See [`impulse mcp`](#impulse-mcp).                            |
 | `impulse help`                                                                          | Print the usage summary. `-h` and `--help` do the same, as does `impulse` alone.                |
 
@@ -365,7 +365,7 @@ Impulse's [MCP server](agents.md#impulses-mcp-server): the agent starts it, and 
 ### `impulse hook`
 
 ```
-impulse hook <claude|codex|opencode|pi|omp> [event]
+impulse hook <claude|codex|opencode|pi|omp|agy> [event]
 impulse hook <pi|omp|opencode> inbox [--ack <id>]
 ```
 
@@ -397,9 +397,21 @@ Impulse's opencode plugin runs it from the terminal opencode is in, names openco
 | `session.execution.succeeded`, `session.execution.interrupted` (not a subagent's) | **Finished**                                                        |                                                                                  |
 | `session.execution.failed` (not a subagent's)                                     | **Finished**, with the error in the notification                    |                                                                                  |
 
-`impulse hook <agent> inbox` is how Impulse's Pi extension (in Pi and Oh My Pi) and opencode plugin wait for [messages from other agents](agents.md#messages-between-agents): it waits up to four minutes and prints the next message for the pane's agent as one line of JSON (`id`, `text`, `mode`: `followUp` or `steer`, `sender`), or nothing. The next call's `--ack <id>` says it was delivered; a message handed out and never acknowledged is handed out again. Codex's and Claude Code's Stop hooks get waiting messages in their answer instead: `{"decision": "block", "reason": "<the message>"}`, which keeps the agent going.
+Antigravity's hooks (`impulse hook agy`) pass its hook input as camelCase JSON on standard input, the event in `hookEventName` and the conversation in `conversationId`. Antigravity accepts only answers it knows, so `impulse hook agy` always prints a JSON object, `{}` when it has nothing to say (outside Impulse and when Impulse can't be reached too), and exits with status 0:
 
-Outside an Impulse terminal, or when Impulse isn't running, `impulse hook` does nothing and exits with status 0, so the hooks never get in the agent's way. See [Agents](agents.md#agent-hooks).
+| Antigravity event                           | Effect on the pane's agent                                                                                     | Impulse answers                                                                                                            |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `SessionStart`                              | **Idle**                                                                                                       | The other tasks' summary, as a system message (`injectSteps`)                                                              |
+| `PreInvocation`                             | **Working**, at the turn's first call to the model (`invocationNum` 0); later calls change nothing              | Notes held from the tools since the last call, as a system message                                                         |
+| `PreToolUse` (shell, edits, subagents)      | No change                                                                                                      | `{"decision": "force_ask", …}` before a merge of a branch a task is still on; `{"decision": "deny", …}` for a clashing edit |
+| `PostToolUse` (shell, edits, subagents)     | No change                                                                                                      | `{}`: notes about shared files and dependencies wait for the next `PreInvocation`                                           |
+| `Stop`                                      | **Finished**; **Idle** for `USER_CANCELED`; **Finished** with the error for `ERROR` and the `MAX_…` limits      | `{"decision": "continue", "reason": "<the message>"}` when a message waits for it                                           |
+
+A conversation an `invoke_subagent` call started reports through the same hooks; Impulse takes its events as the subagent's. At `Stop`, `impulse hook agy` reads the turn's last response from the end of the conversation's `transcriptPath` (at most 4 MB of it) as the reply to a message.
+
+`impulse hook <agent> inbox` is how Impulse's Pi extension (in Pi and Oh My Pi) and opencode plugin wait for [messages from other agents](agents.md#messages-between-agents): it waits up to four minutes and prints the next message for the pane's agent as one line of JSON (`id`, `text`, `mode`: `followUp` or `steer`, `sender`), or nothing. The next call's `--ack <id>` says it was delivered; a message handed out and never acknowledged is handed out again. Codex's and Claude Code's Stop hooks get waiting messages in their answer instead: `{"decision": "block", "reason": "<the message>"}`, which keeps the agent going (Antigravity's: `{"decision": "continue", …}`).
+
+Outside an Impulse terminal, or when Impulse isn't running, `impulse hook` does nothing (for Antigravity, prints `{}`) and exits with status 0, so the hooks never get in the agent's way. See [Agents](agents.md#agent-hooks).
 
 ## Inside tmux or screen
 

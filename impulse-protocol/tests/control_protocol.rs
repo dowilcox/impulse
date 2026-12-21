@@ -205,6 +205,115 @@ fn oh_my_pi_events_read_stdin_and_name_its_subagents() {
 }
 
 #[test]
+fn antigravity_hooks_read_their_camel_case_input() {
+    let common = r#""conversationId":"8b0e7c1a-4f2d","cwd":"/repo","transcriptPath":"/home/me/.gemini/t.jsonl","workspacePaths":["/repo"],"modelName":"gemini-3-pro","lastUserInput":"fix it""#;
+    let hook = |json: String| parse_stdin(&["hook", "agy"], &json).unwrap();
+    let start = hook(format!(r#"{{"hookEventName":"SessionStart",{common}}}"#));
+    assert_eq!(start.argument("agent"), Some("agy"));
+    assert_eq!(start.argument("event"), Some("SessionStart"));
+    assert_eq!(start.argument("session"), Some("8b0e7c1a-4f2d"));
+    assert_eq!(start.argument("hookCwd"), Some("/repo"));
+    // Only a Stop's transcript is read.
+    assert_eq!(start.argument("transcriptPath"), None);
+
+    // 64-bit numbers may come as strings.
+    let first = hook(format!(
+        r#"{{"hookEventName":"PreInvocation","invocationNum":0,"initialNumSteps":4,{common}}}"#
+    ));
+    assert_eq!(first.argument("invocation"), Some("0"));
+    let later = hook(format!(
+        r#"{{"hookEventName":"PreInvocation","invocationNum":"2",{common}}}"#
+    ));
+    assert_eq!(later.argument("invocation"), Some("2"));
+
+    let shell = hook(format!(
+        r#"{{"hookEventName":"PreToolUse","toolCall":{{"id":"t1","name":"run_command","args":{{"CommandLine":"git merge upgrade","Cwd":"/repo"}}}},"stepIdx":3,{common}}}"#
+    ));
+    assert_eq!(shell.argument("tool"), Some("run_command"));
+    assert_eq!(shell.argument("toolCommand"), Some("git merge upgrade"));
+    let edit = hook(format!(
+        r#"{{"hookEventName":"PostToolUse","toolCall":{{"id":"t2","name":"edit_file","args":{{"Path":"src/a.ts"}}}},{common}}}"#
+    ));
+    assert_eq!(edit.argument("toolFile"), Some("/repo/src/a.ts"));
+    let write = hook(format!(
+        r#"{{"hookEventName":"PostToolUse","toolCall":{{"name":"write_to_file","args":{{"TargetFile":"/repo/b.md"}}}},{common}}}"#
+    ));
+    assert_eq!(write.argument("toolFile"), Some("/repo/b.md"));
+
+    let shared = hook(format!(
+        r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"invoke_subagent","args":{{"Role":"write the parser","TypeName":"coder","Workspace":"inherit"}}}},{common}}}"#
+    ));
+    assert_eq!(shared.argument("toolDescription"), Some("write the parser"));
+    assert_eq!(shared.argument("toolSubagentType"), Some("coder"));
+    assert_eq!(shared.argument("toolIsolated"), None);
+    for workspace in ["branch", "share"] {
+        let own = hook(format!(
+            r#"{{"hookEventName":"PreToolUse","toolCall":{{"name":"invoke_subagent","args":{{"Role":"r","Workspace":"{workspace}"}}}},{common}}}"#
+        ));
+        assert_eq!(own.argument("toolIsolated"), Some("1"));
+    }
+
+    // A Stop: why it ended, and where its reply is when there's no error.
+    let stop = hook(format!(
+        r#"{{"hookEventName":"Stop","executionNum":1,"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":true,{common}}}"#
+    ));
+    assert_eq!(stop.argument("termination"), Some("NO_TOOL_CALL"));
+    assert_eq!(
+        stop.argument("transcriptPath"),
+        Some("/home/me/.gemini/t.jsonl")
+    );
+    assert_eq!(stop.argument("stopHookActive"), Some("1"));
+    assert_eq!(stop.argument("fullyIdle"), Some("1"));
+    assert_eq!(stop.argument("message"), None);
+    let failed = hook(format!(
+        r#"{{"hookEventName":"Stop","terminationReason":"ERROR","error":"429: quota exhausted",{common}}}"#
+    ));
+    assert_eq!(failed.argument("message"), Some("429: quota exhausted"));
+    assert_eq!(failed.argument("transcriptPath"), None);
+
+    assert!(run(&["hook", "agy"], "/repo", Some("{}"))
+        .unwrap_err()
+        .message
+        .contains("agy"));
+}
+
+#[test]
+fn antigravity_replies_come_from_the_transcript() {
+    let transcript = [
+        r#"{"type":"USER_INPUT","content":"first"}"#,
+        r#"{"type":"PLANNER_RESPONSE","content":"old answer"}"#,
+        r#"{"type":"USER_INPUT","content":"check the parser"}"#,
+        r#"{"type":"PLANNER_RESPONSE","content":"Looking."}"#,
+        r#"{"type":"TOOL_RESULT","content":"…"}"#,
+        r#"{"type":"PLANNER_RESPONSE","content":"The parser is fine."}"#,
+        r#"{"type":"PLANNER_RESPONSE","content":""}"#,
+        "not json",
+    ]
+    .join("\n");
+    assert_eq!(
+        args::agy_transcript_reply(&transcript, BRIEF_LIMIT).as_deref(),
+        Some("The parser is fine.")
+    );
+    // A new prompt with no response yet: nothing to reply with.
+    let pending = format!(
+        "{transcript}\n{}",
+        r#"{"type":"USER_INPUT","content":"and?"}"#
+    );
+    assert_eq!(args::agy_transcript_reply(&pending, BRIEF_LIMIT), None);
+    // Long replies are cut at a character's edge.
+    let long = format!(
+        r#"{{"type":"PLANNER_RESPONSE","content":"{}"}}"#,
+        "é".repeat(20)
+    );
+    assert_eq!(args::agy_transcript_reply(&long, 5).as_deref(), Some("éé"));
+    let parts = r#"{"type":"PLANNER_RESPONSE","content":[{"text":"a"},"b"]}"#;
+    assert_eq!(
+        args::agy_transcript_reply(parts, BRIEF_LIMIT).as_deref(),
+        Some("ab")
+    );
+}
+
+#[test]
 fn tool_hooks_carry_the_tool_and_what_it_acts_on() {
     let bash = parse_stdin(
         &["hook", "claude"],

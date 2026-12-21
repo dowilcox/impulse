@@ -1,13 +1,27 @@
 //! What agents' hook events mean to Impulse: Claude Code's hook events,
-//! Codex's notify, and the events Impulse's opencode plugin and Pi
+//! Codex's notify, the events Impulse's opencode plugin and Pi
 //! extension send (Pi's, and Oh My Pi's through the same extension, under
-//! Claude Code's names where they mean the same). An event may change the
+//! Claude Code's names where they mean the same), and Antigravity's (`agy`)
+//! hooks, which share Claude Code's names but for `PreInvocation`, its call
+//! to the model. An event may change the
 //! agent's state, and Claude Code, the opencode plugin and the Pi
 //! extension also read what Impulse answers (a summary of the other tasks,
 //! notes about shared files and dependencies, a question before a risky
 //! merge, and for Pi whether to trust the folder).
 
 use super::state_machine::AgentHook;
+
+/// What an event says beyond its name, where its meaning depends on it:
+/// Antigravity's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Details<'a> {
+    /// Antigravity's `PreInvocation`: which call to the model this is in
+    /// the turn (0: the user's prompt; more: after a tool ran).
+    pub invocation: Option<u64>,
+    /// Antigravity's `Stop`: why the turn ended (`NO_TOOL_CALL`,
+    /// `USER_CANCELED`, `ERROR`, `MAX_INVOCATIONS`, …).
+    pub termination: Option<&'a str>,
+}
 
 /// The state change `event` reports; `None` for events that don't change
 /// it (tools starting, subagents, compaction, a session's summary). A Stop
@@ -19,6 +33,20 @@ pub fn hook(
     tool: Option<&str>,
     message: Option<&str>,
 ) -> Option<AgentHook> {
+    hook_with(agent, event, tool, message, Details::default())
+}
+
+/// `hook`, with what the event says beyond its name.
+pub fn hook_with(
+    agent: Option<&str>,
+    event: &str,
+    tool: Option<&str>,
+    message: Option<&str>,
+    details: Details,
+) -> Option<AgentHook> {
+    if agent == Some("agy") {
+        return agy_hook(event, tool, message, details);
+    }
     let message = || message.unwrap_or("").to_string();
     match event {
         "SessionStart" => return Some(AgentHook::SessionStarted),
@@ -70,6 +98,58 @@ pub fn hook(
     })
 }
 
+/// Antigravity's events. A turn starts at its first call to the model
+/// (`PreInvocation` 0; there's no prompt event) and each later call follows
+/// a tool; its Stop says why the turn ended, a Stop for Esc included.
+fn agy_hook(
+    event: &str,
+    tool: Option<&str>,
+    message: Option<&str>,
+    details: Details,
+) -> Option<AgentHook> {
+    Some(match event {
+        "SessionStart" => AgentHook::SessionStarted,
+        "PreInvocation" if agy_starts_turn(event, details.invocation) => AgentHook::PromptSubmitted,
+        "PreInvocation" => AgentHook::UsedTool(None),
+        "PostToolUse" => AgentHook::UsedTool(tool.map(String::from)),
+        "Stop" => match details.termination.unwrap_or("") {
+            "USER_CANCELED" => AgentHook::Interrupted,
+            reason if agy_failed(reason) => AgentHook::Failed(
+                message
+                    .filter(|m| !m.trim().is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| agy_failure(reason)),
+            ),
+            _ => AgentHook::Stopped,
+        },
+        _ => return None,
+    })
+}
+
+/// Whether Antigravity's `event` starts the user's turn: its first call to
+/// the model (`invocationNum` 0, or not said).
+pub fn agy_starts_turn(event: &str, invocation: Option<u64>) -> bool {
+    event == "PreInvocation" && invocation.unwrap_or(0) == 0
+}
+
+/// Whether a Stop's `terminationReason` is a failure: an error, or one of
+/// the limits that cut a turn short.
+fn agy_failed(reason: &str) -> bool {
+    reason == "ERROR" || reason.starts_with("MAX_")
+}
+
+/// What a failed turn's reason says, for its error when the Stop has none.
+fn agy_failure(reason: &str) -> String {
+    match reason {
+        "ERROR" => "Antigravity stopped with an error".into(),
+        "MAX_INVOCATIONS" | "MAX_FORCED_INVOCATIONS" => {
+            "Antigravity reached its limit of model calls for one turn".into()
+        }
+        "MAX_TOKEN_BUDGET_EXCEEDED" => "Antigravity ran out of its token budget".into(),
+        other => format!("Antigravity stopped: {other}"),
+    }
+}
+
 /// The name of an agent Impulse's Pi extension reports for: Pi, or Oh My
 /// Pi (`omp`, Pi's fork, which loads the same extension).
 fn pi_like(agent: Option<&str>) -> Option<&'static str> {
@@ -102,6 +182,9 @@ pub enum Reply {
     /// Whether Pi loads the folder's own extensions and settings: yes in a
     /// folder Impulse trusts, no in one it keeps restricted.
     ProjectTrust,
+    /// Antigravity's call to the model: the notes its tool events left
+    /// (it can't take one after a tool), added to the conversation now.
+    FlushPendingNotes,
 }
 
 /// Claude Code's tool that starts a subagent (`Task` in older versions).
@@ -123,11 +206,30 @@ pub const PI_EDIT_TOOLS: [&str; 2] = ["edit", "write"];
 /// Pi's shell tool (Oh My Pi's too).
 pub const PI_SHELL_TOOL: &str = "bash";
 
+/// Antigravity's tools that edit files: `Path` names the file of the first
+/// two, `TargetFile` the others'.
+pub const AGY_EDIT_TOOLS: [&str; 5] = [
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+];
+
+/// Antigravity's shell tool (`CommandLine`).
+pub const AGY_SHELL_TOOL: &str = "run_command";
+
+/// Antigravity's tool that starts a subagent, a conversation of its own
+/// (`Role`, `TypeName`, and `Workspace`: "inherit" its agent's checkout,
+/// "branch" or "share" one of its own).
+pub const AGY_SUBAGENT_TOOL: &str = "invoke_subagent";
+
 /// Whether `agent`'s `tool` starts a subagent.
 pub fn starts_subagent(agent: Option<&str>, tool: Option<&str>) -> bool {
     match (agent, tool) {
         (Some("claude"), Some(tool)) => CLAUDE_SUBAGENT_TOOLS.contains(&tool),
         (Some("opencode"), Some(tool)) => tool == OPENCODE_SUBAGENT_TOOL,
+        (Some("agy"), Some(tool)) => tool == AGY_SUBAGENT_TOOL,
         _ => false,
     }
 }
@@ -138,6 +240,7 @@ pub fn edits_files(agent: Option<&str>, tool: Option<&str>) -> bool {
         (Some("claude"), Some(tool)) => CLAUDE_EDIT_TOOLS.contains(&tool),
         (Some("opencode"), Some(tool)) => OPENCODE_EDIT_TOOLS.contains(&tool),
         (Some("pi" | "omp"), Some(tool)) => PI_EDIT_TOOLS.contains(&tool),
+        (Some("agy"), Some(tool)) => AGY_EDIT_TOOLS.contains(&tool),
         _ => false,
     }
 }
@@ -152,7 +255,9 @@ pub fn reads_plugin_replies(agent: Option<&str>) -> bool {
 /// The Claude Code hook event an event of `agent`'s stands for, as far as
 /// its subagents go: opencode's plugin reports the same moments under
 /// opencode's names (a turn's end is its session's execution ending, a
-/// subagent's start and stop its child session's).
+/// subagent's start and stop its child session's). Antigravity's are
+/// Claude Code's but for its turn's start, a `PreInvocation` that only
+/// `agy_starts_turn` tells from the others: the caller's to name.
 pub fn subagent_event<'a>(agent: Option<&str>, event: &'a str) -> &'a str {
     if agent != Some("opencode") {
         return event;
@@ -221,6 +326,20 @@ pub fn reply(agent: Option<&str>, event: &str, tool: Option<&str>) -> Option<Rep
             Some(Reply::BeforeEdit)
         }
         ("omp", "SubagentStart", _) => Some(Reply::SubagentStarted),
+        // Antigravity: a SessionStart or PreInvocation adds text to the
+        // conversation, a PreToolUse asks or denies, and a PostToolUse can
+        // only leave its note for the next PreInvocation.
+        ("agy", "SessionStart", _) => Some(Reply::SessionSummary),
+        ("agy", "PreInvocation", _) => Some(Reply::FlushPendingNotes),
+        ("agy", "PostToolUse", Some(tool)) if AGY_EDIT_TOOLS.contains(&tool) => {
+            Some(Reply::EditedFile)
+        }
+        ("agy", "PostToolUse", Some(AGY_SHELL_TOOL)) => Some(Reply::RanShell),
+        ("agy", "PreToolUse", Some(AGY_SHELL_TOOL)) => Some(Reply::BeforeShell),
+        ("agy", "PreToolUse", Some(tool)) if AGY_EDIT_TOOLS.contains(&tool) => {
+            Some(Reply::BeforeEdit)
+        }
+        ("agy", "PreToolUse", Some(AGY_SUBAGENT_TOOL)) => Some(Reply::BeforeSubagent),
         _ => None,
     }
 }
@@ -405,6 +524,111 @@ mod tests {
         assert_eq!(omp("PreToolUse", Some("edit")), Some(Reply::BeforeEdit));
         assert_eq!(omp("SubagentStart", None), Some(Reply::SubagentStarted));
         assert_eq!(omp("PostToolUse", Some("eval")), None);
+    }
+
+    #[test]
+    fn antigravity_turns_start_at_the_first_model_call_and_say_how_they_end() {
+        let agy = |event, invocation, termination, message| {
+            hook_with(
+                Some("agy"),
+                event,
+                None,
+                message,
+                Details {
+                    invocation,
+                    termination,
+                },
+            )
+        };
+        assert_eq!(
+            agy("SessionStart", None, None, None),
+            Some(AgentHook::SessionStarted)
+        );
+        assert_eq!(
+            agy("PreInvocation", Some(0), None, None),
+            Some(AgentHook::PromptSubmitted)
+        );
+        assert_eq!(
+            agy("PreInvocation", Some(3), None, None),
+            Some(AgentHook::UsedTool(None))
+        );
+        assert_eq!(
+            agy("Stop", None, Some("NO_TOOL_CALL"), Some("Done.")),
+            Some(AgentHook::Stopped)
+        );
+        assert_eq!(agy("Stop", None, None, None), Some(AgentHook::Stopped));
+        assert_eq!(
+            agy("Stop", None, Some("USER_CANCELED"), None),
+            Some(AgentHook::Interrupted)
+        );
+        assert_eq!(
+            agy("Stop", None, Some("ERROR"), Some("429: quota exhausted")),
+            Some(AgentHook::Failed("429: quota exhausted".into()))
+        );
+        assert_eq!(
+            agy("Stop", None, Some("MAX_TOKEN_BUDGET_EXCEEDED"), None),
+            Some(AgentHook::Failed(
+                "Antigravity ran out of its token budget".into()
+            ))
+        );
+        assert_eq!(
+            agy("Stop", None, Some("MAX_INVOCATIONS"), None),
+            Some(AgentHook::Failed(
+                "Antigravity reached its limit of model calls for one turn".into()
+            ))
+        );
+        assert_eq!(
+            hook(Some("agy"), "PostToolUse", Some("run_command"), None),
+            Some(AgentHook::UsedTool(Some("run_command".into())))
+        );
+        // A tool starting changes nothing; Claude Code's prompt event isn't
+        // Antigravity's.
+        assert_eq!(
+            hook(Some("agy"), "PreToolUse", Some("edit_file"), None),
+            None
+        );
+        assert_eq!(hook(Some("agy"), "UserPromptSubmit", None, None), None);
+        // PreInvocation means nothing from other agents.
+        assert_eq!(hook(Some("claude"), "PreInvocation", None, None), None);
+        assert!(agy_starts_turn("PreInvocation", Some(0)));
+        assert!(!agy_starts_turn("PreInvocation", Some(1)));
+        assert!(!agy_starts_turn("SessionStart", Some(0)));
+    }
+
+    #[test]
+    fn antigravity_gets_answers_for_its_tools() {
+        let agy = |event, tool| reply(Some("agy"), event, tool);
+        assert_eq!(agy("SessionStart", None), Some(Reply::SessionSummary));
+        assert_eq!(agy("PreInvocation", None), Some(Reply::FlushPendingNotes));
+        for tool in AGY_EDIT_TOOLS {
+            assert_eq!(agy("PostToolUse", Some(tool)), Some(Reply::EditedFile));
+            assert_eq!(agy("PreToolUse", Some(tool)), Some(Reply::BeforeEdit));
+            assert!(edits_files(Some("agy"), Some(tool)));
+        }
+        assert_eq!(
+            agy("PostToolUse", Some("run_command")),
+            Some(Reply::RanShell)
+        );
+        assert_eq!(
+            agy("PreToolUse", Some("run_command")),
+            Some(Reply::BeforeShell)
+        );
+        assert_eq!(
+            agy("PreToolUse", Some("invoke_subagent")),
+            Some(Reply::BeforeSubagent)
+        );
+        assert_eq!(agy("PostToolUse", Some("invoke_subagent")), None);
+        assert_eq!(agy("Stop", None), None);
+        assert_eq!(agy("PostToolUse", Some("view_file")), None);
+        // Claude Code's tool names aren't Antigravity's.
+        assert_eq!(agy("PreToolUse", Some("Bash")), None);
+        assert!(starts_subagent(Some("agy"), Some("invoke_subagent")));
+        assert!(!starts_subagent(Some("claude"), Some("invoke_subagent")));
+        assert!(!edits_files(Some("agy"), Some("Edit")));
+        // Its answers are its own JSON, not the plugins'.
+        assert!(!reads_plugin_replies(Some("agy")));
+        assert_eq!(subagent_event(Some("agy"), "Stop"), "Stop");
+        assert_eq!(reply(Some("claude"), "PreInvocation", None), None);
     }
 
     #[test]
