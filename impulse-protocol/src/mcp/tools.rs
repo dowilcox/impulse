@@ -156,10 +156,11 @@ fn tasks() -> Vec<McpTool> {
             "Wait until no agent is working (or waiting for input) in a task or the main checkout, and every \
              message sent to it is answered, so its branch has stopped moving before you merge it, or a reply to \
              your send_to_task is in. Answers when that happens or when timeout_seconds pass, saying which, with \
-             each agent's state (finished, idle, needs input); call it again to keep waiting. Give several in \
-             `tasks` to wait for whichever stops first. A task in another repository is named by its folder's \
-             absolute path (as list_workspaces shows it), and so is another repository's main checkout. It \
-             doesn't wait on an agent that is itself waiting on you: then it answers at once and says so.",
+             each agent's state (finished, idle, needs input); call it again to keep waiting, and keep \
+             timeout_seconds below your MCP client's own request timeout (for example under 180s in agy). Give \
+             several in `tasks` to wait for whichever stops first. A task in another repository is named by its \
+             folder's absolute path (as list_workspaces shows it), and so is another repository's main checkout. \
+             It doesn't wait on an agent that is itself waiting on you: then it answers at once and says so.",
         )
         .property("task", string(TASK))
         .property(

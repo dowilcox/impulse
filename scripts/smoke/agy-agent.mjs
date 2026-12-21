@@ -21,7 +21,7 @@
 //                 file, waits for ~/agy/subagent-go, and finishes; the
 //                 agent's turn and session are its own throughout
 //   agy background  invoke_subagent, and the turn stops while the subagent
-//                 runs on (fullyIdle: false); once ~/agy/background-go
+//                 runs on (proto3-omitted fullyIdle); once ~/agy/background-go
 //                 appears it finishes, and a turn of the agent's own
 //                 takes its result and ends fully idle
 //   agy inbox     a prompt that works until ~/agy/inbox-go appears: its
@@ -185,7 +185,9 @@ if (mode === "turn") {
   result.stop = hook("Stop", { executionNum: 1, terminationReason: "NO_TOOL_CALL", fullyIdle: true });
   console.log("Done.");
 } else if (mode === "merge") {
-  result.merge = hook("PreToolUse", tool("run_command", { CommandLine: "git merge add-trail-photos" }));
+  const mergeCmd = tool("run_command", { CommandLine: "git merge add-trail-photos" });
+  result.merge = hook("PreToolUse", mergeCmd);
+  hook("PostToolUse", mergeCmd);
   say("PLANNER_RESPONSE", "Merged.");
   hook("Stop", { terminationReason: "NO_TOOL_CALL", fullyIdle: true });
   console.log("Done.");
@@ -225,16 +227,17 @@ if (mode === "turn") {
   hook("PreToolUse", call);
   const child = `${conversation}-child`;
   hook("SessionStart", {}, child);
-  hook("PreInvocation", { invocationNum: 0 }, child);
+  // Proto3 omits invocationNum when 0 and fullyIdle when false.
+  hook("PreInvocation", {}, child);
   hook("PostToolUse", call);
   say("PLANNER_RESPONSE", "The subagent is surveying the code.");
-  result.firstStop = hook("Stop", { terminationReason: "NO_TOOL_CALL", fullyIdle: false });
+  result.firstStop = hook("Stop", { terminationReason: "NO_TOOL_CALL" });
   writeFileSync(join(out, "background-waiting"), "");
   while (!existsSync(join(out, "background-go"))) await pause(0.5);
   result.childStop = hook("Stop", { terminationReason: "NO_TOOL_CALL", fullyIdle: true }, child);
   writeFileSync(join(out, "background-child-done"), "");
   // Antigravity hands the result to a turn of the agent's own.
-  hook("PreInvocation", { invocationNum: 0 });
+  hook("PreInvocation", {});
   say("PLANNER_RESPONSE", "The survey is in.");
   result.stop = hook("Stop", { terminationReason: "NO_TOOL_CALL", fullyIdle: true });
   console.log("Done.");
