@@ -2,6 +2,16 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.8.1
+
+Layout, alignment, and typography polish for the Agents popover.
+
+### Improvements
+
+- **Roomier, better-aligned Agents popover**: Widened the inbox body from `390px` to `450px`, tightened outer popover padding (`13px` → `8px`), and increased list `max_h` from `340px` to `400px`. Inline **Compose**, **Review**, and **Finish** buttons now appear in a floating opaque pill on the selected/hovered row instead of reserving hidden width on every row, keeping timestamps aligned along a clean right edge.
+- **Readable titles, metadata, and subtitles**: Removed the `150px` cap on workspace names so titles only middle-ellipsis when overflowing, kept the agent badge right beside the workspace name with a right-aligned elapsed timestamp, harmonized line 2 metadata (`status · N turns · +added −removed`) in `UI_FONT` at `10.5px` using a compact diff stat helper, and moved `task_brief` (stripping any redundant leading `Goal: `) onto its own line. Brief-less rows fall back to `tab_title` when it differs from the workspace and agent names to tell duplicate `Scratch` rows apart.
+- **Header status summary**: Added waiting/working counts next to **Agents** in the popover header (for example, `1 waiting · 4 working`).
+
 ## 1.8.0
 
 A major UI and workflow upgrade across split panes, the editor, project search, git review and history, and multi-agent orchestration.
