@@ -1078,8 +1078,8 @@ fn inbox(
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .flex_1()
                                         .min_w_0()
+                                        .flex_shrink(1.)
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis_middle()
@@ -1104,6 +1104,7 @@ fn inbox(
                                         .text_color(hsla(p.text_secondary))
                                         .child(agent.agent_name.clone()),
                                 )
+                                .child(div().flex_1().min_w(px(4.)))
                                 .child(
                                     div()
                                         .flex_none()
@@ -1120,8 +1121,8 @@ fn inbox(
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .flex_1()
                                         .min_w_0()
+                                        .flex_shrink(1.)
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis()
