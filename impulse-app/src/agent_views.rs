@@ -1248,7 +1248,11 @@ fn inbox(
                                             cx.stop_propagation();
                                             state.dismiss(window, cx);
                                             let _ = finish_workbench.update(cx, |w, cx| {
-                                                w.open_finish_task(Some(workspace_index), window, cx)
+                                                w.open_finish_task(
+                                                    Some(workspace_index),
+                                                    window,
+                                                    cx,
+                                                )
                                             });
                                         },
                                     )),
@@ -1531,7 +1535,10 @@ mod tests {
             row_subtitle(None, "Fix login CSS", "Scratch", "Claude Code"),
             Some("Fix login CSS".to_string())
         );
-        assert_eq!(row_subtitle(None, "Scratch", "Scratch", "Claude Code"), None);
+        assert_eq!(
+            row_subtitle(None, "Scratch", "Scratch", "Claude Code"),
+            None
+        );
         assert_eq!(
             row_subtitle(None, "claude code", "Scratch", "Claude Code"),
             None
