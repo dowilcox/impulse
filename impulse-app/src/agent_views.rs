@@ -71,6 +71,77 @@ fn ago(since: Instant) -> String {
     }
 }
 
+/// Remove a redundant leading `"Goal: "` prefix (case-insensitive) for display.
+fn clean_task_brief(brief: &str) -> Option<&str> {
+    let trimmed = brief.trim();
+    let stripped = if trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("goal:"))
+        && (trimmed.len() == 5 || trimmed[5..].starts_with(|c: char| c.is_whitespace()))
+    {
+        trimmed[5..].trim_start()
+    } else {
+        trimmed
+    };
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+/// Line-3 subtitle for an inbox row: the cleaned task brief when present,
+/// otherwise the tab title if it adds information beyond the workspace and
+/// agent names (e.g. disambiguating multiple `Scratch` rows).
+fn row_subtitle(
+    task_brief: Option<&str>,
+    tab_title: &str,
+    workspace_name: &str,
+    agent_name: &str,
+) -> Option<String> {
+    if let Some(brief) = task_brief.and_then(clean_task_brief) {
+        return Some(brief.to_string());
+    }
+    let tab = tab_title.trim();
+    if !tab.is_empty()
+        && !tab.eq_ignore_ascii_case(workspace_name.trim())
+        && !tab.eq_ignore_ascii_case(agent_name.trim())
+    {
+        return Some(tab.to_string());
+    }
+    None
+}
+
+/// Compact summary shown next to `"Agents"` in the inbox header.
+fn header_summary(waiting: usize, working: usize) -> Option<String> {
+    match (waiting, working) {
+        (0, 0) => None,
+        (w, 0) => Some(format!("{w} waiting")),
+        (0, r) => Some(format!("{r} working")),
+        (w, r) => Some(format!("{w} waiting · {r} working")),
+    }
+}
+
+/// Compact diff stat matching the inbox row's `UI_FONT` metadata typography.
+fn compact_diff_stat(added: usize, removed: usize, p: &ChromePalette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(3.))
+        .font_family(crate::workbench::UI_FONT)
+        .text_size(px(10.5))
+        .when(added > 0 || removed == 0, |d| {
+            d.child(
+                div()
+                    .text_color(hsla(p.git_added))
+                    .child(format!("+{added}")),
+            )
+        })
+        .when(removed > 0, |d| {
+            d.child(
+                div()
+                    .text_color(hsla(p.git_deleted))
+                    .child(format!("\u{2212}{removed}")),
+            )
+        })
+}
+
 /// How often what says how long ago something was is drawn again, while it's
 /// on screen.
 pub(crate) const AGES_STEP: std::time::Duration = std::time::Duration::from_secs(30);
@@ -905,7 +976,7 @@ fn inbox(
         .flex_col()
         .gap(px(2.))
         .py(px(4.))
-        .max_h(px(340.))
+        .max_h(px(400.))
         .overflow_y_scroll()
         .track_scroll(&scroll);
     for (index, agent) in agents.iter().enumerate() {
@@ -919,7 +990,6 @@ fn inbox(
         );
         let (compose_terminal, review_terminal) = (terminal.clone(), terminal.clone());
         let workspace_index = agent.workspace_index;
-        let show_actions_always = agent.state.wants_user() || is_selected;
 
         let status_line = [
             state_label(agent.state).to_string(),
@@ -929,6 +999,13 @@ fn inbox(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" · ");
+
+        let subtitle = row_subtitle(
+            agent.task_brief.as_deref(),
+            &agent.tab_title,
+            &agent.workspace_name,
+            &agent.agent_name,
+        );
 
         let inline_action =
             |btn_id: (&'static str, usize), glyph: &'static str, tip: &'static str| {
@@ -940,7 +1017,6 @@ fn inbox(
                     .justify_center()
                     .size(px(22.))
                     .rounded(px(4.))
-                    .bg(hsla(p.raised))
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .tooltip(move |window, cx| {
@@ -956,10 +1032,10 @@ fn inbox(
                 .group("agent-row")
                 .relative()
                 .flex()
-                .items_center()
+                .items_start()
                 .gap(px(8.))
                 .min_h(px(44.))
-                .py(px(5.))
+                .py(px(6.))
                 .px(px(10.))
                 .child(crate::workbench_chrome::row_background(
                     is_selected,
@@ -978,11 +1054,15 @@ fn inbox(
                     let _ = reveal_workbench
                         .update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
                 }))
-                .child(div().w(px(18.)).flex().justify_center().child(agent_glyph(
-                    agent.state,
-                    14.,
-                    p,
-                )))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .pt(px(2.))
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .child(agent_glyph(agent.state, 14., p)),
+                )
                 .child(
                     div()
                         .flex()
@@ -994,12 +1074,12 @@ fn inbox(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.))
+                                .gap(px(6.))
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .flex_shrink(0.)
-                                        .max_w(px(150.))
+                                        .flex_1()
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis_middle()
@@ -1024,25 +1104,19 @@ fn inbox(
                                         .text_color(hsla(p.text_secondary))
                                         .child(agent.agent_name.clone()),
                                 )
-                                .when_some(agent.task_brief.clone(), |d, brief| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink(2.)
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(10.5))
-                                            .text_color(hsla(p.text_tertiary))
-                                            .child(brief),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(ago(agent.since)),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(4.))
                                 .min_w_0()
                                 .child(
                                     div()
@@ -1070,90 +1144,117 @@ fn inbox(
                                     d.child(
                                         div()
                                             .flex_none()
-                                            .font_family("JetBrains Mono")
-                                            .text_size(px(10.))
+                                            .text_size(px(10.5))
+                                            .text_color(hsla(p.text_tertiary))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.5))
                                             .text_color(hsla(p.text_tertiary))
                                             .child(label),
                                     )
                                 })
                                 .when_some(agent.diff_stat, |d, (added, removed)| {
-                                    d.child(div().flex_none().child(
-                                        crate::workbench_chrome::diff_stat(added, removed, p),
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(10.))
-                                        .text_color(hsla(p.text_tertiary))
-                                        .child(ago(agent.since)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(3.))
-                        .when(!show_actions_always, |d| {
-                            d.invisible().group_hover("agent-row", |s| s.visible())
-                        })
-                        .child(
-                            inline_action(
-                                ("agent-compose", index),
-                                "message-square-plus",
-                                "Compose message (M)",
-                            )
-                            .on_click(cx.listener(
-                                move |state, _, window, cx| {
-                                    cx.stop_propagation();
-                                    state.dismiss(window, cx);
-                                    let terminal = compose_terminal.clone();
-                                    let _ = compose_workbench.update(cx, |w, cx| {
-                                        w.compose_for_terminal(&terminal, window, cx)
-                                    });
-                                },
-                            )),
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.5))
+                                            .text_color(hsla(p.text_tertiary))
+                                            .child("·"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .child(compact_diff_stat(added, removed, p)),
+                                    )
+                                }),
                         )
-                        .when(agent.has_turns, |d| {
+                        .when_some(subtitle, |d, text| {
                             d.child(
-                                inline_action(
-                                    ("agent-review", index),
-                                    "file-diff",
-                                    "Review last turn (R)",
-                                )
-                                .on_click(cx.listener(
-                                    move |state, _, window, cx| {
-                                        cx.stop_propagation();
-                                        state.dismiss(window, cx);
-                                        let terminal = review_terminal.clone();
-                                        let _ = review_workbench.update(cx, |w, cx| {
-                                            w.review_last_agent_turn(Some(terminal), window, cx)
-                                        });
-                                    },
-                                )),
-                            )
-                        })
-                        .when(agent.is_task, |d| {
-                            d.child(
-                                inline_action(
-                                    ("agent-finish", index),
-                                    "flag-checkered",
-                                    "Finish task",
-                                )
-                                .on_click(cx.listener(
-                                    move |state, _, window, cx| {
-                                        cx.stop_propagation();
-                                        state.dismiss(window, cx);
-                                        let _ = finish_workbench.update(cx, |w, cx| {
-                                            w.open_finish_task(Some(workspace_index), window, cx)
-                                        });
-                                    },
-                                )),
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(p.text_secondary))
+                                    .child(text),
                             )
                         }),
-                ),
+                )
+                .when(is_selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(10.))
+                            .top(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(6.))
+                            .bg(hsla(p.overlay))
+                            .border_1()
+                            .border_color(hsla(p.hairline_strong))
+                            .shadow_sm()
+                            .child(
+                                inline_action(
+                                    ("agent-compose", index),
+                                    "message-square-plus",
+                                    "Compose message (M)",
+                                )
+                                .on_click(cx.listener(
+                                    move |state, _, window, cx| {
+                                        cx.stop_propagation();
+                                        state.dismiss(window, cx);
+                                        let terminal = compose_terminal.clone();
+                                        let _ = compose_workbench.update(cx, |w, cx| {
+                                            w.compose_for_terminal(&terminal, window, cx)
+                                        });
+                                    },
+                                )),
+                            )
+                            .when(agent.has_turns, |d| {
+                                d.child(
+                                    inline_action(
+                                        ("agent-review", index),
+                                        "file-diff",
+                                        "Review last turn (R)",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |state, _, window, cx| {
+                                            cx.stop_propagation();
+                                            state.dismiss(window, cx);
+                                            let terminal = review_terminal.clone();
+                                            let _ = review_workbench.update(cx, |w, cx| {
+                                                w.review_last_agent_turn(Some(terminal), window, cx)
+                                            });
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(agent.is_task, |d| {
+                                d.child(
+                                    inline_action(
+                                        ("agent-finish", index),
+                                        "flag-checkered",
+                                        "Finish task",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |state, _, window, cx| {
+                                            cx.stop_propagation();
+                                            state.dismiss(window, cx);
+                                            let _ = finish_workbench.update(cx, |w, cx| {
+                                                w.open_finish_task(Some(workspace_index), window, cx)
+                                            });
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
+                }),
         );
     }
     let key_agents = agents.to_vec();
@@ -1230,7 +1331,7 @@ fn inbox(
             }),
         )
         .relative()
-        .p(px(13.))
+        .p(px(8.))
         .bg(hsla(p.overlay))
         .rounded(px(metrics::RADIUS_LARGE + 4.))
         .shadow_lg()
@@ -1250,7 +1351,7 @@ fn inbox(
         .into_any_element()
 }
 
-/// The inbox's content, 390-wide `AgentInboxView`.
+/// The inbox's content, 450-wide `AgentInboxView`.
 fn inbox_body(
     agents: &[AgentSummary],
     list: gpui_kit::Div,
@@ -1261,23 +1362,44 @@ fn inbox_body(
     cx: &mut Context<gpui_kit::component::popover::PopoverState>,
 ) -> AnyElement {
     let hairline = || div().h(px(1.)).bg(hsla(p.hairline));
+    let waiting = agents.iter().filter(|a| a.state.wants_user()).count();
+    let working = agents
+        .iter()
+        .filter(|a| a.state == AgentState::Working)
+        .count();
+    let summary = header_summary(waiting, working);
     div()
         .flex()
         .flex_col()
-        .w(px(390.))
+        .w(px(450.))
         .child(
             div()
                 .flex()
                 .items_center()
+                .gap(px(8.))
                 .h(px(30.))
                 .px(px(10.))
                 .child(
                     div()
-                        .flex_1()
+                        .flex_none()
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Agents"),
                 )
+                .when_some(summary, |d, text| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(hsla(if waiting > 0 {
+                                p.attention
+                            } else {
+                                p.text_tertiary
+                            }))
+                            .child(text),
+                    )
+                })
+                .child(div().flex_1())
                 .when(!hint.is_empty(), |d| {
                     d.child(
                         // A key chip, as Swift's KeyHint.
@@ -1377,6 +1499,58 @@ mod tests {
     #[test]
     fn ages_are_short() {
         assert_eq!(ago(Instant::now()), "0s ago");
+    }
+
+    #[test]
+    fn clean_task_brief_strips_goal_prefix() {
+        assert_eq!(
+            clean_task_brief("Goal: Polish the Agents popover"),
+            Some("Polish the Agents popover")
+        );
+        assert_eq!(clean_task_brief("goal:   fix bug"), Some("fix bug"));
+        assert_eq!(clean_task_brief("GOAL: Ship v1"), Some("Ship v1"));
+        assert_eq!(clean_task_brief("Goal:"), None);
+        assert_eq!(clean_task_brief("Goal:   "), None);
+        assert_eq!(clean_task_brief("Goal:no-space"), Some("Goal:no-space"));
+        assert_eq!(clean_task_brief("  Just a brief  "), Some("Just a brief"));
+    }
+
+    #[test]
+    fn row_subtitle_prefers_brief_then_distinct_tab_title() {
+        assert_eq!(
+            row_subtitle(
+                Some("Goal: Fix layout"),
+                "other tab",
+                "Scratch",
+                "Claude Code"
+            ),
+            Some("Fix layout".to_string())
+        );
+        assert_eq!(
+            row_subtitle(None, "Fix login CSS", "Scratch", "Claude Code"),
+            Some("Fix login CSS".to_string())
+        );
+        assert_eq!(row_subtitle(None, "Scratch", "Scratch", "Claude Code"), None);
+        assert_eq!(
+            row_subtitle(None, "claude code", "Scratch", "Claude Code"),
+            None
+        );
+        assert_eq!(
+            row_subtitle(Some("   "), "Notes", "Scratch", "Claude Code"),
+            Some("Notes".to_string())
+        );
+        assert_eq!(row_subtitle(None, "", "Scratch", "Claude Code"), None);
+    }
+
+    #[test]
+    fn header_summary_formats_counts() {
+        assert_eq!(header_summary(0, 0), None);
+        assert_eq!(header_summary(0, 4), Some("4 working".to_string()));
+        assert_eq!(header_summary(2, 0), Some("2 waiting".to_string()));
+        assert_eq!(
+            header_summary(1, 4),
+            Some("1 waiting · 4 working".to_string())
+        );
     }
 }
 
