@@ -1207,7 +1207,8 @@ mod tests {
         // text on the slate canvas (bg_dark), not just the cream card.
         assert_eq!(theme.accent, "#924b1c");
         assert_eq!(theme.surface_style, "card");
-        // Every other theme stays flat
+        assert_eq!(get_theme("harbor-dark").surface_style, "card");
+        // Non-Harbor themes stay flat
         assert_eq!(get_theme("nord").surface_style, "flat");
     }
 

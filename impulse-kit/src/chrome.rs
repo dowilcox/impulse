@@ -380,6 +380,8 @@ impl ChromePalette {
             }
             selection_strong_alpha = (selection_strong_alpha - 0.02).max(min_strong_alpha);
         }
+        let selection_alpha =
+            selection_alpha.min((selection_strong_alpha - 0.04).max(light_or(0.14, 0.18)));
 
         Self {
             window: chrome,
@@ -586,12 +588,24 @@ mod tests {
                         );
                     }
                 }
+                assert!(
+                    p.selection.a <= p.selection_strong.a,
+                    "{name} (contrast={increase_contrast}): selection.a ({:.2}) > selection_strong.a ({:.2})",
+                    p.selection.a,
+                    p.selection_strong.a
+                );
                 for (surface_name, surface) in [("content", p.content), ("panel", p.panel)] {
-                    let sel_bg = surface.mix(p.accent, p.selection_strong.a);
+                    let sel_bg = surface.mix(p.accent, p.selection.a);
                     let sel_ratio = p.text.contrast_ratio(sel_bg);
                     assert!(
                         sel_ratio >= 4.5,
-                        "{name} (contrast={increase_contrast}): text on selection_strong/{surface_name} is {sel_ratio:.2} < 4.5"
+                        "{name} (contrast={increase_contrast}): text on selection/{surface_name} is {sel_ratio:.2} < 4.5"
+                    );
+                    let sel_strong_bg = surface.mix(p.accent, p.selection_strong.a);
+                    let sel_strong_ratio = p.text.contrast_ratio(sel_strong_bg);
+                    assert!(
+                        sel_strong_ratio >= 4.5,
+                        "{name} (contrast={increase_contrast}): text on selection_strong/{surface_name} is {sel_strong_ratio:.2} < 4.5"
                     );
                 }
             }
