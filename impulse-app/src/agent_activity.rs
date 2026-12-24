@@ -314,7 +314,7 @@ pub struct AgentActivityView {
     view_id: EntityId,
     content: Entity<ActivityContent>,
     rings: Entity<ActivityRings>,
-    last_revision: u64,
+    last_revision: (u64, u64),
     has_spinners: bool,
     /// Timestamps of displayed items used to schedule the next relative-age
     /// label rollover without polling every second when all items are old.
@@ -352,7 +352,7 @@ impl AgentActivityView {
             view_id: cx.entity_id(),
             content,
             rings,
-            last_revision: 0,
+            last_revision: (0, 0),
             has_spinners: false,
             instant_ages: Vec::new(),
             system_ages: Vec::new(),
@@ -380,7 +380,7 @@ impl AgentActivityView {
     }
 
     /// Whether this Agent Activity view is currently visible in the active tab
-    /// (including as one pane of a split).
+    /// (including as one pane of a split, unless another pane is zoomed).
     fn is_visible(&self, cx: &App) -> bool {
         let Some(workbench) = self.workbench.upgrade() else {
             return false;
@@ -389,9 +389,12 @@ impl AgentActivityView {
         let Some(tab) = workbench.workspace().active_tab() else {
             return false;
         };
-        tab.panes.values().any(
-            |surface| matches!(surface, Surface::AgentActivity(v) if v.entity_id() == self.view_id),
-        )
+        let is_me = |surface: &Surface| matches!(surface, Surface::AgentActivity(v) if v.entity_id() == self.view_id);
+        if let Some(zoomed) = tab.zoomed {
+            tab.panes.get(&zoomed).is_some_and(is_me)
+        } else {
+            tab.panes.values().any(is_me)
+        }
     }
 
     fn should_spin(&self, window: &Window) -> bool {
@@ -403,6 +406,7 @@ impl AgentActivityView {
     /// registers them in GPUI's `accessed_entities`.
     pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
         self.dirty = false;
+        self.was_visible = true;
         let state = build_snapshot_state(&self.workbench, cx);
         let spinners_changed = self.has_spinners != state.has_spinners;
         self.last_revision = state.revision;
@@ -471,6 +475,7 @@ impl AgentActivityView {
                     }
                 }
             };
+            let immediate = matches!(wake, Wake::Immediate);
             match wake {
                 Wake::Closed => break,
                 Wake::Activity => {
@@ -485,8 +490,14 @@ impl AgentActivityView {
             }
             let keep_going = this.update(cx, |view, cx| {
                 if view.is_visible(cx) {
+                    let already_fresh = immediate
+                        && !view.dirty
+                        && view.was_visible
+                        && agent_messages::activity_view_revision() == view.last_revision;
                     view.was_visible = true;
-                    view.refresh_now(cx);
+                    if !already_fresh {
+                        view.refresh_now(cx);
+                    }
                 } else {
                     view.was_visible = false;
                     view.dirty = true;
@@ -526,7 +537,7 @@ impl AgentActivityView {
 }
 
 struct SnapshotState {
-    revision: u64,
+    revision: (u64, u64),
     counts: HeaderCounts,
     rows: Vec<ActivityRow>,
     has_spinners: bool,
@@ -535,7 +546,7 @@ struct SnapshotState {
 }
 
 fn build_snapshot_state(workbench: &WeakEntity<Workbench>, cx: &App) -> SnapshotState {
-    let revision = agent_messages::activity_revision();
+    let revision = agent_messages::activity_view_revision();
     let ActivitySnapshot { messages, waits } = agent_messages::activity_snapshot(cx);
     let pending = workbench
         .upgrade()
@@ -839,22 +850,27 @@ fn status_colors(status: &MessageDeliveryStatus, p: &ChromePalette) -> (KitRgba,
 impl Render for AgentActivityView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Propagate theme palette changes applied directly to `self.palette`
-        // by `Workbench::apply_theme`.
+        // by `Workbench::apply_theme`. Update synchronously so any refreshing
+        // frame paints the new palette immediately, and defer `cx.notify()` so
+        // `kept(&self.content)` always invalidates cleanly after this frame.
         if self.content.read(cx).palette != self.palette {
             let palette = self.palette.clone();
-            self.content.update(cx, |content, cx| {
+            self.content.update(cx, |content, _| {
                 content.palette = palette;
-                cx.notify();
+            });
+            let content = self.content.clone();
+            gpui_kit::App::defer(cx, move |cx| {
+                content.update(cx, |_, cx| cx.notify());
             });
         }
         // If we were hidden or new activity arrived while hidden, wake the
         // refresh loop immediately (outside `render()`).
         let needs_refresh = !self.was_visible
             || self.dirty
-            || agent_messages::activity_revision() != self.last_revision;
+            || agent_messages::activity_view_revision() != self.last_revision;
         if needs_refresh {
             self.was_visible = true;
-            self.dirty = false;
+            self.dirty = true;
             let _ = self.wake_tx.try_send(());
         }
         self.ensure_spinner(window, cx);

@@ -155,7 +155,7 @@ impl Default for AgentTracker {
 impl Drop for AgentTracker {
     fn drop(&mut self) {
         if !self.subagents.is_empty() {
-            crate::agent_messages::bump_activity();
+            crate::agent_messages::bump_subagent_activity();
         }
     }
 }
@@ -559,7 +559,7 @@ impl TerminalView {
         let had_subagents = !tracker.subagents.is_empty();
         tracker.subagents.clear();
         if had_subagents {
-            crate::agent_messages::bump_activity();
+            crate::agent_messages::bump_subagent_activity();
         }
         tracker.pending_hook_notes.clear();
         tracker.agy_subagents.clear();

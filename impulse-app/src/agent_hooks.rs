@@ -1377,7 +1377,7 @@ fn apply_hook(
                     t.agent.subagents.all().len(),
                 ) != counts_before;
                 if subagents_changed {
-                    crate::agent_messages::bump_activity();
+                    crate::agent_messages::bump_subagent_activity();
                     // Only notify the workbench chrome when a subagent starts
                     // or finishes; tool changes stay local to the terminal and
                     // AgentActivityView.
@@ -1425,7 +1425,7 @@ fn apply_hook(
         });
         let subagents_changed = t.agent.subagents.revision() != rev_before;
         if subagents_changed {
-            crate::agent_messages::bump_activity();
+            crate::agent_messages::bump_subagent_activity();
         }
         if agent.as_deref() == Some("agy") && event == "SessionStart" {
             // A new session: its subagents and notes aren't this one's.

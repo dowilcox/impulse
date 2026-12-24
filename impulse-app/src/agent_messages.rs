@@ -134,13 +134,26 @@ thread_local! {
 
 static ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
 
+/// Separate revision counter for subagent-only changes (tool updates, starts,
+/// stops, clears) so `AgentActivityView` refreshes immediately without busting
+/// `Workbench::sync_chrome`'s cached chrome parts on every subagent tool call.
+static SUBAGENT_ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
+
 /// Push-notification channels for open `AgentActivityView`s. Each channel is
-/// bounded to 1 so rapid bursts of `bump_activity()` coalesce into a single
+/// bounded to 1 so rapid bursts of activity bumps coalesce into a single
 /// wakeup without unbounded queueing.
 static ACTIVITY_WATCHERS: OnceLock<Mutex<Vec<async_channel::Sender<()>>>> = OnceLock::new();
 
 pub(crate) fn activity_revision() -> u64 {
     ACTIVITY_REV.load(Ordering::Relaxed)
+}
+
+/// Combined `(activity, subagent)` revision tracked by `AgentActivityView`.
+pub(crate) fn activity_view_revision() -> (u64, u64) {
+    (
+        ACTIVITY_REV.load(Ordering::Relaxed),
+        SUBAGENT_ACTIVITY_REV.load(Ordering::Relaxed),
+    )
 }
 
 /// Subscribe to coalesced push notifications whenever activity state changes.
@@ -174,6 +187,13 @@ fn notify_activity_watchers() {
 
 pub(crate) fn bump_activity() {
     ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
+    notify_activity_watchers();
+}
+
+/// Notify open `AgentActivityView`s of a subagent state change without bumping
+/// `ACTIVITY_REV` (which invalidates workbench chrome parts).
+pub(crate) fn bump_subagent_activity() {
+    SUBAGENT_ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
     notify_activity_watchers();
 }
 
@@ -2652,13 +2672,35 @@ mod tests {
         for _ in 0..20 {
             bump_activity();
         }
+        assert_eq!(rx.len(), 1, "burst coalesces to one pending signal");
         assert!(rx.try_recv().is_ok());
-        assert!(
-            rx.try_recv().is_err(),
-            "burst coalesces to one pending signal"
-        );
         drop(rx);
         // Dropping unsubscribes cleanly on the next bump.
         bump_activity();
+    }
+
+    #[test]
+    fn subagent_activity_bumps_watchers_without_changing_chrome_revision() {
+        let rx = subscribe_activity();
+        let chrome_before = activity_revision();
+        let view_before = activity_view_revision();
+        for _ in 0..100 {
+            bump_subagent_activity();
+        }
+        let chrome_delta = activity_revision().saturating_sub(chrome_before);
+        let view_after = activity_view_revision();
+        assert!(
+            view_after.1.saturating_sub(view_before.1) >= 100,
+            "subagent revision increments on every bump"
+        );
+        assert!(
+            chrome_delta < 50,
+            "subagent updates must not increment chrome ACTIVITY_REV (delta={chrome_delta})"
+        );
+        assert_eq!(rx.len(), 1, "subagent bursts coalesce to one signal");
+        assert!(
+            rx.try_recv().is_ok(),
+            "subagent updates wake subscribed AgentActivityView"
+        );
     }
 }
