@@ -202,6 +202,7 @@ pub struct HistoryView {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     palette: ChromePalette,
+    lane_colors: Vec<KitRgba>,
     loading: bool,
     /// The read under way is a page (not a refresh in place): the
     /// spinner shows under the rows.
@@ -320,6 +321,7 @@ impl HistoryView {
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             palette: palette.clone(),
+            lane_colors: build_lane_colors(theme, palette),
             loading: false,
             paging: false,
             exhausted: false,
@@ -518,6 +520,7 @@ impl HistoryView {
         cx: &mut Context<Self>,
     ) {
         self.palette = palette.clone();
+        self.lane_colors = build_lane_colors(theme, palette);
         self.review
             .update(cx, |review, cx| review.set_theme(theme, palette, cx));
         cx.notify();
@@ -1019,15 +1022,7 @@ impl HistoryView {
     // MARK: Drawing
 
     fn lane_colors(&self) -> Vec<KitRgba> {
-        let p = &self.palette;
-        vec![
-            p.accent,
-            p.success,
-            p.warning,
-            p.info,
-            p.danger,
-            p.git_renamed,
-        ]
+        self.lane_colors.clone()
     }
 
     fn refs(&self, entry: &LogEntry) -> Vec<RefDecoration> {
@@ -1817,6 +1812,29 @@ impl gpui_kit::Focusable for HistoryView {
     }
 }
 
+/// Distinct lane hues from the active theme: deduplicates when `accent`
+/// shares a hue with `info` (GitHub Light) or `warning` (Harbor), pulling in
+/// `theme.cyan` and `p.attention` so every theme gets at least 6 distinct lanes.
+fn build_lane_colors(theme: &ResolvedTheme, p: &ChromePalette) -> Vec<KitRgba> {
+    let candidates = [
+        p.accent,
+        p.success,
+        p.warning,
+        p.info,
+        p.working,
+        p.danger,
+        KitRgba::from_hex(&theme.cyan),
+        p.attention,
+    ];
+    let mut colors = Vec::with_capacity(candidates.len());
+    for color in candidates {
+        if !colors.contains(&color) {
+            colors.push(color);
+        }
+    }
+    colors
+}
+
 /// Order two commit SHAs chronologically as `(older, newer)` from their
 /// positions in a newest-first list (larger index = older).
 pub(super) fn order_commit_range(
@@ -1847,5 +1865,24 @@ mod compare_tests {
             order_commit_range("newer", Some(1), "older", Some(5)),
             ("older".into(), "newer".into())
         );
+    }
+
+    #[test]
+    fn all_builtin_themes_have_distinct_lane_colors() {
+        for name in impulse_kit::theme::builtin_theme_names() {
+            let theme = impulse_kit::theme::builtin_theme(name).unwrap();
+            let palette = ChromePalette::new(&theme, false);
+            let colors = build_lane_colors(&theme, &palette);
+            assert!(
+                colors.len() >= 6,
+                "{name}: expected at least 6 distinct lane colors, got {}",
+                colors.len()
+            );
+            for (i, a) in colors.iter().enumerate() {
+                for b in &colors[i + 1..] {
+                    assert_ne!(a, b, "{name}: duplicate lane color {a:?}");
+                }
+            }
+        }
     }
 }

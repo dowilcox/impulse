@@ -64,6 +64,7 @@ pub(crate) struct MarkdownColors {
     pub fg: Hsla,
     pub heading: Hsla,
     pub link: Hsla,
+    pub link_text: impulse_kit::chrome::Rgba,
     pub code_bg: Hsla,
     pub border: Hsla,
     pub quote: Hsla,
@@ -75,11 +76,13 @@ impl MarkdownColors {
     pub(crate) fn new(theme: &impulse_kit::theme::ResolvedTheme) -> Self {
         let c = impulse_kit::markdown_theme::theme_to_markdown_colors(theme);
         let color = |hex: &str| hsla(impulse_kit::chrome::Rgba::from_hex(hex));
+        let link = impulse_kit::chrome::Rgba::from_hex(&c.link);
         MarkdownColors {
             bg: color(&c.bg),
             fg: color(&c.fg),
             heading: color(&c.heading),
-            link: color(&c.link),
+            link: hsla(link),
+            link_text: link.readable_text(),
             code_bg: color(&c.code_bg),
             border: color(&c.border),
             quote: color(&c.blockquote_fg),
@@ -1284,11 +1287,8 @@ impl MarkdownPreview {
                 .border_1()
                 .border_color(c.border)
                 .when(*done, |d| {
-                    d.bg(c.link).child(crate::workbench_chrome::icon(
-                        "check",
-                        11.,
-                        impulse_kit::chrome::Rgba::WHITE,
-                    ))
+                    d.bg(c.link)
+                        .child(crate::workbench_chrome::icon("check", 11., c.link_text))
                 })
                 .into_any_element(),
             Marker::Number(n) => div().child(format!("{n}.")).into_any_element(),

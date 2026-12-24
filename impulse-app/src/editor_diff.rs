@@ -350,6 +350,43 @@ impl EditorTab {
         cx.notify();
     }
 
+    /// Re-apply editor options, settings, diff tints and base bracket colors
+    /// to any open Diff View editors (`base` and `inline`) when settings,
+    /// theme or contrast change.
+    pub(crate) fn apply_diff_settings(
+        &mut self,
+        settings: &impulse_kit::settings::Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.diff.as_mut() else {
+            return;
+        };
+        let tab = TabSize {
+            tab_size: self.tab_size,
+            hard_tabs: !self.use_spaces,
+        };
+        let update_state =
+            |state: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>| {
+                state.update(cx, |state, cx| {
+                    state.set_line_number(settings.show_line_numbers, window, cx);
+                    state.set_folding(settings.folding, window, cx);
+                    state.set_indent_guides(settings.indent_guides, window, cx);
+                    state.set_soft_wrap(settings.word_wrap, window, cx);
+                    crate::editor_tab::apply_editor_options(state, settings, cx);
+                    state.set_tab_size(tab, cx);
+                });
+            };
+        let base = diff.base.clone();
+        let inline = diff.inline.as_ref().map(|v| v.state.clone());
+        diff.base_marked = None;
+        update_state(&base, window, cx);
+        if let Some(inline_state) = inline {
+            update_state(&inline_state, window, cx);
+        }
+        self.refresh_diff(Duration::ZERO, cx);
+    }
+
     /// Mark the changed lines again, after `delay`.
     pub(crate) fn refresh_diff(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let Some(diff) = self.diff.as_mut() else {
@@ -424,9 +461,7 @@ impl EditorTab {
                         && diff.base.read(cx).value().as_ref() == scanned_text.as_str()
                     {
                         let (decorations, painted) = match scanned {
-                            Some(scanned) => {
-                                crate::editor_git::bracket_marks(scanned, cx.theme().mode.is_dark())
-                            }
+                            Some(scanned) => crate::editor_git::bracket_marks(scanned, cx),
                             None => (Vec::new(), Default::default()),
                         };
                         diff.base_brackets = painted;
@@ -442,10 +477,11 @@ impl EditorTab {
                 }
                 diff.hunks = hunks;
                 diff.hidden = hidden;
-                let red = Hsla::from(gpui_kit::rgba(RED));
-                let green = Hsla::from(gpui_kit::rgba(GREEN));
-                let red_word = Hsla::from(gpui_kit::rgba(RED_WORD));
-                let green_word = Hsla::from(gpui_kit::rgba(GREEN_WORD));
+                let diff_colors = DiffColors::from_app(cx);
+                let red = diff_colors.removed_bg;
+                let green = diff_colors.added_bg;
+                let red_word = diff_colors.removed_word;
+                let green_word = diff_colors.added_word;
                 let whole = |rows: Vec<std::ops::Range<u32>>, color: Hsla| {
                     rows.into_iter().map(|r| (r, color)).collect()
                 };
@@ -765,13 +801,17 @@ impl EditorTab {
             run.base_rows.len()
         };
         let theme = cx.theme();
-        // Monaco's widget sits on the editor's background, in its
-        // `foreground` (which the Swift app's themes leave alone), the
-        // symbol in `symbolIcon.variableForeground`.
-        let dark = theme.mode.is_dark();
-        let text: Hsla = gpui_kit::rgb(if dark { 0xcccccc } else { 0x616161 }).into();
-        let symbol: Hsla = gpui_kit::rgb(if dark { 0x75beff } else { 0x007acc }).into();
-        let hover = theme.foreground;
+        let (text, symbol, hover) =
+            if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+                let p = &chrome.palette;
+                (
+                    crate::workbench_chrome::hsla(p.text_secondary),
+                    crate::workbench_chrome::hsla(p.info),
+                    crate::workbench_chrome::hsla(p.text),
+                )
+            } else {
+                (theme.muted_foreground, theme.info, theme.foreground)
+            };
         let background = cx
             .try_global::<crate::kit_theme::EditorBackdrop>()
             .map_or(theme.background, |b| b.background);
@@ -927,16 +967,15 @@ impl EditorTab {
             .try_global::<crate::kit_theme::EditorBackdrop>()
             .map(|b| b.background)
             .unwrap_or(cx.theme().background);
+        let diff_colors = DiffColors::from_app(cx);
         let ruler_colors = RulerColors {
             background,
             // Monaco's diff overview viewport: the theme's
             // `scrollbarSlider.background` (its comment color), as light
             // as it shows in the Swift app.
             viewport: signs.color.opacity(0.19),
-            // A change's mark: its character color, twice over (Monaco
-            // paints the line's and its characters').
-            removed: Hsla::from(gpui_kit::rgba(RED_WORD)).opacity(0.36 / 0.2),
-            added: Hsla::from(gpui_kit::rgba(GREEN_WORD)).opacity(0.36 / 0.2),
+            removed: diff_colors.removed.opacity(0.45),
+            added: diff_colors.added.opacity(0.45),
         };
         let body = match &diff.inline {
             Some(view) => {
@@ -977,7 +1016,7 @@ impl EditorTab {
                 let base_brackets = (!diff.base_brackets.pairs.is_empty()).then(|| {
                     (
                         diff.base_brackets.clone(),
-                        crate::editor_brackets::BracketColors::new(cx.theme().mode.is_dark()),
+                        crate::editor_brackets::BracketColors::from_app(cx),
                     )
                 });
                 let sync = scroll_sync(self.state.clone(), diff.base.clone(), diff.synced.clone());
@@ -1171,13 +1210,44 @@ fn char_width(state: &EditorState) -> Option<Pixels> {
     })
 }
 
-/// Monaco's diff editor colors (its defaults, which the Swift app's
-/// themes leave alone): removed and inserted lines, then their changed
-/// characters.
-const RED: u32 = 0xff000033;
-const GREEN: u32 = 0x9bb95533;
-const RED_WORD: u32 = 0xff000033;
-const GREEN_WORD: u32 = 0x9ccc2c33;
+/// Theme-derived diff tints matching `ReviewView::Colors` (`git_added` and
+/// `git_deleted` at the same line and word opacities).
+#[derive(Clone, Copy)]
+struct DiffColors {
+    added: Hsla,
+    removed: Hsla,
+    added_bg: Hsla,
+    removed_bg: Hsla,
+    added_word: Hsla,
+    removed_word: Hsla,
+}
+
+impl DiffColors {
+    fn from_app(cx: &gpui_kit::App) -> Self {
+        let (added, removed, light) =
+            if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+                let p = &chrome.palette;
+                (
+                    crate::workbench_chrome::hsla(p.git_added),
+                    crate::workbench_chrome::hsla(p.git_deleted),
+                    p.is_light,
+                )
+            } else if let Some(git) = cx.try_global::<crate::editor_git::GitColors>() {
+                (git.added, git.deleted, !cx.theme().mode.is_dark())
+            } else {
+                let theme = cx.theme();
+                (theme.success, theme.danger, !theme.mode.is_dark())
+            };
+        Self {
+            added,
+            removed,
+            added_bg: added.opacity(if light { 0.12 } else { 0.10 }),
+            removed_bg: removed.opacity(if light { 0.12 } else { 0.11 }),
+            added_word: added.opacity(if light { 0.30 } else { 0.28 }),
+            removed_word: removed.opacity(0.30),
+        }
+    }
+}
 
 /// The words that changed in each change's lines that line up (as
 /// `align_lines` pairs them, and the padding zones place them), as byte
@@ -1580,16 +1650,15 @@ fn shadows(inset: Pixels) -> AnyElement {
 }
 
 /// A padding zone's diagonal fill (Monaco's `diffEditor.diagonalFill`),
-/// across the text column.
+/// across the text column, derived from the active chrome palette.
 fn hatch(zone: ViewZoneContext) -> AnyElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, cx| {
-            let color: Hsla = if cx.theme().mode.is_dark() {
-                gpui_kit::rgba(0xcccccc33).into()
-            } else {
-                gpui_kit::rgba(0x22222233).into()
-            };
+            let color: Hsla = cx
+                .try_global::<crate::find_bar::ChromeTheme>()
+                .map(|c| crate::workbench_chrome::hsla(c.palette.hairline_strong).opacity(0.75))
+                .unwrap_or_else(|| cx.theme().input.opacity(0.75));
             let area = Bounds::from_corners(
                 point(bounds.left() + zone.text_left, bounds.top()),
                 bounds.bottom_right(),

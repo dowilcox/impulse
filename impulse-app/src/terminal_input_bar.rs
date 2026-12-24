@@ -24,7 +24,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, Anchor, AnyElement, Context, Entity,
     FontWeight, Hsla, MouseButton, Pixels, SharedString, Window,
 };
-use impulse_kit::chrome::Rgba as KitRgba;
+use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
 use impulse_kit::completion::engine::{self, CompletionContext};
 use impulse_kit::completion::{
     input, shell_completions, CompletionCandidate, CompletionResult, TextSpan,
@@ -153,10 +153,6 @@ pub(crate) struct Rejection {
     /// preview's Run, a start command), given back once it's run or
     /// dismissed. `None`: the command was the bar's own.
     draft: Option<String>,
-}
-
-fn c(hex: &str) -> KitRgba {
-    KitRgba::from_hex(hex)
 }
 
 /// The system's monospaced family (SF Mono) as CoreText names it
@@ -978,7 +974,6 @@ impl TerminalView {
 
     /// The live bar.
     pub(crate) fn input_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.clone();
         let focused = self.editor.read(cx).focus_handle().is_focused(window);
         if !focused && !self.bar.completions.is_empty() {
             // The menu never lingers detached from the editor.
@@ -1051,7 +1046,7 @@ impl TerminalView {
 
         let text_empty = self.editor.read(cx).text().is_empty();
         let text_lines = self.editor.read(cx).text().trim_end().lines().count();
-        let accent = c(&theme.accent);
+        let p = &self.palette;
         let width = self.bar.width.clone();
         let chip_row = self.chip_row(cx);
         let inline_history = chip_row.is_none();
@@ -1062,9 +1057,9 @@ impl TerminalView {
             .gap(px(6.))
             .px(px(12.))
             .py(px(8.))
-            .bg(hsla(c(&theme.bg_dark)))
+            .bg(hsla(p.panel))
             .border_t_1()
-            .border_color(hsla(c(&theme.border)))
+            .border_color(hsla(p.hairline))
             .child(
                 canvas(move |b, _, _| width.set(b.size.width), |_, _, _, _| {})
                     .absolute()
@@ -1080,12 +1075,12 @@ impl TerminalView {
                     .px(px(10.))
                     .py(px(6.))
                     .rounded(px(8.))
-                    .bg(hsla(c(&theme.bg)))
+                    .bg(hsla(p.content))
                     .border_1()
                     .border_color(hsla(if focused {
-                        accent.opacity(0.6)
+                        p.focus_ring
                     } else {
-                        c(&theme.border)
+                        p.hairline_strong
                     }))
                     .child(self.leading_glyph())
                     .child(
@@ -1103,7 +1098,7 @@ impl TerminalView {
                                 .flex_none()
                                 .cursor_pointer()
                                 // SF Symbols' stop.fill at 11 points.
-                                .child(div().size(px(9.)).rounded(px(1.5)).bg(hsla(c(&theme.red))))
+                                .child(div().size(px(9.)).rounded(px(1.5)).bg(hsla(p.danger)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|view, _, _, cx| {
@@ -1118,7 +1113,7 @@ impl TerminalView {
                             div()
                                 .flex_none()
                                 .text_size(px(10.))
-                                .text_color(hsla(c(&theme.fg_comment)))
+                                .text_color(hsla(p.text_tertiary))
                                 .child(if text_lines > 1 {
                                     format!("{text_lines} lines  ⏎ run")
                                 } else {
@@ -1168,9 +1163,8 @@ impl TerminalView {
     /// wrong, the line and a caret under the spot, as fish prints them.
     fn rejection_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let rejection = self.bar.rejection.as_ref()?;
-        let theme = &self.theme;
         let p = &self.palette;
-        let red = c(&theme.red);
+        let red = p.danger;
         let header = div()
             .flex()
             .items_center()
@@ -1225,7 +1219,7 @@ impl TerminalView {
                         .whitespace_nowrap()
                         .font_family(mono_family(cx))
                         .text_size(px(12.))
-                        .text_color(hsla(c(&theme.fg)))
+                        .text_color(hsla(p.text))
                         .child(rejection.message.clone()),
                 )
                 .into_any_element(),
@@ -1233,14 +1227,13 @@ impl TerminalView {
     }
 
     fn leading_glyph(&self) -> AnyElement {
-        let theme = &self.theme;
+        let p = &self.palette;
         let glyph = if self.password {
-            crate::workbench_chrome::icon("eye-off", 12., c(&theme.yellow)).into_any_element()
+            crate::workbench_chrome::icon("eye-off", 12., p.warning).into_any_element()
         } else if self.command_running {
-            crate::workbench_chrome::spinner(c(&theme.fg), 13., self.bar.spinner_step)
-                .into_any_element()
+            crate::workbench_chrome::spinner(p.text, 13., self.bar.spinner_step).into_any_element()
         } else {
-            prompt_chevron(c(&theme.accent))
+            prompt_chevron(p.accent)
         };
         div()
             .w(px(14.))
@@ -1252,7 +1245,7 @@ impl TerminalView {
     }
 
     fn history_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let p = &self.palette;
         div()
             .id("command-history")
             .size(px(20.))
@@ -1262,11 +1255,11 @@ impl TerminalView {
             .justify_center()
             .rounded(px(4.))
             .cursor_pointer()
-            .hover(|s| s.bg(hsla(c(&theme.fg).opacity(0.08))))
+            .hover(|s| s.bg(hsla(p.hover)))
             .child(crate::workbench_chrome::icon(
                 "history",
                 13.,
-                c(&theme.fg_muted),
+                p.text_secondary,
             ))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1287,7 +1280,7 @@ impl TerminalView {
         if mode == "hidden" {
             return None;
         }
-        let theme = &self.theme;
+        let p = &self.palette;
         let review = (!self.cwd.is_empty())
             .then(|| {
                 crate::repository_state::RepositoryStore::summary(
@@ -1380,7 +1373,7 @@ impl TerminalView {
             shown += 1;
         }
         let mono = mono_family(cx);
-        let chip_bg = hsla(c(&theme.fg).opacity(0.07));
+        let chip_bg = hsla(p.hover);
         let row = div()
             .flex()
             .flex_1()
@@ -1391,8 +1384,8 @@ impl TerminalView {
                 |(index, (icon, text, chevron, status))| {
                     if let (true, Some(r)) = (Some(index) == review_at, review.as_ref()) {
                         let mono = mono.clone();
-                        let part = |text: String, color: &str| {
-                            div().text_color(hsla(c(color))).child(text)
+                        let part = |text: String, color: KitRgba| {
+                            div().text_color(hsla(color)).child(text)
                         };
                         return div()
                             .id("review-chip")
@@ -1414,38 +1407,37 @@ impl TerminalView {
                                     cx,
                                 )
                             })
-                            .child(crate::workbench_chrome::icon(
-                                "file",
-                                11.,
-                                c(&theme.fg_comment),
-                            ))
-                            .child(part(r.changed.to_string(), &theme.fg_muted))
-                            .child(part("\u{2022}".into(), &theme.fg_comment))
-                            .child(part(format!("+{}", r.added), &theme.green))
-                            .child(part(format!("-{}", r.removed), &theme.red))
+                            .child(crate::workbench_chrome::icon("file", 11., p.text_tertiary))
+                            .child(part(r.changed.to_string(), p.text_secondary))
+                            .child(part("\u{2022}".into(), p.text_tertiary))
+                            .child(part(format!("+{}", r.added), p.git_added))
+                            .child(part(format!("-{}", r.removed), p.git_deleted))
                             .into_any_element();
                     }
                     let leading = match status {
                         // A filled circle with the mark cut out (SF Symbols'
                         // checkmark.circle.fill and xmark.circle.fill).
-                        Some(failed) => Some(
-                            div()
-                                .size(px(10.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(hsla(c(if failed { &theme.red } else { &theme.green })))
-                                .child(crate::workbench_chrome::icon(
-                                    if failed { "x" } else { "check" },
-                                    7.,
-                                    c(&theme.bg),
-                                ))
-                                .into_any_element(),
-                        ),
+                        Some(failed) => {
+                            let bg = if failed { p.danger } else { p.success };
+                            Some(
+                                div()
+                                    .size(px(10.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(hsla(bg))
+                                    .child(crate::workbench_chrome::icon(
+                                        if failed { "x" } else { "check" },
+                                        7.,
+                                        bg.readable_text(),
+                                    ))
+                                    .into_any_element(),
+                            )
+                        }
                         None => icon.map(|i| {
-                            crate::workbench_chrome::icon(i, 11., c(&theme.fg_comment))
+                            crate::workbench_chrome::icon(i, 11., p.text_tertiary)
                                 .into_any_element()
                         }),
                     };
@@ -1481,14 +1473,14 @@ impl TerminalView {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_size(px(11.))
-                                .text_color(hsla(c(&theme.fg_muted)))
+                                .text_color(hsla(p.text_secondary))
                                 .child(text),
                         )
                         .when(chevron, |d| {
                             d.child(crate::workbench_chrome::icon(
                                 "chevrons-up-down",
                                 7.,
-                                c(&theme.fg_comment),
+                                p.text_tertiary,
                             ))
                         })
                         .into_any_element()
@@ -1511,7 +1503,7 @@ impl TerminalView {
         if self.bar.completions.is_empty() {
             return None;
         }
-        let theme = &self.theme;
+        let p = &self.palette;
         let count = self.bar.completions.len();
         let first = self
             .bar
@@ -1529,12 +1521,12 @@ impl TerminalView {
             .take(MENU_ROWS)
             .map(|(index, candidate)| {
                 let selected = index == self.bar.selected;
-                let (icon, color) = candidate_icon(candidate, theme);
+                let (icon, color) = candidate_icon(candidate, p);
                 let (matched, rest) = match candidate.display.strip_prefix(prefix.as_str()) {
                     Some(rest) if !prefix.is_empty() => (prefix.clone(), rest.to_string()),
                     _ => (String::new(), candidate.display.clone()),
                 };
-                let (label, label_color) = trailing_label(candidate, theme);
+                let (label, label_color) = trailing_label(candidate, p);
                 div()
                     .id(("completion", index))
                     .flex()
@@ -1543,7 +1535,7 @@ impl TerminalView {
                     .px(px(8.))
                     .h(px(MENU_ROW_HEIGHT))
                     .rounded(px(5.))
-                    .when(selected, |d| d.bg(hsla(c(&theme.accent).opacity(0.18))))
+                    .when(selected, |d| d.bg(hsla(p.selection)))
                     .cursor_pointer()
                     .child(
                         div()
@@ -1565,11 +1557,11 @@ impl TerminalView {
                                 d.child(
                                     div()
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(hsla(c(&theme.accent)))
+                                        .text_color(hsla(p.accent))
                                         .child(matched),
                                 )
                             })
-                            .child(div().text_color(hsla(c(&theme.fg))).child(rest)),
+                            .child(div().text_color(hsla(p.text)).child(rest)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1601,8 +1593,8 @@ impl TerminalView {
             .gap(px(1.))
             .rounded(px(10.))
             .border_1()
-            .border_color(gpui_kit::white().opacity(0.08))
-            .bg(hsla(c(&theme.bg_dark)))
+            .border_color(hsla(p.hairline_strong))
+            .bg(hsla(p.overlay))
             .shadow_lg()
             .children(rows);
         Some(
@@ -1630,16 +1622,14 @@ impl TerminalView {
     /// Where the bar sits in a terminal that doesn't have it: the bar's
     /// background and top border, with a faint prompt mark.
     pub(crate) fn bar_placeholder(&self, height: Pixels) -> AnyElement {
-        let theme = &self.theme;
-        let border = c(&theme.border);
-        let mark = border.mix(KitRgba::new(0.5, 0.5, 0.5, 1.0), 0.35);
+        let p = &self.palette;
         div()
             .relative()
             .flex_none()
             .h(height)
-            .bg(hsla(c(&theme.bg_dark)))
+            .bg(hsla(p.panel))
             .border_t_1()
-            .border_color(hsla(border))
+            .border_color(hsla(p.hairline))
             .child(
                 div()
                     .absolute()
@@ -1647,7 +1637,7 @@ impl TerminalView {
                     .bottom(px(25. - 9.))
                     .h(px(18.))
                     .text_size(px(13.))
-                    .text_color(hsla(mark))
+                    .text_color(hsla(p.text_tertiary))
                     .child("›"),
             )
             .into_any_element()
@@ -1783,15 +1773,12 @@ fn completion_candidates(
 }
 
 /// The icon and its color for a candidate (`CompletionPopupView.icon`).
-fn candidate_icon(
-    candidate: &CompletionCandidate,
-    theme: &impulse_kit::theme::ResolvedTheme,
-) -> (&'static str, KitRgba) {
+fn candidate_icon(candidate: &CompletionCandidate, p: &ChromePalette) -> (&'static str, KitRgba) {
     if candidate.kind == "path" {
         return if candidate.is_dir {
-            ("folder", c(&theme.accent))
+            ("folder", p.accent)
         } else {
-            ("file", c(&theme.fg_muted))
+            ("file", p.text_secondary)
         };
     }
     let icon = match candidate.kind.as_str() {
@@ -1806,20 +1793,17 @@ fn candidate_icon(
         _ => "code",
     };
     let color = if candidate.kind == "option" {
-        c(&theme.fg_muted)
+        p.text_secondary
     } else {
-        c(&theme.accent)
+        p.accent
     };
     (icon, color)
 }
 
 /// The text at a candidate's right: its git status or kind for paths, its
 /// description otherwise.
-fn trailing_label(
-    candidate: &CompletionCandidate,
-    theme: &impulse_kit::theme::ResolvedTheme,
-) -> (String, Hsla) {
-    let comment = hsla(c(&theme.fg_comment));
+fn trailing_label(candidate: &CompletionCandidate, p: &ChromePalette) -> (String, Hsla) {
+    let comment = hsla(p.text_tertiary);
     if candidate.kind != "path" {
         return (
             candidate.detail.clone().unwrap_or(candidate.kind.clone()),
@@ -1828,11 +1812,11 @@ fn trailing_label(
     }
     if let Some(status) = candidate.git_status.as_ref().filter(|s| !s.is_empty()) {
         let color = match status.as_str() {
-            "?" | "A" => c(&theme.git_added),
-            "M" => c(&theme.git_modified),
-            "D" => c(&theme.git_deleted),
-            "R" => c(&theme.git_renamed),
-            _ => c(&theme.fg_comment),
+            "?" | "A" => p.git_added,
+            "M" => p.git_modified,
+            "D" => p.git_deleted,
+            "R" => p.git_renamed,
+            _ => p.text_tertiary,
         };
         return (status.clone(), hsla(color));
     }
