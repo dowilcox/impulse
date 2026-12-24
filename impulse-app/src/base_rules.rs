@@ -1,12 +1,12 @@
-//! Monaco's own token colors that show through the Swift app's themes.
-//! Its themes inherit `vs-dark` (or `vs`), and Monaco gives the most
-//! specific rule a token matches, so the base theme's language rules win
-//! over a theme's general ones: JSON keys, string values and `true`,
-//! `false` and `null` keep VS Code's colors, and HTML's angle brackets its
-//! gray. GPUI Kit colors a fixed set of capture names, so JSON and HTML are
-//! registered again with these tokens on four names no grammar uses, which
-//! Review (highlight.js colors in Swift, not Monaco's) gives the theme's
-//! colors as before.
+//! Editor-specific grammar registrations and token mappings.
+//! GPUI Kit colors a fixed set of capture names, so JSON and HTML are
+//! registered again with JSON keys, string values, JSON keywords (`true`,
+//! `false`, `null`), and HTML angle brackets routed onto four dedicated
+//! capture names (`JSON_KEY`, `JSON_VALUE`, `JSON_KEYWORD`,
+//! `HTML_DELIMITER`) that `colors()` maps to the active theme's syntax
+//! tokens (`syntax_variable`, `syntax_string`, `syntax_constant`,
+//! `syntax_delimiter`) so editors and Review stay cohesive across every
+//! theme.
 //!
 //! Monaco's TypeScript and JavaScript tokenizers also call `this`, `super`,
 //! `true`, `false`, `null`, `undefined` and the primitive types keywords,
@@ -37,23 +37,18 @@ pub(crate) const JSON_KEYWORD: &str = "variant";
 /// HTML's `<`, `>`, `</` and `/>` (`delimiter.html`).
 pub(crate) const HTML_DELIMITER: &str = "primary";
 
-/// The colors for those names, from Monaco's `vs-dark` or `vs` rules.
-pub(crate) fn colors(light: bool) -> [(&'static str, &'static str); 4] {
-    if light {
-        [
-            (JSON_KEY, "#A31515"),
-            (JSON_VALUE, "#0451A5"),
-            (JSON_KEYWORD, "#0451A5"),
-            (HTML_DELIMITER, "#383838"),
-        ]
-    } else {
-        [
-            (JSON_KEY, "#9CDCFE"),
-            (JSON_VALUE, "#CE9178"),
-            (JSON_KEYWORD, "#CE9178"),
-            (HTML_DELIMITER, "#808080"),
-        ]
-    }
+/// Map the JSON and HTML base-rule capture names to the active theme's
+/// syntax tokens (`syntax_variable`, `syntax_string`, `syntax_constant`,
+/// `syntax_delimiter`).
+pub(crate) fn colors<'a>(
+    theme: &'a impulse_kit::theme::ResolvedTheme,
+) -> [(&'static str, &'a str); 4] {
+    [
+        (JSON_KEY, &theme.syntax_variable),
+        (JSON_VALUE, &theme.syntax_string),
+        (JSON_KEYWORD, &theme.syntax_constant),
+        (HTML_DELIMITER, &theme.syntax_delimiter),
+    ]
 }
 
 /// GPUI Kit's JSON query with keys, string values and keywords moved,

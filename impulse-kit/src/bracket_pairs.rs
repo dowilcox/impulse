@@ -8,11 +8,164 @@
 
 use std::ops::Range;
 
-/// Monaco's default bracket colors (`editorBracketHighlight.foreground1`
-/// to 3), dark themes then light ones, and the unexpected bracket's.
-pub const DARK: [&str; 3] = ["#FFD700", "#DA70D6", "#179FFF"];
-pub const LIGHT: [&str; 3] = ["#0431FA", "#319331", "#7B3814"];
-pub const UNEXPECTED: &str = "#FF1212";
+use crate::chrome::Rgba;
+use crate::theme::ResolvedTheme;
+
+/// Minimum WCAG 2.1 AA contrast ratio for bracket colors against the editor
+/// background.
+pub const MIN_CONTRAST: f32 = 4.5;
+
+/// Theme-derived bracket pair colors, each guaranteed to meet WCAG AA
+/// (`>= 4.5:1`) contrast against the editor background.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// Three cycling colors for nesting depths `0`, `1`, `2`.
+    pub levels: [Rgba; 3],
+    /// Color for unmatched / unexpected brackets.
+    pub unexpected: Rgba,
+}
+
+/// Derive bracket pair colors from `theme`: three distinct theme hues
+/// (`yellow`, `magenta`, `blue`) for nesting levels and `red` for unexpected
+/// brackets, adjusting perceptual lightness in OKLCH if needed so every color
+/// meets WCAG AA (`>= 4.5:1`) contrast against `theme.bg`.
+pub fn palette_for_theme(theme: &ResolvedTheme) -> Palette {
+    let bg = Rgba::from_hex(&theme.bg);
+    let adjust = |hex: &str| ensure_contrast(Rgba::from_hex(hex), bg, MIN_CONTRAST);
+    Palette {
+        levels: [
+            adjust(&theme.yellow),
+            adjust(&theme.magenta),
+            adjust(&theme.blue),
+        ],
+        unexpected: adjust(&theme.red),
+    }
+}
+
+fn srgb_to_linear(v: f32) -> f64 {
+    let v = f64::from(v.clamp(0.0, 1.0));
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(v: f64) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    let out = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    out as f32
+}
+
+#[derive(Clone, Copy)]
+struct Oklch {
+    l: f64,
+    c: f64,
+    h: f64,
+}
+
+impl Oklch {
+    fn from_rgba(color: Rgba) -> Self {
+        let r = srgb_to_linear(color.r);
+        let g = srgb_to_linear(color.g);
+        let b = srgb_to_linear(color.b);
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        let ok_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        let ok_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let ok_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        Self {
+            l: ok_l.clamp(0.0, 1.0),
+            c: (ok_a * ok_a + ok_b * ok_b).sqrt(),
+            h: ok_b.atan2(ok_a),
+        }
+    }
+
+    fn to_linear_rgb(self) -> (f64, f64, f64) {
+        let ok_a = self.c * self.h.cos();
+        let ok_b = self.c * self.h.sin();
+        let l_ = self.l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+        let m_ = self.l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+        let s_ = self.l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+        let l = l_ * l_ * l_;
+        let m = m_ * m_ * m_;
+        let s = s_ * s_ * s_;
+        (
+            4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+            -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+            -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+        )
+    }
+
+    fn to_rgba(self) -> Rgba {
+        let l = self.l.clamp(0.0, 1.0);
+        let in_gamut = |c: f64| {
+            let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+            (-1e-6..=1.000001).contains(&r)
+                && (-1e-6..=1.000001).contains(&g)
+                && (-1e-6..=1.000001).contains(&b)
+        };
+        let c = if in_gamut(self.c) {
+            self.c
+        } else {
+            let (mut lo, mut hi) = (0.0f64, self.c);
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                if in_gamut(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+        Rgba::new(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), 1.0)
+    }
+}
+
+/// Ensure `color` achieves at least `min_ratio` WCAG contrast against `bg` by
+/// stepping its OKLCH lightness toward whichever pole (`BLACK` or `WHITE`)
+/// gives higher contrast. Returns `color` unchanged if it already passes.
+fn ensure_contrast(color: Rgba, bg: Rgba, min_ratio: f32) -> Rgba {
+    if color.contrast_ratio(bg) >= min_ratio {
+        return color;
+    }
+    let darken = Rgba::BLACK.contrast_ratio(bg) > Rgba::WHITE.contrast_ratio(bg);
+    let target_l = if darken { 0.0 } else { 1.0 };
+    let seed = Oklch::from_rgba(color);
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..20 {
+        let mid = 0.5 * (lo + hi);
+        let candidate = Oklch {
+            l: seed.l + (target_l - seed.l) * mid,
+            ..seed
+        }
+        .to_rgba();
+        if candidate.contrast_ratio(bg) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let adjusted = Oklch {
+        l: seed.l + (target_l - seed.l) * hi,
+        ..seed
+    }
+    .to_rgba();
+    if adjusted.contrast_ratio(bg) >= min_ratio {
+        adjusted
+    } else if darken {
+        Rgba::BLACK
+    } else {
+        Rgba::WHITE
+    }
+}
 
 /// What a bracket's color is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,5 +540,85 @@ mod tests {
         assert_eq!(levels("é(ü)→", "plaintext").len(), 2);
         // Markdown has no strings: a quote doesn't hide anything.
         assert_eq!(levels("\"(\" text)", "markdown").len(), 2);
+    }
+
+    #[test]
+    fn palette_meets_wcag_aa_across_all_builtin_themes() {
+        let names = crate::theme::builtin_theme_names();
+        assert!(!names.is_empty(), "expected built-in themes");
+        for name in names {
+            let theme = crate::theme::builtin_theme(name).unwrap();
+            let bg = Rgba::from_hex(&theme.bg);
+            let palette = palette_for_theme(&theme);
+            for (i, level) in palette.levels.iter().enumerate() {
+                let ratio = level.contrast_ratio(bg);
+                assert!(
+                    ratio >= MIN_CONTRAST,
+                    "{name}: bracket level {i} contrast {ratio:.2} < {MIN_CONTRAST}"
+                );
+            }
+            let unexpected_ratio = palette.unexpected.contrast_ratio(bg);
+            assert!(
+                unexpected_ratio >= MIN_CONTRAST,
+                "{name}: unexpected bracket contrast {unexpected_ratio:.2} < {MIN_CONTRAST}"
+            );
+            assert_ne!(
+                palette.levels[0], palette.levels[1],
+                "{name}: levels 0 == 1"
+            );
+            assert_ne!(
+                palette.levels[1], palette.levels[2],
+                "{name}: levels 1 == 2"
+            );
+            assert_ne!(
+                palette.levels[0], palette.levels[2],
+                "{name}: levels 0 == 2"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_adjusts_low_contrast_custom_themes_to_wcag_aa() {
+        let mut dark = crate::theme::builtin_theme("tokyo-night").unwrap();
+        dark.bg = "#1e1e2e".into();
+        dark.yellow = "#303040".into();
+        dark.magenta = "#2d2238".into();
+        dark.blue = "#222a40".into();
+        dark.red = "#3b2025".into();
+        let dark_bg = Rgba::from_hex(&dark.bg);
+        let dark_palette = palette_for_theme(&dark);
+        for (i, color) in dark_palette.levels.iter().enumerate() {
+            assert!(
+                color.contrast_ratio(dark_bg) >= MIN_CONTRAST,
+                "custom dark level {i} failed AA"
+            );
+        }
+        assert!(dark_palette.unexpected.contrast_ratio(dark_bg) >= MIN_CONTRAST);
+
+        let mut light = crate::theme::builtin_theme("github-light").unwrap();
+        light.bg = "#ffffff".into();
+        light.yellow = "#f5e9a0".into();
+        light.magenta = "#e8c5f5".into();
+        light.blue = "#b8d4ff".into();
+        light.red = "#ffb8b8".into();
+        let light_bg = Rgba::from_hex(&light.bg);
+        let light_palette = palette_for_theme(&light);
+        for (i, color) in light_palette.levels.iter().enumerate() {
+            assert!(
+                color.contrast_ratio(light_bg) >= MIN_CONTRAST,
+                "custom light level {i} failed AA"
+            );
+        }
+        assert!(light_palette.unexpected.contrast_ratio(light_bg) >= MIN_CONTRAST);
+    }
+
+    #[test]
+    fn palette_preserves_colors_that_already_pass_aa() {
+        let theme = crate::theme::builtin_theme("tokyo-night").unwrap();
+        let bg = Rgba::from_hex(&theme.bg);
+        let palette = palette_for_theme(&theme);
+        let expected_yellow = Rgba::from_hex(&theme.yellow);
+        assert!(expected_yellow.contrast_ratio(bg) >= MIN_CONTRAST);
+        assert_eq!(palette.levels[0], expected_yellow);
     }
 }

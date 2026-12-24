@@ -250,20 +250,19 @@ struct Colors {
 
 impl Colors {
     fn new(theme: &ResolvedTheme, palette: &ChromePalette) -> Self {
-        let bg = KitRgba::from_hex(&theme.bg);
-        let fg = KitRgba::from_hex(&theme.fg);
-        let accent = KitRgba::from_hex(&theme.accent);
+        let bg = palette.content;
+        let accent = palette.accent;
         let light = theme.is_light;
-        let added = KitRgba::from_hex(&theme.git_added);
-        let removed = KitRgba::from_hex(&theme.git_deleted);
+        let added = palette.git_added;
+        let removed = palette.git_deleted;
         Colors {
             page: bg,
             header: palette.panel,
             hunk_header: bg.mix(accent, 0.06),
             border: palette.hairline,
-            text: fg,
-            text2: KitRgba::from_hex(&theme.fg_muted),
-            text3: KitRgba::from_hex(&theme.fg_comment),
+            text: palette.text,
+            text2: palette.text_secondary,
+            text3: palette.text_tertiary,
             accent,
             added,
             removed,
@@ -271,7 +270,7 @@ impl Colors {
             removed_bg: removed.opacity(if light { 0.12 } else { 0.11 }),
             added_word: added.opacity(if light { 0.3 } else { 0.28 }),
             removed_word: removed.opacity(0.3),
-            hover: fg.opacity(if light { 0.06 } else { 0.07 }),
+            hover: palette.hover,
         }
     }
 }
@@ -370,7 +369,7 @@ fn viewed_checkbox(on: bool, p: &ChromePalette) -> gpui_kit::Div {
         .when(on, |d| {
             d.bg(hsla(p.success))
                 .border_color(hsla(p.success))
-                .child(icon("check", 9., p.text_on_accent))
+                .child(icon("check", 9., p.success.readable_text()))
         })
         .when(!on, |d| d.border_color(hsla(p.text_tertiary)))
 }

@@ -1777,7 +1777,7 @@ impl Workbench {
                                 .bg(hsla(p.attention))
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(hsla(p.text_on_accent))
+                                .text_color(hsla(p.attention.readable_text()))
                                 .child(attention.to_string()),
                         )
                     })
@@ -2934,25 +2934,6 @@ impl Workbench {
 pub(crate) struct DraggedTab {
     index: usize,
     title: String,
-}
-
-/// AppKit's `secondaryLabelColor` (SwiftUI's `.secondary`), for views that
-/// use it rather than the chrome's text colors.
-pub(crate) fn system_secondary(light: bool) -> KitRgba {
-    if light {
-        KitRgba::BLACK.opacity(0.5)
-    } else {
-        KitRgba::WHITE.opacity(0.55)
-    }
-}
-
-/// AppKit's `tertiaryLabelColor` (SwiftUI's `.tertiary`).
-pub(crate) fn system_tertiary(light: bool) -> KitRgba {
-    if light {
-        KitRgba::BLACK.opacity(0.26)
-    } else {
-        KitRgba::WHITE.opacity(0.25)
-    }
 }
 
 /// The kinds of Swift's `ChromeButton`.

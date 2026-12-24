@@ -92,8 +92,14 @@ impl Default for TerminalConfig {
 pub struct TerminalColors {
     pub foreground: RgbColor,
     pub background: RgbColor,
+    #[serde(default = "default_cursor")]
+    pub cursor: RgbColor,
     /// 16-color ANSI palette (indices 0-15).
     pub palette: [RgbColor; 16],
+}
+
+fn default_cursor() -> RgbColor {
+    RgbColor::new(220, 215, 186)
 }
 
 impl Default for TerminalColors {
@@ -101,6 +107,7 @@ impl Default for TerminalColors {
         Self {
             foreground: RgbColor::new(220, 215, 186),
             background: RgbColor::new(31, 31, 40),
+            cursor: default_cursor(),
             palette: [
                 RgbColor::new(0, 0, 0),
                 RgbColor::new(205, 49, 49),
