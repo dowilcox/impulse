@@ -7,7 +7,8 @@
 //! settings.json.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInputEvent, StepAction};
@@ -16,14 +17,15 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IndexPath, Sizable as _};
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable as _,
-    FontWeight, SharedString, Subscription, Window,
+    div, prelude::*, px, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
+    Focusable as _, FontStyle, FontWeight, SharedString, StyledText, Subscription, TextRun, Window,
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 use impulse_kit::settings::{
     catalog, Category, CommandOnSave, Control, FileTypeOverride, FormatOnSave, SettingItem,
     Settings,
 };
+use impulse_kit::theme::ResolvedTheme;
 use impulse_lsp::managed::ServerStatus;
 use serde_json::{json, Value};
 
@@ -31,7 +33,8 @@ use crate::commands::RunCommand;
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::{
-    abbreviate_home, chrome_button, hsla, icon, ButtonKind, ChromeCheckbox,
+    abbreviate_home, chrome_button, chrome_text_field, hsla, icon, segment, segmented, ButtonKind,
+    ChromeCheckbox,
 };
 use crate::workspace::Surface;
 
@@ -115,6 +118,34 @@ struct Servers {
     npm: bool,
 }
 
+/// Filter segment for the Appearance tab's swatch grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeFilter {
+    All,
+    Dark,
+    Light,
+    Custom,
+}
+
+impl ThemeFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ThemeFilter::All => "All",
+            ThemeFilter::Dark => "Dark",
+            ThemeFilter::Light => "Light",
+            ThemeFilter::Custom => "Custom",
+        }
+    }
+}
+
+/// Cached resolved theme shown in the Appearance tab.
+#[derive(Clone, Debug)]
+struct ThemeEntry {
+    id: String,
+    resolved: ResolvedTheme,
+    is_custom: bool,
+}
+
 pub struct SettingsView {
     pub(crate) palette: ChromePalette,
     pub(crate) focus: FocusHandle,
@@ -129,6 +160,11 @@ pub struct SettingsView {
     installing: bool,
     /// What the last install said, and whether it failed.
     install_message: Option<(String, bool)>,
+    /// Appearance tab state: cached themes, filter segment, search input, hover preview.
+    themes: Vec<ThemeEntry>,
+    theme_filter: ThemeFilter,
+    theme_search: Entity<InputState>,
+    hovered_theme: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -141,12 +177,36 @@ impl SettingsView {
                 .placeholder_color(Some(crate::workbench_chrome::hsla(palette.text_secondary)))
                 .clean_on_escape()
         });
+        let theme_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter themes\u{2026}")
+                .clean_on_escape()
+        });
         let mut subscriptions = vec![
             cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
+            cx.subscribe(
+                &theme_search,
+                |view, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        view.hovered_theme = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let query = view.theme_search.read(cx).value().to_string();
+                        if let Some(first) =
+                            filter_themes(&view.themes, view.theme_filter, &query).first()
+                        {
+                            let id = first.id.clone();
+                            SettingsStore::update(cx, |s| s.color_scheme = id);
+                        }
+                    }
+                    _ => {}
+                },
+            ),
             cx.observe_global_in::<SettingsStore>(window, |view, window, cx| {
                 view.sync(window, cx);
                 cx.notify();
@@ -239,6 +299,10 @@ impl SettingsView {
             servers: None,
             installing: false,
             install_message: None,
+            themes: load_theme_entries(),
+            theme_filter: ThemeFilter::All,
+            theme_search,
+            hovered_theme: None,
             _subscriptions: subscriptions,
         };
         view.sync(window, cx);
@@ -324,6 +388,44 @@ impl SettingsView {
         }
         self.sync_commands(&settings.commands_on_save, window, cx);
         self.sync_file_types(&settings.file_type_overrides, window, cx);
+        let active_id = normalize_theme_id(&settings.color_scheme);
+        if !self
+            .themes
+            .iter()
+            .any(|t| normalize_theme_id(&t.id) == active_id)
+        {
+            self.themes = load_theme_entries();
+        }
+    }
+
+    /// Reload built-in and user themes from disk, refreshing the cached list
+    /// and the `color_scheme` dropdown choices.
+    fn reload_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.themes = load_theme_entries();
+        self.hovered_theme = None;
+        if self.theme_filter == ThemeFilter::Custom && !self.themes.iter().any(|t| t.is_custom) {
+            self.theme_filter = ThemeFilter::All;
+        }
+        if let (Some(item), Some(Field::Choice(state))) = (
+            self.items.iter().find(|i| i.key == "color_scheme"),
+            self.fields.get("color_scheme"),
+        ) {
+            let current = field_text(item, SettingsStore::get(cx));
+            let (choices, selected) = choices_for(item, &current, cx);
+            state.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(choices), window, cx);
+                state.set_selected_value(&selected, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Create the user themes folder if needed and open it in the file manager.
+    fn open_themes_folder(&self, cx: &mut App) {
+        if let Some(dir) = user_themes_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            cx.open_with_system(&dir);
+        }
     }
 
     fn sync_commands(
@@ -685,7 +787,7 @@ impl SettingsView {
                         if self.search.read(cx).focus_handle(cx).is_focused(window) {
                             p.focus_ring
                         } else {
-                            p.raised
+                            p.hairline
                         },
                     ))
                     .child(icon("search", 12., p.text_tertiary))
@@ -794,6 +896,8 @@ impl SettingsView {
             self.automation(page.max_w(px(900.)), cx)
         } else if !searching && self.category == Category::LanguageServers {
             self.language_servers(page, cx)
+        } else if !searching && self.category == Category::Appearance {
+            self.appearance(page.max_w(px(860.)), window, cx)
         } else {
             self.settings_list(page, window, cx)
         };
@@ -950,23 +1054,13 @@ impl SettingsView {
     /// with chevrons 8 wide.
     fn stepper(&self, key: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
-        let (fill, line, chevron) = if p.is_light {
-            (
-                Rgba::BLACK.opacity(0.06),
-                Rgba::BLACK.opacity(0.12),
-                Rgba::BLACK.opacity(0.55),
-            )
-        } else {
-            (
-                Rgba::WHITE.opacity(0.075),
-                Rgba::WHITE.opacity(0.18),
-                Rgba::WHITE.opacity(0.6),
-            )
-        };
+        let fill = p.raised;
+        let line = p.hairline;
+        let chevron = p.text_secondary;
         let half = |id: &'static str, name: &'static str, action: StepAction| {
             div()
                 .id(named(id, key))
-                .h(px(11.5))
+                .h(px(11.))
                 .w_full()
                 .flex()
                 .items_center()
@@ -986,6 +1080,8 @@ impl SettingsView {
             .h(px(24.))
             .rounded(px(6.))
             .bg(hsla(fill))
+            .border_1()
+            .border_color(hsla(p.hairline))
             .overflow_hidden()
             .child(half("step-up", "chevron-up", StepAction::Increment))
             .child(div().mx(px(2.)).h(px(1.)).flex_none().bg(hsla(line)))
@@ -999,15 +1095,16 @@ impl SettingsView {
         let p = &self.palette;
         let track = if on {
             p.accent
-        } else if p.is_light {
-            Rgba::BLACK.opacity(0.09)
         } else {
-            Rgba::WHITE.opacity(0.12)
+            p.raised.mix(p.text, if p.is_light { 0.08 } else { 0.12 })
         };
-        let knob = if on || p.is_light {
-            Rgba::WHITE
+        let border = if on { p.accent } else { p.hairline_strong };
+        let knob = if on {
+            p.text_on_accent
+        } else if p.is_light {
+            p.overlay
         } else {
-            Rgba::new(0.886, 0.89, 0.894, 1.0)
+            p.text_secondary.mix(p.text, 0.55)
         };
         div()
             .id(named("switch", key))
@@ -1019,6 +1116,8 @@ impl SettingsView {
             .when(on, |d| d.justify_end())
             .rounded_full()
             .bg(hsla(track))
+            .border_1()
+            .border_color(hsla(border))
             .cursor_pointer()
             .on_click(move |_, _, cx| {
                 SettingsStore::update(cx, |s| {
@@ -1096,14 +1195,10 @@ impl SettingsView {
                                 if state.read(cx).focus_handle(cx).is_focused(window) {
                                     self.palette.focus_ring
                                 } else {
-                                    self.palette.hairline
+                                    self.palette.hairline_strong
                                 },
                             ))
-                            .bg(hsla(if self.palette.is_light {
-                                Rgba::WHITE
-                            } else {
-                                Rgba::new(0.09, 0.09, 0.09, 1.0)
-                            }))
+                            .bg(hsla(self.palette.panel))
                             .child(
                                 Input::new(state)
                                     .small()
@@ -1133,8 +1228,10 @@ impl SettingsView {
                 )
                 .into_any_element(),
             // A pop-up button as wide as its title, centered where Swift's
-            // 210-wide Picker frame is.
-            (_, Some(Field::Choice(state))) => {
+            // 210-wide Picker frame is. When `color_scheme` appears in search
+            // results, also show a miniature swatch chip and a link to the
+            // full Appearance theme gallery.
+            (control, Some(Field::Choice(state))) => {
                 let p = &self.palette;
                 let current = SettingsStore::get(cx)
                     .get(key)
@@ -1153,6 +1250,42 @@ impl SettingsView {
                     .text_system()
                     .shape_line(title.into(), px(13.), &[run], None)
                     .width;
+                if matches!(control, Control::Theme) {
+                    let resolved = self
+                        .themes
+                        .iter()
+                        .find(|t| normalize_theme_id(&t.id) == normalize_theme_id(&current))
+                        .map(|t| t.resolved.clone())
+                        .unwrap_or_else(|| impulse_kit::theme::get_theme(&current));
+                    return div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(swatch_chip(&resolved))
+                        .child(
+                            popup_frame(p).w(width + px(40.)).max_w(px(180.)).child(
+                                popup(state)
+                                    .menu_width(px(240.))
+                                    .accessibility_label(item.title),
+                            ),
+                        )
+                        .child(
+                            chrome_button(
+                                "browse-themes-from-search",
+                                "Browse\u{2026}",
+                                Some("palette"),
+                                ButtonKind::Secondary,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.select_category(Category::Appearance, window, cx)
+                                },
+                            )),
+                        )
+                        .into_any_element();
+                }
                 // NSPopUpButton's 24-point frame around its 22-point face.
                 div()
                     .w(px(210.))
@@ -1171,6 +1304,508 @@ impl SettingsView {
             }
             _ => div().into_any_element(),
         }
+    }
+
+    /// Appearance page: live syntax-highlighted specimen preview card, ANSI
+    /// terminal & diff strip, filterable swatch pill grid, and user-theme tools.
+    fn appearance(
+        &self,
+        mut page: gpui_kit::Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let p = &self.palette;
+        let settings = SettingsStore::get(cx).clone();
+        let active_id = normalize_theme_id(&settings.color_scheme);
+        let default_theme = Settings::default().color_scheme;
+        let is_modified = active_id != normalize_theme_id(&default_theme);
+
+        let active_entry = self
+            .themes
+            .iter()
+            .find(|t| normalize_theme_id(&t.id) == active_id);
+        let hovered_entry = self
+            .hovered_theme
+            .as_deref()
+            .and_then(|id| self.themes.iter().find(|t| t.id == id));
+        let is_hover_preview =
+            hovered_entry.is_some_and(|h| normalize_theme_id(&h.id) != active_id);
+
+        let fallback_resolved;
+        let (specimen_theme, specimen_custom) = match hovered_entry.or(active_entry) {
+            Some(entry) => (&entry.resolved, entry.is_custom),
+            None => {
+                fallback_resolved = impulse_kit::theme::get_theme(&settings.color_scheme);
+                (&fallback_resolved, false)
+            }
+        };
+
+        let has_custom = self.themes.iter().any(|t| t.is_custom);
+        let query = self.theme_search.read(cx).value().to_string();
+        let filtered = filter_themes(&self.themes, self.theme_filter, &query);
+        let folder_tip = user_themes_dir()
+            .map(|d| format!("Open {}", abbreviate_home(&d.to_string_lossy())))
+            .unwrap_or_else(|| "Open user themes folder".into());
+
+        // Page header + folder/reload actions.
+        page = page.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .pb(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.page_title("Appearance"))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(hsla(p.text_secondary))
+                                .child("Colors for the window, editor, and terminal."),
+                        ),
+                )
+                .when(is_modified, |d| {
+                    d.child(
+                        icon_button("reset-theme", "rotate-ccw", "Reset to default theme", p)
+                            .on_click(move |_, _, cx| {
+                                let default = Settings::default().color_scheme;
+                                SettingsStore::update(cx, |s| s.color_scheme = default);
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id("open-themes-folder-wrap")
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(folder_tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            chrome_button(
+                                "open-themes-folder",
+                                "Open Themes Folder",
+                                Some("folder-open"),
+                                ButtonKind::Secondary,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|view, _, _, cx| view.open_themes_folder(cx))),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("reload-themes-wrap")
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Reload themes from the user themes folder")
+                                .build(window, cx)
+                        })
+                        .child(
+                            chrome_button(
+                                "reload-themes",
+                                "Reload Themes",
+                                Some("refresh-cw"),
+                                ButtonKind::Secondary,
+                                false,
+                                p,
+                            )
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.reload_themes(window, cx)),
+                            ),
+                        ),
+                ),
+        );
+
+        // Top live syntax specimen preview card.
+        page = page.child(self.specimen_card(specimen_theme, specimen_custom, is_hover_preview));
+
+        // Filter bar: All / Dark / Light [/ Custom] + filter input + count.
+        let mut segments = vec![ThemeFilter::All, ThemeFilter::Dark, ThemeFilter::Light];
+        if has_custom {
+            segments.push(ThemeFilter::Custom);
+        }
+        let mut filter_group = segmented(p);
+        for (index, kind) in segments.into_iter().enumerate() {
+            let selected = self.theme_filter == kind;
+            filter_group = filter_group.child(
+                segment(("theme-filter", index), kind.label(), selected, p)
+                    .cursor_pointer()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(format!("Show {} themes", kind.label().to_lowercase()))
+                    .aria_selected(selected)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.theme_filter = kind;
+                        view.hovered_theme = None;
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let total = self.themes.len();
+        let shown = filtered.len();
+        let count_label = if shown == total {
+            format!("{total} themes")
+        } else {
+            format!("{shown} of {total} themes")
+        };
+
+        page = page.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(18.))
+                .pb(px(12.))
+                .child(filter_group)
+                .child(chrome_text_field(&self.theme_search, "search", p, window, cx).w(px(210.)))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(hsla(p.text_tertiary))
+                        .child(count_label),
+                ),
+        );
+
+        // Swatch pill grid.
+        if filtered.is_empty() {
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(14.))
+                    .text_size(px(12.5))
+                    .text_color(hsla(p.text_secondary))
+                    .child("No themes match your filter.")
+                    .child(
+                        div()
+                            .id("clear-theme-filters")
+                            .text_size(px(12.))
+                            .text_color(hsla(p.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.theme_filter = ThemeFilter::All;
+                                view.hovered_theme = None;
+                                view.theme_search
+                                    .update(cx, |input, cx| input.set_value("", window, cx));
+                                cx.notify();
+                            }))
+                            .child("Clear filters"),
+                    ),
+            );
+        } else {
+            let mut grid = div().id("theme-swatches").flex().flex_wrap().gap(px(8.));
+            for (index, entry) in filtered.iter().enumerate() {
+                let id = entry.id.clone();
+                let hover_id = id.clone();
+                let click_id = id.clone();
+                let active = normalize_theme_id(&entry.id) == active_id;
+                let variant = if entry.resolved.is_light {
+                    "light"
+                } else {
+                    "dark"
+                };
+                let aria = if active {
+                    format!("{} ({variant} theme), active", entry.resolved.name)
+                } else {
+                    format!("{} ({variant} theme)", entry.resolved.name)
+                };
+                let pill = div()
+                    .id(("theme-swatch", index))
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(aria)
+                    .aria_selected(active)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(32.))
+                    .pl(px(7.))
+                    .pr(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .cursor_pointer()
+                    .when(active, |d| {
+                        d.border_color(hsla(p.accent))
+                            .bg(hsla(p.selection))
+                            .shadow(vec![BoxShadow {
+                                color: hsla(p.accent.opacity(0.20)),
+                                offset: gpui_kit::point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(2.5),
+                                inset: false,
+                            }])
+                    })
+                    .when(!active, |d| {
+                        d.border_color(hsla(p.hairline_strong))
+                            .bg(hsla(p.raised))
+                            .hover(|s| s.border_color(hsla(p.text_tertiary)).bg(hsla(p.hover)))
+                    })
+                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if view.hovered_theme.as_deref() != Some(hover_id.as_str()) {
+                                view.hovered_theme = Some(hover_id.clone());
+                                cx.notify();
+                            }
+                        } else if view.hovered_theme.as_deref() == Some(hover_id.as_str()) {
+                            view.hovered_theme = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.hovered_theme = None;
+                        let chosen = click_id.clone();
+                        SettingsStore::update(cx, |s| s.color_scheme = chosen);
+                    }))
+                    .child(swatch_chip(&entry.resolved))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(hsla(if active { p.text } else { p.text_secondary }))
+                            .whitespace_nowrap()
+                            .child(entry.resolved.name.clone()),
+                    )
+                    .when(entry.is_custom, |d| {
+                        d.child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(9.5))
+                                .text_color(hsla(p.text_tertiary))
+                                .child("custom"),
+                        )
+                    });
+                grid = grid.child(pill);
+            }
+            page = page.child(grid);
+        }
+
+        // Render any other catalog settings in Appearance (excluding `color_scheme`,
+        // which is represented by the gallery above).
+        let extra: Vec<&SettingItem> = self
+            .items
+            .iter()
+            .filter(|i| i.category == Category::Appearance && i.key != "color_scheme")
+            .collect();
+        if !extra.is_empty() {
+            let mut last_section = String::new();
+            for item in extra {
+                if item.section != last_section {
+                    page = page.child(
+                        self.section_title(item.section.to_string())
+                            .pt(px(20.))
+                            .pb(px(4.)),
+                    );
+                    last_section = item.section.to_string();
+                }
+                page = page
+                    .child(self.setting_row(item, window, cx))
+                    .child(div().h(px(1.)).bg(hsla(p.hairline)));
+            }
+        }
+        page
+    }
+
+    /// Homepage-inspired specimen preview card for `theme`.
+    fn specimen_card(
+        &self,
+        theme: &ResolvedTheme,
+        is_custom: bool,
+        is_hover_preview: bool,
+    ) -> impl IntoElement {
+        let bg = Rgba::from_hex(&theme.bg);
+        let surface = Rgba::from_hex(&theme.bg_surface);
+        let term_bg = Rgba::from_hex(&theme.terminal_bg);
+        let fg = Rgba::from_hex(&theme.fg);
+        let fg_comment = Rgba::from_hex(&theme.fg_comment);
+        let accent = Rgba::from_hex(&theme.accent);
+        let magenta = Rgba::from_hex(&theme.magenta);
+        let term_fg = Rgba::from_hex(&theme.terminal_fg);
+        let git_added = Rgba::from_hex(&theme.git_added);
+        let git_deleted = Rgba::from_hex(&theme.git_deleted);
+        let git_modified = Rgba::from_hex(&theme.git_modified);
+
+        let variant = if theme.is_light { "light" } else { "dark" };
+        let header_dots = [
+            Rgba::from_hex(&theme.red),
+            Rgba::from_hex(&theme.orange),
+            Rgba::from_hex(&theme.yellow),
+            Rgba::from_hex(&theme.green),
+            accent,
+            Rgba::from_hex(&theme.blue),
+            magenta,
+        ];
+        let (code, runs) = build_specimen_runs(theme);
+
+        const ANSI_NAMES: [&str; 16] = [
+            "Black",
+            "Red",
+            "Green",
+            "Yellow",
+            "Blue",
+            "Magenta",
+            "Cyan",
+            "White",
+            "Bright Black",
+            "Bright Red",
+            "Bright Green",
+            "Bright Yellow",
+            "Bright Blue",
+            "Bright Magenta",
+            "Bright Cyan",
+            "Bright White",
+        ];
+
+        let ansi_group = |start: usize, end: usize| {
+            let mut row = div().flex().items_center().gap(px(3.));
+            for index in start..end {
+                let hex = theme.terminal_palette[index].clone();
+                let color = Rgba::from_hex(&hex);
+                let label = format!("ANSI {index} \u{00b7} {} ({hex})", ANSI_NAMES[index]);
+                row = row.child(
+                    div()
+                        .id(("ansi-swatch", index))
+                        .w(px(11.))
+                        .h(px(14.))
+                        .rounded(px(3.))
+                        .bg(hsla(color))
+                        .border_1()
+                        .border_color(hsla(fg.opacity(0.18)))
+                        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx)),
+                );
+            }
+            row
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(fg.opacity(0.16)))
+            .bg(hsla(bg))
+            // Header bar: name, dark/light (+ custom) badges, 7 palette dots.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .bg(hsla(surface))
+                    .border_b_1()
+                    .border_color(hsla(fg.opacity(0.10)))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(fg))
+                            .child(theme.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(hsla(accent.opacity(0.16)))
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(accent))
+                            .child(variant),
+                    )
+                    .when(is_custom, |d| {
+                        d.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(hsla(magenta.opacity(0.16)))
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(magenta))
+                                .child("custom"),
+                        )
+                    })
+                    .when(is_hover_preview, |d| {
+                        d.child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(10.5))
+                                .text_color(hsla(fg_comment))
+                                .child("preview"),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(div().flex().items_center().gap(px(6.)).children(
+                        header_dots.into_iter().map(|dot| {
+                            div()
+                                .size(px(10.))
+                                .rounded_full()
+                                .bg(hsla(dot))
+                                .border_1()
+                                .border_color(hsla(Rgba::BLACK.opacity(0.22)))
+                        }),
+                    )),
+            )
+            // Syntax-highlighted Rust code snippet body.
+            .child(
+                div()
+                    .px(px(18.))
+                    .py(px(15.))
+                    .bg(hsla(bg))
+                    .font_family(MONO_FONT)
+                    .text_size(px(13.))
+                    .line_height(px(21.5))
+                    .text_color(hsla(fg))
+                    .child(StyledText::new(code).with_runs(runs)),
+            )
+            // Compact terminal prompt + diff stat + 16 ANSI color swatches strip.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(9.))
+                    .bg(hsla(term_bg))
+                    .border_t_1()
+                    .border_color(hsla(fg.opacity(0.10)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.5))
+                            .child(div().text_color(hsla(accent)).child("$"))
+                            .child(div().text_color(hsla(term_fg)).child("git status"))
+                            .child(div().text_color(hsla(fg_comment)).child("\u{00b7}"))
+                            .child(div().text_color(hsla(git_added)).child("+18"))
+                            .child(div().text_color(hsla(git_deleted)).child("\u{2212}4"))
+                            .child(div().text_color(hsla(git_modified)).child("~2")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(ansi_group(0, 8))
+                            .child(ansi_group(8, 16)),
+                    ),
+            )
     }
 
     /// Settings edited elsewhere: keyboard shortcuts and settings.json.
@@ -1663,11 +2298,9 @@ pub(crate) fn popup_frame(p: &ChromePalette) -> gpui_kit::Div {
         .flex()
         .items_center()
         .rounded(px(5.))
-        .bg(hsla(if p.is_light {
-            Rgba::BLACK.opacity(0.06)
-        } else {
-            Rgba::WHITE.opacity(0.075)
-        }))
+        .bg(hsla(p.raised))
+        .border_1()
+        .border_color(hsla(p.hairline))
         // Lucide's chevrons fill 10 by 16 of its 24: at 16 points they're
         // SF Symbols' 7 by 11, their trailing edge 9 in from the frame's.
         .child(
@@ -1718,24 +2351,19 @@ impl RenderOnce for TextField {
         use gpui_kit::component::ActiveTheme as _;
         let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
         let theme = cx.theme();
-        let background = if theme.is_dark() {
-            gpui_kit::rgb(0x171717)
-        } else {
-            gpui_kit::rgb(0xffffff)
-        };
         let mut field = div()
             .h(px(22.))
             .flex()
             .items_center()
             .px(px(6.))
             // `.roundedBorder` on macOS 26: 6-point corners and a faint
-            // hairline (`ChromePalette.hairline`, GPUI Kit's `border`).
+            // hairline (`ChromePalette.hairline_strong`, GPUI Kit's `input`).
             .rounded(px(metrics::RADIUS))
             .border_1()
             // The hairline turns into the focus ring (`ChromePalette`'s,
             // GPUI Kit's `ring`).
-            .border_color(if focused { theme.ring } else { theme.border })
-            .bg(background)
+            .border_color(if focused { theme.ring } else { theme.input })
+            .bg(theme.sidebar)
             .child(
                 Input::new(&self.state)
                     .small()
@@ -1748,6 +2376,357 @@ impl RenderOnce for TextField {
         gpui_kit::Refineable::refine(field.style(), &self.style);
         field
     }
+}
+
+// MARK: Theme Studio Helpers
+
+/// Miniature rounded swatch chip filled with `theme.bg` holding 3 dots
+/// (`accent`, `magenta`, `green`).
+fn swatch_chip(theme: &ResolvedTheme) -> impl IntoElement {
+    let bg = Rgba::from_hex(&theme.bg);
+    let fg = Rgba::from_hex(&theme.fg);
+    let dots = [
+        Rgba::from_hex(&theme.accent),
+        Rgba::from_hex(&theme.magenta),
+        Rgba::from_hex(&theme.green),
+    ];
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.5))
+        .px(px(5.))
+        .py(px(3.5))
+        .rounded_full()
+        .bg(hsla(bg))
+        .border_1()
+        .border_color(hsla(fg.opacity(0.20)))
+        .children(
+            dots.into_iter()
+                .map(|c| div().size(px(6.)).rounded_full().bg(hsla(c))),
+        )
+}
+
+fn normalize_theme_id(id: &str) -> String {
+    id.trim().to_lowercase().replace(['_', ' '], "-")
+}
+
+/// Directory where user-installed `.toml` themes live (mirrors
+/// `impulse_kit::theme::user_themes_dir`).
+fn user_themes_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = crate::workspace::home();
+        (!home.as_os_str().is_empty())
+            .then(|| home.join("Library/Application Support/impulse/themes"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(xdg).join("impulse/themes"));
+        }
+        let home = crate::workspace::home();
+        (!home.as_os_str().is_empty()).then(|| home.join(".config/impulse/themes"))
+    }
+}
+
+fn load_theme_entries() -> Vec<ThemeEntry> {
+    let custom: HashSet<String> = impulse_kit::theme::discover_user_themes()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    impulse_kit::theme::available_themes()
+        .into_iter()
+        .map(|id| {
+            let is_custom = custom.contains(&id);
+            let resolved = impulse_kit::theme::get_theme(&id);
+            ThemeEntry {
+                id,
+                resolved,
+                is_custom,
+            }
+        })
+        .collect()
+}
+
+fn filter_themes<'a>(
+    entries: &'a [ThemeEntry],
+    filter: ThemeFilter,
+    query: &str,
+) -> Vec<&'a ThemeEntry> {
+    let needle = query.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| match filter {
+            ThemeFilter::All => true,
+            ThemeFilter::Dark => !entry.resolved.is_light,
+            ThemeFilter::Light => entry.resolved.is_light,
+            ThemeFilter::Custom => entry.is_custom,
+        })
+        .filter(|entry| {
+            if needle.is_empty() {
+                return true;
+            }
+            let variant = if entry.resolved.is_light {
+                "light"
+            } else {
+                "dark"
+            };
+            entry.resolved.name.to_lowercase().contains(&needle)
+                || entry.id.to_lowercase().contains(&needle)
+                || variant == needle
+                || (entry.is_custom && "custom".contains(&needle))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpecimenToken {
+    Plain,
+    Keyword,
+    Function,
+    Type,
+    String,
+    Number,
+    Comment,
+    Operator,
+    Delimiter,
+}
+
+struct SpecimenPart {
+    text: &'static str,
+    token: SpecimenToken,
+}
+
+const SPECIMEN_PARTS: &[SpecimenPart] = &[
+    SpecimenPart {
+        text: "pub",
+        token: SpecimenToken::Keyword,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "fn",
+        token: SpecimenToken::Keyword,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "launch_task",
+        token: SpecimenToken::Function,
+    },
+    SpecimenPart {
+        text: "(",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "branch",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: ":",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "&",
+        token: SpecimenToken::Operator,
+    },
+    SpecimenPart {
+        text: "str",
+        token: SpecimenToken::Type,
+    },
+    SpecimenPart {
+        text: ")",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "->",
+        token: SpecimenToken::Operator,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "Result",
+        token: SpecimenToken::Type,
+    },
+    SpecimenPart {
+        text: "<",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "Workspace",
+        token: SpecimenToken::Type,
+    },
+    SpecimenPart {
+        text: ">",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "{",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "\n    ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "let",
+        token: SpecimenToken::Keyword,
+    },
+    SpecimenPart {
+        text: " wt ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "=",
+        token: SpecimenToken::Operator,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "create_worktree",
+        token: SpecimenToken::Function,
+    },
+    SpecimenPart {
+        text: "(",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "branch",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: ",",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "\".impulse/project.toml\"",
+        token: SpecimenToken::String,
+    },
+    SpecimenPart {
+        text: ")",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "?",
+        token: SpecimenToken::Operator,
+    },
+    SpecimenPart {
+        text: ";",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "\n    ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "notify",
+        token: SpecimenToken::Function,
+    },
+    SpecimenPart {
+        text: "(",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: "\"Ready to finish\"",
+        token: SpecimenToken::String,
+    },
+    SpecimenPart {
+        text: ",",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "42",
+        token: SpecimenToken::Number,
+    },
+    SpecimenPart {
+        text: ")",
+        token: SpecimenToken::Delimiter,
+    },
+    SpecimenPart {
+        text: " ",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "// zero-touch GPU chrome",
+        token: SpecimenToken::Comment,
+    },
+    SpecimenPart {
+        text: "\n",
+        token: SpecimenToken::Plain,
+    },
+    SpecimenPart {
+        text: "}",
+        token: SpecimenToken::Delimiter,
+    },
+];
+
+fn specimen_token_color(theme: &ResolvedTheme, token: SpecimenToken) -> Rgba {
+    match token {
+        SpecimenToken::Plain => Rgba::from_hex(&theme.fg),
+        SpecimenToken::Keyword => Rgba::from_hex(&theme.syntax_keyword),
+        SpecimenToken::Function => Rgba::from_hex(&theme.syntax_function),
+        SpecimenToken::Type => Rgba::from_hex(&theme.syntax_type),
+        SpecimenToken::String => Rgba::from_hex(&theme.syntax_string),
+        SpecimenToken::Number => Rgba::from_hex(&theme.syntax_number),
+        SpecimenToken::Comment => Rgba::from_hex(&theme.syntax_comment),
+        SpecimenToken::Operator => Rgba::from_hex(&theme.syntax_operator),
+        SpecimenToken::Delimiter => Rgba::from_hex(&theme.syntax_delimiter),
+    }
+}
+
+fn build_specimen_runs(theme: &ResolvedTheme) -> (String, Vec<TextRun>) {
+    let mut text = String::new();
+    let mut runs = Vec::with_capacity(SPECIMEN_PARTS.len());
+    let base_font = gpui_kit::font(MONO_FONT);
+    let mut italic_font = gpui_kit::font(MONO_FONT);
+    italic_font.style = FontStyle::Italic;
+    for part in SPECIMEN_PARTS {
+        text.push_str(part.text);
+        let color = hsla(specimen_token_color(theme, part.token));
+        let font = if part.token == SpecimenToken::Comment {
+            italic_font.clone()
+        } else {
+            base_font.clone()
+        };
+        runs.push(TextRun {
+            len: part.text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    (text, runs)
 }
 
 /// A 22pt icon button (the Swift `ChromeIconButton`).
@@ -2001,6 +2980,110 @@ mod tests {
         assert_eq!(
             join_command_line(&["fmt".into(), "a b".into(), String::new()]),
             "fmt \"a b\" \"\""
+        );
+    }
+
+    #[test]
+    fn filters_themes_by_variant_and_query() {
+        let entries = vec![
+            ThemeEntry {
+                id: "nord".into(),
+                resolved: impulse_kit::theme::get_theme("nord"),
+                is_custom: false,
+            },
+            ThemeEntry {
+                id: "tokyo-night".into(),
+                resolved: impulse_kit::theme::get_theme("tokyo-night"),
+                is_custom: false,
+            },
+            ThemeEntry {
+                id: "harbor".into(),
+                resolved: impulse_kit::theme::get_theme("harbor"),
+                is_custom: false,
+            },
+            ThemeEntry {
+                id: "my-custom".into(),
+                resolved: impulse_kit::theme::get_theme("dracula"),
+                is_custom: true,
+            },
+        ];
+
+        assert_eq!(filter_themes(&entries, ThemeFilter::All, "").len(), 4);
+        assert_eq!(filter_themes(&entries, ThemeFilter::Dark, "").len(), 3);
+        let light = filter_themes(&entries, ThemeFilter::Light, "");
+        assert_eq!(light.len(), 1);
+        assert_eq!(light[0].id, "harbor");
+        let custom = filter_themes(&entries, ThemeFilter::Custom, "");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].id, "my-custom");
+
+        // Case-insensitive query by display name and id.
+        let by_name = filter_themes(&entries, ThemeFilter::All, "TOKYO");
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].id, "tokyo-night");
+
+        // Query combined with variant filter.
+        assert!(filter_themes(&entries, ThemeFilter::Light, "nord").is_empty());
+        assert_eq!(filter_themes(&entries, ThemeFilter::Dark, "nord").len(), 1);
+        assert!(filter_themes(&entries, ThemeFilter::All, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn builds_specimen_runs_covering_all_syntax_tokens() {
+        // Every requested syntax token kind must appear in SPECIMEN_PARTS.
+        for required in [
+            SpecimenToken::Plain,
+            SpecimenToken::Keyword,
+            SpecimenToken::Function,
+            SpecimenToken::Type,
+            SpecimenToken::String,
+            SpecimenToken::Number,
+            SpecimenToken::Comment,
+            SpecimenToken::Operator,
+            SpecimenToken::Delimiter,
+        ] {
+            assert!(
+                SPECIMEN_PARTS.iter().any(|p| p.token == required),
+                "missing specimen token {required:?}"
+            );
+        }
+
+        for id in ["tokyo-night", "harbor"] {
+            let theme = impulse_kit::theme::get_theme(id);
+            let (code, runs) = build_specimen_runs(&theme);
+            let total_len: usize = runs.iter().map(|r| r.len).sum();
+            assert_eq!(total_len, code.len(), "runs must cover exact code length");
+            assert_eq!(runs.len(), SPECIMEN_PARTS.len());
+
+            // Verify comment run is italic and uses `syntax_comment`.
+            let comment_idx = SPECIMEN_PARTS
+                .iter()
+                .position(|p| p.token == SpecimenToken::Comment)
+                .expect("comment part");
+            assert_eq!(runs[comment_idx].font.style, FontStyle::Italic);
+            assert_eq!(
+                runs[comment_idx].color,
+                hsla(Rgba::from_hex(&theme.syntax_comment))
+            );
+
+            // Verify keyword run uses `syntax_keyword`.
+            let kw_idx = SPECIMEN_PARTS
+                .iter()
+                .position(|p| p.token == SpecimenToken::Keyword)
+                .expect("keyword part");
+            assert_eq!(
+                runs[kw_idx].color,
+                hsla(Rgba::from_hex(&theme.syntax_keyword))
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_theme_ids_consistently() {
+        assert_eq!(normalize_theme_id("Tokyo_Night"), "tokyo-night");
+        assert_eq!(
+            normalize_theme_id("  Catppuccin Mocha "),
+            "catppuccin-mocha"
         );
     }
 }
