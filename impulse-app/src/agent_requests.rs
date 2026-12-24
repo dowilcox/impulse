@@ -98,6 +98,10 @@ pub(crate) struct PendingRequest {
     pub review_label: &'static str,
     pub approve_label: Option<&'static str>,
     pub decline_label: &'static str,
+    /// `(sender_pane, target_folder)` for `SendMessage` requests so allowing
+    /// further messages from a sender to a target can auto-approve matching
+    /// queued entries.
+    message_key: Option<(String, String)>,
     /// Returns true once the waiting RPC caller has disconnected.
     is_cancelled: Box<dyn Fn() -> bool>,
     /// Invoked if the request is pruned because its caller disconnected.
@@ -137,6 +141,7 @@ impl PendingRequest {
             review_label,
             approve_label,
             decline_label,
+            message_key: None,
             is_cancelled: Box::new(is_cancelled),
             on_disconnect: None,
             on_window_close: Some(Box::new(on_window_close)),
@@ -148,6 +153,11 @@ impl PendingRequest {
 
     pub(crate) fn with_on_disconnect(mut self, f: impl FnOnce() + 'static) -> Self {
         self.on_disconnect = Some(Box::new(f));
+        self
+    }
+
+    pub(crate) fn with_message_key(mut self, sender_pane: String, target_folder: String) -> Self {
+        self.message_key = Some((sender_pane, target_folder));
         self
     }
 
@@ -273,6 +283,45 @@ impl AgentRequestQueue {
         item.disarm();
         self.revision += 1;
         item.decline.take()
+    }
+
+    /// Take up to `limit` pending `SendMessage` approve actions matching
+    /// `(sender_pane, target_folder)` in FIFO order (skipping disconnected
+    /// callers), disarming their window-close hooks.
+    pub(crate) fn take_matching_message_approvals(
+        &mut self,
+        sender_pane: &str,
+        target_folder: &str,
+        limit: usize,
+    ) -> Vec<RequestAction> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(self.items.len());
+        for mut item in self.items.drain(..) {
+            let matches = taken.len() < limit
+                && item.kind == RequestKind::SendMessage
+                && item
+                    .message_key
+                    .as_ref()
+                    .is_some_and(|(s, t)| s == sender_pane && t == target_folder)
+                && !(item.is_cancelled)()
+                && item.approve.is_some();
+            if matches {
+                item.disarm();
+                if let Some(approve) = item.approve.take() {
+                    taken.push(approve);
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        if !taken.is_empty() {
+            self.revision += 1;
+        }
+        taken
     }
 }
 
@@ -403,6 +452,32 @@ impl Workbench {
         cx.notify();
         action(self, window, cx);
         true
+    }
+
+    /// Auto-approve queued `SendMessage` requests matching `(sender_pane,
+    /// target_folder)` up to `limit` remaining messages in the current turn.
+    pub(crate) fn approve_allowed_messages(
+        &mut self,
+        sender_pane: &str,
+        target_folder: &str,
+        limit: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        self.agent_requests.prune_disconnected();
+        let actions =
+            self.agent_requests
+                .take_matching_message_approvals(sender_pane, target_folder, limit);
+        let count = actions.len();
+        if count > 0 {
+            crate::agent_messages::bump_activity();
+            gpui_kit::App::defer(cx, crate::badge::update);
+            cx.notify();
+            for action in actions {
+                action(self, window, cx);
+            }
+        }
+        count
     }
 
     /// Live `TaskFinishView` tabs in this window waiting for the user to land,
@@ -578,5 +653,111 @@ mod tests {
         drop(queue);
         assert!(cl4.get());
         assert!(!dc4.get());
+    }
+
+    fn dummy_message_request(
+        title: &str,
+        sender: &str,
+        target: &str,
+        cancelled: Rc<Cell<bool>>,
+        closed_flag: Rc<Cell<bool>>,
+    ) -> PendingRequest {
+        let c = cancelled.clone();
+        let cl = closed_flag.clone();
+        PendingRequest::new(
+            RequestKind::SendMessage,
+            title.into(),
+            "Claude Code".into(),
+            Some("/repo".into()),
+            Some("hello".into()),
+            "Review…",
+            Some("Send"),
+            "Decline",
+            move || c.get(),
+            Box::new(|_, _, _| {}),
+            Some(Box::new(|_, _, _| {})),
+            Box::new(|_, _, _| {}),
+            move || cl.set(true),
+        )
+        .with_message_key(sender.into(), target.into())
+    }
+
+    #[test]
+    fn matching_message_approvals_respect_sender_target_and_turn_limit() {
+        let mut queue = AgentRequestQueue::default();
+        let ok = Rc::new(Cell::new(false));
+        let gone = Rc::new(Cell::new(true));
+        let cl1 = Rc::new(Cell::new(false));
+        let cl2 = Rc::new(Cell::new(false));
+        let cl3 = Rc::new(Cell::new(false));
+        let cl_other = Rc::new(Cell::new(false));
+        let cl_task = Rc::new(Cell::new(false));
+
+        queue.enqueue(dummy_message_request(
+            "m1",
+            "pane-a",
+            "/repo/t1",
+            ok.clone(),
+            cl1.clone(),
+        ));
+        // Disconnected matching request is skipped.
+        queue.enqueue(dummy_message_request(
+            "m-gone",
+            "pane-a",
+            "/repo/t1",
+            gone,
+            Rc::new(Cell::new(false)),
+        ));
+        // Different target stays queued.
+        queue.enqueue(dummy_message_request(
+            "m-other",
+            "pane-a",
+            "/repo/t2",
+            ok.clone(),
+            cl_other.clone(),
+        ));
+        // Different kind stays queued.
+        queue.enqueue(dummy_request(
+            "NewTask",
+            ok.clone(),
+            cl_task.clone(),
+            Rc::new(Cell::new(false)),
+            true,
+        ));
+        queue.enqueue(dummy_message_request(
+            "m2",
+            "pane-a",
+            "/repo/t1",
+            ok.clone(),
+            cl2.clone(),
+        ));
+        // Third matching message exceeds limit=2 and stays queued.
+        queue.enqueue(dummy_message_request(
+            "m3",
+            "pane-a",
+            "/repo/t1",
+            ok.clone(),
+            cl3.clone(),
+        ));
+
+        let taken = queue.take_matching_message_approvals("pane-a", "/repo/t1", 2);
+        assert_eq!(taken.len(), 2);
+        assert!(!cl1.get(), "disarmed on approve");
+        assert!(!cl2.get(), "disarmed on approve");
+
+        let remaining_titles: Vec<String> =
+            queue.summaries().into_iter().map(|s| s.title).collect();
+        assert_eq!(remaining_titles, vec!["m-gone", "m-other", "NewTask", "m3"]);
+
+        // Disconnected entry pruned cleanly, leaving m-other, NewTask, m3.
+        assert!(queue.prune_disconnected());
+        let remaining_titles: Vec<String> =
+            queue.summaries().into_iter().map(|s| s.title).collect();
+        assert_eq!(remaining_titles, vec!["m-other", "NewTask", "m3"]);
+
+        drop(queue);
+        assert!(cl_other.get());
+        assert!(cl_task.get());
+        assert!(cl3.get());
     }
 }

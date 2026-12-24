@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     div, prelude::*, px, AnyElement, App, Context, Entity, EntityId, FontWeight, Window,
 };
@@ -1030,6 +1031,12 @@ fn inbox(
         })
         .read(cx)
         .clone();
+    let pending_scroll = window
+        .use_keyed_state("agent-inbox-pending-scroll", cx, |_, _| {
+            gpui_kit::ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
     let pending_len = pending.len();
     let total_count = pending_len + agents.len();
     let active_idx = if total_count == 0 {
@@ -1039,37 +1046,36 @@ fn inbox(
     };
     selected.set(active_idx);
 
-    let mut pending_section = div()
-        .id("agent-inbox-pending")
+    let pending_header = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(5.))
+        .child(icon("bell-dot", 11., p.attention))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(p.attention))
+                .child("Needs Approval"),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(hsla(p.text_tertiary))
+                .child("↩ Review · A Approve · D Decline"),
+        );
+    let mut pending_list = div()
+        .id("agent-inbox-pending-list")
         .flex()
         .flex_col()
         .gap(px(2.))
-        .py(px(4.));
-    if !pending.is_empty() {
-        pending_section = pending_section.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(3.))
-                .child(icon("bell-dot", 11., p.attention))
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla(p.attention))
-                        .child("Needs Approval"),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(hsla(p.text_tertiary))
-                        .child("↩ Review · A Approve · D Decline"),
-                ),
-        );
-    }
+        .pb(px(4.))
+        .max_h(px(260.))
+        .overflow_y_scroll()
+        .track_scroll(&pending_scroll);
     for (row_idx, item) in pending.iter().enumerate() {
         let is_selected = row_idx == active_idx;
         let hover_selected = selected.clone();
@@ -1083,7 +1089,7 @@ fn inbox(
                 let approve_label = req.approve_label;
                 let review_label = req.review_label;
                 let decline_label = req.decline_label;
-                pending_section = pending_section.child(
+                pending_list = pending_list.child(
                     div()
                         .id(("pending-req-row", row_idx))
                         .group("pending-req-row")
@@ -1205,12 +1211,21 @@ fn inbox(
                                                     true,
                                                     p,
                                                 )
-                                                .on_click(cx.listener(move |_, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = approve_wb.update(cx, |w, cx| {
-                                                        w.approve_agent_request(req_id, window, cx);
-                                                    });
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |state, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = approve_wb.update(cx, |w, cx| {
+                                                            w.approve_agent_request(
+                                                                req_id, window, cx,
+                                                            );
+                                                        });
+                                                        if window.has_active_dialog(cx) {
+                                                            state.dismiss(window, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
                                             )
                                         })
                                         .child(
@@ -1226,6 +1241,7 @@ fn inbox(
                                                     let _ = decline_wb.update(cx, |w, cx| {
                                                         w.decline_agent_request(req_id, window, cx);
                                                     });
+                                                    cx.notify();
                                                 }),
                                             ),
                                         ),
@@ -1254,7 +1270,7 @@ fn inbox(
                 };
                 let tint = if info.failed { p.warning } else { p.attention };
                 let one_click = info.one_click_label;
-                pending_section = pending_section.child(
+                pending_list = pending_list.child(
                     div()
                         .id(("pending-finish-row", row_idx))
                         .group("pending-finish-row")
@@ -1359,16 +1375,23 @@ fn inbox(
                                                     true,
                                                     p,
                                                 )
-                                                .on_click(cx.listener(move |_, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = land_wb.update(cx, |w, cx| {
-                                                        w.start_finish_in_background(
-                                                            view_land.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |state, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = land_wb.update(cx, |w, cx| {
+                                                            w.start_finish_in_background(
+                                                                view_land.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        if window.has_active_dialog(cx) {
+                                                            state.dismiss(window, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
                                             )
                                         }),
                                 ),
@@ -1675,10 +1698,19 @@ fn inbox(
     let key_agents = agents.to_vec();
     let key_selected = selected.clone();
     let key_scroll = scroll.clone();
+    let key_pending_scroll = pending_scroll.clone();
     let key_workbench = workbench.clone();
     let hooks_workbench = workbench.clone();
     let activity_workbench = workbench;
     let total_nav = key_pending.len() + key_agents.len();
+    let pending_section = (!pending.is_empty()).then(|| {
+        div().flex().flex_col().child(pending_header).child(
+            div()
+                .relative()
+                .child(pending_list)
+                .vertical_scrollbar(&pending_scroll),
+        )
+    });
     // NSPopover's frame: a 13pt margin of the same color round Swift's
     // view, large rounded corners and a shadow, no border.
     div()
@@ -1700,8 +1732,10 @@ fn inbox(
                         let cur = key_selected.get().min(total_nav - 1);
                         let next = if cur == 0 { total_nav - 1 } else { cur - 1 };
                         key_selected.set(next);
-                        if let Some(agent_idx) = next.checked_sub(key_pending.len()) {
-                            key_scroll.scroll_to_item(agent_idx);
+                        if next < key_pending.len() {
+                            key_pending_scroll.scroll_to_item(next);
+                        } else {
+                            key_scroll.scroll_to_item(next - key_pending.len());
                         }
                         cx.notify();
                     }
@@ -1710,8 +1744,10 @@ fn inbox(
                         let cur = key_selected.get().min(total_nav - 1);
                         let next = (cur + 1) % total_nav;
                         key_selected.set(next);
-                        if let Some(agent_idx) = next.checked_sub(key_pending.len()) {
-                            key_scroll.scroll_to_item(agent_idx);
+                        if next < key_pending.len() {
+                            key_pending_scroll.scroll_to_item(next);
+                        } else {
+                            key_scroll.scroll_to_item(next - key_pending.len());
                         }
                         cx.notify();
                     }
@@ -1751,6 +1787,11 @@ fn inbox(
                                     let _ = key_workbench.update(cx, |w, cx| {
                                         w.approve_agent_request(id, window, cx);
                                     });
+                                    if window.has_active_dialog(cx) {
+                                        state.dismiss(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 }
                                 InboxPendingItem::FinishReady(finish)
                                     if finish.info.one_click_label.is_some() =>
@@ -1759,6 +1800,11 @@ fn inbox(
                                     let _ = key_workbench.update(cx, |w, cx| {
                                         w.start_finish_in_background(view, window, cx);
                                     });
+                                    if window.has_active_dialog(cx) {
+                                        state.dismiss(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1772,6 +1818,7 @@ fn inbox(
                             let _ = key_workbench.update(cx, |w, cx| {
                                 w.decline_agent_request(id, window, cx);
                             });
+                            cx.notify();
                         }
                     }
                     "r" if plain && total_nav > 0 => {
@@ -1818,7 +1865,7 @@ fn inbox(
         .child(crate::overlays::probe())
         .child(inbox_body(
             pending.len(),
-            (!pending.is_empty()).then_some(pending_section),
+            pending_section,
             agents,
             div().relative().child(list).vertical_scrollbar(&scroll),
             p,
@@ -1834,7 +1881,7 @@ fn inbox(
 #[allow(clippy::too_many_arguments)]
 fn inbox_body(
     pending_count: usize,
-    pending_section: Option<gpui_kit::Stateful<gpui_kit::Div>>,
+    pending_section: Option<gpui_kit::Div>,
     agents: &[AgentSummary],
     list: gpui_kit::Div,
     p: &ChromePalette,

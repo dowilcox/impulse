@@ -1793,6 +1793,8 @@ impl Workbench {
                             }
                         })
                     };
+                    let sender_pane_key = sender_pane_id.clone();
+                    let target_folder_key = target_folder.clone();
                     let approve_action: crate::agent_requests::RequestAction = {
                         let (id, deliver_cell, sender_pane_id, target_folder) = (
                             id.clone(),
@@ -1844,6 +1846,7 @@ impl Workbench {
                             failure(&close_reply, "The window closed.");
                         },
                     )
+                    .with_message_key(sender_pane_key, target_folder_key)
                     .with_on_disconnect(move || {
                         with(|s| s.mailbox.decide(&disconnect_id, false));
                         bump_activity();
@@ -1953,6 +1956,19 @@ impl Workbench {
                 bump_activity();
                 if let Some(deliver) = deliver.borrow_mut().take() {
                     deliver(id.clone(), cx);
+                }
+                if !from_modal_queue && allow.get() {
+                    let sent_now = with(|s| s.allowances.sent(&sender_pane, &folder));
+                    let remaining = task_messages::MESSAGES_PER_TURN.saturating_sub(sent_now);
+                    if remaining > 0 {
+                        let wb = workbench.clone();
+                        let (sp, tf) = (sender_pane.clone(), folder.clone());
+                        window.defer(cx, move |window, cx| {
+                            let _ = wb.update(cx, |w, cx| {
+                                w.approve_allowed_messages(&sp, &tf, remaining, window, cx);
+                            });
+                        });
+                    }
                 }
             })
         };
