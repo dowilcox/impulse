@@ -303,11 +303,29 @@ impl QuickTerminalView {
                 .detach();
             }),
             cx.observe(&terminal, |_, _, cx| cx.notify()),
+            cx.observe_global_in::<SettingsStore>(window, |quick, window, cx| {
+                quick.apply_theme(window, cx);
+            }),
+            cx.observe_global_in::<crate::display_options::IncreaseContrast>(
+                window,
+                |quick, window, cx| {
+                    quick.apply_theme(window, cx);
+                },
+            ),
         ];
         QuickTerminalView {
             terminal,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = SettingsStore::get(cx).clone();
+        let theme = impulse_kit::theme::get_theme(&settings.color_scheme);
+        let palette = ChromePalette::new(&theme, crate::display_options::increase_contrast(cx));
+        self.terminal
+            .update(cx, |t, cx| t.set_theme(theme, palette, window, cx));
+        cx.notify();
     }
 }
 

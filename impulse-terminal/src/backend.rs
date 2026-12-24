@@ -977,7 +977,7 @@ impl ConfiguredColors {
         // Named colors.
         palette[NamedColor::Foreground as usize] = config.colors.foreground;
         palette[NamedColor::Background as usize] = config.colors.background;
-        palette[NamedColor::Cursor as usize] = config.colors.foreground;
+        palette[NamedColor::Cursor as usize] = config.colors.cursor;
         palette[NamedColor::BrightForeground as usize] = config.colors.foreground;
         palette[NamedColor::DimForeground as usize] = config.colors.foreground;
 
@@ -1054,41 +1054,132 @@ fn contrast_ratio(a: RgbColor, b: RgbColor) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn mix(a: RgbColor, b: RgbColor, t: f32) -> RgbColor {
-    let lerp = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    RgbColor::new(lerp(a.r, b.r), lerp(a.g, b.g), lerp(a.b, b.b))
+fn linear_to_srgb(v: f64) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let srgb = if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// Nudge `fg` toward black or white (whichever moves away from `bg`) until it
-/// reaches `min_ratio` contrast against `bg`. Cells where fg == bg are left
+/// Perceptual OKLCH color (Björn Ottosson's OKLab in polar form), used to
+/// adjust lightness for minimum contrast without shifting hue into muddy
+/// sRGB blends.
+#[derive(Clone, Copy, Debug)]
+struct Oklch {
+    l: f64,
+    c: f64,
+    h: f64,
+}
+
+impl Oklch {
+    fn from_rgb(color: RgbColor) -> Self {
+        let r = f64::from(srgb_to_linear(color.r));
+        let g = f64::from(srgb_to_linear(color.g));
+        let b = f64::from(srgb_to_linear(color.b));
+        let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+        let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+        let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+        let ok_l = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+        let ok_a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+        let ok_b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+        Self {
+            l: ok_l.clamp(0.0, 1.0),
+            c: (ok_a * ok_a + ok_b * ok_b).sqrt(),
+            h: ok_b.atan2(ok_a),
+        }
+    }
+
+    fn to_linear_rgb(self) -> (f64, f64, f64) {
+        let ok_a = self.c * self.h.cos();
+        let ok_b = self.c * self.h.sin();
+        let l_ = self.l + 0.3963377774 * ok_a + 0.2158037573 * ok_b;
+        let m_ = self.l - 0.1055613458 * ok_a - 0.0638541728 * ok_b;
+        let s_ = self.l - 0.0894841775 * ok_a - 1.2914855480 * ok_b;
+        let l = l_ * l_ * l_;
+        let m = m_ * m_ * m_;
+        let s = s_ * s_ * s_;
+        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+        (r, g, b)
+    }
+
+    /// Gamut-safe conversion to sRGB, reducing chroma if needed while keeping
+    /// perceptual lightness and hue intact.
+    fn to_rgb(self) -> RgbColor {
+        let l = self.l.clamp(0.0, 1.0);
+        let in_gamut = |c: f64| {
+            let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+            (-1e-6..=1.000001).contains(&r)
+                && (-1e-6..=1.000001).contains(&g)
+                && (-1e-6..=1.000001).contains(&b)
+        };
+        let c = if in_gamut(self.c) {
+            self.c
+        } else {
+            let (mut lo, mut hi) = (0.0f64, self.c);
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                if in_gamut(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        let (r, g, b) = Self { l, c, h: self.h }.to_linear_rgb();
+        RgbColor::new(linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
+    }
+
+    fn with_lightness(self, l: f64) -> Self {
+        Self {
+            l: l.clamp(0.0, 1.0),
+            ..self
+        }
+    }
+}
+
+/// Step `fg`'s perceptual OKLCH lightness away from `bg` (darker on light
+/// backgrounds, lighter on dark backgrounds) until it reaches `min_ratio`
+/// contrast against `bg`, preserving hue. Cells where `fg == bg` are left
 /// untouched: apps use identical colors to intentionally hide text.
 fn apply_minimum_contrast(fg: RgbColor, bg: RgbColor, min_ratio: f32) -> RgbColor {
     if min_ratio <= 1.0 || fg == bg || contrast_ratio(fg, bg) >= min_ratio {
         return fg;
     }
-    let target = if relative_luminance(bg) > 0.179 {
+    let darker = relative_luminance(bg) > 0.179;
+    let target_l = if darker { 0.0 } else { 1.0 };
+    let fallback = if darker {
         RgbColor::new(0, 0, 0)
     } else {
         RgbColor::new(255, 255, 255)
     };
-    // Binary search the smallest blend toward the target that satisfies the
-    // ratio, preserving as much of the original hue as possible.
-    let (mut lo, mut hi) = (0.0f32, 1.0f32);
-    for _ in 0..7 {
-        let mid = (lo + hi) / 2.0;
-        if contrast_ratio(mix(fg, target, mid), bg) >= min_ratio {
+    let seed = Oklch::from_rgb(fg);
+    // Binary search the smallest OKLCH lightness step that satisfies the ratio
+    // while keeping the original hue intact.
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        let l = seed.l + (target_l - seed.l) * mid;
+        if contrast_ratio(seed.with_lightness(l).to_rgb(), bg) >= min_ratio {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    let adjusted = mix(fg, target, hi);
+    let adjusted = seed
+        .with_lightness(seed.l + (target_l - seed.l) * hi)
+        .to_rgb();
     if contrast_ratio(adjusted, bg) >= min_ratio {
         adjusted
     } else {
-        // Even a full blend can fall short (e.g. mid-gray backgrounds);
+        // Even a full step can fall short (e.g. mid-gray backgrounds);
         // return the extreme as the best achievable.
-        target
+        fallback
     }
 }
 
@@ -2744,8 +2835,6 @@ impl TerminalBackend {
 
         // Fill from display iterator, collecting what doesn't fit a cell.
         let mut extras: Vec<(u32, u8, Vec<u8>)> = Vec::new();
-        // Neighbouring cells mostly share colors: reuse the last contrast fix.
-        let mut last_contrast: Option<(RgbColor, RgbColor, RgbColor)> = None;
         // Image placeholders continue from the cell to their left.
         let mut placeholders = (i32::MIN, graphics::PlaceholderRow::default());
         let grid = term.grid();
@@ -2795,15 +2884,11 @@ impl TerminalBackend {
                     ));
                     continue;
                 }
+                // Emit raw resolved colors: minimum contrast runs in the
+                // renderer after BOLD-is-bright, INVERSE, and DIM so those
+                // transforms see the real palette colors and the rendered
+                // (post-dim, post-inverse) foreground meets the target ratio.
                 let fg = self.colors.resolve(indexed.cell.fg, term_colors);
-                let fg = match last_contrast {
-                    Some((from, under, to)) if from == fg && under == bg => to,
-                    _ => {
-                        let to = apply_minimum_contrast(fg, bg, self.colors.minimum_contrast);
-                        last_contrast = Some((fg, bg, to));
-                        to
-                    }
-                };
                 let mut flags = convert_flags(indexed.cell.flags);
                 if indexed
                     .cell
@@ -3095,6 +3180,22 @@ impl TerminalBackend {
         if let Ok(mut palette) = self.query_colors.write() {
             *palette = self.colors.palette;
         }
+    }
+
+    /// Configured minimum WCAG contrast ratio (1.0–21.0) for the renderer.
+    pub fn minimum_contrast(&self) -> f32 {
+        self.colors.minimum_contrast
+    }
+
+    /// WCAG 2.1 contrast ratio between two sRGB colors (1.0–21.0).
+    pub fn contrast_ratio(a: RgbColor, b: RgbColor) -> f32 {
+        contrast_ratio(a, b)
+    }
+
+    /// Adjust `fg`'s perceptual OKLCH lightness away from `bg` until it meets
+    /// `min_ratio` contrast while preserving hue.
+    pub fn apply_minimum_contrast(fg: RgbColor, bg: RgbColor, min_ratio: f32) -> RgbColor {
+        apply_minimum_contrast(fg, bg, min_ratio)
     }
 
     /// Return the hyperlink URI at the given grid cell, if any.
@@ -3720,6 +3821,85 @@ mod tests {
     }
 
     #[test]
+    fn minimum_contrast_preserves_hue_in_oklch() {
+        // Low-contrast saturated green on dark indigo: stepping OKLCH lightness
+        // raises contrast cleanly while keeping the perceptual hue within a
+        // small angle (no muddy gray/brown shift).
+        let green = RgbColor::new(0x09, 0x5c, 0x34);
+        let indigo = RgbColor::new(0x39, 0x59, 0xa6);
+        let adjusted = apply_minimum_contrast(green, indigo, 4.5);
+        assert!(contrast_ratio(adjusted, indigo) >= 4.5);
+        let before = super::Oklch::from_rgb(green);
+        let after = super::Oklch::from_rgb(adjusted);
+        let mut hue_diff = (before.h - after.h).abs();
+        if hue_diff > std::f64::consts::PI {
+            hue_diff = 2.0 * std::f64::consts::PI - hue_diff;
+        }
+        assert!(
+            hue_diff < 0.08,
+            "expected OKLCH hue preserved, got diff {hue_diff} rad ({green:?} -> {adjusted:?})"
+        );
+        assert!(after.c > 0.05, "expected chroma preserved, got {}", after.c);
+
+        // Light background: low-contrast yellow text darkens in OKLCH while
+        // keeping its hue.
+        let yellow = RgbColor::new(0xe8, 0xd4, 0x4d);
+        let paper = RgbColor::new(0xf8, 0xfa, 0xfd);
+        let darkened = apply_minimum_contrast(yellow, paper, 4.5);
+        assert!(contrast_ratio(darkened, paper) >= 4.5);
+        let before_y = super::Oklch::from_rgb(yellow);
+        let after_y = super::Oklch::from_rgb(darkened);
+        let mut hue_diff_y = (before_y.h - after_y.h).abs();
+        if hue_diff_y > std::f64::consts::PI {
+            hue_diff_y = 2.0 * std::f64::consts::PI - hue_diff_y;
+        }
+        assert!(
+            hue_diff_y < 0.08,
+            "expected OKLCH hue preserved on light bg, got diff {hue_diff_y} rad ({yellow:?} -> {darkened:?})"
+        );
+    }
+
+    #[test]
+    fn osc12_cursor_query_replies_with_cursor_color() {
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let cursor = RgbColor::new(0x7a, 0xa2, 0xf7);
+        let foreground = RgbColor::new(0xc0, 0xca, 0xf5);
+        let config = TerminalConfig {
+            colors: TerminalColors {
+                foreground,
+                cursor,
+                ..TerminalColors::default()
+            },
+            ..TerminalConfig::default()
+        };
+        let colors = ConfiguredColors::from_config(&config);
+        assert_eq!(colors.palette[NamedColor::Cursor as usize], cursor);
+        assert_ne!(colors.palette[NamedColor::Cursor as usize], foreground);
+
+        let (tx, _rx) = test_sink();
+        let (replies, replied) = test_replies();
+        let proxy = EventProxy {
+            event_tx: tx,
+            replies,
+            wakeup_pending: Arc::new(AtomicBool::new(false)),
+            query_colors: Arc::new(RwLock::new(colors.palette)),
+        };
+        let mut term = term_with_scrollback(100, 20, 5, proxy);
+        let mut processor: Processor = Processor::new();
+
+        // OSC 12;? queries the cursor color; alacritty replies with 16-bit
+        // per-channel hex (each byte doubled, e.g. 0x7a -> 7a7a).
+        processor.advance(&mut term, b"\x1b]12;?\x07");
+
+        let expected = format!(
+            "\x1b]12;rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}\x07",
+            cursor.r, cursor.g, cursor.b
+        );
+        assert_eq!(replied(), [expected]);
+    }
+
+    #[test]
     fn color_request_replies_with_configured_palette() {
         let config = TerminalConfig::default();
         let colors = ConfiguredColors::from_config(&config);
@@ -3752,6 +3932,7 @@ mod tests {
             colors: TerminalColors {
                 foreground: RgbColor::new(255, 255, 255),
                 background: RgbColor::new(0, 0, 0),
+                cursor: RgbColor::new(255, 255, 255),
                 palette: [RgbColor::new(255, 240, 224); 16],
             },
             ..TerminalConfig::default()

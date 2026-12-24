@@ -318,7 +318,7 @@ impl Workbench {
                             .bg(hsla(p.attention))
                             .text_size(px(10.))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(hsla(p.text_on_accent))
+                            .text_color(hsla(p.attention.readable_text()))
                             .child(attention.to_string())
                     } else {
                         div()
