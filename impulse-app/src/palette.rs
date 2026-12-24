@@ -12,7 +12,6 @@
 //! a `Host` snapshot when it opens; a chosen row runs against the
 //! `Workbench` once the panel has closed.
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1479,15 +1478,9 @@ impl Palette {
 
     fn refresh_themes(&mut self, term: &str) {
         let themes = self.themes.get_or_insert_with(|| {
-            let custom: HashSet<String> = impulse_kit::theme::discover_user_themes()
+            crate::settings_view::load_all_themes()
                 .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            impulse_kit::theme::available_themes()
-                .into_iter()
-                .map(|id| {
-                    let is_custom = custom.contains(&id);
-                    let resolved = impulse_kit::theme::get_theme(&id);
+                .map(|(id, resolved, is_custom)| {
                     let variant = if resolved.is_light { "light" } else { "dark" };
                     let bg = Rgba::from_hex(&resolved.bg);
                     let fg = Rgba::from_hex(&resolved.fg);
@@ -2225,6 +2218,8 @@ impl Workbench {
         if prefix == ":" && self.active_editor().is_none() {
             return;
         }
+        // Revert any active live theme preview before snapshotting host/colors.
+        self.preview_theme(None, window, cx);
         let host = self.palette_host(cx);
         let colors = self.palette.clone();
         let prefix = prefix.to_string();

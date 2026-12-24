@@ -7,7 +7,7 @@
 //! settings.json.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::Button;
@@ -160,8 +160,11 @@ pub struct SettingsView {
     installing: bool,
     /// What the last install said, and whether it failed.
     install_message: Option<(String, bool)>,
-    /// Appearance tab state: cached themes, filter segment, search input, hover preview.
+    /// Appearance tab state: cached themes, active theme snapshot, filter
+    /// segment, search input, and hover preview.
     themes: Vec<ThemeEntry>,
+    active_theme: ResolvedTheme,
+    last_color_scheme: String,
     theme_filter: ThemeFilter,
     theme_search: Entity<InputState>,
     hovered_theme: Option<String>,
@@ -286,6 +289,9 @@ impl SettingsView {
             };
             fields.insert(key, field);
         }
+        let themes = load_theme_entries();
+        let last_color_scheme = settings.color_scheme.clone();
+        let active_theme = impulse_kit::theme::get_theme(&last_color_scheme);
         let mut view = SettingsView {
             palette,
             focus: cx.focus_handle(),
@@ -299,7 +305,9 @@ impl SettingsView {
             servers: None,
             installing: false,
             install_message: None,
-            themes: load_theme_entries(),
+            themes,
+            active_theme,
+            last_color_scheme,
             theme_filter: ThemeFilter::All,
             theme_search,
             hovered_theme: None,
@@ -388,20 +396,21 @@ impl SettingsView {
         }
         self.sync_commands(&settings.commands_on_save, window, cx);
         self.sync_file_types(&settings.file_type_overrides, window, cx);
-        let active_id = normalize_theme_id(&settings.color_scheme);
-        if !self
-            .themes
-            .iter()
-            .any(|t| normalize_theme_id(&t.id) == active_id)
-        {
-            self.themes = load_theme_entries();
+        if settings.color_scheme != self.last_color_scheme {
+            self.last_color_scheme = settings.color_scheme.clone();
+            self.active_theme = impulse_kit::theme::get_theme(&self.last_color_scheme);
+            if !self.themes.iter().any(|t| t.id == self.active_theme.id) {
+                self.themes = load_theme_entries();
+            }
         }
     }
 
-    /// Reload built-in and user themes from disk, refreshing the cached list
-    /// and the `color_scheme` dropdown choices.
+    /// Reload built-in and user themes from disk, refreshing the cached list,
+    /// active theme snapshot, and the `color_scheme` dropdown choices.
     fn reload_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.themes = load_theme_entries();
+        self.last_color_scheme = SettingsStore::get(cx).color_scheme.clone();
+        self.active_theme = impulse_kit::theme::get_theme(&self.last_color_scheme);
         self.hovered_theme = None;
         if self.theme_filter == ThemeFilter::Custom && !self.themes.iter().any(|t| t.is_custom) {
             self.theme_filter = ThemeFilter::All;
@@ -712,6 +721,7 @@ impl SettingsView {
         self.search
             .update(cx, |search, cx| search.set_value("", window, cx));
         self.only_modified = false;
+        self.hovered_theme = None;
         self.category = category;
         if category == Category::LanguageServers {
             self.reload_servers(cx);
@@ -1251,17 +1261,11 @@ impl SettingsView {
                     .shape_line(title.into(), px(13.), &[run], None)
                     .width;
                 if matches!(control, Control::Theme) {
-                    let resolved = self
-                        .themes
-                        .iter()
-                        .find(|t| normalize_theme_id(&t.id) == normalize_theme_id(&current))
-                        .map(|t| t.resolved.clone())
-                        .unwrap_or_else(|| impulse_kit::theme::get_theme(&current));
                     return div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(swatch_chip(&resolved))
+                        .child(swatch_chip(&self.active_theme))
                         .child(
                             popup_frame(p).w(width + px(40.)).max_w(px(180.)).child(
                                 popup(state)
@@ -1315,29 +1319,20 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let p = &self.palette;
-        let settings = SettingsStore::get(cx).clone();
-        let active_id = normalize_theme_id(&settings.color_scheme);
+        let active_id = self.active_theme.id.as_str();
         let default_theme = Settings::default().color_scheme;
-        let is_modified = active_id != normalize_theme_id(&default_theme);
+        let is_modified = active_id != default_theme || self.last_color_scheme != default_theme;
 
-        let active_entry = self
-            .themes
-            .iter()
-            .find(|t| normalize_theme_id(&t.id) == active_id);
+        let active_entry = self.themes.iter().find(|t| t.id == active_id);
         let hovered_entry = self
             .hovered_theme
             .as_deref()
             .and_then(|id| self.themes.iter().find(|t| t.id == id));
-        let is_hover_preview =
-            hovered_entry.is_some_and(|h| normalize_theme_id(&h.id) != active_id);
+        let is_hover_preview = hovered_entry.is_some_and(|h| h.id != active_id);
 
-        let fallback_resolved;
         let (specimen_theme, specimen_custom) = match hovered_entry.or(active_entry) {
             Some(entry) => (&entry.resolved, entry.is_custom),
-            None => {
-                fallback_resolved = impulse_kit::theme::get_theme(&settings.color_scheme);
-                (&fallback_resolved, false)
-            }
+            None => (&self.active_theme, false),
         };
 
         let has_custom = self.themes.iter().any(|t| t.is_custom);
@@ -1500,11 +1495,12 @@ impl SettingsView {
             );
         } else {
             let mut grid = div().id("theme-swatches").flex().flex_wrap().gap(px(8.));
-            for (index, entry) in filtered.iter().enumerate() {
+            for entry in filtered {
                 let id = entry.id.clone();
+                let pill_id: SharedString = format!("theme-pill-{}", entry.id).into();
                 let hover_id = id.clone();
                 let click_id = id.clone();
-                let active = normalize_theme_id(&entry.id) == active_id;
+                let active = entry.id == active_id;
                 let variant = if entry.resolved.is_light {
                     "light"
                 } else {
@@ -1516,7 +1512,7 @@ impl SettingsView {
                     format!("{} ({variant} theme)", entry.resolved.name)
                 };
                 let pill = div()
-                    .id(("theme-swatch", index))
+                    .id(pill_id)
                     .role(gpui_kit::Role::Button)
                     .aria_label(aria)
                     .aria_selected(active)
@@ -1754,7 +1750,7 @@ impl SettingsView {
                                 .rounded_full()
                                 .bg(hsla(dot))
                                 .border_1()
-                                .border_color(hsla(Rgba::BLACK.opacity(0.22)))
+                                .border_color(hsla(fg.opacity(0.20)))
                         }),
                     )),
             )
@@ -2407,10 +2403,6 @@ fn swatch_chip(theme: &ResolvedTheme) -> impl IntoElement {
         )
 }
 
-fn normalize_theme_id(id: &str) -> String {
-    id.trim().to_lowercase().replace(['_', ' '], "-")
-}
-
 /// Directory where user-installed `.toml` themes live (mirrors
 /// `impulse_kit::theme::user_themes_dir`).
 fn user_themes_dir() -> Option<PathBuf> {
@@ -2430,21 +2422,43 @@ fn user_themes_dir() -> Option<PathBuf> {
     }
 }
 
-fn load_theme_entries() -> Vec<ThemeEntry> {
-    let custom: HashSet<String> = impulse_kit::theme::discover_user_themes()
+/// Load all built-in and user themes with a single directory scan.
+pub(crate) fn load_all_themes() -> Vec<(String, ResolvedTheme, bool)> {
+    let user_themes: HashMap<String, PathBuf> = impulse_kit::theme::discover_user_themes()
         .into_iter()
-        .map(|(id, _)| id)
         .collect();
-    impulse_kit::theme::available_themes()
-        .into_iter()
+    let builtins = impulse_kit::theme::builtin_theme_names();
+    let mut ids: Vec<String> = builtins.iter().map(|s| (*s).to_string()).collect();
+    let mut extra: Vec<String> = user_themes
+        .keys()
+        .filter(|id| !builtins.contains(&id.as_str()))
+        .cloned()
+        .collect();
+    extra.sort();
+    ids.extend(extra);
+
+    ids.into_iter()
         .map(|id| {
-            let is_custom = custom.contains(&id);
-            let resolved = impulse_kit::theme::get_theme(&id);
-            ThemeEntry {
-                id,
-                resolved,
-                is_custom,
-            }
+            let is_custom = user_themes.contains_key(&id);
+            let resolved = user_themes
+                .get(&id)
+                .and_then(|path| impulse_kit::theme::load_user_theme(path).ok())
+                .or_else(|| impulse_kit::theme::builtin_theme(&id))
+                .unwrap_or_else(|| {
+                    impulse_kit::theme::builtin_theme("nord").expect("builtin nord theme")
+                });
+            (id, resolved, is_custom)
+        })
+        .collect()
+}
+
+fn load_theme_entries() -> Vec<ThemeEntry> {
+    load_all_themes()
+        .into_iter()
+        .map(|(id, resolved, is_custom)| ThemeEntry {
+            id,
+            resolved,
+            is_custom,
         })
         .collect()
 }
@@ -3079,11 +3093,15 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_theme_ids_consistently() {
-        assert_eq!(normalize_theme_id("Tokyo_Night"), "tokyo-night");
-        assert_eq!(
-            normalize_theme_id("  Catppuccin Mocha "),
-            "catppuccin-mocha"
-        );
+    fn loads_all_builtin_themes_with_canonical_ids() {
+        let entries = load_theme_entries();
+        for alias in ["gruvbox-dark", "tokyonight", "rose-pine"] {
+            let resolved = impulse_kit::theme::get_theme(alias);
+            assert!(
+                entries.iter().any(|e| e.id == resolved.id),
+                "expected canonical id '{}' for alias '{alias}' in loaded entries",
+                resolved.id
+            );
+        }
     }
 }

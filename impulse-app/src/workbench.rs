@@ -642,8 +642,10 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let already_showing = self.theme_id == theme_id;
         self.theme_preview = None;
-        if window.is_window_active() {
+        self.theme_override = None;
+        if already_showing && window.is_window_active() {
             self.report_theme_problem(&theme_id, window, cx);
         }
         SettingsStore::update(cx, |s| s.color_scheme = theme_id);
