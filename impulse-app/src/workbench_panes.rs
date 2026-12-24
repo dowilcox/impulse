@@ -488,7 +488,9 @@ impl Workbench {
             Surface::TaskFinish(f) => fill(f, window),
             Surface::Problems(p) => fill(p, window),
             Surface::ProjectSetup(s) => fill(s, window),
-            Surface::AgentActivity(a) => fill(a, window),
+            // AgentActivityView caches its own content view so its sibling
+            // spinner ring overlay can animate without invalidating the list.
+            Surface::AgentActivity(a) => a.clone().into_any_element(),
         };
         let drop_overlay = self
             .pane_drop

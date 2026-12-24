@@ -199,11 +199,24 @@ pub struct Subagents {
     told: bool,
     /// When the agent's last turn ended (Stop); `None` while one runs.
     turn_ended: Option<Instant>,
+    /// Monotonic counter incremented whenever visible subagent list state
+    /// changes (start, stop, tool change, description/worktree update, clear).
+    revision: u64,
 }
 
 impl Subagents {
     pub fn all(&self) -> &[Subagent] {
         &self.list
+    }
+
+    /// Monotonic revision of the subagent list, bumped only when visible
+    /// subagent state actually changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -228,7 +241,13 @@ impl Subagents {
 
     /// A new session: nothing from the last one carries over.
     pub fn clear(&mut self) {
+        let revision = if self.list.is_empty() {
+            self.revision
+        } else {
+            self.revision.wrapping_add(1)
+        };
         *self = Self::default();
+        self.revision = revision;
     }
 
     /// A turn began: calls that never started a subagent (denied, or
@@ -414,6 +433,7 @@ impl Subagents {
             existing.reported = false;
             existing.report_wait_from = None;
             existing.started = now;
+            self.bump();
             return;
         }
         self.list.push(Subagent {
@@ -430,6 +450,7 @@ impl Subagents {
             reported: false,
             report_wait_from: None,
         });
+        self.bump();
     }
 
     /// The Agent call returned (PostToolUse) with the subagent's id, its
@@ -443,9 +464,17 @@ impl Subagents {
     ) {
         let description = description.filter(|d| !d.is_empty()).map(str::to_string);
         if let Some(subagent) = self.find_mut(id) {
-            subagent.background |= background;
-            if description.is_some() {
+            let mut changed = false;
+            if background && !subagent.background {
+                subagent.background = true;
+                changed = true;
+            }
+            if description.is_some() && subagent.description != description {
                 subagent.description = description;
+                changed = true;
+            }
+            if changed {
+                self.bump();
             }
             return;
         }
@@ -482,19 +511,24 @@ impl Subagents {
                 subagent.report_wait_from = Some(now);
             }
             subagent.result = result.map(|r| {
-                let mut text: String = r.trim().chars().take(RESULT_LIMIT).collect();
-                if r.trim().chars().count() > RESULT_LIMIT {
+                let mut chars = r.trim().chars();
+                let mut text: String = chars.by_ref().take(RESULT_LIMIT).collect();
+                if chars.next().is_some() {
                     text.push('…');
                 }
                 text
             });
+            self.bump();
         }
     }
 
     /// A subagent used `tool`.
     pub fn used_tool(&mut self, id: &str, tool: &str) {
         if let Some(subagent) = self.find_mut(id) {
-            subagent.last_tool = Some(tool.to_string());
+            if subagent.last_tool.as_deref() != Some(tool) {
+                subagent.last_tool = Some(tool.to_string());
+                self.bump();
+            }
         }
     }
 
@@ -503,8 +537,11 @@ impl Subagents {
     /// the one its agent works in (`agent_cwd`).
     pub fn worked_in(&mut self, id: &str, cwd: &str, agent_cwd: &str) {
         let worktree = worktree_of(cwd).filter(|w| worktree_of(agent_cwd).as_ref() != Some(w));
-        if let Some(subagent) = self.find_mut(id).filter(|s| s.worktree.is_none()) {
-            subagent.worktree = worktree;
+        if worktree.is_some() {
+            if let Some(subagent) = self.find_mut(id).filter(|s| s.worktree.is_none()) {
+                subagent.worktree = worktree;
+                self.bump();
+            }
         }
     }
 
@@ -512,11 +549,16 @@ impl Subagents {
     /// description) still running in the background: any other one that
     /// seems to be running has stopped without saying so.
     pub fn still_running(&mut self, running: &[(String, String, String)], now: Instant) {
+        let mut changed = false;
         for subagent in &mut self.list {
             let still = running.iter().any(|(id, _, _)| *id == subagent.id);
-            subagent.background |= still;
+            if still && !subagent.background {
+                subagent.background = true;
+                changed = true;
+            }
             if subagent.is_running() && !still {
                 subagent.finished = Some(now);
+                changed = true;
             }
         }
         for (id, agent_type, description) in running {
@@ -535,7 +577,11 @@ impl Subagents {
                     reported: false,
                     report_wait_from: None,
                 });
+                changed = true;
             }
+        }
+        if changed {
+            self.bump();
         }
         self.pending.clear();
     }
@@ -1197,5 +1243,61 @@ mod tests {
         assert!(Clash::WhileRunning(Some("write b".into()))
             .warning("x.rs")
             .starts_with("Impulse: stopped this edit of x.rs: another subagent (\"write b\") changed it while you were working"));
+    }
+
+    #[test]
+    fn revision_only_bumps_on_visible_changes() {
+        let start = Instant::now();
+        let mut list = Subagents::default();
+        assert_eq!(list.revision(), 0);
+
+        // Clearing an empty list is a no-op.
+        list.clear();
+        assert_eq!(list.revision(), 0);
+
+        // Starting bumps revision.
+        list.started("a", "Explore", None, start);
+        let r1 = list.revision();
+        assert!(r1 > 0);
+
+        // First tool use bumps; repeating the same tool does not.
+        list.used_tool("a", "Read");
+        let r2 = list.revision();
+        assert!(r2 > r1);
+        list.used_tool("a", "Read");
+        assert_eq!(list.revision(), r2);
+
+        // Switching to a different tool bumps.
+        list.used_tool("a", "Grep");
+        let r3 = list.revision();
+        assert!(r3 > r2);
+
+        // Unknown subagent tool use is a no-op.
+        list.used_tool("missing", "Edit");
+        assert_eq!(list.revision(), r3);
+
+        // No-op launched (same description, same background flag) does not bump.
+        list.launched("a", Some("search"), false, start);
+        let r4 = list.revision();
+        assert!(r4 > r3);
+        list.launched("a", Some("search"), false, start);
+        assert_eq!(list.revision(), r4);
+
+        // No-op worked_in outside a claude worktree does not bump.
+        list.worked_in("a", "/r/app", "/r/app");
+        assert_eq!(list.revision(), r4);
+
+        // Stopping bumps.
+        list.stopped("a", Some("done"), at(start, 2));
+        let r5 = list.revision();
+        assert!(r5 > r4);
+
+        // still_running with empty list when already stopped does not bump.
+        list.still_running(&[], at(start, 3));
+        assert_eq!(list.revision(), r5);
+
+        // Clearing a non-empty list bumps and preserves the monotonic counter.
+        list.clear();
+        assert!(list.revision() > r5);
     }
 }
