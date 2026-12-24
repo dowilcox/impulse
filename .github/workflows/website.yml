@@ -14,10 +14,7 @@ on:
       - "assets/impulse-logo.svg"
       - "vendor/fonts/**"
       - "vendor/highlight/**"
-      - "vendor/lucide/**"
-      - "assets/icons/material/**"
       - "impulse-kit/resources/themes/**"
-      - "impulse-kit/tests/fixtures/themes/**"
       - "scripts/build-site.py"
       - ".github/workflows/website.yml"
   pull_request:
@@ -26,7 +23,6 @@ on:
       - "website/**"
       - "CHANGELOG.md"
       - "impulse-kit/resources/themes/**"
-      - "impulse-kit/tests/fixtures/themes/**"
       - "scripts/build-site.py"
       - ".github/workflows/website.yml"
   workflow_dispatch:

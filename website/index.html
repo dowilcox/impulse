@@ -17,99 +17,202 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="preload" href="assets/fonts/Inter-Regular.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="assets/fonts/JetBrainsMono-Regular.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="assets/reels/terminal.png" as="image">
 <link rel="stylesheet" href="assets/site.css">
 <link rel="stylesheet" href="assets/home.css">
-<link rel="stylesheet" href="assets/demo.css">
 </head>
 <body data-section="home" class="home">
 {{topbar}}
 
 <main id="main">
-  <section class="hero">
+  <section class="hero" data-hero>
     <canvas class="pulses" aria-hidden="true"></canvas>
+    <div class="hero-glow" aria-hidden="true"></div>
     <div class="hero-inner">
-      <a class="hero-badge reveal" href="changelog/"><span class="dot"></span>What’s new in {{version}}<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a>
-      <h1 class="hero-title"><span class="reveal">The terminal IDE</span> <span class="reveal grad">for macOS and Linux.</span></h1>
-      <p class="hero-sub reveal">A fast terminal with command blocks, a code editor, git review and history, and first-class support for the coding agents you already run, side by side on branches of their own. One native window.</p>
+      <a class="hero-badge reveal" href="changelog/">
+        <span class="dot"></span>
+        <span>What’s new in {{version}}</span>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </a>
+      <h1 class="hero-title">
+        <span class="reveal">The terminal IDE</span>
+        <span class="reveal grad">for macOS and Linux.</span>
+      </h1>
+      <p class="hero-sub reveal">A GPU-drawn terminal with command blocks, a real code editor, git review and history, and first-class orchestration for the coding agents you already run — side by side on branches of their own.</p>
       <div class="hero-cta reveal">
-        <a class="btn btn-primary btn-lg" href="{{repo}}/releases/latest">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M6 11l6 6 6-6M5 21h14"/></svg>
-          Download
+        <a class="btn btn-primary btn-lg" href="{{repo}}/releases/latest" data-download-cta>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 11l6 6 6-6M5 21h14"/></svg>
+          <span data-download-label>Download Impulse</span>
         </a>
-        <a class="btn btn-lg" href="docs/">Read the docs</a>
+        <a class="btn btn-lg" href="#install">Install options</a>
+        <a class="btn btn-lg btn-ghost" href="docs/">Read the docs</a>
       </div>
-      <p class="hero-meta reveal">Version {{version}} · macOS 26 or later on Apple silicon · Linux on x86_64 and arm64 · Free and open source</p>
+      <p class="hero-meta reveal">Version {{version}} · macOS 26+ (Apple silicon) &amp; Linux (x86_64, arm64) · Native Rust &amp; GPUI · GPL-3.0</p>
     </div>
 
-    <div class="demo-stage" data-demo-stage>
-      <div class="win" data-demo tabindex="-1" aria-label="Interactive demo of an Impulse window">
-        <div class="win-titlebar">
-          <div class="tb-lead">
-            <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-            <button class="tb-icon" type="button" data-act="sidebar" title="Toggle Sidebar (⌘B)" aria-label="Toggle Sidebar" aria-pressed="true"><i data-icon="panel-left"></i></button>
-            <div class="tb-crumb" data-crumb></div>
+    <div class="reel-stage" data-reel-stage>
+      <div class="reel-beam" data-reel-frame>
+        <div class="reel-window">
+          <div class="reel-sheen" aria-hidden="true"></div>
+          <div class="reel-viewport">
+            <video
+              class="reel-video"
+              data-reel-video
+              autoplay
+              muted
+              playsinline
+              preload="metadata"
+              poster="assets/reels/terminal.png"
+              width="1600"
+              height="1000"
+              aria-label="Live capture of Impulse running in macOS"
+            >
+              <source src="assets/reels/terminal.webm" type="video/webm">
+              <source src="assets/reels/terminal.mp4" type="video/mp4">
+            </video>
+            <img class="reel-poster" data-reel-poster src="assets/reels/terminal.png" alt="Impulse showing command blocks, a sidebar with task workspaces, and a waiting coding agent" width="1600" height="1000">
           </div>
-          <div class="tb-tabs" role="tablist" aria-label="Tabs" data-tabs></div>
-          <button class="tb-icon tb-new" type="button" data-act="new-tab" title="New Tab (⌘T)" aria-label="New Tab"><i data-icon="plus"></i></button>
-          <div class="tb-spacer"></div>
-          <div class="tb-trail">
-            <button class="tb-agents" type="button" data-agents hidden title="Agents (⇧⌘U jumps to the next one that needs you)" aria-haspopup="menu"></button>
-            <button class="tb-palette" type="button" data-act="palette" title="Command Palette (⇧⌘P)"><i data-icon="search" data-size="12"></i><span>Search or run a command</span><kbd aria-hidden="true">⇧⌘P</kbd></button>
-            <button class="tb-diff" type="button" data-act="review" title="Review changes (⇧⌘G)" data-changes hidden></button>
+          <div class="reel-caption-bar">
+            <button class="reel-toggle" type="button" data-reel-toggle aria-label="Pause reel" aria-pressed="false" title="Pause or play (Space)">
+              <svg class="ico-pause" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+              <svg class="ico-play" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg>
+            </button>
+            <span class="reel-pill">
+              <span class="reel-live-dot" aria-hidden="true"></span>
+              <span>Real GPUI capture</span>
+            </span>
+            <span class="reel-caption-text" data-reel-caption>Every command is a block with exit status, duration, red failure highlights, and live shell completions.</span>
+            <a class="reel-caption-link" data-reel-link href="docs/terminal/">Terminal docs →</a>
           </div>
         </div>
-        <div class="win-body">
-          <aside class="win-sidebar" data-sidebar aria-label="Sidebar">
-            <div class="ws-section" data-workspaces role="group" aria-label="Workspaces"></div>
-            <div class="dock-divider"></div>
-            <div class="dock-head">
-              <div class="seg" role="tablist" aria-label="Sidebar panels">
-                <button type="button" role="tab" aria-selected="true"><i data-icon="folder-tree" data-size="12"></i>Files</button>
-                <button type="button" role="tab" aria-selected="false" data-dock="changes" title="Changes" aria-label="Changes"><i data-icon="git-branch" data-size="12"></i></button>
-                <button type="button" role="tab" aria-selected="false" data-dock="search" title="Search" aria-label="Search"><i data-icon="search" data-size="12"></i></button>
-              </div>
-              <span class="dock-spacer"></span>
-              <button class="dock-btn" type="button" data-dock="new-file" title="New File" aria-label="New File"><i data-icon="file-plus" data-size="13"></i></button>
-              <button class="dock-btn" type="button" data-dock="new-folder" title="New Folder" aria-label="New Folder"><i data-icon="folder-plus" data-size="13"></i></button>
-              <button class="dock-btn" type="button" data-dock="refresh" title="Refresh File Tree" aria-label="Refresh File Tree"><i data-icon="refresh-cw" data-size="13"></i></button>
-              <button class="dock-btn" type="button" data-dock="collapse" title="Collapse All Folders" aria-label="Collapse All Folders"><i data-icon="chevrons-down-up" data-size="13"></i></button>
-              <button class="dock-btn" type="button" data-dock="hidden" title="Show Hidden Files" aria-label="Show Hidden Files"><i data-icon="eye-off" data-size="13"></i></button>
-            </div>
-            <div class="files" data-files role="tree" aria-label="Files"></div>
-          </aside>
-          <div class="win-main" data-panes></div>
-          <div class="win-overlay" data-overlay hidden>
-            <div class="dpal" role="dialog" aria-label="Command palette">
-              <div class="dpal-field"><span data-pal-icon></span><input type="text" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" enterkeyhint="go" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-label="Command palette" data-pal-input></div>
-              <div class="dpal-list" id="pal-list" data-pal-list role="listbox" aria-label="Results"></div>
-              <div class="dpal-foot" data-pal-foot></div>
-            </div>
-          </div>
-          <div class="sheet-wrap" data-sheet hidden></div>
-          <div class="pop" data-popover role="dialog" aria-label="Files other workspaces also change" hidden></div>
-          <div class="menu" data-menu hidden></div>
-          <div class="win-toasts" data-toasts aria-live="polite"></div>
-        </div>
-        <div class="win-status" data-status></div>
       </div>
-    </div>
 
-    <div class="demo-under">
-      <div class="demo-hints" aria-label="Things to try">
-        <span>Try it:</span>
-        <button type="button" class="hint" data-try="git log --oneline --graph">git log</button>
-        <button type="button" class="hint" data-try="npm test">npm test</button>
-        <button type="button" class="hint" data-try="claude">claude</button>
-        <button type="button" class="hint" data-act="palette"><kbd>⇧⌘P</kbd> palette</button>
-        <button type="button" class="hint" data-act="review">Review changes</button>
-        <button type="button" class="hint" data-act="new-task"><kbd>⌥⌘N</kbd> new task</button>
-        <button type="button" class="hint" data-try="help">help</button>
+      <div class="reel-chapters" role="tablist" aria-label="Feature reels" data-reel-chapters>
+        <button
+          type="button"
+          class="chapter is-active"
+          role="tab"
+          aria-selected="true"
+          data-chapter="0"
+          data-id="terminal"
+          data-mp4="assets/reels/terminal.mp4"
+          data-webm="assets/reels/terminal.webm"
+          data-poster="assets/reels/terminal.png"
+          data-accent="#7dcfff"
+          data-accent-rgb="125,207,255"
+          data-caption="Every command is a block with exit status, duration, red failure highlights, and live shell completions."
+          data-href="docs/terminal/"
+          data-link-label="Terminal docs →"
+        >
+          <span class="chapter-bar" aria-hidden="true"><i></i></span>
+          <span class="chapter-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 17 6-6-6-6M12 19h8"/></svg>
+            <span class="chapter-title">Terminal</span>
+            <kbd aria-hidden="true">1</kbd>
+          </span>
+          <span class="chapter-sub">Blocks, syntax &amp; completions</span>
+        </button>
+
+        <button
+          type="button"
+          class="chapter"
+          role="tab"
+          aria-selected="false"
+          data-chapter="1"
+          data-id="agents"
+          data-mp4="assets/reels/agents.mp4"
+          data-webm="assets/reels/agents.webm"
+          data-poster="assets/reels/agents.png"
+          data-accent="#ff9e64"
+          data-accent-rgb="255,158,100"
+          data-caption="Track every running agent in the titlebar inbox, triage requests without losing focus, and inspect live inter-agent activity."
+          data-href="docs/agents/"
+          data-link-label="Agents docs →"
+        >
+          <span class="chapter-bar" aria-hidden="true"><i></i></span>
+          <span class="chapter-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4M8 15h.01M16 15h.01"/></svg>
+            <span class="chapter-title">Agents</span>
+            <kbd aria-hidden="true">2</kbd>
+          </span>
+          <span class="chapter-sub">Inbox, approvals &amp; activity</span>
+        </button>
+
+        <button
+          type="button"
+          class="chapter"
+          role="tab"
+          aria-selected="false"
+          data-chapter="2"
+          data-id="tasks"
+          data-mp4="assets/reels/tasks.mp4"
+          data-webm="assets/reels/tasks.webm"
+          data-poster="assets/reels/tasks.png"
+          data-accent="#9ece6a"
+          data-accent-rgb="158,206,106"
+          data-caption="Spin up isolated git worktree tasks with a brief, spot overlapping file edits across branches, and land work cleanly."
+          data-href="docs/tasks/"
+          data-link-label="Tasks docs →"
+        >
+          <span class="chapter-bar" aria-hidden="true"><i></i></span>
+          <span class="chapter-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6M18 9a9 9 0 0 1-9 9"/></svg>
+            <span class="chapter-title">Parallel Tasks</span>
+            <kbd aria-hidden="true">3</kbd>
+          </span>
+          <span class="chapter-sub">Worktrees, overlap &amp; finish</span>
+        </button>
+
+        <button
+          type="button"
+          class="chapter"
+          role="tab"
+          aria-selected="false"
+          data-chapter="3"
+          data-id="review"
+          data-mp4="assets/reels/review.mp4"
+          data-webm="assets/reels/review.webm"
+          data-poster="assets/reels/review.png"
+          data-accent="#7aa2f7"
+          data-accent-rgb="122,162,247"
+          data-caption="Review unified or split diffs, leave inline comments for your agent, and follow every branch in the History commit graph."
+          data-href="docs/review/"
+          data-link-label="Review docs →"
+        >
+          <span class="chapter-bar" aria-hidden="true"><i></i></span>
+          <span class="chapter-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4Z"/></svg>
+            <span class="chapter-title">Review &amp; Git</span>
+            <kbd aria-hidden="true">4</kbd>
+          </span>
+          <span class="chapter-sub">Inline comments &amp; history</span>
+        </button>
+
+        <button
+          type="button"
+          class="chapter"
+          role="tab"
+          aria-selected="false"
+          data-chapter="4"
+          data-id="editor"
+          data-mp4="assets/reels/editor.mp4"
+          data-webm="assets/reels/editor.webm"
+          data-poster="assets/reels/editor.png"
+          data-accent="#bb9af7"
+          data-accent-rgb="187,154,247"
+          data-caption="Drag-to-rearrange split panes with per-pane headers, LSP breadcrumbs, live Markdown preview, and a fuzzy command palette."
+          data-href="docs/editor/"
+          data-link-label="Editor docs →"
+        >
+          <span class="chapter-bar" aria-hidden="true"><i></i></span>
+          <span class="chapter-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M12 12h9"/></svg>
+            <span class="chapter-title">Editor &amp; Splits</span>
+            <kbd aria-hidden="true">5</kbd>
+          </span>
+          <span class="chapter-sub">LSP, previews &amp; palette</span>
+        </button>
       </div>
-      <div class="themes">
-        <span class="themes-label">19 built-in themes. Pick one:</span>
-        <div class="theme-strip" data-theme-strip role="radiogroup" aria-label="Demo theme"></div>
-      </div>
-      <p class="demo-note">A scripted demo running in your browser. The real thing runs your own shell.</p>
     </div>
   </section>
 
@@ -117,30 +220,30 @@
     <div class="feature-text reveal">
       <div class="eyebrow">Terminal</div>
       <h2>Every command is a block.</h2>
-      <p>Each command and its output stay together, with how it exited and how long it took. Copy one, run it again, bookmark it, or hand it to an agent. A failed command is marked in red, so you find it when you scroll back.</p>
+      <p>Each command and its output stay together, stamped with its exit status and duration. Copy a block, re-run it, bookmark it, or send it straight to an agent. Failed commands get a red stripe so you spot them instantly when scrolling back.</p>
       <ul class="checks">
-        <li>An input bar with shell highlighting, history (⌃R) and completions for subcommands, options, branches and scripts</li>
-        <li>An underline under commands your shell can’t run, before you press Return</li>
-        <li>Find with regex, hints mode for URLs, paths, SHAs and ports, and notifications when long commands finish</li>
-        <li>Shell integration for zsh, bash and fish that never touches your dotfiles</li>
+        <li>Multi-line input bar with shell highlighting, adaptive status chips, history (⌃R), and completions for subcommands, flags, and branches</li>
+        <li>Inline syntax underline for commands your shell can’t parse, before you press Return</li>
+        <li>Regex find with instant first match, hints mode for URLs/paths/ports, and kitty graphics protocol images</li>
+        <li>Zero-touch shell integration for zsh, bash, and fish that never edits your dotfiles</li>
       </ul>
       <a class="more" href="docs/terminal/">The terminal in the docs →</a>
     </div>
-    <figure class="feature-shot reveal"><img src="docs/images/terminal-blocks.png" alt="Command blocks: a successful git status with a check mark, a failed npm test with a red stripe, and a bookmarked block" loading="lazy" width="2040" height="860"></figure>
+    <figure class="feature-shot reveal" data-zoom><img src="docs/images/terminal-blocks.png" alt="Command blocks: a successful git status with a check mark, a failed npm test with a red stripe, and a bookmarked block" loading="lazy" width="2040" height="860"></figure>
   </section>
 
   <section class="feature flip" id="agents">
     <div class="feature-text reveal">
       <div class="eyebrow">Agents</div>
-      <h2>Made for the agents you already use.</h2>
-      <p>Impulse sees when a coding agent is working in one of its terminals and when it’s waiting for you. Every turn is checkpointed, so you can review exactly what it changed, put files back the way they were, or send review comments back to it.</p>
+      <h2>Made for the agents you already run.</h2>
+      <p>Impulse tracks every coding agent across your terminals and worktrees. Requests queue cleanly in the titlebar Agents inbox instead of stealing focus mid-keystroke, every turn is checkpointed, and you can inspect live inter-agent waits and messages in the Agent Activity view.</p>
       <div class="agent-chips" aria-label="Recognized agents">
         <span><i class="st working"></i>Claude Code</span><span><i class="st waiting"></i>Codex</span><span><i class="st done"></i>Gemini CLI</span><span><i class="st"></i>Aider</span><span><i class="st"></i>opencode</span><span><i class="st"></i>Pi</span><span><i class="st"></i>Oh My Pi</span><span><i class="st"></i>Antigravity</span><span><i class="st"></i>Amp</span><span><i class="st"></i>Copilot CLI</span><span><i class="st"></i>Cursor Agent</span><span><i class="st"></i>Goose</span><span><i class="st"></i>Qwen Code</span><span><i class="st"></i>Crush</span>
       </div>
-      <p class="fine">Impulse never calls an AI service itself. It runs the agent tools you install, in your terminals.</p>
+      <p class="fine">Impulse never calls an AI service itself — it hosts the agent CLIs you install, with hooks, MCP tools, and session resume.</p>
       <a class="more" href="docs/agents/">Agents in the docs →</a>
     </div>
-    <figure class="feature-shot narrow reveal"><img src="docs/images/agents-inbox.png" alt="The agents list: Codex needs your input, one Claude Code session finished with a Review button, another is working" loading="lazy" width="828" height="528"></figure>
+    <figure class="feature-shot narrow reveal" data-zoom><img src="docs/images/agents-inbox.png" alt="The Agents inbox popover: Codex needs your input, Claude Code finished in fix-elevation with inline Compose, Review, and Finish actions, and another session is working" loading="lazy" width="828" height="528"></figure>
   </section>
 
   <section class="tasks" id="tasks">
@@ -148,29 +251,28 @@
       <div class="feature-text reveal">
         <div class="eyebrow">Tasks</div>
         <h2>Run agents in parallel, each on its own branch.</h2>
-        <p>A task is a branch checked out in its own folder beside your repository and opened as its own workspace, with its own terminals, files, git state and review. An agent can work in one while you work in another, or while a second agent works in a third. No stashing, no switching branches, no second clone.</p>
+        <p>A task is a git worktree checked out beside your repository and opened as its own workspace — with its own terminals, files, git state, and review. Run agents in parallel without stashing, switching branches, or cloning twice.</p>
         <ul class="checks">
-          <li>New Task (⌥⌘N) makes the branch and its folder, copies files a fresh checkout lacks, like <code>.env</code>, runs your setup script and starts the agent you picked</li>
-          <li>Agents can ask for a task of their own, with a brief, through Impulse’s MCP server. It opens in New Task, filled in, for you to approve</li>
-          <li>Take the main checkout’s uncommitted changes along, so it’s free to pull, merge and run the dev server again</li>
-          <li>Ports and values of its own when your project settings name them, so two dev servers don’t collide</li>
+          <li>New Task (⌥⌘N) creates the branch and folder, copies gitignored files like <code>.env</code>, runs your setup script, and launches your agent with a brief and <code>@file</code> mentions</li>
+          <li>Agent-initiated tasks and Finishes run quietly in the background without stealing your active tab or keyboard focus</li>
+          <li>Dedicated ports and environment values from <code>.impulse/project.toml</code> so parallel dev servers never collide</li>
         </ul>
         <a class="more" href="docs/tasks/">Tasks in the docs →</a>
       </div>
-      <figure class="feature-shot reveal"><img src="docs/images/tasks-new-task-sheet.png" alt="The New Task sheet with “Add trail difficulty filter” typed as the task, main as the base branch, Claude Code chosen to start, and a preview of the branch, the folder beside the repository and the files it copies" loading="lazy" width="960" height="846"></figure>
+      <figure class="feature-shot reveal" data-zoom><img src="docs/images/tasks-new-task-sheet.png" alt="The New Task sheet with a task title, base branch, Claude Code selected to start, and a preview of the branch, folder, and copied files" loading="lazy" width="960" height="846"></figure>
     </div>
-    <div class="task-tiles">
-      <figure class="tile reveal">
-        <div class="tile-shot"><img class="s" src="docs/images/tasks-overlap.png" alt="The trailhead group in the sidebar: the main checkout and the fix-elevation task both show a warning sign with 1, because both change src/server.ts; add-trail-photos shows only its changed lines" loading="lazy" width="640" height="232"></div>
-        <figcaption><h3>See where work overlaps</h3><p>When two workspaces change the same files, both rows show a warning sign with a count. Click it for the files, and check whether merging the two would conflict, without touching either folder.</p></figcaption>
+    <div class="task-tiles spotlight-grid" data-spotlight-grid>
+      <figure class="tile spotlight-card reveal">
+        <div class="tile-shot"><img class="s" src="docs/images/tasks-overlap.png" alt="The trailhead group in the sidebar: main and fix-elevation both show an overlap warning badge with 1 because both edit src/server.ts" loading="lazy" width="640" height="232"></div>
+        <figcaption><h3>See where work overlaps</h3><p>When two workspaces touch the same file, both rows surface a warning badge. Inspect the list and dry-run merge conflicts without modifying either checkout.</p></figcaption>
       </figure>
-      <figure class="tile reveal">
-        <div class="tile-shot"><img class="xs" src="docs/images/tasks-sidebar-group.png" alt="The sidebar’s trailhead group: the fix-elevation task’s agent has finished (a bot with 1 and an attention badge) and add-trail-photos has an agent working (a spinner)" loading="lazy" width="520" height="248"></div>
-        <figcaption><h3>Every task’s agent at a glance</h3><p>Each row shows its agent working or waiting for you, and its changed lines. The agents hear about each other too: Claude Code, opencode, Pi, Oh My Pi and Antigravity are told about the other tasks, get a note when they edit a file another task also changes, and are stopped before merging a branch a task is still working on.</p></figcaption>
+      <figure class="tile spotlight-card reveal">
+        <div class="tile-shot"><img class="xs" src="docs/images/tasks-sidebar-group.png" alt="The sidebar trailhead group showing a finished agent with an attention badge and a second task with a working spinner" loading="lazy" width="520" height="248"></div>
+        <figcaption><h3>Every task’s agent at a glance</h3><p>See live working, waiting, and <strong>Ready to finish</strong> states right in the sidebar. Agents are briefed on sibling tasks, warned on overlapping edits, and stopped before merging a busy branch.</p></figcaption>
       </figure>
-      <figure class="tile wide reveal">
-        <div class="tile-shot"><img src="docs/images/tasks-finish.png" alt="The Finish fix-elevation tab: Commit, Sync with origin/main and Check are done; Merge into origin/main and push waits for Continue, because Claude Code asked to finish the task; Update trailhead and Clean up come next" loading="lazy" width="1480" height="1072"></div>
-        <figcaption><h3>Finish Task lands it and cleans up</h3><p>It checks that everything is committed, merges in the base’s new commits, runs your check script, then merges and pushes from a throwaway folder, so your main checkout isn’t touched, and archives the task. Archive Task on its own keeps the branch and has Undo.</p></figcaption>
+      <figure class="tile wide spotlight-card reveal">
+        <div class="tile-shot" data-zoom><img src="docs/images/tasks-finish.png" alt="Finish Task tab: Commit, Sync with origin/main and Check are done; Merge and push waits for Continue" loading="lazy" width="1480" height="1072"></div>
+        <figcaption><h3>Finish Task lands it and cleans up</h3><p>Verifies commits, syncs with base, runs your check script, merges and pushes from a throwaway worktree so your main checkout stays untouched, and notifies the coordinating agent once archived.</p></figcaption>
       </figure>
     </div>
   </section>
@@ -179,84 +281,221 @@
     <div class="feature-text reveal">
       <div class="eyebrow">Review</div>
       <h2>Read every change before it lands.</h2>
-      <p>Review your uncommitted work, a branch, a commit, a stash, or just the last agent turn. Stage hunks or single lines, mark files as viewed, and leave comments on lines that you can send straight to the agent that wrote them.</p>
+      <p>Review uncommitted changes, a branch, a commit, a range, a stash, or just the last agent turn. Stage individual hunks or lines, search inside diffs (⌘F), mark files viewed, and send inline comments directly back to the agent that wrote the code.</p>
       <ul class="checks">
-        <li>Unified or split diffs with word-level highlighting and syntax colors</li>
-        <li>Destructive git operations take a snapshot first, so you can undo them</li>
+        <li>Unified and split diffs with word-level highlights, tree-sitter syntax colors, and a resizable file navigator</li>
+        <li>Safety snapshots before destructive git operations so every revert or stash stays undoable</li>
       </ul>
       <a class="more" href="docs/review/">Review in the docs →</a>
     </div>
-    <figure class="feature-shot reveal"><img src="docs/images/review-overview.png" alt="Review: a file list beside a unified diff with a comment on a line" loading="lazy" width="2784" height="1824"></figure>
+    <figure class="feature-shot reveal" data-zoom><img src="docs/images/review-overview.png" alt="Review: a file navigator beside a unified diff with an inline comment and a prominent Copy/Send comment button" loading="lazy" width="2784" height="1824"></figure>
   </section>
 
   <section class="feature" id="history">
     <div class="feature-text reveal">
       <div class="eyebrow">Git</div>
       <h2>History you can actually follow.</h2>
-      <p>A commit graph across every branch, with filters by author, path and date, and the selected commit’s diff underneath. Compare any two points, then merge, rebase or tag without leaving the window.</p>
+      <p>A multi-branch commit graph with filters by author, path, and date, fork-point dimming, and the selected commit’s diff underneath. Shift-click any two commits to compare a range in Review, or merge, rebase, and tag right from the graph.</p>
       <ul class="checks">
-        <li>A Changes panel with a commit composer you can drive from the keyboard</li>
-        <li>Branches, stashes, merge conflicts, fetch, pull and push from the Git menu or the palette</li>
-        <li>Live change marks in the editor, and the commit behind any line</li>
+        <li>Keyboard-driven Changes panel with commit composer, Amend, Sign-off, and one-step commit &amp; push</li>
+        <li>Live gutter change marks, current-line blame, and inline conflict resolution in the editor</li>
+        <li>Works with plain git — no host lock-in, with optional background fetch</li>
       </ul>
       <a class="more" href="docs/history/">History in the docs →</a>
     </div>
-    <figure class="feature-shot reveal"><img src="docs/images/history-all-branches.png" alt="History: a commit graph across all branches" loading="lazy" width="2040" height="800"></figure>
+    <figure class="feature-shot reveal" data-zoom><img src="docs/images/history-all-branches.png" alt="History: a commit graph across all branches with ref chips" loading="lazy" width="2040" height="800"></figure>
   </section>
 
   <section class="feature flip" id="editor">
     <div class="feature-text reveal">
-      <div class="eyebrow">Editor</div>
+      <div class="eyebrow">Editor &amp; Splits</div>
       <h2>A real editor, right next to your shell.</h2>
-      <p>An editor with VS Code’s keys and commands, language servers for TypeScript, Rust, Python, C and a dozen more, project-wide find and replace, Problems, Markdown and SVG previews and an editable diff. Vim mode is a setting away.</p>
+      <p>Language servers for TypeScript, Rust, Python, C/C++, PHP, and a dozen more; clickable LSP symbol breadcrumbs; project-wide search and replace with glob filters; live Markdown and SVG previews; and optional Vim keybindings.</p>
+      <ul class="checks">
+        <li>Compact per-pane headers in split tabs — drag any pane header to re-split, swap, or extract it to a tab</li>
+        <li>Interactive status bar controls for indentation, line endings, and syntax mode</li>
+        <li>Editable side-by-side diff view and a fast Problems panel</li>
+      </ul>
       <a class="more" href="docs/editor/">The editor in the docs →</a>
     </div>
-    <figure class="feature-shot reveal"><img src="docs/images/editor-overview.png" alt="The editor with a TypeScript file open beside the file tree" loading="lazy" width="2784" height="1824"></figure>
+    <figure class="feature-shot reveal" data-zoom><img src="docs/images/workspaces-and-tabs-split-panes.png" alt="Split panes showing a live dev server terminal beside a TypeScript editor with per-pane headers and breadcrumbs" loading="lazy" width="2784" height="1824"></figure>
+  </section>
+
+  <section class="themes-showcase" id="themes">
+    <div class="themes-head reveal">
+      <div class="eyebrow">Themes &amp; Craft</div>
+      <h2>19 built-in themes. Perceptual OKLCH contrast.</h2>
+      <p>Every surface, border, and muted label is stepped in perceptual OKLCH space and checked against WCAG AA — plus Increase Contrast and Reduce Motion support on macOS and Linux. Drag the divider to compare Nord and Harbor, or explore all 19 palettes below.</p>
+    </div>
+
+    <div class="compare-wrap reveal" data-compare>
+      <div class="compare-frame">
+        <img class="compare-img compare-base" src="docs/images/editor-overview.png" alt="Impulse editor in Nord dark theme" loading="lazy" width="2784" height="1824">
+        <div class="compare-clip" data-compare-clip>
+          <img class="compare-img compare-over" src="docs/images/settings-and-themes-harbor.png" alt="Impulse editor in Harbor light theme" loading="lazy" width="2784" height="1824">
+        </div>
+        <span class="compare-badge badge-left">Harbor · Light</span>
+        <span class="compare-badge badge-right">Nord · Dark</span>
+        <div class="compare-line" data-compare-line aria-hidden="true">
+          <div class="compare-knob">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18-6-6 6-6M15 6l6 6-6 6"/></svg>
+          </div>
+        </div>
+        <input
+          class="compare-range"
+          id="theme-compare"
+          name="theme-compare"
+          type="range"
+          min="5"
+          max="95"
+          value="50"
+          aria-label="Compare Harbor light theme and Nord dark theme"
+          data-compare-input
+        >
+      </div>
+    </div>
+
+    <div class="theme-explorer reveal" data-theme-explorer>
+      <div class="theme-specimen" data-theme-specimen>
+        <div class="ts-meta">
+          <span class="ts-name" data-ts-name>Tokyo Night</span>
+          <span class="ts-variant" data-ts-variant>dark</span>
+          <span class="ts-dots" data-ts-dots aria-hidden="true"></span>
+        </div>
+        <pre class="ts-code" aria-label="Theme syntax preview"><code><span class="tk-kw">pub fn</span> <span class="tk-fn">launch_task</span>(<span class="tk-fg">branch</span>: <span class="tk-ty">&amp;str</span>) -&gt; <span class="tk-ty">Result</span>&lt;<span class="tk-ty">Workspace</span>&gt; {
+  <span class="tk-kw">let</span> <span class="tk-fg">wt</span> = <span class="tk-fn">create_worktree</span>(<span class="tk-fg">branch</span>, <span class="tk-str">".impulse/project.toml"</span>)?;
+  <span class="tk-fn">notify</span>(<span class="tk-str">"Ready to finish"</span>, <span class="tk-num">42</span>) <span class="tk-cm">// zero-touch GPU chrome</span>
+}</code></pre>
+      </div>
+      <div class="theme-swatches" role="radiogroup" aria-label="Built-in themes" data-theme-swatches></div>
+    </div>
   </section>
 
   <section class="grid-section">
+    <div class="eyebrow reveal">Workbench</div>
     <h2 class="reveal">And the rest of the workbench.</h2>
-    <div class="cards">
-      <a class="card reveal" href="docs/command-palette/">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 4 4-4 4M12 16h7"/></svg>
-        <h3>Command palette</h3><p>Files, <code>&gt;</code> commands, <code>:</code> lines, <code>@</code> symbols, tabs, branches, history and settings in one field.</p>
+    <div class="cards spotlight-grid" data-spotlight-grid>
+      <a class="card spotlight-card reveal" href="docs/command-palette/">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 4 4-4 4M12 16h7"/></svg>
+          <kbd aria-hidden="true">⇧⌘P</kbd>
+        </div>
+        <h3>Command palette</h3>
+        <p>Files, <code>&gt;</code> commands, <code>:</code> lines, <code>%</code> text, <code>@</code> symbols, tabs, branches, history, actions, and settings in one field.</p>
       </a>
-      <a class="card reveal" href="docs/project-config/">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
-        <h3>Project settings</h3><p>Palette actions, a setup script for new tasks, the check Finish Task runs and ports for each task, in <code>.impulse/project.toml</code>.</p>
+      <a class="card spotlight-card reveal" href="docs/project-config/">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>
+          <span class="card-tag">project.toml</span>
+        </div>
+        <h3>Project settings</h3>
+        <p>Palette actions, task setup scripts, Finish checks, dependency prompts, and per-task ports in <code>.impulse/project.toml</code>.</p>
       </a>
-      <a class="card reveal" href="docs/workspaces-and-tabs/">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M12 12h9"/></svg>
-        <h3>Splits and sessions</h3><p>Split any tab into panes. Quit and come back to every window, workspace, layout and terminal’s output.</p>
+      <a class="card spotlight-card reveal" href="docs/workspaces-and-tabs/">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M12 12h9"/></svg>
+          <kbd aria-hidden="true">⇧⌘T</kbd>
+        </div>
+        <h3>Splits and sessions</h3>
+        <p>Drag pane headers to rearrange splits, reopen closed tabs with scrollback intact, and restore every window on restart.</p>
       </a>
-      <a class="card reveal" href="docs/cli/">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
-        <h3>The <code>impulse</code> command</h3><p>Open files, start a review, split panes and post notifications from any terminal. Make it your <code>$EDITOR</code>.</p>
+      <a class="card spotlight-card reveal" href="docs/cli/">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
+          <span class="card-tag">$EDITOR</span>
+        </div>
+        <h3>The <code>impulse</code> CLI</h3>
+        <p>Open files, start a review, manage tasks, split panes, and post notifications from any terminal — or set it as your <code>$EDITOR</code>.</p>
       </a>
-      <a class="card reveal" href="docs/settings-and-themes/">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18M12 3c4 3 4 15 0 18"/></svg>
-        <h3>Themes and settings</h3><p>19 built-in themes plus your own TOML themes. Every setting searchable, every shortcut yours to change.</p>
+      <a class="card spotlight-card reveal" href="docs/settings-and-themes/">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18M12 3c4 3 4 15 0 18"/></svg>
+          <kbd aria-hidden="true">⌘,</kbd>
+        </div>
+        <h3>Settings &amp; shortcuts</h3>
+        <p>Searchable Settings and Keyboard Shortcuts tabs with conflict filters, plus your own custom TOML themes and live <code>settings.json</code> schema checks.</p>
       </a>
-      <a class="card reveal" href="docs/getting-started/#workspace-trust">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
-        <h3>Workspace trust</h3><p>Language servers, formatters and background fetch only run in folders you’ve said you trust.</p>
+      <a class="card spotlight-card reveal" href="docs/getting-started/#workspace-trust">
+        <div class="card-top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/></svg>
+          <span class="card-tag">Local-first</span>
+        </div>
+        <h3>Workspace trust</h3>
+        <p>Language servers, formatters on save, project scripts, and background fetch only run in folders you explicitly trust.</p>
       </a>
     </div>
   </section>
 
   <section class="native">
-    <div class="native-item reveal"><div class="big">Rust</div><p>One app for macOS and Linux, written in Rust. No Electron, no web views.</p></div>
-    <div class="native-item reveal"><div class="big">GPU</div><p>Drawn with GPUI, on Metal and Vulkan. Terminal emulation on <code>alacritty_terminal</code>.</p></div>
-    <div class="native-item reveal"><div class="big">Yours</div><p>No account, no telemetry. Impulse never calls an AI service itself. GPL-3.0.</p></div>
+    <div class="native-item reveal">
+      <div class="big">Rust</div>
+      <p>One native codebase for macOS and Linux. No Electron, no web views, no startup bloat.</p>
+    </div>
+    <div class="native-item reveal">
+      <div class="big">GPU</div>
+      <p>Rendered directly on Metal and Vulkan with GPUI, paired with <code>alacritty_terminal</code> emulation.</p>
+    </div>
+    <div class="native-item reveal">
+      <div class="big">Yours</div>
+      <p>No account, no telemetry, no lock-in. Impulse never phones home or calls an AI service itself. GPL-3.0.</p>
+    </div>
   </section>
 
-  <section class="final reveal">
+  <section class="final reveal" id="install">
     <img src="assets/impulse-logo.svg" alt="" width="88" height="88" class="final-logo">
-    <h2>Get Impulse.</h2>
-    <p>On macOS, drag Impulse from the disk image to Applications. On Linux, install the <code>.deb</code> or the Arch package, or unpack the tarball. Then open a folder.</p>
-    <div class="hero-cta">
-      <a class="btn btn-primary btn-lg" href="{{repo}}/releases/latest">Download Impulse {{version}}</a>
-      <a class="btn btn-lg" href="docs/getting-started/">Getting started</a>
+    <h2>Get Impulse {{version}}.</h2>
+    <p>Download the latest release for your platform, open a folder, and get straight to work.</p>
+
+    <div class="install-box" data-install-box>
+      <div class="install-tabs" role="tablist" aria-label="Platform install options">
+        <button type="button" role="tab" aria-selected="true" data-os="macos">macOS</button>
+        <button type="button" role="tab" aria-selected="false" data-os="debian">Debian / Ubuntu</button>
+        <button type="button" role="tab" aria-selected="false" data-os="arch">Arch Linux</button>
+        <button type="button" role="tab" aria-selected="false" data-os="tarball">Linux Tarball</button>
+      </div>
+      <div class="install-panel" data-os-panel="macos">
+        <p class="install-desc">Apple silicon · macOS 26 (Tahoe) or later. Open the disk image and drag <strong>Impulse.app</strong> to Applications.</p>
+        <div class="install-actions">
+          <a class="btn btn-primary btn-lg" href="{{repo}}/releases/download/v{{version}}/Impulse-{{version}}.dmg">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M6 11l6 6 6-6M5 21h14"/></svg>
+            Download Impulse-{{version}}.dmg
+          </a>
+          <a class="btn btn-lg" href="{{repo}}/releases/latest">All release files</a>
+        </div>
+      </div>
+      <div class="install-panel" data-os-panel="debian" hidden>
+        <p class="install-desc">Ubuntu 22.04+, Debian 12+ (<code>amd64</code> or <code>arm64</code>), glibc 2.35+, Vulkan driver.</p>
+        <div class="install-cmd">
+          <code>sudo apt install ./impulse_{{version}}_amd64.deb</code>
+          <button type="button" class="copy-cmd" data-copy="sudo apt install ./impulse_{{version}}_amd64.deb">Copy</button>
+        </div>
+        <div class="install-actions">
+          <a class="btn btn-primary" href="{{repo}}/releases/latest">Download .deb from Releases</a>
+          <a class="btn" href="docs/getting-started/">Getting started</a>
+        </div>
+      </div>
+      <div class="install-panel" data-os-panel="arch" hidden>
+        <p class="install-desc">Arch Linux and derivatives (<code>x86_64</code>), Wayland or X11 with Vulkan.</p>
+        <div class="install-cmd">
+          <code>sudo pacman -U impulse-{{version}}-1-x86_64.pkg.tar.zst</code>
+          <button type="button" class="copy-cmd" data-copy="sudo pacman -U impulse-{{version}}-1-x86_64.pkg.tar.zst">Copy</button>
+        </div>
+        <div class="install-actions">
+          <a class="btn btn-primary" href="{{repo}}/releases/latest">Download Arch package</a>
+          <a class="btn" href="docs/getting-started/">Getting started</a>
+        </div>
+      </div>
+      <div class="install-panel" data-os-panel="tarball" hidden>
+        <p class="install-desc">Fedora 36+ and any Linux with glibc 2.35+ (<code>x86_64</code> or <code>aarch64</code>).</p>
+        <div class="install-cmd">
+          <code>tar -xzf impulse-{{version}}-linux-x86_64.tar.gz &amp;&amp; ./impulse-{{version}}-linux-x86_64/bin/impulse-app</code>
+          <button type="button" class="copy-cmd" data-copy="tar -xzf impulse-{{version}}-linux-x86_64.tar.gz && ./impulse-{{version}}-linux-x86_64/bin/impulse-app">Copy</button>
+        </div>
+        <div class="install-actions">
+          <a class="btn btn-primary" href="{{repo}}/releases/latest">Download tarball</a>
+          <a class="btn" href="docs/getting-started/">Getting started</a>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -272,11 +511,9 @@
   </nav>
 </footer>
 
+<div class="lightbox" data-lightbox><img alt=""></div>
 {{search}}
 <script src="assets/themes.js" defer></script>
 <script src="assets/home.js" defer></script>
-<script src="assets/demo-files.js" defer></script>
-<script src="assets/demo-icons.js" defer></script>
-<script src="assets/demo.js" defer></script>
 </body>
 </html>

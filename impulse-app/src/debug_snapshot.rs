@@ -179,6 +179,143 @@ struct State {
     agent_sheet: Option<gpui_kit::WeakEntity<crate::agent_integration::AgentIntegration>>,
     /// The action running now (for the log).
     current: String,
+    /// Pause between actions (seconds); defaults to 0.6 when unset.
+    action_gap: Option<f64>,
+    #[cfg(all(target_os = "macos", feature = "snapshot"))]
+    recorder: Option<Recorder>,
+}
+
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+struct Recorder {
+    fps: u32,
+    tx: Option<std::sync::mpsc::SyncSender<(Instant, image::RgbaImage)>>,
+    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+impl Recorder {
+    fn start(output_dir: PathBuf, fps: u32) -> Self {
+        let fps = fps.clamp(5, 60);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Instant, image::RgbaImage)>(64);
+        let thread = std::thread::spawn(move || -> Result<(), String> {
+            use std::io::Write as _;
+            use std::process::{Command, Stdio};
+
+            let Some((first_at, first)) = rx.recv().ok() else {
+                return Ok(());
+            };
+            let (w, h) = (first.width(), first.height());
+            let ffmpeg = std::env::var("IMPULSE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+            let out_mp4 = output_dir.join("reel-raw.mp4");
+            let mut child = Command::new(&ffmpeg)
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgba",
+                    "-video_size",
+                    &format!("{w}x{h}"),
+                    "-framerate",
+                    &fps.to_string(),
+                    "-i",
+                    "-",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "14",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(&out_mp4)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("record: failed to start {ffmpeg}: {e}"))?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "record: ffmpeg stdin unavailable".to_string())?;
+
+            let mut written: u64 = 0;
+            let write_frame = |stdin: &mut std::process::ChildStdin,
+                               written: &mut u64,
+                               img: &image::RgbaImage|
+             -> Result<(), String> {
+                stdin
+                    .write_all(img.as_raw())
+                    .map_err(|e| format!("record: write frame: {e}"))?;
+                *written += 1;
+                Ok(())
+            };
+
+            write_frame(&mut stdin, &mut written, &first)?;
+            let mut last = first;
+            while let Ok((at, img)) = rx.recv() {
+                if img.width() != w || img.height() != h {
+                    continue;
+                }
+                let elapsed = at.saturating_duration_since(first_at).as_secs_f64();
+                let target = (elapsed * fps as f64).round() as u64;
+                // Pad with the previous frame if a heavy paint took longer than 1/fps.
+                while written < target {
+                    write_frame(&mut stdin, &mut written, &last)?;
+                }
+                if written == target {
+                    write_frame(&mut stdin, &mut written, &img)?;
+                }
+                last = img;
+            }
+            drop(stdin);
+            let output = child
+                .wait_with_output()
+                .map_err(|e| format!("record: ffmpeg wait: {e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "record: ffmpeg failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let meta = json!({ "width": w, "height": h, "fps": fps, "frames": written });
+            let _ = std::fs::write(output_dir.join("reel-meta.json"), meta.to_string());
+            Ok(())
+        });
+        Self {
+            fps,
+            tx: Some(tx),
+            thread: Some(thread),
+        }
+    }
+
+    fn push(&self, image: image::RgbaImage) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send((Instant::now(), image));
+        }
+    }
+
+    fn stop(mut self) -> Result<(), String> {
+        self.tx.take();
+        match self.thread.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err("record: encoder thread panicked".into())),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "snapshot"))]
+fn stop_recording() {
+    if let Some(rec) = with_state(|s| s.recorder.take()) {
+        if let Err(err) = rec.stop() {
+            fail(err);
+        }
+    }
 }
 
 thread_local! {
@@ -523,7 +660,10 @@ pub fn run(cx: &mut App) {
         for action in &config.actions {
             with_state(|s| s.current = action.chars().take(60).collect());
             perform(action, cx).await;
-            sleep(cx, 0.6).await;
+            let gap = with_state(|s| s.action_gap).unwrap_or(0.6);
+            if gap > 0. {
+                sleep(cx, gap).await;
+            }
             #[cfg(all(target_os = "macos", feature = "snapshot"))]
             if checks_kept() {
                 hold_still(cx).await;
@@ -558,6 +698,63 @@ async fn sleep(cx: &mut AsyncApp, seconds: f64) {
 async fn perform(action: &str, cx: &mut AsyncApp) {
     if let Some(seconds) = action.strip_prefix("sleep=") {
         return sleep(cx, seconds.parse().unwrap_or(0.)).await;
+    }
+    if let Some(seconds) = action.strip_prefix("action-gap=") {
+        with_state(|s| s.action_gap = Some(seconds.parse().unwrap_or(0.6)));
+        return;
+    }
+    if let Some(spec) = action.strip_prefix("record=") {
+        #[cfg(all(target_os = "macos", feature = "snapshot"))]
+        {
+            if spec == "stop" {
+                stop_recording();
+            } else if let Some(dir) = config().map(|c| c.output.clone()) {
+                let fps = spec
+                    .strip_prefix("start:")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .or_else(|| spec.parse::<u32>().ok())
+                    .unwrap_or(30);
+                stop_recording();
+                let _ = std::fs::create_dir_all(&dir);
+                with_state(|s| s.recorder = Some(Recorder::start(dir, fps)));
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "snapshot")))]
+        let _ = spec;
+        return;
+    }
+    if let Some(text) = action.strip_prefix("type-draft=") {
+        let mut so_far = String::new();
+        for ch in text.chars() {
+            so_far.push(ch);
+            let current = so_far.clone();
+            cx.update(|cx| {
+                with_workbench(cx, |workbench, _, cx| {
+                    if let Some(terminal) = workbench.active_terminal().cloned() {
+                        terminal.update(cx, |t, cx| {
+                            t.editor.update(cx, |e, cx| e.set_text(&current, cx));
+                            t.bar_text_changed(cx);
+                        });
+                    }
+                });
+            });
+            sleep(cx, 0.048).await;
+        }
+        return;
+    }
+    if let Some(text) = action.strip_prefix("type-palette=") {
+        let mut so_far = String::new();
+        for ch in text.chars() {
+            so_far.push(ch);
+            let current = so_far.clone();
+            cx.update(|cx| {
+                with_workbench(cx, |workbench, window, cx| {
+                    workbench.show_palette(&current, window, cx);
+                });
+            });
+            sleep(cx, 0.055).await;
+        }
+        return;
     }
     if let Some(points) = action.strip_prefix("wheel=") {
         let points = points.parse::<f32>().unwrap_or(0.);
@@ -2176,13 +2373,43 @@ fn keep_hidden(cx: &mut App) {
 fn keep_drawing(cx: &mut App) {
     cx.spawn(async move |cx| loop {
         let started = Instant::now();
+        let rec_fps = {
+            #[cfg(feature = "snapshot")]
+            {
+                with_state(|s| s.recorder.as_ref().map(|r| r.fps))
+            }
+            #[cfg(not(feature = "snapshot"))]
+            {
+                None::<u32>
+            }
+        };
         cx.update(|cx| {
+            #[cfg(feature = "snapshot")]
+            let main_id = crate::session::workbenches(cx)
+                .into_iter()
+                .next()
+                .map(|(_, h)| h.window_id());
             for handle in cx.windows() {
                 draw_frame(handle, cx);
+                #[cfg(feature = "snapshot")]
+                if rec_fps.is_some() && Some(handle.window_id()) == main_id {
+                    if let Ok(Ok(img)) = handle.update(cx, |_, window, _| window.render_to_image())
+                    {
+                        with_state(|s| {
+                            if let Some(rec) = &s.recorder {
+                                rec.push(img);
+                            }
+                        });
+                    }
+                }
             }
         });
         let spent = started.elapsed().as_secs_f64();
-        sleep(cx, (spent * 2.).max(1. / 30.)).await;
+        let delay = match rec_fps {
+            Some(fps) => (1. / fps as f64 - spent).max(0.002),
+            None => (spent * 2.).max(1. / 30.),
+        };
+        sleep(cx, delay).await;
     })
     .detach();
 }
@@ -2239,6 +2466,8 @@ pub(crate) fn frame_start() -> impl gpui_kit::IntoElement {
 
 /// Writes `window-<n>.png` for every open window and `snapshot.log`.
 fn capture(cx: &mut App) {
+    #[cfg(all(target_os = "macos", feature = "snapshot"))]
+    stop_recording();
     let Some(config) = config() else {
         return;
     };
