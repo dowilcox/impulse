@@ -222,6 +222,10 @@ pub struct Workbench {
     pub(crate) inbox_selected: std::rc::Rc<std::cell::Cell<usize>>,
     /// Drawing the open inbox's ages again (`age_inbox`).
     pub(crate) inbox_ages: Option<gpui_kit::Task<()>>,
+    /// Queued non-modal agent approval requests (`agent_requests.rs`).
+    pub(crate) agent_requests: crate::agent_requests::AgentRequestQueue,
+    /// Background pruner clearing requests whose callers disconnected.
+    pub(crate) agent_request_pruner: Option<gpui_kit::Task<()>>,
     /// Folders whose files were said to have language servers off.
     pub(crate) restricted_noted: std::collections::HashSet<String>,
 }
@@ -379,6 +383,8 @@ impl Workbench {
             inbox_focus: cx.focus_handle(),
             inbox_selected: Default::default(),
             inbox_ages: None,
+            agent_requests: Default::default(),
+            agent_request_pruner: None,
             known_overlaps: Default::default(),
         }
     }
@@ -1928,7 +1934,15 @@ impl Workbench {
                 format!("workspace {}", removed.name()),
             );
         }
+        let was_active = index == self.active;
         self.recent_workspaces.retain(|w| *w != removed.id);
+        if !was_active {
+            if index < self.active {
+                self.active -= 1;
+            }
+            cx.notify();
+            return;
+        }
         // The workspace used before it, else its neighbour.
         let last_used = self
             .recent_workspaces
@@ -1992,6 +2006,8 @@ impl Render for Workbench {
         self.note_viewed_editor();
         self.sync_chrome(window, cx);
         let sidebar = self.sidebar_shown;
+        let banner = self.settings_banner(cx);
+        let banner_shown = banner.is_some();
         let root = self.menu_actions(div().id("workbench"), cx);
         let p = &self.palette;
         root.track_focus(&self.focus)
@@ -2018,7 +2034,7 @@ impl Render for Workbench {
             .text_color(crate::workbench_chrome::hsla(p.text))
             .child(crate::overlays::frame_start())
             .child(self.bar(Part::Titlebar, metrics::TITLEBAR_HEIGHT, window))
-            .children(self.settings_banner(cx))
+            .children(banner)
             .child(
                 div()
                     .flex()
@@ -2030,7 +2046,12 @@ impl Render for Workbench {
             .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window))
             .child(self.ring_layer(cx))
             .child(gpui_kit::deferred(self.command_palette.clone()).with_priority(1))
-            .children(crate::toasts::layer(&self.palette, window, cx))
+            .children(crate::toasts::layer(
+                &self.palette,
+                banner_shown,
+                window,
+                cx,
+            ))
             .children(crate::window_frame::resize_edges(window))
     }
 }

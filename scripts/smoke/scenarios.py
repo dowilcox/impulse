@@ -1993,13 +1993,13 @@ def setup_mcp() -> None:
 
 MCP_ACTIONS = [
     "until=prompt", "trust-project-settings",
-    # Standard input stays open while create_task waits for the sheet.
+    # Standard input stays open while create_task waits in the Agents inbox.
     f"run=(cat {MCP_DIR / 'in.jsonl'}; sleep 120) | impulse mcp > {MCP_DIR / 'out.jsonl'} &",
-    "until=30:sheet", "sleep=2", "dump=asks",
+    "until=30:pending-request", "sleep=1", "dump=queued",
+    "request-review=new_task", "until=10:sheet", "sleep=1", "dump=asks",
     "task-sheet-create", f"until=60:file:{WORKTREES / 'from-the-agent'}", "sleep=4", "dump=created",
-    # The task's agent commits, then, mid-turn, asks to finish its own task:
-    # Finish doesn't wait for it, and stops at Land for the user.
-    "until=20:prompt",
+    # Agent-created tasks open in the background; switch to it to commit.
+    "select-workspace=from-the-agent", "until=20:prompt",
     f"run=echo 'from the agent' >> README.md && git commit -qam 'Change from the agent' && touch {MCP_DIR / 'committed'}",
     f"until=20:file:{MCP_DIR / 'committed'}", "until=20:prompt",
     "run=claude finish", "until=30:agent:working", f"until=180:file:{MCP_DIR / 'finish.txt'}", "sleep=1",
@@ -2026,10 +2026,20 @@ def check_mcp(run) -> None:
     run.expect("check" in json.dumps(project.get("structuredContent", {})), "get_project_config lists the trusted scripts",
                project)
 
+    queued = run.dump("queued")
+    run.expect(queued.get("sheets") == [] and any(
+        r.get("kind") == "new_task" and "From the agent" in (r.get("title") or "")
+        for r in queued.get("pendingRequests", [])
+    ), "create_task queues in the Agents inbox without opening a modal", (queued.get("sheets"), queued.get("pendingRequests")))
+
     sheet = run.dump("asks").get("taskSheet") or {}
     run.expect(sheet.get("title") == "From the agent" and "smoke-repo" in (sheet.get("requestedBy") or ""),
-               "create_task shows New Task filled in, saying an agent asked", sheet)
+               "reviewing the queued request shows New Task filled in, saying an agent asked", sheet)
     run.expect(sheet.get("brief", "").startswith("- Say hello"), "the sheet shows the brief", sheet)
+
+    created_dump = run.dump("created")
+    run.expect(any(w["name"] == "smoke-repo" and w["active"] for w in created_dump.get("workspaces", [])),
+               "approving an agent task keeps the user's current workspace active", created_dump.get("workspaces"))
 
     created = answers.get(5, {}).get("result", {})
     run.expect(created.get("isError") is False, "create_task answers once the task is created", created)
@@ -2061,6 +2071,10 @@ def check_mcp(run) -> None:
     run.expect("is working in this task" not in finish, "Finish doesn't wait for the agent that asked", finish)
     landed = git(REPO_REMOTE, "log", "main", "--format=%s")
     run.expect("Change from the agent" not in landed, "landing waits for the user", landed)
+    agent_finish = run.dump("agent-finish")
+    run.expect(any(r.get("kind") == "finish_ready" and r.get("task") == "from-the-agent"
+                   for r in agent_finish.get("pendingRequests", [])),
+               "ready-to-land Finish surfaces in pendingRequests", agent_finish.get("pendingRequests"))
 
 
 # ---------------------------------------------------------------------------
@@ -2090,8 +2104,10 @@ def pi_received(count: int) -> str:
 
 TASKS_ENDED_ACTIONS = [
     "until=prompt", "trust-project-settings", "run=pi tasks",
-    "until=40:sheet", "sleep=2", "task-sheet-create", f"until=60:file:{WORKTREES / 'land-me'}", "sleep=4",
-    "until=40:sheet", "sleep=2", "task-sheet-create", f"until=60:file:{WORKTREES / 'archive-me'}", "sleep=4",
+    "until=40:pending-request", "request-review=new_task", "until=10:sheet", "sleep=1", "task-sheet-create",
+    f"until=60:file:{WORKTREES / 'land-me'}", "sleep=4",
+    "until=40:pending-request", "request-review=new_task", "until=10:sheet", "sleep=1", "task-sheet-create",
+    f"until=60:file:{WORKTREES / 'archive-me'}", "sleep=4",
     f"until=40:file:{PI_OUT / 'tasks-created.json'}",
     "select-workspace=land-me", "until=20:prompt",
     f"run=echo 'from the task' >> README.md && git commit -qam 'Change to land' && touch {PI_OUT / 'finish-now'}",
@@ -2426,6 +2442,130 @@ def check_session(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Non-interruptive multi-project agent UX: top-right toasts, concurrent inbox
+# queueing, background task create/finish without workspace switching, 1-click
+# inbox approve/land/decline, and agent_task_messages=always across repos and
+# past the 5-message cap.
+
+NON_INT = HOME / "non-interruptive"
+NON_INT_OTHER = HOME / "Code" / "other-work"
+
+
+def setup_non_interruptive() -> None:
+    setup_tasks()
+    setup_pi()
+    write(PI_EXTENSIONS / "impulse.js", PI_EXTENSION_SOURCE.read_text())
+    write(REPO_ROOT / ".git" / "impulse" / "project.toml", '[finish]\nland = "merge"\n')
+    git(NON_INT_OTHER.parent, "init", "-q", "-b", "main", str(NON_INT_OTHER))
+    write(NON_INT_OTHER / "README.md", "# other-work\n")
+    make_demo.commit("Start", "maya", 1, cwd=NON_INT_OTHER)
+    NON_INT.mkdir(parents=True, exist_ok=True)
+
+
+NON_INTERRUPTIVE_ACTIONS = [
+    "until=prompt", "trust-project-settings",
+    # Start a stand-in Pi in smoke-repo so we can send cross-repo messages to it later.
+    "run=pi inbox", f"until=40:file:{PI_OUT / 'inbox.json'}", "sleep=2",
+    # Switch to a second project where the user is working.
+    f"workspace={NON_INT_OTHER}", "until=20:prompt", "dump=start",
+    # Submit TWO parallel create_task requests against smoke-repo while working in other-work.
+    f"run=impulse tasks --repo {REPO_ROOT} new 'Task Alpha' > {NON_INT / 'alpha.txt'} 2>&1 & "
+    f"impulse tasks --repo {REPO_ROOT} new 'Task Beta' > {NON_INT / 'beta.txt'} 2>&1 & "
+    f"wait; touch {NON_INT / 'parallel-done'}",
+    "until=30:pending-requests:2", "sleep=1", "dump=two-queued",
+    # 1-click Approve Task Alpha (runs in background), Decline Task Beta.
+    "request-approve=Task Alpha",
+    "request-decline=Task Beta",
+    f"until=60:file:{WORKTREES / 'task-alpha'}",
+    f"until=60:file:{NON_INT / 'parallel-done'}", "sleep=2", "dump=after-triage",
+    # Auto-create under trusted_projects: stays in other-work without stealing focus.
+    "setting=agent_task_creation=trusted_projects",
+    f"run=impulse tasks --repo {REPO_ROOT} new 'Auto Task' > {NON_INT / 'auto.txt'} 2>&1; touch {NON_INT / 'auto-done'}",
+    f"until=60:file:{WORKTREES / 'auto-task'}",
+    f"until=60:file:{NON_INT / 'auto-done'}", "sleep=2", "dump=after-auto",
+    # Commit inside task-alpha without switching workspaces, then run finish_task from other-work.
+    f"run=(echo 'background finish' >> {WORKTREES / 'task-alpha' / 'README.md'} && "
+    f"git -C {WORKTREES / 'task-alpha'} commit -qam 'Background finish change' && "
+    f"impulse tasks --repo {REPO_ROOT} finish task-alpha > {NON_INT / 'finish.txt'} 2>&1; "
+    f"touch {NON_INT / 'finish-done'}) &",
+    f"until=120:file:{NON_INT / 'finish-done'}", "sleep=1", "dump=finish-ready",
+    # 1-click Land from the inbox in the background: other-work stays active throughout.
+    "request-approve=finish_ready",
+    f"until=120:no-file:{WORKTREES / 'task-alpha'}", "sleep=2", "dump=finish-landed",
+    # agent_task_messages=always: deliver 6 cross-repo messages in one turn with zero popups.
+    "setting=agent_task_messages=always",
+    f"run=for i in 1 2 3 4 5 6; do "
+    f"impulse tasks --repo {REPO_ROOT} send --main --wait --timeout 60 \"Always msg $i\" "
+    f"> {NON_INT / 'msg-'}$i.txt 2>&1 || exit 1; done; touch {NON_INT / 'msgs-done'}",
+    f"until=120:file:{NON_INT / 'msgs-done'}", "sleep=1", "dump=after-always",
+]
+
+
+def check_non_interruptive(run) -> None:
+    def active_name(dump_name: str) -> str | None:
+        return next((w["name"] for w in run.dump(dump_name).get("workspaces", []) if w.get("active")), None)
+
+    def read(name: str) -> str:
+        file = NON_INT / name
+        return file.read_text() if file.exists() else ""
+
+    start = run.dump("start")
+    run.expect(start.get("toastPosition") == "top_right",
+               "default toast_position is top_right", start.get("toastPosition"))
+    run.expect(start.get("agentRequestPrompts") == "inbox",
+               "default agent_request_prompts is inbox", start.get("agentRequestPrompts"))
+
+    queued = run.dump("two-queued")
+    run.expect(queued.get("sheets") == [],
+               "parallel create_task requests open no modal dialogs", queued.get("sheets"))
+    run.expect(active_name("two-queued") == "other-work",
+               "user stays in other-work while requests queue", queued.get("workspaces"))
+    titles = [r.get("title", "") for r in queued.get("pendingRequests", [])]
+    run.expect(any("Task Alpha" in t for t in titles) and any("Task Beta" in t for t in titles),
+               "both parallel create_task requests queue simultaneously", titles)
+
+    after_triage = run.dump("after-triage")
+    run.expect(active_name("after-triage") == "other-work",
+               "1-click Approve keeps user in other-work", after_triage.get("workspaces"))
+    run.expect("Started task task-alpha" in read("alpha.txt")
+               and any(w["name"] == "task-alpha" for w in after_triage.get("workspaces", [])),
+               "1-click approved Task Alpha is created in background",
+               (read("alpha.txt"), after_triage.get("workspaces")))
+    run.expect("declined" in read("beta.txt").lower() and not (WORKTREES / "task-beta").exists(),
+               "declined Task Beta is not created", read("beta.txt"))
+
+    run.expect(active_name("after-auto") == "other-work",
+               "trusted_projects auto-create keeps user in other-work", run.dump("after-auto").get("workspaces"))
+    run.expect("Started task auto-task" in read("auto.txt") and (WORKTREES / "auto-task").exists(),
+               "trusted_projects creates Auto Task in background", read("auto.txt"))
+
+    finish_ready = run.dump("finish-ready")
+    run.expect(active_name("finish-ready") == "other-work",
+               "background Finish with check script keeps user in other-work", finish_ready.get("workspaces"))
+    run.expect(finish_ready.get("sheets") == [],
+               "background Finish opens no modal dialogs", finish_ready.get("sheets"))
+    run.expect("Ready to land" in read("finish.txt"),
+               "background Finish runs through checks and stops at Land", read("finish.txt"))
+    run.expect(any(r.get("kind") == "finish_ready" and r.get("task") == "task-alpha" and r.get("canApprove")
+                   for r in finish_ready.get("pendingRequests", [])),
+               "Finish-ready item appears in pendingRequests with 1-click Land", finish_ready.get("pendingRequests"))
+
+    run.expect(active_name("finish-landed") == "other-work",
+               "1-click Land in background keeps user in other-work", run.dump("finish-landed").get("workspaces"))
+    landed = git(REPO_REMOTE, "log", "main", "--format=%s")
+    run.expect("Background finish change" in landed and not (WORKTREES / "task-alpha").exists(),
+               "1-click Land merges and cleans up task-alpha", landed)
+
+    after_always = run.dump("after-always")
+    run.expect(after_always.get("sheets") == [] and after_always.get("pendingRequests") == [],
+               "agent_task_messages=always delivers 6 cross-repo messages with zero popups",
+               (after_always.get("sheets"), after_always.get("pendingRequests")))
+    for i in range(1, 7):
+        run.expect("answered" in read(f"msg-{i}.txt"),
+                   f"cross-repo Always message {i} answered without asking", read(f"msg-{i}.txt"))
+
+
+# ---------------------------------------------------------------------------
 
 SCENARIOS = [
     {"name": "editor", "about": "editing, saving, reloading and refusing files",
@@ -2475,21 +2615,25 @@ SCENARIOS = [
                              "drive states (Esc, an error), the summary, an edit's note at the next model call, the "
                              "merge question, a subagent's own conversation, a message by its Stop hook, resume, "
                              "and Remove",
-     "session": ONE, "setup": setup_agy, "actions": AGY_ACTIONS, "check": check_agy},
+     "session": ONE, "setup": setup_agy, "settings": {"agent_request_prompts": "modal"},
+     "actions": AGY_ACTIONS, "check": check_agy},
     {"name": "omp-messages", "about": "impulse tasks send to a stand-in Oh My Pi: delivered through its extension's "
                                       "inbox as a prompt, and its answer comes back as the reply",
-     "session": ONE, "setup": setup_omp_messages, "actions": OMP_MESSAGE_ACTIONS, "check": check_omp_messages},
+     "session": ONE, "setup": setup_omp_messages, "settings": {"agent_request_prompts": "modal"},
+     "actions": OMP_MESSAGE_ACTIONS, "check": check_omp_messages},
     {"name": "messages", "about": "impulse tasks send to a stand-in Pi in the main checkout: asked first, "
                                   "delivered through its extension's inbox (once again after Pi can't take it), "
                                   "the reply, tasks reply and tasks wait --main; then a stand-in opencode beside "
                                   "it, picked with --pane, through its plugin; two messages at once, asked about "
                                   "in turn; tasks wait across repositories",
-     "session": ONE, "setup": setup_messages, "actions": MESSAGE_ACTIONS, "check": check_messages},
+     "session": ONE, "setup": setup_messages, "settings": {"agent_request_prompts": "modal"},
+     "actions": MESSAGE_ACTIONS, "check": check_messages},
     {"name": "pi-startup", "about": "Pi started with its brief and held by an extension's question at start-up: "
                                     "needs input, and a message waits for the brief",
-     "session": ONE, "setup": setup_messages, "actions": PI_STARTUP_ACTIONS, "check": check_pi_startup},
-    {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the New Task sheet, "
-                             "an agent finishing its own task",
+     "session": ONE, "setup": setup_messages, "settings": {"agent_request_prompts": "modal"},
+     "actions": PI_STARTUP_ACTIONS, "check": check_pi_startup},
+    {"name": "mcp", "about": "impulse mcp: initialize, tools/list, list_tasks, create_task through the inbox and New Task sheet, "
+                             "an agent finishing its own task in the background",
      "session": folder_session(REPO_ROOT), "setup": setup_mcp, "actions": MCP_ACTIONS, "check": check_mcp,
      "timeout": 360},
     {"name": "tasks-ended", "about": "an agent that starts tasks and asks to finish one gets a note once the user "
@@ -2499,7 +2643,13 @@ SCENARIOS = [
     {"name": "mcp-window", "about": "the window's tools: open_workspace (in the background, then asked), "
                                     "list_workspaces, get_editor_context, open_terminal typed and run, "
                                     "close_terminal, close_workspace quietly, kept and closed",
-     "session": ONE, "setup": setup_window, "actions": WINDOW_ACTIONS, "check": check_window},
+     "session": ONE, "setup": setup_window, "settings": {"agent_request_prompts": "modal"},
+     "actions": WINDOW_ACTIONS, "check": check_window},
+    {"name": "non-interruptive-agents",
+     "about": "top-right toasts, concurrent inbox queueing, background create/finish without workspace switching, "
+              "1-click approve/land/decline, and agent_task_messages=always across repos and past 5 turns",
+     "session": folder_session(REPO_ROOT), "setup": setup_non_interruptive,
+     "actions": NON_INTERRUPTIVE_ACTIONS, "check": check_non_interruptive, "timeout": 420},
     {"name": "session", "about": "workspaces, tabs, splits, editors and output survive a relaunch",
      "session": ONE, "persist": True, "actions": SESSION_ACTIONS, "relaunch": ["sleep=4", "dump=after", "select-workspace=trailhead", "dump=switched"],
      "check": check_session},

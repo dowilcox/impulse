@@ -8,12 +8,14 @@ use std::time::Instant;
 
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
     div, prelude::*, px, AnyElement, App, Context, Entity, EntityId, FontWeight, Window,
 };
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
+use crate::agent_requests::InboxPendingItem;
 use crate::agent_tracker::{urgency, AgentSignal};
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::TerminalView;
@@ -22,11 +24,12 @@ use crate::workbench_chrome::{hsla, icon};
 use crate::workspace::{Surface, Tab};
 
 /// The commands `Workbench::run_command` hands to `run_agent_command`.
-pub const AGENT_COMMANDS: [&str; 7] = [
+pub const AGENT_COMMANDS: [&str; 8] = [
     "agent_hooks",
     "agent_mcp_server",
     "review_agent_turn",
     "next_agent",
+    "review_next_agent_request",
     "agent_composer",
     "send_selection_to_agent",
     "agent_activity",
@@ -109,13 +112,21 @@ fn row_subtitle(
 }
 
 /// Compact summary shown next to `"Agents"` in the inbox header.
-fn header_summary(waiting: usize, working: usize) -> Option<String> {
-    match (waiting, working) {
-        (0, 0) => None,
-        (w, 0) => Some(format!("{w} waiting")),
-        (0, r) => Some(format!("{r} working")),
-        (w, r) => Some(format!("{w} waiting · {r} working")),
+fn header_summary(pending: usize, waiting: usize, working: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if pending > 0 {
+        parts.push(format!(
+            "{pending} request{}",
+            if pending == 1 { "" } else { "s" }
+        ));
     }
+    if waiting > 0 {
+        parts.push(format!("{waiting} waiting"));
+    }
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// Compact diff stat matching the inbox row's `UI_FONT` metadata typography.
@@ -539,6 +550,7 @@ impl Workbench {
                 self.review_last_agent_turn(terminal, window, cx)
             }
             "next_agent" => self.reveal_next_waiting_agent(window, cx),
+            "review_next_agent_request" => self.review_next_agent_request(window, cx),
             "agent_composer" => self.toggle_agent_composer(window, cx),
             "send_selection_to_agent" => self.send_editor_selection_to_agent(window, cx),
             "agent_activity" => self.show_agent_activity(window, cx),
@@ -809,27 +821,50 @@ impl Workbench {
 
     // MARK: The inbox
 
-    /// The titlebar's way into the inbox: how many agents want the user
-    /// and how many are working. Nothing while there are no agents.
+    /// The titlebar's way into the inbox: pending requests, agents waiting on
+    /// the user, and working agents. Hidden only while there are neither
+    /// agents nor pending requests.
     pub(crate) fn agent_inbox_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Until its content is drawn again.
         self.inbox_shown.set(false);
         let agents = self.agent_summaries(cx);
-        if agents.is_empty() {
+        let pending = self.pending_inbox_items(cx);
+        if agents.is_empty() && pending.is_empty() {
             return None;
         }
         let p = self.palette.clone();
+        let pending_count = pending.len();
         let waiting = agents.iter().filter(|a| a.state.wants_user()).count();
         let working = agents
             .iter()
             .filter(|a| a.state == AgentState::Working)
             .count();
+        let attention_label = match (pending_count, waiting) {
+            (0, 0) => None,
+            (req, 0) => Some(format!("{req} request{}", if req == 1 { "" } else { "s" })),
+            (0, wait) => Some(format!("{wait} waiting")),
+            (req, wait) => Some(format!(
+                "{req} request{} · {wait} waiting",
+                if req == 1 { "" } else { "s" }
+            )),
+        };
         let shown = self.inbox_shown.clone();
-        let inbox_tip = crate::workbench_chrome::with_shortcut(
-            "Agents — Next Agent Needing You",
-            "next_agent",
-            cx,
-        );
+        let tip_base = if pending_count > 0 {
+            let mut parts = vec![format!(
+                "{pending_count} pending request{}",
+                if pending_count == 1 { "" } else { "s" }
+            )];
+            if waiting > 0 {
+                parts.push(format!("{waiting} waiting"));
+            }
+            if working > 0 {
+                parts.push(format!("{working} working"));
+            }
+            format!("Agents ({}) — Next Agent Needing You", parts.join(", "))
+        } else {
+            "Agents — Next Agent Needing You".to_string()
+        };
+        let inbox_tip = crate::workbench_chrome::with_shortcut(&tip_base, "next_agent", cx);
         let trigger = InboxTrigger(
             div()
                 .id("agent-inbox")
@@ -843,7 +878,7 @@ impl Workbench {
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(inbox_tip.clone()).build(window, cx)
                 })
-                .child(if waiting > 0 {
+                .child(if pending_count > 0 || waiting > 0 {
                     icon("bell-dot", 13., p.attention)
                 } else {
                     icon("bot", 13., p.text_secondary)
@@ -857,13 +892,13 @@ impl Workbench {
                             .child(working.to_string()),
                     )
                 })
-                .when(waiting > 0, |d| {
+                .when_some(attention_label, |d, label| {
                     d.child(
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(p.attention))
-                            .child(format!("{waiting} waiting")),
+                            .child(label),
                     )
                 }),
         );
@@ -904,6 +939,7 @@ impl Workbench {
                         let _ = aging.update(cx, |workbench, cx| workbench.age_inbox(cx));
                     });
                     inbox(
+                        &pending,
                         &agents,
                         &p,
                         &hint,
@@ -942,11 +978,44 @@ impl RenderOnce for InboxTrigger {
     }
 }
 
-/// Every agent in the window, most urgent first; choosing one shows its
-/// pane. Supports keyboard navigation (`↑`/`↓`, `↩`, `R`, `M`, `Esc`) and
-/// inline hover actions (`Compose`, `Review`, `Finish`).
+/// Compact pill button used for inline request actions inside the Agents Inbox.
+fn inbox_pill_button(
+    id: (&'static str, usize),
+    label: &'static str,
+    primary: bool,
+    p: &ChromePalette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (bg, hover_bg, fg, border) = if primary {
+        (p.accent, p.accent.opacity(0.85), p.text_on_accent, p.accent)
+    } else {
+        (p.raised, p.hover, p.text_secondary, p.hairline_strong)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .px(px(7.))
+        .h(px(20.))
+        .rounded(px(4.))
+        .bg(hsla(bg))
+        .border_1()
+        .border_color(hsla(border))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hsla(hover_bg)))
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(hsla(fg))
+        .child(label)
+}
+
+/// Pending requests ("Needs Approval") and every agent in the window, most
+/// urgent first. Supports keyboard navigation (`↑`/`↓`, `↩`, `A`, `D`, `R`,
+/// `M`, `Esc`) and inline actions.
 #[allow(clippy::too_many_arguments)]
 fn inbox(
+    pending: &[InboxPendingItem],
     agents: &[AgentSummary],
     p: &ChromePalette,
     hint: &str,
@@ -962,13 +1031,375 @@ fn inbox(
         })
         .read(cx)
         .clone();
-    let count = agents.len();
-    let active_idx = if count == 0 {
+    let pending_scroll = window
+        .use_keyed_state("agent-inbox-pending-scroll", cx, |_, _| {
+            gpui_kit::ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
+    let pending_len = pending.len();
+    let total_count = pending_len + agents.len();
+    let active_idx = if total_count == 0 {
         0
     } else {
-        selected.get().min(count - 1)
+        selected.get().min(total_count - 1)
     };
     selected.set(active_idx);
+
+    let pending_header = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(5.))
+        .child(icon("bell-dot", 11., p.attention))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla(p.attention))
+                .child("Needs Approval"),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(hsla(p.text_tertiary))
+                .child("↩ Review · A Approve · D Decline"),
+        );
+    let mut pending_list = div()
+        .id("agent-inbox-pending-list")
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .pb(px(4.))
+        .max_h(px(260.))
+        .overflow_y_scroll()
+        .track_scroll(&pending_scroll);
+    for (row_idx, item) in pending.iter().enumerate() {
+        let is_selected = row_idx == active_idx;
+        let hover_selected = selected.clone();
+        match item {
+            InboxPendingItem::Request(req) => {
+                let req_id = req.id;
+                let click_wb = workbench.clone();
+                let review_wb = workbench.clone();
+                let approve_wb = workbench.clone();
+                let decline_wb = workbench.clone();
+                let approve_label = req.approve_label;
+                let review_label = req.review_label;
+                let decline_label = req.decline_label;
+                pending_list = pending_list.child(
+                    div()
+                        .id(("pending-req-row", row_idx))
+                        .group("pending-req-row")
+                        .relative()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .py(px(6.))
+                        .px(px(10.))
+                        .child(crate::workbench_chrome::row_background(
+                            is_selected,
+                            "pending-req-row",
+                            p,
+                        ))
+                        .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                            if *hovered && hover_selected.get() != row_idx {
+                                hover_selected.set(row_idx);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.dismiss(window, cx);
+                            let _ = click_wb.update(cx, |w, cx| {
+                                w.review_agent_request(req_id, window, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_none()
+                                .justify_center()
+                                .child(icon(req.kind.icon(), 13., p.attention)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(hsla(p.text))
+                                                .child(req.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(10.))
+                                                .text_color(hsla(p.text_tertiary))
+                                                .child(ago(req.created_at)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(10.5))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(req.requester.clone()),
+                                )
+                                .when_some(req.summary.clone(), |d, text| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.))
+                                            .text_color(hsla(p.text_secondary))
+                                            .child(text),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .pt(px(2.))
+                                        .child(
+                                            inbox_pill_button(
+                                                ("req-review", row_idx),
+                                                review_label,
+                                                approve_label.is_none(),
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |state, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    state.dismiss(window, cx);
+                                                    let _ = review_wb.update(cx, |w, cx| {
+                                                        w.review_agent_request(req_id, window, cx);
+                                                    });
+                                                }),
+                                            ),
+                                        )
+                                        .when_some(approve_label, |d, label| {
+                                            d.child(
+                                                inbox_pill_button(
+                                                    ("req-approve", row_idx),
+                                                    label,
+                                                    true,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |state, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = approve_wb.update(cx, |w, cx| {
+                                                            w.approve_agent_request(
+                                                                req_id, window, cx,
+                                                            );
+                                                        });
+                                                        if window.has_active_dialog(cx) {
+                                                            state.dismiss(window, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            inbox_pill_button(
+                                                ("req-decline", row_idx),
+                                                decline_label,
+                                                false,
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |_, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = decline_wb.update(cx, |w, cx| {
+                                                        w.decline_agent_request(req_id, window, cx);
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+            InboxPendingItem::FinishReady(finish) => {
+                let info = &finish.info;
+                let view_click = finish.view.clone();
+                let view_open = finish.view.clone();
+                let view_land = finish.view.clone();
+                let click_wb = workbench.clone();
+                let open_wb = workbench.clone();
+                let land_wb = workbench.clone();
+                let title = if info.failed {
+                    format!("Finish paused · {}", info.task_name)
+                } else if info.needs_landing_choice {
+                    format!("Choose landing · {}", info.task_name)
+                } else {
+                    format!("Ready to finish · {}", info.task_name)
+                };
+                let origin = match &info.requester {
+                    Some(req) => format!("{req} · {}", info.repository),
+                    None => info.repository.clone(),
+                };
+                let tint = if info.failed { p.warning } else { p.attention };
+                let one_click = info.one_click_label;
+                pending_list = pending_list.child(
+                    div()
+                        .id(("pending-finish-row", row_idx))
+                        .group("pending-finish-row")
+                        .relative()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .py(px(6.))
+                        .px(px(10.))
+                        .child(crate::workbench_chrome::row_background(
+                            is_selected,
+                            "pending-finish-row",
+                            p,
+                        ))
+                        .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
+                            if *hovered && hover_selected.get() != row_idx {
+                                hover_selected.set(row_idx);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |state, _, window, cx| {
+                            state.dismiss(window, cx);
+                            let _ = click_wb.update(cx, |w, cx| {
+                                w.reveal_finish_tab(&view_click, window, cx);
+                            });
+                        }))
+                        .child(
+                            div()
+                                .w(px(18.))
+                                .pt(px(2.))
+                                .flex()
+                                .flex_none()
+                                .justify_center()
+                                .child(icon("flag-checkered", 13., tint)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(p.text))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(10.5))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(origin),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.))
+                                        .text_color(hsla(p.text_secondary))
+                                        .child(info.detail.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .pt(px(2.))
+                                        .child(
+                                            inbox_pill_button(
+                                                ("finish-open", row_idx),
+                                                "Open Finish",
+                                                one_click.is_none(),
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |state, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    state.dismiss(window, cx);
+                                                    let _ = open_wb.update(cx, |w, cx| {
+                                                        w.reveal_finish_tab(&view_open, window, cx);
+                                                    });
+                                                }),
+                                            ),
+                                        )
+                                        .when_some(one_click, |d, label| {
+                                            d.child(
+                                                inbox_pill_button(
+                                                    ("finish-land", row_idx),
+                                                    label,
+                                                    true,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |state, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = land_wb.update(cx, |w, cx| {
+                                                            w.start_finish_in_background(
+                                                                view_land.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                        if window.has_active_dialog(cx) {
+                                                            state.dismiss(window, cx);
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                            )
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+    }
 
     let mut list = div()
         .id("agent-inbox-list")
@@ -980,7 +1411,8 @@ fn inbox(
         .overflow_y_scroll()
         .track_scroll(&scroll);
     for (index, agent) in agents.iter().enumerate() {
-        let is_selected = index == active_idx;
+        let nav_idx = pending_len + index;
+        let is_selected = nav_idx == active_idx;
         let terminal = agent.terminal.clone();
         let (reveal_workbench, compose_workbench, review_workbench, finish_workbench) = (
             workbench.clone(),
@@ -1043,8 +1475,8 @@ fn inbox(
                     p,
                 ))
                 .on_hover(cx.listener(move |_, hovered: &bool, _, cx| {
-                    if *hovered && hover_selected.get() != index {
-                        hover_selected.set(index);
+                    if *hovered && hover_selected.get() != nav_idx {
+                        hover_selected.set(nav_idx);
                         cx.notify();
                     }
                 }))
@@ -1262,12 +1694,23 @@ fn inbox(
                 }),
         );
     }
+    let key_pending = pending.to_vec();
     let key_agents = agents.to_vec();
     let key_selected = selected.clone();
     let key_scroll = scroll.clone();
+    let key_pending_scroll = pending_scroll.clone();
     let key_workbench = workbench.clone();
     let hooks_workbench = workbench.clone();
     let activity_workbench = workbench;
+    let total_nav = key_pending.len() + key_agents.len();
+    let pending_section = (!pending.is_empty()).then(|| {
+        div().flex().flex_col().child(pending_header).child(
+            div()
+                .relative()
+                .child(pending_list)
+                .vertical_scrollbar(&pending_scroll),
+        )
+    });
     // NSPopover's frame: a 13pt margin of the same color round Swift's
     // view, large rounded corners and a shadow, no border.
     div()
@@ -1284,52 +1727,128 @@ fn inbox(
                         cx.stop_propagation();
                         state.dismiss(window, cx);
                     }
-                    "up" if !key_agents.is_empty() => {
+                    "up" if total_nav > 0 => {
                         cx.stop_propagation();
-                        let cur = key_selected.get().min(key_agents.len() - 1);
-                        let next = if cur == 0 {
-                            key_agents.len() - 1
+                        let cur = key_selected.get().min(total_nav - 1);
+                        let next = if cur == 0 { total_nav - 1 } else { cur - 1 };
+                        key_selected.set(next);
+                        if next < key_pending.len() {
+                            key_pending_scroll.scroll_to_item(next);
                         } else {
-                            cur - 1
-                        };
-                        key_selected.set(next);
-                        key_scroll.scroll_to_item(next);
+                            key_scroll.scroll_to_item(next - key_pending.len());
+                        }
                         cx.notify();
                     }
-                    "down" if !key_agents.is_empty() => {
+                    "down" if total_nav > 0 => {
                         cx.stop_propagation();
-                        let cur = key_selected.get().min(key_agents.len() - 1);
-                        let next = (cur + 1) % key_agents.len();
+                        let cur = key_selected.get().min(total_nav - 1);
+                        let next = (cur + 1) % total_nav;
                         key_selected.set(next);
-                        key_scroll.scroll_to_item(next);
+                        if next < key_pending.len() {
+                            key_pending_scroll.scroll_to_item(next);
+                        } else {
+                            key_scroll.scroll_to_item(next - key_pending.len());
+                        }
                         cx.notify();
                     }
-                    "enter" if !key_agents.is_empty() => {
+                    "enter" if total_nav > 0 => {
                         cx.stop_propagation();
-                        let idx = key_selected.get().min(key_agents.len() - 1);
-                        let terminal = key_agents[idx].terminal.clone();
-                        state.dismiss(window, cx);
-                        let _ = key_workbench
-                            .update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
-                    }
-                    "r" if plain && !key_agents.is_empty() => {
-                        cx.stop_propagation();
-                        let idx = key_selected.get().min(key_agents.len() - 1);
-                        if key_agents[idx].has_turns {
-                            let terminal = key_agents[idx].terminal.clone();
+                        let idx = key_selected.get().min(total_nav - 1);
+                        if let Some(item) = key_pending.get(idx) {
                             state.dismiss(window, cx);
-                            let _ = key_workbench.update(cx, |w, cx| {
-                                w.review_last_agent_turn(Some(terminal), window, cx)
-                            });
+                            match item {
+                                InboxPendingItem::Request(req) => {
+                                    let id = req.id;
+                                    let _ = key_workbench.update(cx, |w, cx| {
+                                        w.review_agent_request(id, window, cx);
+                                    });
+                                }
+                                InboxPendingItem::FinishReady(finish) => {
+                                    let view = finish.view.clone();
+                                    let _ = key_workbench.update(cx, |w, cx| {
+                                        w.reveal_finish_tab(&view, window, cx);
+                                    });
+                                }
+                            }
+                        } else if let Some(agent) = key_agents.get(idx - key_pending.len()) {
+                            let terminal = agent.terminal.clone();
+                            state.dismiss(window, cx);
+                            let _ = key_workbench
+                                .update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
                         }
                     }
-                    "m" if plain && !key_agents.is_empty() => {
-                        cx.stop_propagation();
-                        let idx = key_selected.get().min(key_agents.len() - 1);
-                        let terminal = key_agents[idx].terminal.clone();
-                        state.dismiss(window, cx);
-                        let _ = key_workbench
-                            .update(cx, |w, cx| w.compose_for_terminal(&terminal, window, cx));
+                    "a" if plain && total_nav > 0 => {
+                        let idx = key_selected.get().min(total_nav - 1);
+                        if let Some(item) = key_pending.get(idx) {
+                            cx.stop_propagation();
+                            match item {
+                                InboxPendingItem::Request(req) if req.approve_label.is_some() => {
+                                    let id = req.id;
+                                    let _ = key_workbench.update(cx, |w, cx| {
+                                        w.approve_agent_request(id, window, cx);
+                                    });
+                                    if window.has_active_dialog(cx) {
+                                        state.dismiss(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }
+                                InboxPendingItem::FinishReady(finish)
+                                    if finish.info.one_click_label.is_some() =>
+                                {
+                                    let view = finish.view.clone();
+                                    let _ = key_workbench.update(cx, |w, cx| {
+                                        w.start_finish_in_background(view, window, cx);
+                                    });
+                                    if window.has_active_dialog(cx) {
+                                        state.dismiss(window, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "d" if plain && total_nav > 0 => {
+                        let idx = key_selected.get().min(total_nav - 1);
+                        if let Some(InboxPendingItem::Request(req)) = key_pending.get(idx) {
+                            cx.stop_propagation();
+                            let id = req.id;
+                            let _ = key_workbench.update(cx, |w, cx| {
+                                w.decline_agent_request(id, window, cx);
+                            });
+                            cx.notify();
+                        }
+                    }
+                    "r" if plain && total_nav > 0 => {
+                        let idx = key_selected.get().min(total_nav - 1);
+                        if let Some(agent) = idx
+                            .checked_sub(key_pending.len())
+                            .and_then(|i| key_agents.get(i))
+                        {
+                            cx.stop_propagation();
+                            if agent.has_turns {
+                                let terminal = agent.terminal.clone();
+                                state.dismiss(window, cx);
+                                let _ = key_workbench.update(cx, |w, cx| {
+                                    w.review_last_agent_turn(Some(terminal), window, cx)
+                                });
+                            }
+                        }
+                    }
+                    "m" if plain && total_nav > 0 => {
+                        let idx = key_selected.get().min(total_nav - 1);
+                        if let Some(agent) = idx
+                            .checked_sub(key_pending.len())
+                            .and_then(|i| key_agents.get(i))
+                        {
+                            cx.stop_propagation();
+                            let terminal = agent.terminal.clone();
+                            state.dismiss(window, cx);
+                            let _ = key_workbench
+                                .update(cx, |w, cx| w.compose_for_terminal(&terminal, window, cx));
+                        }
                     }
                     _ => {}
                 }
@@ -1345,6 +1864,8 @@ fn inbox(
         .font_family(crate::workbench::UI_FONT)
         .child(crate::overlays::probe())
         .child(inbox_body(
+            pending.len(),
+            pending_section,
             agents,
             div().relative().child(list).vertical_scrollbar(&scroll),
             p,
@@ -1357,7 +1878,10 @@ fn inbox(
 }
 
 /// The inbox's content, 450-wide `AgentInboxView`.
+#[allow(clippy::too_many_arguments)]
 fn inbox_body(
+    pending_count: usize,
+    pending_section: Option<gpui_kit::Div>,
     agents: &[AgentSummary],
     list: gpui_kit::Div,
     p: &ChromePalette,
@@ -1372,7 +1896,7 @@ fn inbox_body(
         .iter()
         .filter(|a| a.state == AgentState::Working)
         .count();
-    let summary = header_summary(waiting, working);
+    let summary = header_summary(pending_count, waiting, working);
     div()
         .flex()
         .flex_col()
@@ -1396,7 +1920,7 @@ fn inbox_body(
                         div()
                             .flex_none()
                             .text_size(px(10.5))
-                            .text_color(hsla(if waiting > 0 {
+                            .text_color(hsla(if pending_count > 0 || waiting > 0 {
                                 p.attention
                             } else {
                                 p.text_tertiary
@@ -1422,13 +1946,18 @@ fn inbox_body(
                 }),
         )
         .child(hairline())
-        .child(if agents.is_empty() {
+        .when_some(pending_section, |d, section| {
+            d.child(section).child(hairline())
+        })
+        .child(if agents.is_empty() && pending_count == 0 {
             div()
                 .p(px(12.))
                 .text_size(px(11.5))
                 .text_color(hsla(p.text_tertiary))
                 .child("No agents running. Start Claude Code, Codex, opencode, Gemini, Pi, Oh My Pi, Antigravity or another agent in any terminal.")
                 .into_any_element()
+        } else if agents.is_empty() {
+            div().into_any_element()
         } else {
             list.into_any_element()
         })
@@ -1552,13 +2081,18 @@ mod tests {
 
     #[test]
     fn header_summary_formats_counts() {
-        assert_eq!(header_summary(0, 0), None);
-        assert_eq!(header_summary(0, 4), Some("4 working".to_string()));
-        assert_eq!(header_summary(2, 0), Some("2 waiting".to_string()));
+        assert_eq!(header_summary(0, 0, 0), None);
+        assert_eq!(header_summary(0, 0, 4), Some("4 working".to_string()));
+        assert_eq!(header_summary(0, 2, 0), Some("2 waiting".to_string()));
         assert_eq!(
-            header_summary(1, 4),
+            header_summary(0, 1, 4),
             Some("1 waiting · 4 working".to_string())
         );
+        assert_eq!(
+            header_summary(2, 1, 3),
+            Some("2 requests · 1 waiting · 3 working".to_string())
+        );
+        assert_eq!(header_summary(1, 0, 0), Some("1 request".to_string()));
     }
 }
 

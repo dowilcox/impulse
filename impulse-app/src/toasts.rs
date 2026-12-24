@@ -1,9 +1,11 @@
 //! Toasts, as the Swift app's `ToastCenter` and `ToastView`: up to three
-//! at a time, stacked over the bottom of the window's middle above the
-//! status bar, each an icon in its kind's color, the message and an
-//! optional detail, its actions as secondary `ChromeButton`s and an x.
-//! They go after six seconds unless told otherwise (`Toast::lifetime`);
-//! one with an action stays fifteen, long enough to reach the button.
+//! at a time, anchored per `toast_position` (default top-right below the
+//! titlebar so they never cover the terminal input bar or agent prompts),
+//! each an icon in its kind's color, the message and an optional detail,
+//! its actions as secondary `ChromeButton`s and an x. They go after six
+//! seconds unless told otherwise (`Toast::lifetime`); one with an action
+//! stays fifteen, long enough to reach the button. Hovering a toast pauses
+//! auto-dismiss so actionable toasts don't vanish mid-click.
 //!
 //! `Toast` keeps the builder names of GPUI Kit's `Notification`, which the
 //! app used before: the constructors take the text, and `title` puts the
@@ -19,6 +21,7 @@ use gpui_kit::{
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 
+use crate::settings_store::SettingsStore;
 use crate::tasks::Run;
 use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
 
@@ -26,8 +29,12 @@ use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
 const LIFETIME: Duration = Duration::from_secs(6);
 /// How long one with an action stays.
 const ACTION_LIFETIME: Duration = Duration::from_secs(15);
+/// Grace period before dismissing an expired toast after hover leaves.
+const HOVER_GRACE: Duration = Duration::from_millis(1200);
 /// At most this many at once; a new one drops the oldest.
 const MAX: usize = 3;
+/// Extra top clearance when the settings-load warning banner is visible.
+const SETTINGS_BANNER_OFFSET: f32 = 56.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -114,6 +121,9 @@ impl Toast {
 struct Shown {
     id: u64,
     toast: Toast,
+    hovered: bool,
+    expired: bool,
+    hover_serial: u64,
 }
 
 /// The toasts up in each window.
@@ -150,7 +160,13 @@ pub(crate) fn show(window: &mut Window, cx: &mut App, toast: Toast) {
     state.next += 1;
     let id = state.next;
     let list = state.windows.entry(window_id).or_default();
-    list.push(Shown { id, toast });
+    list.push(Shown {
+        id,
+        toast,
+        hovered: false,
+        expired: false,
+        hover_serial: 0,
+    });
     if list.len() > MAX {
         list.drain(..list.len() - MAX);
     }
@@ -159,7 +175,57 @@ pub(crate) fn show(window: &mut Window, cx: &mut App, toast: Toast) {
         window
             .spawn(cx, async move |cx| {
                 cx.background_executor().timer(lifetime).await;
-                let _ = cx.update(|window, cx| dismiss(id, window, cx));
+                let _ = cx.update(|window, cx| expire(id, window, cx));
+            })
+            .detach();
+    }
+}
+
+fn expire(id: u64, window: &mut Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let mut should_dismiss = false;
+    if let Some(list) = cx.default_global::<Toasts>().windows.get_mut(&window_id) {
+        if let Some(shown) = list.iter_mut().find(|s| s.id == id) {
+            if shown.hovered {
+                shown.expired = true;
+            } else {
+                should_dismiss = true;
+            }
+        }
+    }
+    if should_dismiss {
+        dismiss(id, window, cx);
+    }
+}
+
+fn set_hover(id: u64, hovered: bool, window: &mut Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let schedule_grace = cx
+        .default_global::<Toasts>()
+        .windows
+        .get_mut(&window_id)
+        .and_then(|list| list.iter_mut().find(|s| s.id == id))
+        .and_then(|shown| {
+            shown.hovered = hovered;
+            shown.hover_serial += 1;
+            (!hovered && shown.expired).then_some(shown.hover_serial)
+        });
+    if let Some(serial) = schedule_grace {
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(HOVER_GRACE).await;
+                let _ = cx.update(|window, cx| {
+                    let window_id = window.window_handle().window_id();
+                    let still_expired = cx
+                        .default_global::<Toasts>()
+                        .windows
+                        .get(&window_id)
+                        .and_then(|list| list.iter().find(|s| s.id == id))
+                        .is_some_and(|s| !s.hovered && s.expired && s.hover_serial == serial);
+                    if still_expired {
+                        dismiss(id, window, cx);
+                    }
+                });
             })
             .detach();
     }
@@ -175,23 +241,73 @@ fn dismiss(id: u64, window: &mut Window, cx: &mut App) {
 
 /// The window's toasts, to be the last child of its root (which must be
 /// relatively positioned).
-pub(crate) fn layer(p: &ChromePalette, window: &Window, cx: &App) -> Option<AnyElement> {
+pub(crate) fn layer(
+    p: &ChromePalette,
+    banner_shown: bool,
+    window: &Window,
+    cx: &App,
+) -> Option<AnyElement> {
     let window_id = window.window_handle().window_id();
     let list = cx.try_global::<Toasts>()?.windows.get(&window_id)?;
     if list.is_empty() {
         return None;
     }
-    let stack = div()
-        .absolute()
-        .left_0()
-        .right_0()
-        // The Swift panel sits 18 above the status bar, with 10 of padding.
-        .bottom(px(metrics::STATUS_BAR_HEIGHT + 18. + 10.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(8.))
-        .children(list.iter().map(|shown| view(shown, p)));
+    let position = SettingsStore::get(cx).toast_position.as_str();
+    let top_y = metrics::TITLEBAR_HEIGHT
+        + 10.
+        + if banner_shown {
+            SETTINGS_BANNER_OFFSET
+        } else {
+            0.
+        };
+    let bottom_y = metrics::STATUS_BAR_HEIGHT + 14.;
+    let top_stack = matches!(position, "top_right" | "top_center");
+    let items: Vec<AnyElement> = if top_stack {
+        list.iter().rev().map(|shown| view(shown, p)).collect()
+    } else {
+        list.iter().map(|shown| view(shown, p)).collect()
+    };
+    let stack = match position {
+        "top_center" => div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(top_y))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(items),
+        "bottom_right" => div()
+            .absolute()
+            .right(px(14.))
+            .bottom(px(bottom_y))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(8.))
+            .children(items),
+        "bottom_center" => div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(bottom_y))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .children(items),
+        // Default: "top_right"
+        _ => div()
+            .absolute()
+            .right(px(14.))
+            .top(px(top_y))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(8.))
+            .children(items),
+    };
     Some(
         gpui_kit::deferred(stack)
             .with_priority(2)
@@ -247,6 +363,8 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
             cx.stop_propagation()
         })
+        // Pause auto-dismiss while the cursor rests on the toast.
+        .on_hover(move |&hovered, window, cx| set_hover(id, hovered, window, cx))
         .child(icon(name, 14., tint))
         .child(
             div()

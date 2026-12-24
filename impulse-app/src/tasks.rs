@@ -1581,6 +1581,16 @@ fn compose(arguments: &[&str], directory: &str) -> Option<String> {
 
 // MARK: Opening a task's workspace
 
+/// Updated active workspace index after inserting a new workspace at
+/// `insert_at` (resulting in `new_len` workspaces) without changing focus.
+pub(crate) fn adjusted_active_on_insert(active: usize, insert_at: usize, new_len: usize) -> usize {
+    if active >= insert_at && new_len > 1 {
+        active + 1
+    } else {
+        active
+    }
+}
+
 impl Workbench {
     /// Open `folder` as a workspace whose first terminal runs `command`
     /// (the setup script, the agent), or show it if it's open already.
@@ -1591,13 +1601,28 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        self.open_task_workspace_with_focus(folder, command, true, window, cx)
+    }
+
+    /// Open `folder` as a task workspace; when `focus` is false, insert it
+    /// in the background without switching workspaces, tabs, or focus.
+    pub(crate) fn open_task_workspace_with_focus(
+        &mut self,
+        folder: &Path,
+        command: Option<String>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let folder = crate::workspace::normalize(folder);
         if let Some(index) = self
             .workspaces
             .iter()
             .position(|w| w.kind == Kind::Folder && w.root == folder)
         {
-            self.activate_workspace(index, window, cx);
+            if focus {
+                self.activate_workspace(index, window, cx);
+            }
             return index;
         }
         // Before Scratch, which stays last; the sidebar groups it with its
@@ -1610,8 +1635,14 @@ impl Workbench {
         let workspace = self.new_workspace(Kind::Folder, folder.clone(), cx);
         self.workspaces.insert(at, workspace);
         let terminal = self.new_terminal(folder, command.into_iter().collect(), window, cx);
-        self.add_tab(at, terminal, window, cx);
-        self.activate_workspace(at, window, cx);
+        if focus {
+            self.add_tab(at, terminal, window, cx);
+            self.activate_workspace(at, window, cx);
+        } else {
+            self.active = adjusted_active_on_insert(self.active, at, self.workspaces.len());
+            self.insert_tab(at, terminal);
+            cx.notify();
+        }
         self.refresh_task_states(cx);
         at
     }
@@ -2234,5 +2265,23 @@ mod changes_tests {
         std::fs::remove_dir_all(&task).unwrap();
         assert!(files(&known_changes(&main), "task0").is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn background_open_task_workspace_preserves_active_index() {
+        // [ProjectA (0), Scratch (active=1)] -> insert task before Scratch (at=1, new_len=3):
+        // Scratch shifts to 2, so active becomes 2.
+        assert_eq!(adjusted_active_on_insert(1, 1, 3), 2);
+        // [ProjectA (active=0), Scratch (1)] -> insert task before Scratch (at=1, new_len=3):
+        // ProjectA stays at 0, so active stays 0.
+        assert_eq!(adjusted_active_on_insert(0, 1, 3), 0);
+        // [ProjectA (0), ProjectB (active=1), Scratch (2)] -> insert at 2 (new_len=4):
+        // ProjectB stays at 1.
+        assert_eq!(adjusted_active_on_insert(1, 2, 4), 1);
+        // [Scratch (active=0)] -> insert at 0 (new_len=2):
+        // Scratch shifts to 1.
+        assert_eq!(adjusted_active_on_insert(0, 0, 2), 1);
+        // Single workspace inserted into empty list (new_len=1): active stays 0.
+        assert_eq!(adjusted_active_on_insert(0, 0, 1), 0);
     }
 }

@@ -22,14 +22,15 @@ pub fn update(cx: &mut App) {
         .iter()
         .filter(|(_, handle)| open.contains(handle))
         .map(|(workbench, _)| {
-            workbench
-                .read(cx)
+            let w = workbench.read(cx);
+            let terminals = w
                 .workspaces
                 .iter()
-                .flat_map(|w| w.all_surfaces())
+                .flat_map(|ws| ws.all_surfaces())
                 .filter_map(|s| s.terminal())
                 .filter(|t| t.read(cx).agent.needs_attention)
-                .count()
+                .count();
+            terminals + w.pending_request_count(cx)
         })
         .sum::<usize>();
     if SHOWN.with(|shown| shown.replace(count)) != count {

@@ -40,7 +40,7 @@ use impulse_kit::agents::task_messages::{
     self, typing, AgentActivity, Allowances, Mailbox, Message, Mode, NewMessage, Reply, SavedReply,
     State, TurnEnd, Typing, WaitGraph,
 };
-use impulse_kit::agents::task_requests::{self, MessageDecision, MessageRequest, Setting};
+use impulse_kit::agents::task_requests::{self, MessageDecision, MessageRequest, MessageSetting};
 use impulse_kit::git::task_registry;
 use impulse_protocol::agent_tools::{hook_reply, AgentPane, TaskMessage};
 use impulse_protocol::command::{Command, Target, Tasks};
@@ -137,7 +137,7 @@ pub(crate) fn activity_revision() -> u64 {
     ACTIVITY_REV.load(Ordering::Relaxed)
 }
 
-fn bump_activity() {
+pub(crate) fn bump_activity() {
     ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -742,13 +742,33 @@ fn answer_sent(id: String, extra: Option<String>, json: bool, reply: ReplyTo, cx
 
 // MARK: Delivery
 
+/// Why a queued message can no longer be delivered under the current
+/// `agent_task_messages` setting and repository trust.
+fn revoke_reason(
+    setting: MessageSetting,
+    trusted_main: Option<&str>,
+    is_trusted: impl FnOnce(&str) -> bool,
+) -> Option<&'static str> {
+    if setting == MessageSetting::Off {
+        return Some(
+            "Sending messages to other agents was turned off in Impulse's settings (agent_task_messages) before it was delivered.",
+        );
+    }
+    if setting == MessageSetting::Always {
+        return None;
+    }
+    trusted_main
+        .filter(|main| setting != MessageSetting::TrustedProjects || !is_trusted(main))
+        .map(|_| "The repository it went to stopped being trusted before it was delivered.")
+}
+
 /// Fail the messages waiting for `pane` that what let them through no
 /// longer allows: messages turned off (`agent_task_messages` = off) since
 /// they were sent, or, for those sent only because the repository was
 /// trusted, that trust or that setting taken back. Run before anything is
 /// delivered.
 pub(crate) fn drop_revoked(pane: &str, cx: &App) {
-    let setting = Setting::from_setting(&SettingsStore::get(cx).agent_task_messages);
+    let setting = MessageSetting::from_setting(&SettingsStore::get(cx).agent_task_messages);
     with(|s| {
         let waiting: Vec<String> = s
             .mailbox
@@ -759,21 +779,11 @@ pub(crate) fn drop_revoked(pane: &str, cx: &App) {
             .map(|m| m.id.clone())
             .collect();
         for id in waiting {
-            let why = if setting == Setting::Off {
-                Some(
-                    "Sending messages to other agents was turned off in Impulse's settings (agent_task_messages) before it was delivered.",
-                )
-            } else {
-                s.by_trust
-                    .get(&id)
-                    .filter(|main| {
-                        setting != Setting::TrustedProjects
-                            || !crate::workbench_trust::is_trusted(main)
-                    })
-                    .map(|_| {
-                        "The repository it went to stopped being trusted before it was delivered."
-                    })
-            };
+            let why = revoke_reason(
+                setting,
+                s.by_trust.get(&id).map(String::as_str),
+                crate::workbench_trust::is_trusted,
+            );
             if let Some(why) = why {
                 s.mailbox.fail(&id, why);
                 bump_activity();
@@ -1706,7 +1716,7 @@ impl Workbench {
                 s.allowances.sent(&sender.pane, &resolved.folder),
             )
         });
-        let setting = Setting::from_setting(&settings.agent_task_messages);
+        let setting = MessageSetting::from_setting(&settings.agent_task_messages);
         let repository_trusted = self.trust.is_trusted(&resolved.main);
         let decision = task_requests::decide_message(
             setting,
@@ -1721,7 +1731,7 @@ impl Workbench {
         );
         // Let through by trust alone, not by the user: checked again before
         // it goes (`drop_revoked`).
-        let by_trust = !allowed && setting == Setting::TrustedProjects && repository_trusted;
+        let by_trust = !allowed && setting == MessageSetting::TrustedProjects && repository_trusted;
         let main = resolved.main.clone();
         let sender_pane = sender.pane.clone();
         let folder = resolved.folder.clone();
@@ -1751,6 +1761,99 @@ impl Workbench {
                 deliver(id, cx);
             }
             MessageDecision::Ask => {
+                let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
+                if crate::agent_requests::uses_inbox_prompts(cx) {
+                    let preview = compact_preview(&new.body, 120);
+                    let requester = new.sender_label.clone();
+                    let target_name = new.target_name.clone();
+                    let sender_pane_id = new.sender.clone();
+                    let target_folder = new.target_folder.clone();
+                    let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
+                    bump_activity();
+                    if !crate::agent_notify::app_in_front(cx) {
+                        window.request_attention();
+                    }
+                    type DeliverFn = Box<dyn FnOnce(String, &mut App)>;
+                    let deliver_cell: Rc<RefCell<Option<DeliverFn>>> =
+                        Rc::new(RefCell::new(Some(Box::new(deliver))));
+                    let cancel_reply = reply.clone();
+                    let disconnect_id = id.clone();
+                    let review_action: crate::agent_requests::RequestAction = {
+                        let (id, sender, deliver_cell, reply) = (
+                            id.clone(),
+                            sender.clone(),
+                            deliver_cell.clone(),
+                            reply.clone(),
+                        );
+                        Box::new(move |workbench, window, cx| {
+                            if let Some(deliver) = deliver_cell.borrow_mut().take() {
+                                workbench.ask_about_message_dialog(
+                                    id, sender, at_cap, false, deliver, reply, window, cx,
+                                );
+                            }
+                        })
+                    };
+                    let sender_pane_key = sender_pane_id.clone();
+                    let target_folder_key = target_folder.clone();
+                    let approve_action: crate::agent_requests::RequestAction = {
+                        let (id, deliver_cell, sender_pane_id, target_folder) = (
+                            id.clone(),
+                            deliver_cell.clone(),
+                            sender_pane_id,
+                            target_folder,
+                        );
+                        Box::new(move |_, _, cx| {
+                            with(|s| {
+                                s.mailbox.decide(&id, true);
+                                if at_cap {
+                                    s.allowances.reset(&sender_pane_id, &target_folder);
+                                }
+                            });
+                            bump_activity();
+                            if let Some(deliver) = deliver_cell.borrow_mut().take() {
+                                deliver(id, cx);
+                            }
+                        })
+                    };
+                    let decline_action: crate::agent_requests::RequestAction = {
+                        let (id, reply) = (id.clone(), reply.clone());
+                        Box::new(move |_, _, _| {
+                            with(|s| s.mailbox.decide(&id, false));
+                            bump_activity();
+                            if let Some(message) = with(|s| s.mailbox.get(&id).cloned()) {
+                                send(&reply, message_answer(&message, None, json));
+                            }
+                        })
+                    };
+                    let close_id = id.clone();
+                    let close_reply = reply.clone();
+                    let pending = crate::agent_requests::PendingRequest::new(
+                        crate::agent_requests::RequestKind::SendMessage,
+                        format!("Message · {} → {target_name}", sender.agent),
+                        requester,
+                        Some(resolved.main.clone()),
+                        (!preview.is_empty()).then_some(preview),
+                        "Review…",
+                        Some("Send"),
+                        "Decline",
+                        move || cancel_reply.is_closed(),
+                        review_action,
+                        Some(approve_action),
+                        decline_action,
+                        move || {
+                            with(|s| s.mailbox.decide(&close_id, false));
+                            bump_activity();
+                            failure(&close_reply, "The window closed.");
+                        },
+                    )
+                    .with_message_key(sender_pane_key, target_folder_key)
+                    .with_on_disconnect(move || {
+                        with(|s| s.mailbox.decide(&disconnect_id, false));
+                        bump_activity();
+                    });
+                    self.enqueue_agent_request(pending, window, cx);
+                    return;
+                }
                 let me = cx.entity_id();
                 if !with(|s| s.asking.insert(me)) {
                     // One question at a time: this one comes once the user
@@ -1767,23 +1870,24 @@ impl Workbench {
                     with(|s| s.queued.entry(me).or_default().push_back(queued));
                     return;
                 }
-                let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
                 let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
                 bump_activity();
-                self.ask_about_message(id, sender, at_cap, deliver, reply, window, cx);
+                self.ask_about_message_dialog(id, sender, at_cap, true, deliver, reply, window, cx);
             }
         }
     }
 
     /// The question before a message goes: who sends it, to whom, the
     /// message, and whether to allow that pane's further messages there
-    /// until Impulse quits.
+    /// until Impulse quits. `from_modal_queue` is true in `"modal"` mode
+    /// where `s.asking` serializes one alert at a time.
     #[allow(clippy::too_many_arguments)]
-    fn ask_about_message(
+    fn ask_about_message_dialog(
         &mut self,
         id: String,
         sender: Sender,
         at_cap: bool,
+        from_modal_queue: bool,
         deliver: impl FnOnce(String, &mut App) + 'static,
         reply: ReplyTo,
         window: &mut Window,
@@ -1834,9 +1938,13 @@ impl Workbench {
                 if decided.replace(true) {
                     return;
                 }
-                ask_next(me, workbench.clone(), window, cx);
+                if from_modal_queue {
+                    ask_next(me, workbench.clone(), window, cx);
+                }
                 with(|s| {
-                    s.asking.remove(&me);
+                    if from_modal_queue {
+                        s.asking.remove(&me);
+                    }
                     s.mailbox.decide(&id, true);
                     if allow.get() {
                         s.allowances.allow(&sender_pane, &folder);
@@ -1849,6 +1957,19 @@ impl Workbench {
                 if let Some(deliver) = deliver.borrow_mut().take() {
                     deliver(id.clone(), cx);
                 }
+                if !from_modal_queue && allow.get() {
+                    let sent_now = with(|s| s.allowances.sent(&sender_pane, &folder));
+                    let remaining = task_messages::MESSAGES_PER_TURN.saturating_sub(sent_now);
+                    if remaining > 0 {
+                        let wb = workbench.clone();
+                        let (sp, tf) = (sender_pane.clone(), folder.clone());
+                        window.defer(cx, move |window, cx| {
+                            let _ = wb.update(cx, |w, cx| {
+                                w.approve_allowed_messages(&sp, &tf, remaining, window, cx);
+                            });
+                        });
+                    }
+                }
             })
         };
         let dont: crate::tasks::Run = {
@@ -1858,9 +1979,13 @@ impl Workbench {
                 if decided.replace(true) {
                     return;
                 }
-                ask_next(me, workbench.clone(), window, cx);
+                if from_modal_queue {
+                    ask_next(me, workbench.clone(), window, cx);
+                }
                 with(|s| {
-                    s.asking.remove(&me);
+                    if from_modal_queue {
+                        s.asking.remove(&me);
+                    }
                     s.mailbox.decide(&id, false);
                 });
                 bump_activity();
@@ -1876,9 +2001,15 @@ impl Workbench {
             cx.on_release(move |_, _| {
                 if !decided.replace(true) {
                     let queued = with(|s| {
-                        s.asking.remove(&me);
+                        if from_modal_queue {
+                            s.asking.remove(&me);
+                        }
                         s.mailbox.decide(&id, false);
-                        s.queued.remove(&me).unwrap_or_default()
+                        if from_modal_queue {
+                            s.queued.remove(&me).unwrap_or_default()
+                        } else {
+                            VecDeque::new()
+                        }
                     });
                     failure(&reply, "The window closed.");
                     for waiting in queued {
@@ -2391,5 +2522,37 @@ mod tests {
         });
         let after = activity_snapshot_raw();
         assert!(!after.waits.iter().any(|w| w.wait_id == wait_id));
+    }
+
+    #[test]
+    fn drop_revoked_under_always_only_revokes_when_turned_off() {
+        assert_eq!(revoke_reason(MessageSetting::Always, None, |_| false), None);
+        assert_eq!(
+            revoke_reason(MessageSetting::Always, Some("/repo"), |_| false),
+            None,
+            "Always keeps queued messages even when untrusted"
+        );
+        assert!(
+            revoke_reason(MessageSetting::Off, None, |_| true).is_some(),
+            "Off revokes queued messages"
+        );
+        assert!(revoke_reason(MessageSetting::Off, Some("/repo"), |_| true).is_some());
+        assert!(
+            revoke_reason(MessageSetting::TrustedProjects, Some("/repo"), |_| false).is_some(),
+            "TrustedProjects revokes when trust was revoked"
+        );
+        assert_eq!(
+            revoke_reason(MessageSetting::TrustedProjects, Some("/repo"), |_| true),
+            None
+        );
+        assert!(
+            revoke_reason(MessageSetting::Ask, Some("/repo"), |_| true).is_some(),
+            "Ask revokes messages let through only by trust"
+        );
+        assert_eq!(
+            revoke_reason(MessageSetting::Ask, None, |_| false),
+            None,
+            "Ask keeps messages explicitly approved by the user"
+        );
     }
 }

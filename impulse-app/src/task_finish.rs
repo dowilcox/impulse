@@ -126,9 +126,36 @@ pub struct TaskFinishView {
     /// to the land step (for a task already merged, the update) and waits
     /// there for the user. Who asked.
     pub(crate) stops_before_landing: Option<String>,
+    /// Who asked for this Finish (preserved after `stops_before_landing` is
+    /// consumed so the inbox and sidebar keep showing who requested it).
+    pub(crate) requested_by: Option<String>,
+    /// True while this Finish is running in the background for an agent or
+    /// 1-click inbox approval; cleared when the user interacts with the
+    /// Finish tab directly.
+    pub(crate) background_run: bool,
+    /// True when a user-triggered 1-click background run should announce a
+    /// toast if any step fails (cleared on manual interaction or once shown).
+    notify_on_background_stop: bool,
     /// The agent's terminal that asked, which the commit step doesn't wait
     /// for: it's mid-turn while it asks.
     pub(crate) requester_terminal: Option<gpui_kit::EntityId>,
+}
+
+/// Summary of a Finish tab waiting for user action, for the Agents Inbox,
+/// sidebar chips, and top-right toasts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FinishPendingInfo {
+    pub workspace_id: u64,
+    pub root: String,
+    pub task_name: String,
+    pub repository: String,
+    pub requester: Option<String>,
+    /// Short primary action label when 1-click landing is available ("Land",
+    /// "Push for Review", or "Clean Up").
+    pub one_click_label: Option<&'static str>,
+    pub detail: String,
+    pub needs_landing_choice: bool,
+    pub failed: bool,
 }
 
 impl TaskFinishView {
@@ -195,6 +222,105 @@ impl TaskFinishView {
 
     pub(crate) fn main_name_text(&self) -> String {
         self.main_name()
+    }
+
+    pub(crate) fn has_failed(&self) -> bool {
+        self.statuses
+            .values()
+            .any(|s| matches!(s, Status::Failed(_)))
+    }
+
+    /// Whether this Finish tab is paused waiting for the user to land,
+    /// clean up, trust settings, or choose a first-time landing method.
+    pub(crate) fn is_ready_for_user(&self) -> bool {
+        self.pending_info().is_some_and(|info| !info.failed)
+    }
+
+    /// Pending user action summary for this Finish tab, if any (ready to
+    /// land/clean up, needs first-time landing choice, needs trust/confirm,
+    /// or an agent-started Finish that failed).
+    pub(crate) fn pending_info(&self) -> Option<FinishPendingInfo> {
+        if self.is_loading || self.is_running || self.unavailable.is_some() {
+            return None;
+        }
+        if let Some((step, msg)) = STEPS.iter().find_map(|s| match self.statuses.get(s) {
+            Some(Status::Waiting(msg)) => Some((*s, msg.clone())),
+            _ => None,
+        }) {
+            let can_one_click = (step == Step::Land && self.has_landing())
+                || (step == Step::Update && self.already_merged);
+            let one_click_label = can_one_click.then(|| {
+                if self.already_merged {
+                    "Clean Up"
+                } else if self.effective_landing() == Landing::Review {
+                    "Push for Review"
+                } else {
+                    "Land"
+                }
+            });
+            return Some(FinishPendingInfo {
+                workspace_id: self.workspace_id,
+                root: self.root.clone(),
+                task_name: self.name(),
+                repository: self.main_name(),
+                requester: self.requested_by.clone(),
+                one_click_label,
+                detail: msg,
+                needs_landing_choice: false,
+                failed: false,
+            });
+        }
+        if self.requested_by.is_some()
+            && !self.has_landing()
+            && !self.already_merged
+            && !self.has_failed()
+        {
+            return Some(FinishPendingInfo {
+                workspace_id: self.workspace_id,
+                root: self.root.clone(),
+                task_name: self.name(),
+                repository: self.main_name(),
+                requester: self.requested_by.clone(),
+                one_click_label: None,
+                detail: format!(
+                    "First Finish in {}: choose how work lands.",
+                    self.main_name()
+                ),
+                needs_landing_choice: true,
+                failed: false,
+            });
+        }
+        if self.requested_by.is_some() || self.background_run {
+            if let Some(msg) = STEPS.iter().find_map(|s| match self.statuses.get(s) {
+                Some(Status::Failed(msg)) => Some(msg.clone()),
+                _ => None,
+            }) {
+                return Some(FinishPendingInfo {
+                    workspace_id: self.workspace_id,
+                    root: self.root.clone(),
+                    task_name: self.name(),
+                    repository: self.main_name(),
+                    requester: self.requested_by.clone(),
+                    one_click_label: None,
+                    detail: msg,
+                    needs_landing_choice: false,
+                    failed: true,
+                });
+            }
+        }
+        None
+    }
+
+    /// Everything the workbench chrome (tab title, sidebar chip, titlebar
+    /// inbox pill) reads from this view, for `Workbench::follow`.
+    pub(crate) fn chrome_key(&self) -> (String, bool, bool, bool, bool) {
+        (
+            self.title(),
+            self.is_ready_for_user(),
+            self.has_failed(),
+            self.is_running,
+            self.is_loading,
+        )
     }
 
     fn status(&self, step: Step) -> Status {
@@ -640,7 +766,13 @@ impl Render for TaskFinishView {
                         &p,
                     )
                     .when(!disabled, |b| {
-                        b.on_click(self.act(|w, view, window, cx| w.start_finish(view, window, cx)))
+                        b.on_click(self.act(|w, view, window, cx| {
+                            view.update(cx, |v, _| {
+                                v.background_run = false;
+                                v.notify_on_background_stop = false;
+                            });
+                            w.start_finish(view, window, cx)
+                        }))
                     }),
                 )
             });
@@ -808,6 +940,10 @@ impl Workbench {
         });
         let view = match existing {
             Some(view) => {
+                view.update(cx, |v, _| {
+                    v.background_run = false;
+                    v.notify_on_background_stop = false;
+                });
                 let wanted = view.entity_id();
                 self.reveal_tool(|s| surface_id(s) == wanted, window, cx);
                 if view.read(cx).is_running {
@@ -819,12 +955,139 @@ impl Workbench {
                 let workbench = cx.entity().downgrade();
                 let palette = self.palette.clone();
                 let view = cx.new_view_finish(palette, workbench, id, root.clone());
-                Self::follow(&view, |v, _| v.title(), cx);
+                Self::follow(&view, |v, _| v.chrome_key(), cx);
                 self.add_tab(index, Surface::TaskFinish(view.clone()), window, cx);
                 view
             }
         };
         self.load_finish(view, window, cx);
+    }
+
+    /// Open (or reuse) the Finish tab for task workspace `index` without
+    /// switching workspaces, switching tabs, or taking keyboard focus.
+    pub(crate) fn open_finish_task_in_background(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TaskFinishView>> {
+        let workspace = self.workspaces.get(index)?;
+        if workspace.kind != Kind::Folder || !workspace.task.is_task {
+            return None;
+        }
+        let (root, id) = (workspace.root.to_string_lossy().into_owned(), workspace.id);
+        let existing = self.workspaces[index].all_surfaces().find_map(|s| match s {
+            Surface::TaskFinish(view) if view.read(cx).root == root => Some(view.clone()),
+            _ => None,
+        });
+        let view = match existing {
+            Some(view) => {
+                if view.read(cx).is_running {
+                    return Some(view);
+                }
+                view.update(cx, |v, _| v.background_run = true);
+                view
+            }
+            None => {
+                let workbench = cx.entity().downgrade();
+                let palette = self.palette.clone();
+                let view = cx.new_view_finish(palette, workbench, id, root.clone());
+                view.update(cx, |v, _| v.background_run = true);
+                Self::follow(&view, |v, _| v.chrome_key(), cx);
+                self.insert_tab(index, Surface::TaskFinish(view.clone()));
+                cx.notify();
+                view
+            }
+        };
+        self.load_finish(view.clone(), window, cx);
+        Some(view)
+    }
+
+    /// Resume a waiting Finish tab in the background (1-click Land / Clean
+    /// Up from the Agents Inbox or toast) without switching workspaces.
+    pub(crate) fn start_finish_in_background(
+        &mut self,
+        view: Entity<TaskFinishView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |v, _| {
+            v.background_run = true;
+            v.notify_on_background_stop = true;
+            v.stops_before_landing = None;
+        });
+        self.start_finish(view, window, cx);
+    }
+
+    /// Show a task's Finish tab interactively and focus it.
+    pub(crate) fn reveal_finish_tab(
+        &mut self,
+        view: &Entity<TaskFinishView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |v, _| {
+            v.background_run = false;
+            v.notify_on_background_stop = false;
+        });
+        self.reveal_finish(view, window, cx);
+    }
+
+    /// Announce an agent-started Finish that paused (ready to land, needs
+    /// landing selection, needs confirmation, or failed) via a non-blocking
+    /// top-right toast, badge update, and activity bump.
+    pub(crate) fn announce_finish_outcome(
+        &mut self,
+        view: &Entity<TaskFinishView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |v, _| v.notify_on_background_stop = false);
+        let Some(info) = view.read(cx).pending_info() else {
+            return;
+        };
+        crate::agent_messages::bump_activity();
+        gpui_kit::App::defer(cx, crate::badge::update);
+        cx.notify();
+        let review_workbench = cx.entity().downgrade();
+        let review_view = view.clone();
+        let open_action: tasks::Run = std::rc::Rc::new(move |window, cx| {
+            let _ =
+                review_workbench.update(cx, |w, cx| w.reveal_finish_tab(&review_view, window, cx));
+        });
+        let (kind, title, open_label) = if info.failed {
+            (
+                crate::toasts::Kind::Warning,
+                format!("Finish paused for {}", info.task_name),
+                "Open Finish",
+            )
+        } else if info.needs_landing_choice {
+            (
+                crate::toasts::Kind::Info,
+                format!("Choose how to land {}", info.task_name),
+                "Review & Land",
+            )
+        } else {
+            (
+                crate::toasts::Kind::Info,
+                format!("{} is ready to finish", info.task_name),
+                "Review & Land",
+            )
+        };
+        let mut note = crate::toasts::Toast::new(kind, info.detail)
+            .title(title)
+            .action(open_label, open_action);
+        if let Some(one_click) = info.one_click_label {
+            let land_workbench = cx.entity().downgrade();
+            let land_view = view.clone();
+            let land_action: tasks::Run = std::rc::Rc::new(move |window, cx| {
+                let _ = land_workbench.update(cx, |w, cx| {
+                    w.start_finish_in_background(land_view.clone(), window, cx)
+                });
+            });
+            note = note.action(one_click, land_action);
+        }
+        crate::toasts::show(window, cx, note);
     }
 
     fn load_finish(
@@ -933,6 +1196,8 @@ impl Workbench {
             }
             cx.notify();
         });
+        crate::agent_messages::bump_activity();
+        gpui_kit::App::defer(cx, crate::badge::update);
         self.advance_finish(view, Some(first), window, cx);
     }
 
@@ -952,8 +1217,38 @@ impl Workbench {
         self.advance_finish(view, step.next(), window, cx);
     }
 
-    /// Stop at `step`: Continue starts again at `resume`.
+    /// Stop at `step`: Continue starts again at `resume`. If a user-triggered
+    /// 1-click background run failed, announce it with a top-right toast so it
+    /// never fails silently in a hidden tab.
+    #[allow(clippy::too_many_arguments)]
     fn stop(
+        &mut self,
+        view: &Entity<TaskFinishView>,
+        step: Step,
+        text: String,
+        resume: Step,
+        remedy: Option<Remedy>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notify = view.update(cx, |v, cx| {
+            v.statuses.insert(step, Status::Failed(text));
+            v.resume_at = Some(resume);
+            v.remedy = remedy;
+            v.is_running = false;
+            v.check = None;
+            cx.notify();
+            std::mem::replace(&mut v.notify_on_background_stop, false)
+        });
+        crate::agent_messages::bump_activity();
+        gpui_kit::App::defer(cx, crate::badge::update);
+        if notify {
+            self.announce_finish_outcome(view, window, cx);
+        }
+    }
+
+    /// Pause at `step` waiting for the user without stealing focus.
+    fn pause_waiting(
         view: &Entity<TaskFinishView>,
         step: Step,
         text: String,
@@ -962,13 +1257,15 @@ impl Workbench {
         cx: &mut gpui_kit::App,
     ) {
         view.update(cx, |v, cx| {
-            v.statuses.insert(step, Status::Failed(text));
+            v.statuses.insert(step, Status::Waiting(text));
             v.resume_at = Some(resume);
             v.remedy = remedy;
             v.is_running = false;
             v.check = None;
             cx.notify();
         });
+        crate::agent_messages::bump_activity();
+        gpui_kit::App::defer(cx, crate::badge::update);
     }
 
     fn set_status(
@@ -1006,8 +1303,9 @@ impl Workbench {
                 .flatten()
         });
         if let Some(requester) = requester {
-            return view.update(cx, |v, cx| {
-                let text = if v.already_merged {
+            let text = {
+                let v = view.read(cx);
+                if v.already_merged {
                     format!(
                         "{requester} asked to finish {}, which is already merged into {}. Click Clean Up to update {} and archive it.",
                         v.name(),
@@ -1024,13 +1322,10 @@ impl Workbench {
                             format!("land it in {}", v.base_ref())
                         }
                     )
-                };
-                v.statuses.insert(step, Status::Waiting(text));
-                v.resume_at = Some(step);
-                v.remedy = None;
-                v.is_running = false;
-                cx.notify();
-            });
+                }
+            };
+            Self::pause_waiting(&view, step, text, step, None, cx);
+            return;
         }
         match step {
             Step::Commit => self.finish_commit(view, window, cx),
@@ -1078,32 +1373,34 @@ impl Workbench {
         // The agent that asked for this run is mid-turn: only others count.
         let requester = view.update(cx, |v, _| v.requester_terminal.take());
         if let Some(agent) = self.working_agents_in(&root, requester, cx).first() {
-            return Self::stop(
+            return self.stop(
                 &view,
                 Step::Commit,
                 format!("{agent} is working in this task. Let it finish its turn, then Continue."),
                 Step::Commit,
                 None,
+                window,
                 cx,
             );
         }
         self.finish_off_main(view, window, cx, move || snapshot::snapshot(&root, false), |w, view, snapshot, window, cx| {
             let Some(snapshot) = snapshot else {
-                return Self::stop(&view, Step::Commit, "The task's folder couldn't be read.".into(), Step::Commit, None, cx);
+                return w.stop(&view, Step::Commit, "The task's folder couldn't be read.".into(), Step::Commit, None, window, cx);
             };
             if snapshot.operation.is_some() || !snapshot.conflicted.is_empty() {
-                return Self::stop(
+                return w.stop(
                     &view,
                     Step::Commit,
                     "A merge (or rebase) is under way in the task. Finish it in the Changes panel, then Continue.".into(),
                     Step::Commit,
                     Some(Remedy::ShowChanges),
+                    window,
                     cx,
                 );
             }
             let count = snapshot.changed_file_count();
             if count > 0 {
-                return Self::stop(
+                return w.stop(
                     &view,
                     Step::Commit,
                     format!(
@@ -1113,6 +1410,7 @@ impl Workbench {
                     ),
                     Step::Commit,
                     Some(Remedy::ShowChanges),
+                    window,
                     cx,
                 );
             }
@@ -1178,7 +1476,7 @@ impl Workbench {
         };
         self.finish_off_main(view, window, cx, work, move |w, view, synced, window, cx| match synced {
             Synced::FetchFailed(remote, error) => {
-                Self::stop(&view, Step::Sync, format!("Couldn't fetch {remote}: {error}"), Step::Sync, None, cx)
+                w.stop(&view, Step::Sync, format!("Couldn't fetch {remote}: {error}"), Step::Sync, None, window, cx)
             }
             Synced::UpToDate => w.proceed(view, Step::Sync, Status::Done(format!("Up to date with {target}.")), window, cx),
             Synced::Merged(count) => w.proceed(
@@ -1191,7 +1489,7 @@ impl Workbench {
                 window,
                 cx,
             ),
-            Synced::Conflicts(conflicted) => Self::stop(
+            Synced::Conflicts(conflicted) => w.stop(
                 &view,
                 Step::Sync,
                 format!(
@@ -1200,10 +1498,11 @@ impl Workbench {
                 ),
                 Step::Commit,
                 Some(Remedy::ShowChanges),
+                window,
                 cx,
             ),
             Synced::Failed(error) => {
-                Self::stop(&view, Step::Sync, format!("Couldn't merge {target}: {error}"), Step::Sync, None, cx)
+                w.stop(&view, Step::Sync, format!("Couldn't merge {target}: {error}"), Step::Sync, None, window, cx)
             }
         });
     }
@@ -1232,18 +1531,37 @@ impl Workbench {
             cx,
         );
         let root = view.read(cx).root.clone();
+        let finish_focused = self
+            .focused_surface()
+            .is_some_and(|s| surface_id(s) == view.entity_id());
+        let background = view.read(cx).background_run || !finish_focused;
+        if background
+            && tasks::load_project_config(&root).is_some()
+            && tasks::already_trusted_project_config(&root).is_none()
+        {
+            Self::pause_waiting(
+                &view,
+                Step::Check,
+                "Project settings need your trust before running the check script. Open Finish to review and trust them, or skip the check.".into(),
+                Step::Check,
+                Some(Remedy::SkipCheck),
+                cx,
+            );
+            return;
+        }
         self.trust_project_config(
             &root.clone(),
             window,
             cx,
             Box::new(move |w, config, window, cx| {
                 let Some(config) = config else {
-                    return Self::stop(
+                    return w.stop(
                         &view,
                         Step::Check,
                         "The project settings weren't trusted, so the check didn't run.".into(),
                         Step::Check,
                         Some(Remedy::SkipCheck),
+                        window,
                         cx,
                     );
                 };
@@ -1261,16 +1579,23 @@ impl Workbench {
                 };
                 let id = view.read(cx).workspace_id;
                 let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) else {
-                    return Self::stop(
+                    return w.stop(
                         &view,
                         Step::Check,
                         "The task's workspace was closed.".into(),
                         Step::Check,
                         None,
+                        window,
                         cx,
                     );
                 };
-                w.activate_workspace(index, window, cx);
+                let finish_focused = w
+                    .focused_surface()
+                    .is_some_and(|s| surface_id(s) == view.entity_id());
+                let background = view.read(cx).background_run || !finish_focused;
+                if !background {
+                    w.activate_workspace(index, window, cx);
+                }
                 let terminal = w.new_terminal(
                     Path::new(&root).to_path_buf(),
                     vec![script.clone()],
@@ -1280,7 +1605,12 @@ impl Workbench {
                 let Surface::Terminal(entity) = terminal.clone() else {
                     return;
                 };
-                w.add_tab(index, terminal, window, cx);
+                if background {
+                    w.insert_tab(index, terminal);
+                    cx.notify();
+                } else {
+                    w.add_tab(index, terminal, window, cx);
+                }
                 let watched = view.clone();
                 let subscription = cx.subscribe_in(
                     &entity,
@@ -1319,7 +1649,9 @@ impl Workbench {
             return;
         };
         view.update(cx, |v, _| v.remedy = None);
-        self.reveal_finish(&view, window, cx);
+        if !view.read(cx).background_run {
+            self.reveal_finish(&view, window, cx);
+        }
         match code {
             Some(0) => {
                 let seconds = started.elapsed().as_secs_f64().round() as u64;
@@ -1330,20 +1662,22 @@ impl Workbench {
                 };
                 self.proceed(view, Step::Check, Status::Done(format!("Passed in {took}.")), window, cx)
             }
-            Some(code) => Self::stop(
+            Some(code) => self.stop(
                 &view,
                 Step::Check,
                 format!("Failed (exit status {code}). See its terminal tab; fix it, commit, then Continue."),
                 Step::Commit,
                 None,
+                window,
                 cx,
             ),
-            None => Self::stop(
+            None => self.stop(
                 &view,
                 Step::Check,
                 "Its terminal closed before the check finished.".into(),
                 Step::Check,
                 Some(Remedy::SkipCheck),
+                window,
                 cx,
             ),
         }
@@ -1399,12 +1733,13 @@ impl Workbench {
         if review {
             let Some(remote) = remote.or_else(|| operations::default_remote(&root, Some(&branch)))
             else {
-                return Self::stop(
+                return self.stop(
                     &view,
                     Step::Land,
                     "Push for Review needs a remote, and this repository has none.".into(),
                     Step::Land,
                     None,
+                    window,
                     cx,
                 );
             };
@@ -1432,22 +1767,46 @@ impl Workbench {
                     (pushed.map_err(|e| e.message()), lines)
                 }
             };
-            return self.finish_off_main(view, window, cx, work, move |_, view, (pushed, lines), _, cx| {
+            return self.finish_off_main(view, window, cx, work, move |w, view, (pushed, lines), window, cx| {
                 view.update(cx, |v, _| v.server_message = GitServerMessage::parse(&lines));
                 match pushed {
-                    Ok(()) => view.update(cx, |v, cx| {
-                        v.is_published = true;
-                        v.pushed_for_review = true;
-                        v.statuses.insert(
-                            Step::Land,
-                            Status::Done(format!("Pushed {branch} to {remote}. Open a merge request for it on your git host.")),
-                        );
-                        v.statuses.insert(Step::Update, Status::Skipped(format!("After {branch} is merged into {target}.")));
-                        v.statuses.insert(Step::CleanUp, Status::Skipped(format!("Once {branch} is merged, Impulse offers to clean up.")));
-                        v.is_running = false;
+                    Ok(()) => {
+                        let bg = view.update(cx, |v, cx| {
+                            v.is_published = true;
+                            v.pushed_for_review = true;
+                            v.statuses.insert(
+                                Step::Land,
+                                Status::Done(format!("Pushed {branch} to {remote}. Open a merge request for it on your git host.")),
+                            );
+                            v.statuses.insert(Step::Update, Status::Skipped(format!("After {branch} is merged into {target}.")));
+                            v.statuses.insert(Step::CleanUp, Status::Skipped(format!("Once {branch} is merged, Impulse offers to clean up.")));
+                            v.is_running = false;
+                            v.notify_on_background_stop = false;
+                            cx.notify();
+                            v.background_run
+                        });
+                        crate::agent_messages::bump_activity();
+                        gpui_kit::App::defer(cx, crate::badge::update);
                         cx.notify();
-                    }),
-                    Err(error) => Self::stop(&view, Step::Land, format!("Couldn't push: {error}"), Step::Land, None, cx),
+                        if bg {
+                            let open_wb = cx.entity().downgrade();
+                            let open_view = view.clone();
+                            let open_action: tasks::Run = std::rc::Rc::new(move |window, cx| {
+                                let _ = open_wb.update(cx, |w, cx| {
+                                    w.reveal_finish_tab(&open_view, window, cx)
+                                });
+                            });
+                            crate::toasts::show(
+                                window,
+                                cx,
+                                crate::toasts::Toast::success(format!(
+                                    "Pushed {branch} to {remote} for review."
+                                ))
+                                .action("Open Finish", open_action),
+                            );
+                        }
+                    }
+                    Err(error) => w.stop(&view, Step::Land, format!("Couldn't push: {error}"), Step::Land, None, window, cx),
                 }
             });
         }
@@ -1493,7 +1852,7 @@ impl Workbench {
                 window,
                 cx,
             ),
-            Err(Failure::Conflicts(files)) => Self::stop(
+            Err(Failure::Conflicts(files)) => w.stop(
                 &view,
                 Step::Land,
                 format!(
@@ -1502,21 +1861,23 @@ impl Workbench {
                 ),
                 Step::Sync,
                 None,
+                window,
                 cx,
             ),
             Err(Failure::Refused(output)) => {
                 let lines: Vec<&str> = output.split('\n').collect();
                 view.update(cx, |v, _| v.server_message = GitServerMessage::parse(&lines));
-                Self::stop(
+                w.stop(
                     &view,
                     Step::Land,
                     format!("The server turned the push to {base} down (a protected branch, perhaps). Nothing was pushed."),
                     Step::Land,
                     Some(Remedy::PushForReview),
+                    window,
                     cx,
                 )
             }
-            Err(Failure::Untracked(files)) => Self::stop(
+            Err(Failure::Untracked(files)) => w.stop(
                 &view,
                 Step::Land,
                 format!(
@@ -1526,6 +1887,7 @@ impl Workbench {
                 ),
                 Step::Land,
                 None,
+                window,
                 cx,
             ),
             Err(failure) => {
@@ -1534,7 +1896,7 @@ impl Workbench {
                 } else {
                     String::new()
                 };
-                Self::stop(&view, Step::Land, failure.message() + &hint, Step::Land, None, cx)
+                w.stop(&view, Step::Land, failure.message() + &hint, Step::Land, None, window, cx)
             }
         });
     }
@@ -1617,12 +1979,13 @@ impl Workbench {
     ) {
         let id = view.read(cx).workspace_id;
         if !self.workspaces.iter().any(|w| w.id == id) {
-            return Self::stop(
+            return self.stop(
                 &view,
                 Step::CleanUp,
                 "The task's workspace was closed.".into(),
                 Step::CleanUp,
                 None,
+                window,
                 cx,
             );
         }
@@ -1644,18 +2007,33 @@ impl Workbench {
         };
         self.finish_off_main(view, window, cx, work, move |w, view, (nested, ignored), window, cx| {
             if !nested.as_ref().is_some_and(|n| n.is_empty()) {
-                return Self::stop(
+                return w.stop(
                     &view,
                     Step::CleanUp,
                     format!("{} Then Continue.", nested_repository_message(nested.as_deref())),
                     Step::CleanUp,
                     None,
+                    window,
                     cx,
                 );
             }
             let Some(warning) = ignored_files_warning(ignored.as_deref(), "Restore Task") else {
                 return w.archive_finished_task(view, window, cx);
             };
+            if view.read(cx).background_run {
+                Self::pause_waiting(
+                    &view,
+                    Step::CleanUp,
+                    format!(
+                        "Ignored files need your confirmation before archiving. {warning} Open Finish to confirm."
+                    ),
+                    Step::CleanUp,
+                    None,
+                    cx,
+                );
+                w.announce_finish_outcome(&view, window, cx);
+                return;
+            }
             let workbench = cx.entity().downgrade();
             confirm(
                 window,
@@ -1667,14 +2045,18 @@ impl Workbench {
                 true,
                 move |yes, window, cx| {
                     if !yes {
-                        return Self::stop(
-                            &view,
-                            Step::CleanUp,
-                            "The task wasn't archived, so its ignored files are still there. Continue when you're ready.".into(),
-                            Step::CleanUp,
-                            None,
-                            cx,
-                        );
+                        let _ = workbench.update(cx, |w, cx| {
+                            w.stop(
+                                &view,
+                                Step::CleanUp,
+                                "The task wasn't archived, so its ignored files are still there. Continue when you're ready.".into(),
+                                Step::CleanUp,
+                                None,
+                                window,
+                                cx,
+                            )
+                        });
+                        return;
                     }
                     let _ = workbench.update(cx, |w, cx| w.archive_finished_task(view, window, cx));
                 },
@@ -1705,16 +2087,29 @@ impl Workbench {
             )
         };
         if !self.workspaces.iter().any(|w| w.id == id) {
-            return Self::stop(
+            return self.stop(
                 &view,
                 Step::CleanUp,
                 "The task's workspace was closed.".into(),
                 Step::CleanUp,
                 None,
+                window,
                 cx,
             );
         }
         let script = tasks::already_trusted_project_config(&root).and_then(|c| c.archive_script);
+        if view.read(cx).background_run && script.is_some() && !self.trust.is_trusted(&root) {
+            Self::pause_waiting(
+                &view,
+                Step::CleanUp,
+                "This task's archive script needs your confirmation because the folder is restricted. Open Finish to confirm.".into(),
+                Step::CleanUp,
+                None,
+                cx,
+            );
+            self.announce_finish_outcome(&view, window, cx);
+            return;
+        }
         let root2 = root.clone();
         self.confirm_archive_script(
             script,
@@ -1726,12 +2121,13 @@ impl Workbench {
                 Self::set_status(&view, Step::CleanUp, Status::Running("Closing the task's workspace…".into()), cx);
                 // The Finish tab goes with the workspace, so the outcome is a toast.
                 if !w.close_workspace_for_task(id, window, cx) {
-                    return Self::stop(
+                    return w.stop(
                         &view,
                         Step::CleanUp,
                         "The workspace stayed open, so the task wasn't archived. Continue when you're ready.".into(),
                         Step::CleanUp,
                         None,
+                        window,
                         cx,
                     );
                 }
@@ -1980,6 +2376,9 @@ impl NewFinishView for Context<'_, Workbench> {
             pushed_for_review: false,
             check: None,
             stops_before_landing: None,
+            requested_by: None,
+            background_run: false,
+            notify_on_background_stop: false,
             requester_terminal: None,
         })
     }

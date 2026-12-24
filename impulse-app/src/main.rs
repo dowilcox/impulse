@@ -15,6 +15,7 @@ mod agent_integration;
 mod agent_messages;
 mod agent_notify;
 mod agent_process;
+mod agent_requests;
 mod agent_send;
 mod agent_tasks;
 mod agent_toolbelt;

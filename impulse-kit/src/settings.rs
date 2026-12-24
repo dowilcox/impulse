@@ -169,11 +169,13 @@ settings! {
     /// Pi loads a project's own extensions and settings as Impulse trusts
     /// the folder.
     agent_hook_project_trust: bool = "agent_hook_project_trust" => true,
+    /// inbox or modal: how agent approval prompts are presented.
+    agent_request_prompts: String = "agent_request_prompts" => "inbox".into(),
     /// ask, trusted_projects or off.
     agent_task_creation: String = "agent_task_creation" => "ask".into(),
     /// Open tasks agents asked for, per repository (0: no limit).
     agent_task_limit: i64 = "agent_task_limit" => DEFAULT_AGENT_TASK_LIMIT,
-    /// ask, trusted_projects or off: messages an agent sends another
+    /// ask, trusted_projects, always or off: messages an agent sends another
     /// workspace's agent (`impulse tasks send`, send_to_task).
     agent_task_messages: String = "agent_task_messages" => "ask".into(),
     /// workspace, window or off.
@@ -265,6 +267,8 @@ settings! {
     sidebar_tabs: bool = "sidebar_tabs" => false,
     /// splits, always or never.
     pane_headers: String = "pane_headers" => "splits".into(),
+    /// top_right, top_center, bottom_right or bottom_center.
+    toast_position: String = "toast_position" => "top_right".into(),
     // -- Editor (additional) --
     editor_line_height: i64 = "editor_line_height" => 0,
     editor_auto_closing_brackets: String = "editor_auto_closing_brackets" => "languageDefined".into(),
@@ -321,10 +325,15 @@ impl Settings {
         if !["ack", "two-tone", "chime", "off"].contains(&self.notification_sound.as_str()) {
             self.notification_sound = "ack".into();
         }
+        if !["inbox", "modal"].contains(&self.agent_request_prompts.as_str()) {
+            self.agent_request_prompts = "inbox".into();
+        }
         if !["ask", "trusted_projects", "off"].contains(&self.agent_task_creation.as_str()) {
             self.agent_task_creation = "ask".into();
         }
-        if !["ask", "trusted_projects", "off"].contains(&self.agent_task_messages.as_str()) {
+        if !["ask", "trusted_projects", "always", "off"]
+            .contains(&self.agent_task_messages.as_str())
+        {
             self.agent_task_messages = "ask".into();
         }
         if !["workspace", "window", "off"].contains(&self.agent_tool_terminal_output.as_str()) {
@@ -338,6 +347,11 @@ impl Settings {
         }
         if !["splits", "always", "never"].contains(&self.pane_headers.as_str()) {
             self.pane_headers = "splits".into();
+        }
+        if !["top_right", "top_center", "bottom_right", "bottom_center"]
+            .contains(&self.toast_position.as_str())
+        {
+            self.toast_position = "top_right".into();
         }
         self.window_width = self.window_width.clamp(400, 10000);
         self.window_height = self.window_height.clamp(300, 10000);
@@ -984,6 +998,14 @@ pub fn catalog() -> Vec<SettingItem> {
         choice("pane_headers", "Pane headers", General, "Window",
             &[("splits", "Only in split tabs"), ("always", "Always"), ("never", "Never")],
             Some("Show a compact header bar above panes with drag-to-rearrange, zoom, split and close controls.")),
+        choice("toast_position", "Toast notifications", General, "Window",
+            &[
+                ("top_right", "Top right"),
+                ("top_center", "Top center"),
+                ("bottom_right", "Bottom right"),
+                ("bottom_center", "Bottom center"),
+            ],
+            Some("Where transient notifications appear in the window. Top right keeps them clear of the terminal input bar and agent prompts.")),
         toggle("sidebar_tabs", "List tabs in the sidebar", General, "Sidebar",
             Some("Show the active workspace's tabs under it in the sidebar instead of in the titlebar.")),
         toggle("sidebar_show_hidden", "Show hidden files", General, "Sidebar", none),
@@ -1086,14 +1108,22 @@ pub fn catalog() -> Vec<SettingItem> {
             Some("After an agent's git pull, merge or checkout brings in a changed lock file or Dockerfile.")),
         toggle("agent_hook_project_trust", "Pi trusts the folders Impulse trusts", Terminal, "Agents",
             Some("With Impulse's extension, Pi loads a project's own extensions and settings without asking in a folder you trust in Impulse, and never in one Impulse keeps restricted (a task made from someone else's branch). Elsewhere Pi asks, as it does.")),
+        choice("agent_request_prompts", "Agent approval prompts", Terminal, "Agents",
+            &[("inbox", "Queue in Agents inbox"), ("modal", "Show dialog immediately")],
+            Some("How Impulse presents agent requests that need your approval (new tasks, archiving, messages, opening or closing workspaces). Queueing in the Agents inbox keeps them out of your way while you type.")),
         choice("agent_task_creation", "When an agent asks to start a task", Terminal, "Agents",
             &[("ask", "Ask me"), ("trusted_projects", "Start it in trusted projects"), ("off", "Don't allow it")],
             Some("From impulse tasks new or the MCP server's create_task. Asking shows New Task filled in. Trusted projects: a trusted repository whose project settings you trusted, otherwise ask; moving your changes, and a task asked for from inside an agent's task, always ask.")),
         integer("agent_task_limit", "Open tasks agents may start", Terminal, "Agents", 0..=50, 1,
             Some("No limit"), Some("Per repository. Archive or finish one to make room.")),
         choice("agent_task_messages", "When an agent sends another agent a message", Terminal, "Agents",
-            &[("ask", "Ask me"), ("trusted_projects", "Send it in trusted projects"), ("off", "Don't allow it")],
-            Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout, of the sender's repository or another one. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Trusted projects: a trusted repository whose project settings you trusted, from an agent in that same repository, otherwise ask. Past 5 messages in one of its turns, it always asks.")),
+            &[
+                ("ask", "Ask me"),
+                ("trusted_projects", "Send it in trusted projects"),
+                ("always", "Allow all (any task or project)"),
+                ("off", "Don't allow it"),
+            ],
+            Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout, of the sender's repository or another one. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Trusted projects: a trusted repository whose project settings you trusted, from an agent in that same repository, otherwise ask (past 5 messages in a turn, it asks again). Allow all: deliver across any task or project without asking (refuses silently past 50 messages in one turn).")),
         choice("agent_tool_terminal_output", "Agents may read terminal output", Terminal, "Agents",
             &[("workspace", "In their own workspace"), ("window", "In the whole window"), ("off", "Never")],
             Some("The commands and output of other terminals, through the MCP server's list_command_blocks and get_block_output (and impulse blocks). Output can hold secrets.")),
@@ -1328,7 +1358,8 @@ mod tests {
             "font_size": 400, "terminal_scrollback": 5, "terminal_minimum_contrast": 50.0,
             "sidebar_width": 20, "terminal_cursor_shape": "Bar", "terminal_option_as_meta": "LEFT",
             "agent_task_creation": "sometimes", "agent_tool_terminal_output": "all",
-            "agent_task_messages": "always", "agent_workspaces": "sometimes",
+            "agent_request_prompts": "popup",
+            "agent_task_messages": "sometimes", "agent_workspaces": "sometimes",
             "agent_terminal_commands": "yes",
             "window_width": 100, "window_height": 99999,
         }));
@@ -1340,6 +1371,7 @@ mod tests {
         assert_eq!(settings.terminal_cursor_shape, "beam");
         assert_eq!(settings.terminal_option_as_meta, "left");
         assert_eq!(settings.agent_task_creation, "ask");
+        assert_eq!(settings.agent_request_prompts, "inbox");
         assert_eq!(settings.agent_task_messages, "ask");
         assert_eq!(settings.agent_tool_terminal_output, "workspace");
         assert_eq!(settings.agent_workspaces, "allow");
@@ -1430,6 +1462,39 @@ mod tests {
             schema["properties"]["pane_headers"]["enum"],
             json!(["splits", "always", "never"])
         );
+        assert_eq!(
+            schema["properties"]["toast_position"]["default"],
+            json!("top_right")
+        );
+        assert_eq!(
+            schema["properties"]["toast_position"]["enum"],
+            json!(["top_right", "top_center", "bottom_right", "bottom_center"])
+        );
+        assert_eq!(
+            schema["properties"]["agent_task_messages"]["default"],
+            json!("ask")
+        );
+        assert_eq!(
+            schema["properties"]["agent_task_messages"]["enum"],
+            json!(["ask", "trusted_projects", "always", "off"])
+        );
+        let mut always_msgs = Settings::from_json(&json!({ "agent_task_messages": "always" }));
+        always_msgs.validate();
+        assert_eq!(always_msgs.agent_task_messages, "always");
+        assert_eq!(
+            schema["properties"]["agent_request_prompts"]["default"],
+            json!("inbox")
+        );
+        assert_eq!(
+            schema["properties"]["agent_request_prompts"]["enum"],
+            json!(["inbox", "modal"])
+        );
+        let mut modal_prompts = Settings::from_json(&json!({ "agent_request_prompts": "modal" }));
+        modal_prompts.validate();
+        assert_eq!(modal_prompts.agent_request_prompts, "modal");
+        let mut invalid_toast = Settings::from_json(&json!({ "toast_position": "middle" }));
+        invalid_toast.validate();
+        assert_eq!(invalid_toast.toast_position, "top_right");
         assert_eq!(
             schema["properties"]["editor_breadcrumbs"]["type"],
             json!("boolean")
