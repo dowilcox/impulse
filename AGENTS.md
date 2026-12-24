@@ -396,10 +396,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           TerminalView, found from the foreground process by
                           agent_process.rs and from `impulse hook`, driving
                           AgentStateMachine and the attention dots;
-                          agent_views.rs: tab glyphs, the upgraded inbox
-                          (pinned Needs Approval section over workspace-led
-                          agent rows, agent badge, diff stats, turn count,
-                          AgentInbox keyboard nav including A/D triage, inline
+                          agent_views.rs: tab glyphs, the always-visible
+                          titlebar Agent Activity button
+                          (`agent_activity_button` with live attention/working
+                          dot), the upgraded inbox (pinned Needs Approval
+                          section over workspace-led agent rows, agent badge,
+                          diff stats, turn count, AgentInbox keyboard nav
+                          including A/D triage, inline
                           Review/Approve/Land/Decline/Compose/Finish actions,
                           Activity… link), Review Last Agent Turn, Next Agent,
                           Review Next Agent Request;

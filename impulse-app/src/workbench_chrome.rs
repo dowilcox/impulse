@@ -1276,7 +1276,15 @@ impl Workbench {
                 .child(el)
                 .into_any_element()
         });
-        let actions = inbox.into_iter().chain([palette_button]).chain(diff_pill);
+        let activity = div()
+            .flex_none()
+            .block_mouse_except_scroll()
+            .child(self.agent_activity_button(cx))
+            .into_any_element();
+        let actions = inbox
+            .into_iter()
+            .chain([activity, palette_button])
+            .chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
                 trailing = trailing.child(space(4.));

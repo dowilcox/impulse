@@ -111,6 +111,43 @@ fn row_subtitle(
     None
 }
 
+/// Tooltip text for the always-visible titlebar Agent Activity button.
+fn activity_tooltip(
+    pending: usize,
+    held: usize,
+    waits: usize,
+    subagents: usize,
+    messages: usize,
+) -> String {
+    let mut parts = Vec::new();
+    if pending > 0 {
+        parts.push(format!("{pending} pending"));
+    }
+    if held > 0 {
+        parts.push(format!("{held} held on draft"));
+    }
+    if waits > 0 {
+        parts.push(format!("{waits} wait{}", if waits == 1 { "" } else { "s" }));
+    }
+    if subagents > 0 {
+        parts.push(format!(
+            "{subagents} subagent{}",
+            if subagents == 1 { "" } else { "s" }
+        ));
+    }
+    if messages > 0 {
+        parts.push(format!(
+            "{messages} message{}",
+            if messages == 1 { "" } else { "s" }
+        ));
+    }
+    if parts.is_empty() {
+        "Agent Activity".to_string()
+    } else {
+        format!("Agent Activity — {}", parts.join(" · "))
+    }
+}
+
 /// Compact summary shown next to `"Agents"` in the inbox header.
 fn header_summary(pending: usize, waiting: usize, working: usize) -> Option<String> {
     let mut parts = Vec::new();
@@ -820,6 +857,94 @@ impl Workbench {
     }
 
     // MARK: The inbox
+
+    /// Count of running subagents across this window's workspaces (used by the
+    /// titlebar Agent Activity button and `ChromeParts::Seen`).
+    pub(crate) fn running_subagent_count(&self, cx: &App) -> usize {
+        self.workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces())
+            .filter_map(Surface::terminal)
+            .map(|t| {
+                t.read(cx)
+                    .agent
+                    .subagents
+                    .all()
+                    .iter()
+                    .filter(|s| s.is_running())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Always-visible titlebar button that opens (or focuses) the live Agent
+    /// Activity tab in one click, with a status dot when approvals, held
+    /// messages, active waits, or running subagents are present.
+    pub(crate) fn agent_activity_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let pending = self.pending_request_count(cx);
+        let counts = crate::agent_messages::activity_counts();
+        let subagents = self.running_subagent_count(cx);
+        let is_active = matches!(self.focused_surface(), Some(Surface::AgentActivity(_)));
+        let needs_attention = pending > 0 || counts.held > 0;
+        let has_live_work = counts.waits > 0 || subagents > 0;
+        let icon_color = if needs_attention {
+            p.attention
+        } else if is_active {
+            p.text
+        } else {
+            p.text_secondary
+        };
+        let tip = crate::workbench_chrome::with_shortcut(
+            &activity_tooltip(
+                pending,
+                counts.held,
+                counts.waits,
+                subagents,
+                counts.messages,
+            ),
+            "agent_activity",
+            cx,
+        );
+        let aria = tip.clone();
+        div()
+            .id("agent-activity-button")
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(metrics::RADIUS))
+            .cursor_pointer()
+            .when(is_active, |d| d.bg(hsla(p.hover)))
+            .hover(|s| s.bg(hsla(p.hover)))
+            .active(|s| s.opacity(0.7))
+            .role(gpui_kit::Role::Button)
+            .aria_label(aria)
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(|w, _, window, cx| w.show_agent_activity(window, cx)))
+            .child(icon("git-fork", 12.5, icon_color))
+            .when(needs_attention || has_live_work, |d| {
+                let dot = if needs_attention {
+                    p.attention
+                } else {
+                    p.working
+                };
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(3.))
+                        .right(px(3.))
+                        .size(px(5.5))
+                        .rounded_full()
+                        .bg(hsla(dot)),
+                )
+            })
+            .into_any_element()
+    }
 
     /// The titlebar's way into the inbox: pending requests, agents waiting on
     /// the user, and working agents. Hidden only while there are neither
@@ -2093,6 +2218,19 @@ mod tests {
             Some("2 requests · 1 waiting · 3 working".to_string())
         );
         assert_eq!(header_summary(1, 0, 0), Some("1 request".to_string()));
+    }
+
+    #[test]
+    fn activity_tooltip_summarizes_live_state() {
+        assert_eq!(activity_tooltip(0, 0, 0, 0, 0), "Agent Activity");
+        assert_eq!(
+            activity_tooltip(2, 0, 1, 0, 4),
+            "Agent Activity — 2 pending · 1 wait · 4 messages"
+        );
+        assert_eq!(
+            activity_tooltip(0, 1, 0, 2, 1),
+            "Agent Activity — 1 held on draft · 2 subagents · 1 message"
+        );
     }
 }
 

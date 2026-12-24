@@ -155,6 +155,9 @@ struct Seen {
     workspaces: u64,
     /// Queued non-modal agent requests and Finish-ready count.
     pending_requests: (u64, usize),
+    /// Titlebar Agent Activity button state (message/wait revision, running
+    /// subagent count, whether the Agent Activity tab is focused).
+    activity: (u64, usize, bool),
 }
 
 impl ChromeParts {
@@ -348,6 +351,14 @@ impl Workbench {
             pending_requests: (
                 self.agent_requests.revision(),
                 self.finish_ready_items(cx).len(),
+            ),
+            activity: (
+                crate::agent_messages::activity_revision(),
+                self.running_subagent_count(cx),
+                matches!(
+                    self.focused_surface(),
+                    Some(crate::workspace::Surface::AgentActivity(_))
+                ),
             ),
         };
         if self.parts.seen.as_ref() != Some(&seen) {

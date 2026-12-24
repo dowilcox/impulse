@@ -114,7 +114,7 @@ Each agent row leads with the workspace or task name (plus a concise task brief 
 
 ### Agent Activity
 
-Open **Agent Activity** from the **Activity…** link in the Agents popover or from the command palette (**Agent Activity**). It opens a live tab showing orchestration across all open workspaces:
+Open **Agent Activity** in one click from the always-visible **Agent Activity** (`git-fork`) button next to the **Agents** pill in the titlebar, from the **Activity…** link in the Agents popover, or from the command palette (**Agent Activity**). The titlebar icon shows an amber dot whenever approvals, Finish-ready tasks, or draft-held messages need attention, and a subtle working dot while agents are waiting on each other or running subagents. It opens a live tab showing orchestration across all open workspaces:
 
 - **Pending Approvals & Ready to Finish:** queued agent requests and background Finish tabs waiting for landing or setup, with the same inline **Review…**, 1-click **Approve** / **Send** / **Land** / **Clean Up**, and **Decline** buttons as the titlebar inbox.
 - **Active Waits:** live `WaitGraph` edges (`task-a waiting on task-b`) from blocking `tasks send --wait`, `tasks wait` or `tasks reply --wait` calls. Click either end to focus its pane.
