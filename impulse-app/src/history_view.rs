@@ -1869,8 +1869,8 @@ mod compare_tests {
 
     #[test]
     fn all_builtin_themes_have_distinct_lane_colors() {
-        for name in impulse_kit::theme::available_themes() {
-            let theme = impulse_kit::theme::builtin_theme(&name).unwrap();
+        for name in impulse_kit::theme::builtin_theme_names() {
+            let theme = impulse_kit::theme::builtin_theme(name).unwrap();
             let palette = ChromePalette::new(&theme, false);
             let colors = build_lane_colors(&theme, &palette);
             assert!(

@@ -3532,6 +3532,7 @@ impl Frame {
                 }
             }
         }
+        let color_flags = CellFlags::BOLD | CellFlags::INVERSE | CellFlags::DIM | CellFlags::HIDDEN;
         let baseline = origin.y + self.layout.top(row) + m.ascent;
         for run in &line.runs {
             for glyph in &run.glyphs {
@@ -3547,11 +3548,20 @@ impl Frame {
                     window.paint_emoji(at, run.font_id, glyph.id, m.font_size)
                 } else {
                     let color = color.unwrap_or_else(|| {
-                        cell_color(
-                            grid.cell(row, col),
-                            self.bright_bold.as_ref(),
-                            self.minimum_contrast,
-                        )
+                        let cell = grid.cell(row, col);
+                        let key = (cell.fg, cell.bg, cell.flags & color_flags);
+                        match shaped.last_color {
+                            Some((cached_key, cached_color)) if cached_key == key => cached_color,
+                            _ => {
+                                let computed = cell_color(
+                                    cell,
+                                    self.bright_bold.as_ref(),
+                                    self.minimum_contrast,
+                                );
+                                shaped.last_color = Some((key, computed));
+                                computed
+                            }
+                        }
                     });
                     window.paint_glyph(at, run.font_id, glyph.id, m.font_size, color)
                 };
@@ -3618,6 +3628,10 @@ struct ShapedRow {
     starts: Vec<(usize, usize)>,
     /// Each column's own character's x in the shaped line.
     base_x: Vec<Option<Pixels>>,
+    /// One-entry cache of `(fg, bg, color_flags) -> Hsla` across glyphs and
+    /// rows in a frame so repeated low-contrast text avoids re-running the
+    /// OKLCH contrast search on every glyph.
+    last_color: Option<((RgbColor, RgbColor, CellFlags), Hsla)>,
 }
 
 impl ShapedRow {

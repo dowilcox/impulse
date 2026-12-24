@@ -448,25 +448,11 @@ fn highlight_theme(
         ("title", style(&theme.syntax_keyword)),
     ]
     .into_iter()
-    .chain(if functions {
-        // Review: the theme's colors, as before the names moved.
-        vec![
-            (crate::base_rules::JSON_KEY, style(&theme.syntax_variable)),
-            (crate::base_rules::JSON_VALUE, style(&theme.syntax_string)),
-            (
-                crate::base_rules::JSON_KEYWORD,
-                style(&theme.syntax_constant),
-            ),
-            (
-                crate::base_rules::HTML_DELIMITER,
-                style(&theme.syntax_delimiter),
-            ),
-        ]
-    } else {
+    .chain(
         crate::base_rules::colors(theme)
-            .map(|(scope, color)| (scope, style(color)))
-            .to_vec()
-    })
+            .into_iter()
+            .map(|(scope, color)| (scope, style(color))),
+    )
     // An empty style, not none: a missing one falls back to `punctuation`.
     .chain(std::iter::once((
         "punctuation.bracket",
@@ -607,8 +593,8 @@ mod tests {
 
     #[test]
     fn build_theme_color_populates_semantic_buttons_and_meets_wcag_aa() {
-        for name in impulse_kit::theme::available_themes() {
-            let theme = impulse_kit::theme::builtin_theme(&name).unwrap();
+        for name in impulse_kit::theme::builtin_theme_names() {
+            let theme = impulse_kit::theme::builtin_theme(name).unwrap();
             for increase_contrast in [false, true] {
                 let p = ChromePalette::new(&theme, increase_contrast);
                 let c = build_theme_color(&theme, &p);
