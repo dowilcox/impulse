@@ -21,7 +21,7 @@ use impulse_git::search::{parse_globs, validate_search, SearchOptions, SearchRes
 use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::project_replace::{self, ReplaceOptions, Segment};
 
-use crate::workbench_chrome::{hsla, icon, system_secondary, system_tertiary};
+use crate::workbench_chrome::{hsla, icon};
 
 actions!(
     search_panel,
@@ -715,7 +715,7 @@ impl SearchPanel {
     /// Highlight matched text spans in `p.accent` when Replace is hidden.
     fn highlighted(&self, line: &str) -> StyledText {
         let p = &self.palette;
-        let secondary = system_secondary(p.is_light);
+        let secondary = p.text_secondary;
         let mut font = gpui_kit::font("JetBrains Mono");
         font.features = gpui_kit::FontFeatures::disable_ligatures();
         let ranges = project_replace::match_ranges(line, &self.searched, &self.searched_options)
@@ -774,7 +774,7 @@ impl SearchPanel {
     /// The line with each match struck through and the replacement after it.
     fn preview(&self, line: &str, replacement: &str) -> StyledText {
         let p = &self.palette;
-        let secondary = system_secondary(p.is_light);
+        let secondary = p.text_secondary;
         let segments = project_replace::preview_with_options(
             line,
             &self.searched,
@@ -818,8 +818,8 @@ impl SearchPanel {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let p = &self.palette;
-        let secondary = system_secondary(p.is_light);
-        let tertiary = system_tertiary(p.is_light);
+        let secondary = p.text_secondary;
+        let tertiary = p.text_tertiary;
         let is_selected = self.selected == Some(index);
         let row = self.rows.get(index)?;
         let group = SharedString::from(format!("search-row-{index}"));
@@ -998,9 +998,7 @@ impl SearchPanel {
 impl Render for SearchPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
-        // The Swift panel's `.secondary` and `.tertiary`: the system's label
-        // colors, not the chrome's.
-        let (secondary, tertiary) = (system_secondary(p.is_light), system_tertiary(p.is_light));
+        let (secondary, tertiary) = (p.text_secondary, p.text_tertiary);
         let replacing = self.replace_visible;
         let has_globs = !self.include_globs.read(cx).value().trim().is_empty()
             || !self.exclude_globs.read(cx).value().trim().is_empty();
