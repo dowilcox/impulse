@@ -223,7 +223,7 @@ SHOTS = [
                  "until=20:blocks:1", "select-workspace=fix-elevation", "until=prompt",
                  FIX_ELEVATION_WORK + ' && git commit -qam "Fall back to a nearby trailhead elevation"',
                  "until=20:blocks:1", "trust-project-settings", "run=claude finish", "until=30:agent:working",
-                 "until=180:file:~/mcp/finish.txt", "sleep=1"],
+                 "until=180:file:~/mcp/finish.txt", "select-tab=3", "click=968:80", "sleep=1"],
      "delay": 6, "crop": (SIDEBAR_W, 0, 1000 - SIDEBAR_W, 560 - STATUS_H)},
 
     # ------------------------------------------------------------ agents
@@ -232,7 +232,7 @@ SHOTS = [
      "delay": 10, "crop": TITLEBAR},
     {"name": "agents-inbox", "session": session([trailhead(), FIX_ELEVATION]),
      "actions": ["run=claude working", "newtab", "run=codex waiting", "select-workspace=fix-elevation",
-                 "run=claude turn", *wait(8), "select-workspace=trailhead", "click=905:20", *wait(2)],
+                 "run=claude turn", *wait(8), "select-workspace=trailhead", "click=878:20", *wait(2)],
      "delay": 10, "crop": "overlay"},
     {"name": "agents-toolbelt", "session": session([FIX_ELEVATION]), "actions": ["run=claude turn", *wait(8)],
      "delay": 8, "size": (1180, 520), "crop": (SIDEBAR_W, TITLE_H, 1180 - SIDEBAR_W, 520 - TITLE_H - STATUS_H)},
