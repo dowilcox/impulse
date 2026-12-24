@@ -155,9 +155,53 @@ pub fn decide(setting: Setting, limit: usize, request: Request) -> Decision {
     }
 }
 
+/// `agent_task_messages`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageSetting {
+    Ask,
+    /// Send without asking in a trusted repository whose project settings
+    /// are trusted, from an agent in that same repository; otherwise ask.
+    TrustedProjects,
+    /// Send without asking to any task or project, with a high silent
+    /// per-turn circuit-breaker (`ALWAYS_MESSAGES_PER_TURN`).
+    Always,
+    Off,
+}
+
+impl MessageSetting {
+    pub const ALL: [MessageSetting; 4] = [
+        MessageSetting::Ask,
+        MessageSetting::TrustedProjects,
+        MessageSetting::Always,
+        MessageSetting::Off,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageSetting::Ask => "ask",
+            MessageSetting::TrustedProjects => "trusted_projects",
+            MessageSetting::Always => "always",
+            MessageSetting::Off => "off",
+        }
+    }
+
+    /// The setting's value as written; anything unknown is `Ask`.
+    pub fn from_setting(value: &str) -> MessageSetting {
+        MessageSetting::ALL
+            .into_iter()
+            .find(|s| s.as_str() == value)
+            .unwrap_or(MessageSetting::Ask)
+    }
+}
+
+/// High silent circuit-breaker for `MessageSetting::Always`: messages never
+/// trigger a user popup, and instead refuse with a clear error back to the
+/// sending agent if a single sender hits this many messages to the same
+/// target in one turn.
+pub const ALWAYS_MESSAGES_PER_TURN: usize = 50;
+
 /// What Impulse knows about an agent's message to another workspace's
-/// agent when deciding on it (`agent_task_messages`, which takes the same
-/// values as `agent_task_creation`).
+/// agent when deciding on it (`agent_task_messages`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MessageRequest {
     /// The repository is a trusted folder.
@@ -187,20 +231,33 @@ pub enum MessageDecision {
 
 /// What to do with an agent's message, given `agent_task_messages`. A
 /// message makes another agent act (and run commands), so it's asked about
-/// unless the user chose otherwise; past
+/// unless the user chose otherwise; under `Ask` / `TrustedProjects`, past
 /// [`super::task_messages::MESSAGES_PER_TURN`] in one turn it's asked about
-/// whatever they chose, so two agents can't keep each other going alone.
-pub fn decide_message(setting: Setting, request: MessageRequest) -> MessageDecision {
-    if setting == Setting::Off {
+/// again, so two agents can't keep each other going alone. Under `Always`,
+/// messages go straight through across any task or repository up to
+/// [`ALWAYS_MESSAGES_PER_TURN`] per turn, past which they refuse back to
+/// the sender without ever interrupting the user.
+pub fn decide_message(setting: MessageSetting, request: MessageRequest) -> MessageDecision {
+    if setting == MessageSetting::Off {
         return MessageDecision::Refuse(
             "Sending messages to other agents is turned off in Impulse's settings (agent_task_messages)."
                 .into(),
         );
     }
+    if setting == MessageSetting::Always {
+        if request.sent_this_turn >= ALWAYS_MESSAGES_PER_TURN {
+            return MessageDecision::Refuse(format!(
+                "This agent has already sent {ALWAYS_MESSAGES_PER_TURN} messages to this workspace \
+                 in one turn (the safety limit for agent_task_messages = \"always\"). Wait for the \
+                 user to start a new turn before sending more."
+            ));
+        }
+        return MessageDecision::Send;
+    }
     if request.sent_this_turn >= super::task_messages::MESSAGES_PER_TURN {
         return MessageDecision::Ask;
     }
-    let trusted = setting == Setting::TrustedProjects
+    let trusted = setting == MessageSetting::TrustedProjects
         && request.repository_trusted
         && request.project_trusted
         && !request.from_other_repository;
@@ -421,36 +478,48 @@ mod tests {
             from_other_repository: false,
         };
         assert_eq!(
-            decide_message(Setting::Ask, message(true, true, false, 0)),
+            decide_message(MessageSetting::Ask, message(true, true, false, 0)),
             MessageDecision::Ask
         );
         assert_eq!(
-            decide_message(Setting::TrustedProjects, message(true, true, false, 0)),
+            decide_message(
+                MessageSetting::TrustedProjects,
+                message(true, true, false, 0)
+            ),
             MessageDecision::Send
         );
         assert_eq!(
-            decide_message(Setting::TrustedProjects, message(false, true, false, 0)),
+            decide_message(
+                MessageSetting::TrustedProjects,
+                message(false, true, false, 0)
+            ),
             MessageDecision::Ask
         );
         assert_eq!(
-            decide_message(Setting::TrustedProjects, message(true, false, false, 0)),
+            decide_message(
+                MessageSetting::TrustedProjects,
+                message(true, false, false, 0)
+            ),
             MessageDecision::Ask
         );
         // Allowed until Impulse quits, whatever the setting…
         assert_eq!(
-            decide_message(Setting::Ask, message(false, false, true, 4)),
+            decide_message(MessageSetting::Ask, message(false, false, true, 4)),
             MessageDecision::Send
         );
         // …up to the cap per turn, which asks again.
         assert_eq!(
-            decide_message(Setting::Ask, message(false, false, true, 5)),
+            decide_message(MessageSetting::Ask, message(false, false, true, 5)),
             MessageDecision::Ask
         );
         assert_eq!(
-            decide_message(Setting::TrustedProjects, message(true, true, false, 5)),
+            decide_message(
+                MessageSetting::TrustedProjects,
+                message(true, true, false, 5)
+            ),
             MessageDecision::Ask
         );
-        match decide_message(Setting::Off, message(true, true, true, 0)) {
+        match decide_message(MessageSetting::Off, message(true, true, true, 0)) {
             MessageDecision::Refuse(why) => assert!(why.contains("agent_task_messages"), "{why}"),
             other => panic!("off refuses: {other:?}"),
         }
@@ -461,12 +530,60 @@ mod tests {
             ..message(true, true, allowed, 0)
         };
         assert_eq!(
-            decide_message(Setting::TrustedProjects, elsewhere(false)),
+            decide_message(MessageSetting::TrustedProjects, elsewhere(false)),
             MessageDecision::Ask
         );
         assert_eq!(
-            decide_message(Setting::TrustedProjects, elsewhere(true)),
+            decide_message(MessageSetting::TrustedProjects, elsewhere(true)),
             MessageDecision::Send
+        );
+
+        // Always sends across repos, untrusted projects, and past the 5-message cap…
+        let untrusted_cross_repo = |sent| MessageRequest {
+            repository_trusted: false,
+            project_trusted: false,
+            allowed_until_quit: false,
+            sent_this_turn: sent,
+            from_other_repository: true,
+        };
+        assert_eq!(
+            decide_message(MessageSetting::Always, untrusted_cross_repo(0)),
+            MessageDecision::Send
+        );
+        assert_eq!(
+            decide_message(MessageSetting::Always, untrusted_cross_repo(5)),
+            MessageDecision::Send
+        );
+        assert_eq!(
+            decide_message(
+                MessageSetting::Always,
+                untrusted_cross_repo(ALWAYS_MESSAGES_PER_TURN - 1)
+            ),
+            MessageDecision::Send
+        );
+        // …until the silent per-turn circuit-breaker trips (refuses, never asks).
+        match decide_message(
+            MessageSetting::Always,
+            untrusted_cross_repo(ALWAYS_MESSAGES_PER_TURN),
+        ) {
+            MessageDecision::Refuse(why) => {
+                assert!(why.contains("50"), "{why}");
+                assert!(why.contains("agent_task_messages"), "{why}");
+            }
+            other => panic!("circuit breaker should refuse without asking: {other:?}"),
+        }
+        assert_eq!(
+            MessageSetting::from_setting("always"),
+            MessageSetting::Always
+        );
+        assert_eq!(
+            MessageSetting::from_setting("trusted_projects"),
+            MessageSetting::TrustedProjects
+        );
+        assert_eq!(MessageSetting::from_setting("off"), MessageSetting::Off);
+        assert_eq!(
+            MessageSetting::from_setting("nonsense"),
+            MessageSetting::Ask
         );
     }
 

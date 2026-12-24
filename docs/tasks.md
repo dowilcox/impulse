@@ -189,6 +189,7 @@ A task appears in the Workspaces section at the top of the sidebar like any othe
 Each row shows, from left to right:
 
 - The workspace name, and the branch when it differs from the name. A task named after its branch (`fix-elevation` on branch `fix-elevation`) shows the name once.
+- **Ready to finish** (or **Finish paused**) when an agent-started Finish tab is waiting for you to land, clean up, or resolve an issue. Click the chip to open its Finish tab.
 - "merged" when the task's branch is merged into its base, so the task can go (see [Archive merged tasks](#archive-merged-tasks)).
 - A warning sign with a count when the workspace changes files that another workspace of the repository also changes (see [When workspaces change the same files](#when-workspaces-change-the-same-files)).
 - Listening ports from the task's terminals (`:3000`), for example its dev server.
@@ -259,8 +260,8 @@ An agent that has split its work into independent pieces can ask Impulse to star
 impulse tasks new Fix elevation units --agent claude --brief-file brief.md
 ```
 
-1. **You're asked.** Impulse opens New Task in the agent's window, filled in from the request, with a line naming who asked ("Claude Code in trailhead (main checkout) wants to start this task.") and the brief under **Start**. Change anything (title, From, agent, brief), then **Create Task**, or **Cancel**. The agent's terminal asks for attention while the sheet waits, and a second request gets "Another task request is waiting for the user." until you answer.
-2. **The task is made as yours would be.** The same folder, copies, slot and values, trust and setup script as [Create Task](#what-happens-when-you-click-create-task), in the same order. A request never trusts anything.
+1. **You're asked without losing focus.** By default (`agent_request_prompts = "inbox"`), Impulse queues the request in the **Agents** inbox in the titlebar and posts a top-right toast with **Review** and **Decline** — never stealing focus mid-keystroke. Several parallel requests can queue at once. From the inbox (or **Agent Activity**), click **Review…** to open the prefilled New Task sheet and edit anything (title, From, agent, brief), 1-click **Approve** (when no uncommitted files are being moved) to create the task straight away in the background, or **Decline**. Set `agent_request_prompts` to `modal` in Settings ▸ Terminal ▸ Agents if you prefer the New Task sheet to pop open immediately.
+2. **The task is made in the background.** The same folder, copies, slot and values, trust and setup script as [Create Task](#what-happens-when-you-click-create-task), in the same order. Agent-initiated tasks open in the sidebar without switching your active workspace or stealing keyboard focus; the confirmation toast includes an **Open** button to jump to it when you're ready. A request never trusts anything.
 3. **The agent starts on its brief.** The brief is saved as `.git/impulse/tasks/<task>/brief.md`, outside the task's folder so it's never committed. Claude Code, Codex and opencode start with it as their first prompt, read from that file with `command cat`, which an alias for `cat` can't change (`claude -- "$(command cat …/brief.md)"`; opencode takes it as `--prompt="$(command cat …/brief.md)"`, since its bare argument is the folder to open), so a long brief isn't typed into the shell or kept in its history. Other agents start as usual, and the brief is typed in once Impulse sees them. It's sent with Return only when the agent reported its prompt ready through Impulse's hooks; otherwise it waits in the prompt for you to send, since the agent may be asking something first (whether to trust the folder) that a Return would answer.
 4. **The agent hears what happened.** The new task, as `impulse tasks show` describes it, with your changes; or "The user declined: no task was created."
 
@@ -270,11 +271,11 @@ The task's row, on hover, says who it was started for ("started for Claude Code 
 
 Settings ▸ Terminal ▸ Agents ▸ **When an agent asks to start a task** (`agent_task_creation`):
 
-- **Ask me** (`ask`, the default): always the sheet.
-- **Start it in trusted projects** (`trusted_projects`): in a [trusted](getting-started.md) repository whose project settings you've trusted, the task is created without the sheet, and a toast says so with **Undo**, which closes it, archives its folder (keeping what it holds in a snapshot) and deletes its branch if nothing was committed on it. Anywhere else, the sheet.
+- **Ask me** (`ask`, the default): asks you (queued in the Agents inbox, or immediately in `modal` mode).
+- **Start it in trusted projects** (`trusted_projects`): in a [trusted](getting-started.md) repository whose project settings you've trusted, the task is created in the background without asking and without switching your active workspace; a top-right toast says so with **Open** and **Undo**, which closes it, archives its folder (keeping what it holds in a snapshot) and deletes its branch if nothing was committed on it. Anywhere else, Impulse asks.
 - **Don't allow it** (`off`): requests are refused, and the MCP server doesn't offer `create_task`.
 
-Whatever the setting, the sheet always comes up when the request takes the main checkout's uncommitted files (`--move-changes`), and when it comes from inside a task an agent started, so agents can't start chains of tasks without you. **Open tasks agents may start** (`agent_task_limit`, 4 per repository by default; 0 for no limit) refuses requests past the limit, until you finish or archive one.
+Whatever the setting, Impulse always asks when the request takes the main checkout's uncommitted files (`--move-changes`), and when it comes from inside a task an agent started, so agents can't start chains of tasks without you. **Open tasks agents may start** (`agent_task_limit`, 4 per repository by default; 0 for no limit) refuses requests past the limit, until you finish or archive one.
 
 ### Messages to a task's agent
 
@@ -282,9 +283,9 @@ An agent can also send a task's agent a message, follow-up work after reviewing 
 
 ### Finishing and archiving from an agent
 
-`impulse tasks finish <task>` (`finish_task`) opens the task's Finish tab and runs it: commit, sync and check, then it stops at **Land**, which says the agent asked and waits for you to click **Continue**. For a task that's already merged there's nothing to land, so it stops before updating the main checkout and archiving, until you click **Clean Up**. The agent hears each step's outcome, so a failing check comes back to it to fix. It can be the agent working in that task: Finish waits for any other agent working there, not for the one that asked. The first Finish in a repository asks how work lands there, so the agent's waits for you to choose.
+`impulse tasks finish <task>` (`finish_task`) opens the task's Finish tab and runs commit, sync and check **in the background** without switching your active workspace, tabs or keyboard focus (even when running the project's check script). If project settings or ignored files need your confirmation during a background run, Finish pauses quietly instead of popping a modal dialog. Once ready, it stops at **Land** (or before **Update** / **Clean Up** if already merged), tells the agent each step's outcome, and surfaces in the **Agents** inbox, on the task's sidebar row (**Ready to finish**), in the Dock badge, and in a top-right toast with **Review & Land** and 1-click **Land** / **Clean Up** (when landing is already configured; 1-click landing also runs in the background). The first Finish in a repository waits for you to open Finish and choose how work lands there.
 
-`impulse tasks archive <task>` (`archive_task`) runs [Archive Task…](#archive-the-task), with its questions and its Undo, and tells the agent whether it was archived.
+`impulse tasks archive <task>` (`archive_task`) queues an archive request in the **Agents** inbox by default (or opens the confirmation immediately when `agent_request_prompts = "modal"`). Reviewing it runs [Archive Task…](#archive-the-task), with its warnings and Undo, and tells the agent whether it was archived.
 
 ### The agent hears when a task is archived
 

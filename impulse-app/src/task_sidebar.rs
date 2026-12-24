@@ -185,11 +185,34 @@ impl Workbench {
         let key = tasks::group_key(&self.workspaces[first]);
         let holds_active = collapsed && group.contains(&self.active);
         let attention: usize = if collapsed {
-            group
+            let terminal_attention = group
                 .iter()
                 .flat_map(|&i| self.workspaces[i].tabs.iter())
                 .filter(|tab| Self::tab_needs_attention(tab, cx))
-                .count()
+                .count();
+            let finish_attention = group
+                .iter()
+                .flat_map(|&i| self.workspaces[i].all_surfaces())
+                .filter(|s| {
+                    matches!(
+                        s,
+                        crate::workspace::Surface::TaskFinish(view)
+                            if view.read(cx).pending_info().is_some()
+                    )
+                })
+                .count();
+            let repo_canonical = group
+                .iter()
+                .find(|&&i| self.workspaces[i].kind == Kind::Folder)
+                .map(|&i| {
+                    task_registry::canonical(&tasks::main_checkout_root(
+                        &self.workspaces[i].root.to_string_lossy(),
+                    ))
+                });
+            let request_attention = repo_canonical
+                .as_deref()
+                .map_or(0, |r| self.agent_requests.count_for_repository(r));
+            terminal_attention + finish_attention + request_attention
         } else {
             0
         };
@@ -328,12 +351,53 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The row's task chips: "merged", and the overlap count.
+    /// The row's task chips: "Ready to finish", "merged", and the overlap count.
     pub(crate) fn task_chips(&self, index: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = &self.palette;
         let workspace = &self.workspaces[index];
         let task = &workspace.task;
         let mut chips = Vec::new();
+        if let Some((view, info)) = workspace.all_surfaces().find_map(|s| match s {
+            crate::workspace::Surface::TaskFinish(view) => view
+                .read(cx)
+                .pending_info()
+                .map(|info| (view.clone(), info)),
+            _ => None,
+        }) {
+            let label = if info.failed {
+                "Finish paused"
+            } else {
+                "Ready to finish"
+            };
+            let color = if info.failed { p.warning } else { p.attention };
+            let help = info.detail;
+            chips.push(
+                div()
+                    .id(("finish-ready", workspace.id))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(hsla(color.opacity(0.14)))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla(color.opacity(0.24))))
+                    .font_family(crate::workbench::UI_FONT)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(color))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |workbench, _, window, cx| {
+                        cx.stop_propagation();
+                        workbench.reveal_finish_tab(&view, window, cx);
+                    }))
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
         if task.merged {
             chips.push(
                 div()

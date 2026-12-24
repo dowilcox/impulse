@@ -153,6 +153,8 @@ struct Seen {
     tree_root: std::path::PathBuf,
     /// The workspaces with their branches, and the collapsed repositories.
     workspaces: u64,
+    /// Queued non-modal agent requests and Finish-ready count.
+    pending_requests: (u64, usize),
 }
 
 impl ChromeParts {
@@ -326,6 +328,10 @@ impl Workbench {
     /// something they show changed without a notify, and follow the focused
     /// editor's cursor.
     pub(crate) fn sync_chrome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_requests.prune_disconnected() {
+            crate::agent_messages::bump_activity();
+            gpui_kit::App::defer(cx, crate::badge::update);
+        }
         let seen = Seen {
             restricted: self.is_restricted(),
             full_screen: window.is_fullscreen(),
@@ -339,6 +345,10 @@ impl Workbench {
                 (self.active, self.collapsed_repositories.len()).hash(&mut hasher);
                 hasher.finish()
             },
+            pending_requests: (
+                self.agent_requests.revision(),
+                self.finish_ready_items(cx).len(),
+            ),
         };
         if self.parts.seen.as_ref() != Some(&seen) {
             self.parts.seen = Some(seen);

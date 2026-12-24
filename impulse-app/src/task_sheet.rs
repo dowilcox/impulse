@@ -1626,6 +1626,14 @@ impl Workbench {
                             if let Some(outcome) = &outcome {
                                 let _ = outcome.try_send(Outcome::Failed(failure.clone()));
                             }
+                            toast(
+                                window,
+                                cx,
+                                ToastKind::Warning,
+                                format!("Couldn't start task {branch}"),
+                                Some(failure.clone()),
+                                None,
+                            );
                         }
                         sheet.update(cx, |s, cx| {
                             s.is_creating = false;
@@ -1684,9 +1692,11 @@ impl Workbench {
                                         .flatten()
                                         .collect();
                                 let first = (!first.is_empty()).then(|| first.join(" && "));
-                                let index = workbench.open_task_workspace(
+                                let focus = request.is_none() && !without_asking;
+                                let index = workbench.open_task_workspace_with_focus(
                                     Path::new(&path),
                                     first,
+                                    focus,
                                     window,
                                     cx,
                                 );
@@ -1723,8 +1733,9 @@ impl Workbench {
                                         cx,
                                     );
                                 } else {
-                                    workbench
-                                        .announce_task(&root, &path, &branch, created, window, cx);
+                                    workbench.announce_task(
+                                        &root, &path, &branch, created, !focus, window, cx,
+                                    );
                                 }
                             });
                         workbench.after_preparing(
@@ -1759,7 +1770,8 @@ impl Workbench {
     }
 
     /// The toasts after a task opened: started (with Undo when files
-    /// moved), and what a move left behind.
+    /// moved, and Open when started in the background), and what a move
+    /// left behind.
     #[allow(clippy::too_many_arguments)]
     fn announce_task(
         &mut self,
@@ -1767,6 +1779,7 @@ impl Workbench {
         path: &str,
         branch: &str,
         created: Created,
+        offer_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1774,6 +1787,16 @@ impl Workbench {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let make_open = || -> tasks::Run {
+            let (workbench, path) = (cx.entity().downgrade(), path.to_string());
+            Rc::new(move |window, cx| {
+                let _ = workbench.update(cx, |w, cx| {
+                    if let Some(index) = w.workspace_at(&path) {
+                        w.activate_workspace(index, window, cx);
+                    }
+                });
+            })
+        };
         match &created.moved {
             Some(moved) => {
                 let count = moved.count();
@@ -1791,26 +1814,23 @@ impl Workbench {
                         });
                     })
                 };
-                toast(
-                    window,
-                    cx,
-                    ToastKind::Success,
-                    format!(
-                        "Started task {branch} with {count} file{} from {main}.",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                    None,
-                    Some(("Undo", undo)),
-                );
+                let mut note = crate::toasts::Toast::success(format!(
+                    "Started task {branch} with {count} file{} from {main}.",
+                    if count == 1 { "" } else { "s" }
+                ));
+                if offer_open {
+                    note = note.action("Open", make_open());
+                }
+                note = note.action("Undo", undo);
+                crate::toasts::show(window, cx, note);
             }
-            None => toast(
-                window,
-                cx,
-                ToastKind::Success,
-                format!("Started task {branch}."),
-                None,
-                None,
-            ),
+            None => {
+                let mut note = crate::toasts::Toast::success(format!("Started task {branch}."));
+                if offer_open {
+                    note = note.action("Open", make_open());
+                }
+                crate::toasts::show(window, cx, note);
+            }
         }
         if let Some(failure) = created.move_failure {
             toast(

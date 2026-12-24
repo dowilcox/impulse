@@ -513,4 +513,31 @@ mod tests {
             "Incorrect type. Expected \"boolean\"."
         );
     }
+
+    #[test]
+    fn toast_position_is_checked_by_schema() {
+        for pos in ["top_right", "top_center", "bottom_right", "bottom_center"] {
+            assert!(
+                problems(&format!(r#"{{"toast_position": "{pos}"}}"#)).is_empty(),
+                "{pos} should be accepted"
+            );
+        }
+        let bad = problems(r#"{"toast_position": "center"}"#);
+        assert_eq!(bad.len(), 1);
+        assert!(!bad[0].error);
+        assert!(bad[0].message.contains("\"top_right\""));
+        assert!(bad[0].message.contains("\"bottom_center\""));
+    }
+
+    #[test]
+    fn agent_request_prompts_and_always_messages_are_checked_by_schema() {
+        assert!(problems(r#"{"agent_request_prompts": "inbox"}"#).is_empty());
+        assert!(problems(r#"{"agent_request_prompts": "modal"}"#).is_empty());
+        assert!(problems(r#"{"agent_task_messages": "always"}"#).is_empty());
+        let bad = problems(r#"{"agent_request_prompts": "popup"}"#);
+        assert_eq!(bad.len(), 1);
+        assert!(!bad[0].error);
+        assert!(bad[0].message.contains("\"inbox\""));
+        assert!(bad[0].message.contains("\"modal\""));
+    }
 }

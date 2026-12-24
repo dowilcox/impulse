@@ -1392,6 +1392,83 @@ fn perform_now(action: &str, cx: &mut App) {
                 }
             }
             ("finish-run", landing) => workbench.debug_finish(landing, window, cx),
+            ("request-review", filter) => {
+                let items = workbench.pending_inbox_items(cx);
+                let found = items.into_iter().find(|item| match (filter, item) {
+                    (None, _) => true,
+                    (Some(q), crate::agent_requests::InboxPendingItem::Request(r)) => {
+                        r.title.contains(q) || r.kind.as_str().contains(q)
+                    }
+                    (Some(q), crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                        f.info.task_name.contains(q) || q == "finish_ready"
+                    }
+                });
+                match found {
+                    Some(crate::agent_requests::InboxPendingItem::Request(r)) => {
+                        workbench.review_agent_request(r.id, window, cx);
+                    }
+                    Some(crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                        workbench.reveal_finish_tab(&f.view, window, cx);
+                    }
+                    None => fail(format!(
+                        "request-review: no pending request matching {filter:?}"
+                    )),
+                }
+            }
+            ("request-approve", filter) => {
+                let items = workbench.pending_inbox_items(cx);
+                let found = items.into_iter().find(|item| match (filter, item) {
+                    (None, _) => true,
+                    (Some(q), crate::agent_requests::InboxPendingItem::Request(r)) => {
+                        r.title.contains(q) || r.kind.as_str().contains(q)
+                    }
+                    (Some(q), crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                        f.info.task_name.contains(q) || q == "finish_ready"
+                    }
+                });
+                match found {
+                    Some(crate::agent_requests::InboxPendingItem::Request(r)) => {
+                        if !workbench.approve_agent_request(r.id, window, cx) {
+                            fail(format!(
+                                "request-approve: request “{}” has no 1-click approve action",
+                                r.title
+                            ));
+                        }
+                    }
+                    Some(crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                        if f.info.one_click_label.is_some() {
+                            workbench.start_finish_in_background(f.view, window, cx);
+                        } else {
+                            fail(format!(
+                                "request-approve: finish for “{}” has no 1-click land action",
+                                f.info.task_name
+                            ));
+                        }
+                    }
+                    None => fail(format!(
+                        "request-approve: no pending request matching {filter:?}"
+                    )),
+                }
+            }
+            ("request-decline", filter) => {
+                let found =
+                    workbench
+                        .agent_requests
+                        .summaries()
+                        .into_iter()
+                        .find(|r| match filter {
+                            None => true,
+                            Some(q) => r.title.contains(q) || r.kind.as_str().contains(q),
+                        });
+                match found {
+                    Some(r) => {
+                        workbench.decline_agent_request(r.id, window, cx);
+                    }
+                    None => fail(format!(
+                        "request-decline: no pending request matching {filter:?}"
+                    )),
+                }
+            }
             ("agent-sheet", Some(spec)) => {
                 let mut parts = spec.split(':');
                 let part = parts.next().unwrap_or_default();
@@ -1673,6 +1750,8 @@ fn holds(condition: &str, cx: &mut App) -> bool {
             "no-file" => !debug_path(argument, workbench).exists(),
             "sheet" => window.has_active_dialog(cx),
             "no-sheet" => !window.has_active_dialog(cx),
+            "pending-request" | "pending-requests" => workbench.pending_request_count(cx) >= count,
+            "no-pending-requests" => workbench.pending_request_count(cx) == 0,
             "agent" => {
                 terminal.is_some_and(|t| t.read(cx).agent.state().map(state_name) == Some(argument))
             }
@@ -1815,6 +1894,35 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         .and_then(|s| s.upgrade())
         .filter(|_| dialog)
         .map_or(Value::Null, |s| s.read(cx).debug_state());
+    let pending_requests: Vec<Value> = workbench
+        .pending_inbox_items(cx)
+        .into_iter()
+        .map(|item| match item {
+            crate::agent_requests::InboxPendingItem::Request(req) => json!({
+                "id": req.id,
+                "kind": req.kind.as_str(),
+                "title": req.title,
+                "requester": req.requester,
+                "summary": req.summary,
+                "canApprove": req.approve_label.is_some(),
+                "approveLabel": req.approve_label,
+                "reviewLabel": req.review_label,
+                "declineLabel": req.decline_label,
+            }),
+            crate::agent_requests::InboxPendingItem::FinishReady(finish) => json!({
+                "kind": "finish_ready",
+                "task": finish.info.task_name,
+                "repository": finish.info.repository,
+                "requester": finish.info.requester,
+                "detail": finish.info.detail,
+                "canApprove": finish.info.one_click_label.is_some(),
+                "approveLabel": finish.info.one_click_label,
+                "needsLandingChoice": finish.info.needs_landing_choice,
+                "failed": finish.info.failed,
+            }),
+        })
+        .collect();
+    let settings = crate::settings_store::SettingsStore::get(cx);
     let state = json!({
         "workspaces": workspaces,
         "trustEnabled": workbench.trust.is_enabled(),
@@ -1823,6 +1931,9 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         "activeTabInView": active_tab_in_view(workbench),
         "toasts": toasts,
         "sheets": sheets,
+        "pendingRequests": pending_requests,
+        "toastPosition": settings.toast_position,
+        "agentRequestPrompts": settings.agent_request_prompts,
         "agentSheet": agent_sheet,
         "taskSheet": task_sheet,
         "results": results,

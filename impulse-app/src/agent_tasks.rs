@@ -936,6 +936,155 @@ impl Workbench {
                                 ),
                             );
                         };
+                        if !crate::agent_notify::app_in_front(cx) {
+                            window.request_attention();
+                        }
+                        if crate::agent_requests::uses_inbox_prompts(cx) {
+                            let can_approve = !moving;
+                            let summary = task_requests::brief_summary(&brief, 120);
+                            let cancel_reply = reply.clone();
+                            let decline_reply = reply.clone();
+                            let close_reply = reply.clone();
+                            let review_action: crate::agent_requests::RequestAction = {
+                                let (repository, title, command, base, requester, brief) = (
+                                    repository.clone(),
+                                    title.clone(),
+                                    command.clone(),
+                                    base.clone(),
+                                    requester.clone(),
+                                    brief.clone(),
+                                );
+                                let (outcome_place, caller_cwd, terminal, reply) = (
+                                    outcome_place.clone(),
+                                    caller_cwd.clone(),
+                                    terminal.clone(),
+                                    reply.clone(),
+                                );
+                                Box::new(move |workbench, window, cx| {
+                                    let index = workbench.workspaces.iter().position(|w| {
+                                        w.kind == Kind::Folder
+                                            && repo_root(&w.root.to_string_lossy())
+                                                .map(|r| {
+                                                    task_registry::canonical(
+                                                        &tasks::main_checkout_root(&r),
+                                                    )
+                                                })
+                                                .as_deref()
+                                                == Some(repository.as_str())
+                                    });
+                                    let Some(index) = index else {
+                                        return failure(
+                                            &reply,
+                                            "The repository's workspace was closed before the task was reviewed.",
+                                        );
+                                    };
+                                    let (outcome, heard) = async_channel::bounded::<Outcome>(1);
+                                    workbench.present_agent_task(
+                                        index,
+                                        &title,
+                                        &command,
+                                        base.as_deref(),
+                                        moving,
+                                        requester,
+                                        &brief,
+                                        outcome,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.spawn_in(window, async move |workbench, cx| {
+                                        let heard = heard.recv().await.ok();
+                                        let answered = workbench.update_in(cx, |w, window, cx| {
+                                            follow_created(&heard, terminal.as_ref(), cx);
+                                            w.reply_with_outcome(
+                                                heard,
+                                                true,
+                                                outcome_place,
+                                                caller_cwd,
+                                                reply.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                        if answered.is_err() {
+                                            failure(&reply, "The window closed.");
+                                        }
+                                    })
+                                    .detach();
+                                })
+                            };
+                            let approve_action: Option<crate::agent_requests::RequestAction> =
+                                can_approve.then(|| {
+                                    let (main, repository, title, command, base, requester, brief) = (
+                                        main.clone(),
+                                        repository.clone(),
+                                        title.clone(),
+                                        command.clone(),
+                                        base.clone(),
+                                        requester.clone(),
+                                        brief.clone(),
+                                    );
+                                    let (outcome_place, caller_cwd, terminal, reply) = (
+                                        outcome_place.clone(),
+                                        caller_cwd.clone(),
+                                        terminal.clone(),
+                                        reply.clone(),
+                                    );
+                                    Box::new(move |workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>| {
+                                        creating(&repository, 1);
+                                        let (outcome, heard) = async_channel::bounded::<Outcome>(1);
+                                        workbench.create_task_without_asking(
+                                            &main,
+                                            &title,
+                                            &command,
+                                            base.as_deref(),
+                                            requester,
+                                            &brief,
+                                            outcome,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.spawn_in(window, async move |workbench, cx| {
+                                            let heard = heard.recv().await.ok();
+                                            Creations::finished(&repository);
+                                            let answered = workbench.update_in(cx, |w, window, cx| {
+                                                follow_created(&heard, terminal.as_ref(), cx);
+                                                w.reply_with_outcome(
+                                                    heard,
+                                                    false,
+                                                    outcome_place,
+                                                    caller_cwd,
+                                                    reply.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                            if answered.is_err() {
+                                                failure(&reply, "The window closed.");
+                                            }
+                                        })
+                                        .detach();
+                                    }) as crate::agent_requests::RequestAction
+                                });
+                            let pending = crate::agent_requests::PendingRequest::new(
+                                crate::agent_requests::RequestKind::NewTask,
+                                format!("New task · {title}"),
+                                requester.requested_by.clone(),
+                                Some(main.clone()),
+                                summary,
+                                "Review…",
+                                can_approve.then_some("Approve"),
+                                "Decline",
+                                move || cancel_reply.is_closed(),
+                                review_action,
+                                approve_action,
+                                Box::new(move |_, _, _| {
+                                    failure(&decline_reply, "The user declined: no task was created.");
+                                }),
+                                move || failure(&close_reply, "The window closed."),
+                            );
+                            workbench.enqueue_agent_request(pending, window, cx);
+                            return;
+                        }
                         let me = cx.entity().entity_id();
                         if !ASKING.with(|a| a.borrow_mut().insert(me)) {
                             return failure(
@@ -946,9 +1095,6 @@ impl Workbench {
                         // The question is in this window: make sure it's seen.
                         if let Some(terminal) = &terminal {
                             terminal.update(cx, |t, cx| t.request_attention(cx));
-                        }
-                        if !crate::agent_notify::app_in_front(cx) {
-                            window.request_attention();
                         }
                         workbench.present_agent_task(
                             index, &title, &command, base.as_deref(), moving, requester, &brief, outcome,
@@ -1131,7 +1277,7 @@ impl Workbench {
     }
 
     /// The toast after a task was made without asking: who started it,
-    /// with Undo.
+    /// with Open and Undo.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn announce_agent_task(
         &mut self,
@@ -1143,6 +1289,16 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let open: tasks::Run = {
+            let (workbench, path) = (cx.entity().downgrade(), path.to_string());
+            Rc::new(move |window, cx| {
+                let _ = workbench.update(cx, |w, cx| {
+                    if let Some(index) = w.workspace_at(&path) {
+                        w.activate_workspace(index, window, cx);
+                    }
+                });
+            })
+        };
         let undo: tasks::Run = {
             let (workbench, root, path, branch) = (
                 cx.entity().downgrade(),
@@ -1156,13 +1312,12 @@ impl Workbench {
                 });
             })
         };
-        toast(
+        crate::toasts::show(
             window,
             cx,
-            ToastKind::Success,
-            format!("{who} started task {branch}."),
-            None,
-            Some(("Undo", undo)),
+            crate::toasts::Toast::success(format!("{who} started task {branch}."))
+                .action("Open", open)
+                .action("Undo", undo),
         );
     }
 
@@ -1299,8 +1454,13 @@ impl Workbench {
                         cx,
                     );
                 }
-                let index =
-                    workbench.open_task_workspace(Path::new(&record.path), None, window, cx);
+                let index = workbench.open_task_workspace_with_focus(
+                    Path::new(&record.path),
+                    None,
+                    false,
+                    window,
+                    cx,
+                );
                 then(workbench, Ok(index), window, cx)
             });
         })
@@ -1349,16 +1509,7 @@ impl Workbench {
                 } else {
                     name
                 };
-                workbench.open_finish_task(Some(index), window, cx);
-                let view = workbench.workspaces.get(index).and_then(|w| {
-                    w.all_surfaces().find_map(|s| match s {
-                        Surface::TaskFinish(view) if view.read(cx).root == root => {
-                            Some(view.clone())
-                        }
-                        _ => None,
-                    })
-                });
-                let Some(view) = view else {
+                let Some(view) = workbench.open_finish_task_in_background(index, window, cx) else {
                     return failure(&reply, format!("Finish Task couldn't open for {name}."));
                 };
                 if !crate::agent_notify::app_in_front(cx) {
@@ -1368,7 +1519,9 @@ impl Workbench {
                 // agent hears where it stops.
                 view.update(cx, |v, _| {
                     if !v.is_running {
-                        v.stops_before_landing = Some(requester);
+                        v.stops_before_landing = Some(requester.clone());
+                        v.requested_by = Some(requester);
+                        v.background_run = true;
                         v.requester_terminal = requester_terminal;
                     }
                 });
@@ -1430,6 +1583,7 @@ impl Workbench {
                         v.main_name_text(),
                     )
                 };
+                let needs_choice = !running && !landing && !merged && unavailable.is_none();
                 let problem = unavailable.or_else(|| {
                     (!running && !landing && !merged).then(|| {
                         format!(
@@ -1439,12 +1593,19 @@ impl Workbench {
                     })
                 });
                 if problem.is_some() {
-                    entity.update(cx, |v, _| {
+                    entity.update(cx, |v, cx| {
                         if !v.is_running {
                             v.stops_before_landing = None;
                             v.requester_terminal = None;
+                            if !needs_choice {
+                                v.requested_by = None;
+                            }
+                            cx.notify();
                         }
                     });
+                    if needs_choice {
+                        workbench.announce_finish_outcome(&entity, window, cx);
+                    }
                 } else if !running {
                     workbench.start_finish(entity.clone(), window, cx);
                 }
@@ -1466,7 +1627,14 @@ impl Workbench {
                 });
                 match stopped {
                     Err(_) => return send(&reply, closed()),
-                    Ok(Some((ok, text, answer))) => return send(&reply, with_data(ok, text, &answer)),
+                    Ok(Some((ok, text, answer))) => {
+                        if let Some(entity) = view.upgrade() {
+                            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                                workbench.announce_finish_outcome(&entity, window, cx);
+                            });
+                        }
+                        return send(&reply, with_data(ok, text, &answer));
+                    }
                     Ok(None) => {
                         cx.background_executor()
                             .timer(Duration::from_millis(300))
@@ -1489,84 +1657,183 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.agent_task_workspace(name.clone(), cwd, window, cx, move |workbench, found, window, cx| {
-            let index = match found {
-                Ok(index) => index,
-                Err(message) => return failure(&reply, message),
-            };
-            let id = workbench.workspaces[index].id;
-            let root = workbench.workspaces[index].root.clone();
-            // A task named by its path is answered about by its name.
-            let name = if Path::new(&name).is_absolute() {
-                name_of(&root.to_string_lossy())
-            } else {
-                name
-            };
-            if !crate::agent_notify::app_in_front(cx) {
-                window.request_attention();
-            }
-            // This answer tells the caller, so it gets no note as well.
-            let folder = task_registry::canonical(&root.to_string_lossy());
-            let caller = terminal.map(|t| t.read(cx).agent.id.clone());
-            workbench.archive_task(index, window, cx);
-            // Archive Task took it on (or said why not, in the window).
-            if !crate::task_cleanup::is_archiving(id) {
-                return failure(
-                    &reply,
-                    format!("{name} can't be archived now (Impulse says why in its window)."),
-                );
-            }
-            let answering = Answering::start(folder, caller);
-            // It asks first; once it's past the questions the workspace
-            // closes and the folder goes once the archive script (up to two
-            // minutes) has run.
-            cx.spawn(async move |workbench, cx| {
-                let mut closed_at: Option<Instant> = None;
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    if reply.is_closed() {
-                        return;
-                    }
-                    if !root.exists() {
-                        answering.answered();
-                        return send(
-                            &reply,
-                            ControlResponse::ok_message(format!(
-                                "Archived {name}. Its branch is kept, and the user can Undo."
-                            )),
-                        );
-                    }
-                    let open = workbench.read_with(cx, |w, _| w.workspaces.iter().any(|w| w.id == id));
-                    let Ok(open) = open else {
-                        return failure(&reply, format!("The window closed before {name} was archived."));
-                    };
-                    if crate::task_cleanup::is_archiving(id) {
-                        continue;
-                    }
-                    if open {
-                        // Declined, or stopped (a repository inside it, say).
-                        return failure(
-                            &reply,
-                            format!(
-                                "{name} wasn't archived: the user declined, or Impulse said why in its window."
-                            ),
-                        );
-                    }
-                    let since = *closed_at.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_secs(300) {
-                        return failure(
-                            &reply,
-                            format!(
-                                "{name}'s workspace closed, but its folder is still there (Impulse says why in its window)."
-                            ),
-                        );
-                    }
-                }
+        let requester = terminal
+            .as_ref()
+            .and_then(|t| {
+                t.read(cx)
+                    .agent
+                    .agent
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
             })
-            .detach();
-        });
+            .unwrap_or_else(|| "An agent".into());
+        self.agent_task_workspace(
+            name.clone(),
+            cwd,
+            window,
+            cx,
+            move |workbench, found, window, cx| {
+                let index = match found {
+                    Ok(index) => index,
+                    Err(message) => return failure(&reply, message),
+                };
+                let id = workbench.workspaces[index].id;
+                let root = workbench.workspaces[index].root.clone();
+                // A task named by its path is answered about by its name.
+                let name = if Path::new(&name).is_absolute() {
+                    name_of(&root.to_string_lossy())
+                } else {
+                    name
+                };
+                if !crate::agent_notify::app_in_front(cx) {
+                    window.request_attention();
+                }
+                if crate::agent_requests::uses_inbox_prompts(cx) {
+                    let main = tasks::main_checkout_root(&root.to_string_lossy());
+                    let cancel_reply = reply.clone();
+                    let decline_reply = reply.clone();
+                    let close_reply = reply.clone();
+                    let decline_name = name.clone();
+                    let close_name = name.clone();
+                    let review_name = name.clone();
+                    let review_root = root.clone();
+                    let review_action: crate::agent_requests::RequestAction =
+                        Box::new(move |workbench, window, cx| {
+                            let idx = workbench
+                                .workspaces
+                                .iter()
+                                .position(|w| w.id == id)
+                                .or_else(|| workbench.workspace_at(&review_root.to_string_lossy()));
+                            let Some(idx) = idx else {
+                                if !review_root.exists() {
+                                    return send(
+                                        &reply,
+                                        ControlResponse::ok_message(format!(
+                                            "Archived {review_name}. Its branch is kept."
+                                        )),
+                                    );
+                                }
+                                return failure(
+                                    &reply,
+                                    format!(
+                                        "{review_name}'s workspace was closed before archiving."
+                                    ),
+                                );
+                            };
+                            workbench.start_agent_archive(
+                                idx,
+                                review_name,
+                                terminal,
+                                reply,
+                                window,
+                                cx,
+                            );
+                        });
+                    let pending = crate::agent_requests::PendingRequest::new(
+                        crate::agent_requests::RequestKind::ArchiveTask,
+                        format!("Archive task · {name}"),
+                        requester,
+                        Some(main),
+                        Some(format!("Remove worktree {name} (branch kept)")),
+                        "Review…",
+                        None,
+                        "Decline",
+                        move || cancel_reply.is_closed(),
+                        review_action,
+                        None,
+                        Box::new(move |_, _, _| {
+                            failure(
+                                &decline_reply,
+                                format!("{decline_name} wasn't archived: the user declined."),
+                            );
+                        }),
+                        move || {
+                            failure(
+                                &close_reply,
+                                format!("The window closed before {close_name} was archived."),
+                            )
+                        },
+                    );
+                    workbench.enqueue_agent_request(pending, window, cx);
+                    return;
+                }
+                workbench.start_agent_archive(index, name, terminal, reply, window, cx);
+            },
+        );
+    }
+
+    fn start_agent_archive(
+        &mut self,
+        index: usize,
+        name: String,
+        terminal: Option<Entity<TerminalView>>,
+        reply: Reply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.workspaces[index].id;
+        let root = self.workspaces[index].root.clone();
+        // This answer tells the caller, so it gets no note as well.
+        let folder = task_registry::canonical(&root.to_string_lossy());
+        let caller = terminal.map(|t| t.read(cx).agent.id.clone());
+        self.archive_task(index, window, cx);
+        // Archive Task took it on (or said why not, in the window).
+        if !crate::task_cleanup::is_archiving(id) {
+            return failure(
+                &reply,
+                format!("{name} can't be archived now (Impulse says why in its window)."),
+            );
+        }
+        let answering = Answering::start(folder, caller);
+        // It asks first; once it's past the questions the workspace
+        // closes and the folder goes once the archive script (up to two
+        // minutes) has run.
+        cx.spawn(async move |workbench, cx| {
+            let mut closed_at: Option<Instant> = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if reply.is_closed() {
+                    return;
+                }
+                if !root.exists() {
+                    answering.answered();
+                    return send(
+                        &reply,
+                        ControlResponse::ok_message(format!(
+                            "Archived {name}. Its branch is kept, and the user can Undo."
+                        )),
+                    );
+                }
+                let open = workbench.read_with(cx, |w, _| w.workspaces.iter().any(|w| w.id == id));
+                let Ok(open) = open else {
+                    return failure(&reply, format!("The window closed before {name} was archived."));
+                };
+                if crate::task_cleanup::is_archiving(id) {
+                    continue;
+                }
+                if open {
+                    // Declined, or stopped (a repository inside it, say).
+                    return failure(
+                        &reply,
+                        format!(
+                            "{name} wasn't archived: the user declined, or Impulse said why in its window."
+                        ),
+                    );
+                }
+                let since = *closed_at.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(300) {
+                    return failure(
+                        &reply,
+                        format!(
+                            "{name}'s workspace closed, but its folder is still there (Impulse says why in its window)."
+                        ),
+                    );
+                }
+            }
+        })
+        .detach();
     }
 
     // MARK: Project settings

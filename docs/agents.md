@@ -89,10 +89,10 @@ A turn you interrupt (Esc in Claude Code) sends no `Stop`, and neither does a qu
 
 - **The tab.** A terminal tab running an agent shows the agent's glyph instead of the terminal icon. Hover it for the agent's name and state.
 - **The workspace row.** In the sidebar, a workspace shows a spinner while any of its agents work, and a bot icon with a count when agents are waiting for you (needs input or finished). Rows also show a badge with the number of tabs that need attention.
-- **The Agents button.** While any agent runs in the window, the titlebar shows an Agents button with a spinner and count for working agents, and "N waiting" when some want you. Click it to open the agent list.
+- **The Agents button.** While any agent runs in the window — or when an agent request or Finish-ready task is waiting for approval — the titlebar shows an Agents button with a spinner and count for working agents, pending request counts ("2 requests"), and "N waiting" when agents want you. Click it to open the agent list.
 - **The toolbelt.** A bar under the focused agent's terminal shows its state and how long it has been in it. See [The toolbelt](#the-toolbelt).
 - **Desktop notifications.** When Impulse is in the background and an agent needs input or finishes, you get a notification: "Claude Code needs your input" or "Claude Code finished", naming the workspace and tab. Clicking one brings the window forward and focuses that terminal, and they're removed once you look at the terminal. macOS asks for permission the first time. On Linux they're sent with `notify-send`; clicking one and removing it work where your `notify-send` supports that (libnotify 0.7.10 or later).
-- **The Dock.** The Dock icon bounces once when an agent wants you while Impulse is in the background, and its badge counts the terminals, in all windows, that need attention. On Linux the window is marked urgent instead, and docks and task managers that read Unity's launcher count (KDE's, Dash to Dock, Plank) show the badge.
+- **The Dock.** The Dock icon bounces once when an agent wants you while Impulse is in the background, and its badge counts the terminals needing attention plus pending agent requests and Finish-ready tasks across all windows. On Linux the window is marked urgent instead, and docks and task managers that read Unity's launcher count (KDE's, Dash to Dock, Plank) show the badge.
 
 Spinners turn only in the window in front; in a window behind it they stand still until you come back to it.
 
@@ -102,17 +102,21 @@ Spinners turn only in the window in front; in a window behind it they stand stil
 
 ![The Agents popover listing Codex (Needs your input) in the trailhead workspace, Claude Code (Finished, with a Review button) in fix-elevation, and another Claude Code (Working) in trailhead, with the "Agent hooks give exact status…" link at the bottom](images/agents-inbox.png)
 
-Click the Agents button in the titlebar to see every agent in the window, most urgent first: needs input, then finished, then working, then idle. Each row leads with the workspace or task name (plus a concise task brief snippet when available) and an agent badge (`Claude Code`, `Antigravity`, etc.), followed by the state, status message, turn count, live diff stats (`+41 −9`) and elapsed time.
+Click the Agents button in the titlebar to see pending requests and every agent in the window, most urgent first: needs input, then finished, then working, then idle. When agents have submitted requests that need approval (new tasks, archiving, messages, opening/closing workspaces) or a background Finish is ready to land, a pinned **Needs Approval** section appears at the top of the popover with inline **Review…**, 1-click **Approve** / **Send** / **Land** / **Clean Up**, and **Decline** buttons.
 
-- Click a row to go to that agent's pane (its workspace, tab and pane are brought forward).
-- Navigate from the keyboard while the popover is open: **↑** / **↓** move selection, **↩** jumps to the selected agent's pane, **R** reviews its last turn, **M** jumps and opens its composer, and **Esc** closes the popover.
-- Inline hover actions (also shown for selected or waiting agents): **Compose** (focus pane and open the composer), **Review** (when turns are recorded) and **Finish** (for task worktrees).
+Each agent row leads with the workspace or task name (plus a concise task brief snippet when available) and an agent badge (`Claude Code`, `Antigravity`, etc.), followed by the state, status message, turn count, live diff stats (`+41 −9`) and elapsed time.
+
+- Click a pending request row to open its full Review sheet/dialog or Finish tab; click an agent row to go to that agent's pane (its workspace, tab and pane are brought forward).
+- Navigate from the keyboard while the popover is open: **↑** / **↓** move selection across pending requests and agents, **↩** reviews a selected request or jumps to a selected agent's pane, **A** 1-click approves/sends/lands a selected request when eligible, **D** declines a selected request, **R** reviews an agent's last turn, **M** jumps and opens its composer, and **Esc** closes the popover.
+- From anywhere in the window, run **Review Next Agent Request** in the command palette (you can bind a shortcut to `review_next_agent_request` in Keyboard Shortcuts) to open the next queued request or Finish-ready task on your schedule.
+- Inline hover actions on agent rows (also shown for selected or waiting agents): **Compose** (focus pane and open the composer), **Review** (when turns are recorded) and **Finish** (for task worktrees).
 - At the bottom, **Agent hooks give exact status…** opens the [hooks sheet](#agent-hooks), and **Activity…** opens the live [Agent Activity](#agent-activity) view.
 
 ### Agent Activity
 
 Open **Agent Activity** from the **Activity…** link in the Agents popover or from the command palette (**Agent Activity**). It opens a live tab showing orchestration across all open workspaces:
 
+- **Pending Approvals & Ready to Finish:** queued agent requests and background Finish tabs waiting for landing or setup, with the same inline **Review…**, 1-click **Approve** / **Send** / **Land** / **Clean Up**, and **Decline** buttons as the titlebar inbox.
 - **Active Waits:** live `WaitGraph` edges (`task-a waiting on task-b`) from blocking `tasks send --wait`, `tasks wait` or `tasks reply --wait` calls. Click either end to focus its pane.
 - **Running Subagents:** subagents launched across all workspaces with their parent agent, workspace, current tool and elapsed time. Click a row to focus the parent pane.
 - **Inter-Agent Messages:** chronological log (newest first) of messages sent between agents, with delivery status (`Queued`, `Waiting on draft`, `Delivered`, `Replied`, `Failed`), message and reply previews, and click-to-focus on sender or recipient.
@@ -503,14 +507,15 @@ Nothing an agent asks for gets past [workspace trust](getting-started.md) or the
 
 In Settings ▸ Terminal ▸ Agents:
 
-| Setting                                     | Key                          | Values                             | Default     |
-| ------------------------------------------- | ---------------------------- | ---------------------------------- | ----------- |
-| When an agent asks to start a task          | `agent_task_creation`        | `ask`, `trusted_projects`, `off`   | `ask`       |
-| Open tasks agents may start                 | `agent_task_limit`           | 0 (no limit) to 50, per repository | 4           |
-| Agents may read terminal output             | `agent_tool_terminal_output` | `workspace`, `window`, `off`       | `workspace` |
-| When an agent opens or closes a workspace   | `agent_workspaces`           | `allow`, `ask`, `off`              | `allow`     |
-| Commands in terminals agents open           | `agent_terminal_commands`    | `type`, `run`, `off`               | `type`      |
-| When an agent sends another agent a message | `agent_task_messages`        | `ask`, `trusted_projects`, `off`   | `ask`       |
+| Setting                                     | Key                          | Values                                     | Default     |
+| ------------------------------------------- | ---------------------------- | ------------------------------------------ | ----------- |
+| Agent approval prompts                      | `agent_request_prompts`      | `inbox`, `modal`                           | `inbox`     |
+| When an agent asks to start a task          | `agent_task_creation`        | `ask`, `trusted_projects`, `off`           | `ask`       |
+| Open tasks agents may start                 | `agent_task_limit`           | 0 (no limit) to 50, per repository         | 4           |
+| Agents may read terminal output             | `agent_tool_terminal_output` | `workspace`, `window`, `off`               | `workspace` |
+| When an agent opens or closes a workspace   | `agent_workspaces`           | `allow`, `ask`, `off`                      | `allow`     |
+| Commands in terminals agents open           | `agent_terminal_commands`    | `type`, `run`, `off`                       | `type`      |
+| When an agent sends another agent a message | `agent_task_messages`        | `ask`, `trusted_projects`, `always`, `off` | `ask`       |
 
 With `agent_task_creation` set to `off`, the server doesn't offer `create_task`; with `agent_task_messages` set to `off`, it doesn't offer `send_to_task` or `get_task_reply`; with `agent_tool_terminal_output` set to `off`, it doesn't offer the two block tools (and `impulse blocks` refuses too); with `agent_workspaces` set to `off`, it doesn't offer `open_workspace` or `close_workspace`; with `agent_terminal_commands` set to `off`, it doesn't offer `open_terminal` or `close_terminal`. Terminal output can hold secrets: `workspace` lets an agent read only the terminals of the workspace it runs in, and never the Quick Terminal.
 
@@ -581,15 +586,16 @@ impulse tasks reply fix-elevation
 
 ### Asking first
 
-A message makes another agent act, and run commands, so Impulse asks you first: the question names the sender, the agent and workspace it goes to, and shows the message. Check **Allow further messages from … to … until Impulse quits** to let that terminal's agent send that workspace more without asking, until you quit, or until that agent quits or starts a new session (the next one in the terminal is asked about again). The questions come one at a time: a message sent while another's question is up waits for its turn, and its sender waits with it, so several agents can send at once. A waiting message from a sender you've just allowed goes without asking. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
+A message makes another agent act, and run commands, so Impulse asks you first unless you opt in. By default (`agent_request_prompts = "inbox"`), requests queue in the **Agents** inbox with a non-blocking top-right toast instead of popping a modal dialog mid-keystroke; multiple concurrent messages queue cleanly, and you can 1-click **Send**, **Decline**, or click **Review…** to read the full message and optionally check **Allow further messages from … to … until Impulse quits** (valid until quit, or until that agent exits or starts a new session). Setting `agent_request_prompts` to `modal` shows immediate confirmation dialogs one at a time as before. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
 
 | Value              | What happens                                                                                                                                                                                              |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ask` (default)    | Impulse asks, unless you allowed that sender's messages to that workspace until Impulse quits.                                                                                                            |
 | `trusted_projects` | Messages go without asking when the repository is trusted and so are its project settings, and the sender works in that same repository: a message from another repository is asked about, as with `ask`. |
+| `always`           | Allow all messages across any task or repository without asking, bypassing trust and cross-repository checks and the 5-message prompt cap. A silent per-turn safety limit refuses back to the sending agent past 50 messages to the same workspace in one turn without interrupting you. |
 | `off`              | Agents can't send messages; the MCP server doesn't offer `send_to_task` or `get_task_reply`.                                                                                                              |
 
-Whatever the setting, after 5 messages from one terminal to one workspace since its user last pressed Return in it, Impulse asks again: two agents can't keep each other going on their own (a state an agent reports itself doesn't count). The message is at most 16 KB, without control characters, and so is the reply passed back. A message still waiting when you turn messages `off`, or, when it went without asking because the repository was trusted, when you restrict the repository, isn't delivered.
+Under `ask` and `trusted_projects`, after 5 messages from one terminal to one workspace since its user last pressed Return in it, Impulse asks again: two agents can't keep each other going on their own (a state an agent reports itself doesn't count). Under `always`, `WaitGraph` deadlock detection, the 6 consecutive Stop-hook cap, the 16 KB / control-character limit, sender framing, draft protection and the silent 50-message per-turn circuit-breaker still apply. A message still waiting when you turn messages `off`, or, when it went without asking because the repository was trusted, when you restrict the repository, isn't delivered (queued messages under `always` are only revoked if you switch the setting to `off`).
 
 ### How it arrives
 

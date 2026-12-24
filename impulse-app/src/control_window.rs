@@ -265,14 +265,15 @@ impl Workbench {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| shown.clone());
+        let folder_display = folder.display().to_string();
+        let cancel_reply = reply.clone();
         let pending = Pending {
             reply: reply.clone(),
             declined: format!("The user declined: {name} wasn't opened."),
             answered: false,
         };
         let question = format!(
-            "{who} wants to open {} as a workspace. It opens in the sidebar; nothing runs in it until you trust it.",
-            folder.display()
+            "{who} wants to open {folder_display} as a workspace. It opens in the sidebar; nothing runs in it until you trust it."
         );
         let caller_id = terminal.read(cx).agent.id.clone();
         let open = move |workbench: &mut Workbench,
@@ -305,6 +306,84 @@ impl Workbench {
         }
         if !crate::agent_notify::app_in_front(cx) {
             window.request_attention();
+        }
+        if crate::agent_requests::uses_inbox_prompts(cx) {
+            let open_cell: Rc<std::cell::RefCell<Option<crate::agent_requests::RequestAction>>> =
+                Rc::new(std::cell::RefCell::new(Some(Box::new(open))));
+            let pending_cell = Rc::new(std::cell::RefCell::new(Some(pending)));
+            let review_action: crate::agent_requests::RequestAction = {
+                let (name, question, open_cell, pending_cell) = (
+                    name.clone(),
+                    question.clone(),
+                    open_cell.clone(),
+                    pending_cell.clone(),
+                );
+                Box::new(move |_, window, cx| {
+                    let workbench = cx.entity().downgrade();
+                    crate::tasks::confirm(
+                        window,
+                        cx,
+                        format!("Open {name}?"),
+                        question,
+                        "Open",
+                        "Don't Open",
+                        false,
+                        move |yes, window, cx| {
+                            let Some(mut pending) = pending_cell.borrow_mut().take() else {
+                                return;
+                            };
+                            if !yes {
+                                return drop(pending);
+                            }
+                            pending.answered = true;
+                            if let Some(open) = open_cell.borrow_mut().take() {
+                                let _ = workbench
+                                    .update(cx, |workbench, cx| open(workbench, window, cx));
+                            }
+                        },
+                    );
+                })
+            };
+            let approve_action: crate::agent_requests::RequestAction = {
+                let (open_cell, pending_cell) = (open_cell.clone(), pending_cell.clone());
+                Box::new(move |workbench, window, cx| {
+                    if let Some(mut pending) = pending_cell.borrow_mut().take() {
+                        pending.answered = true;
+                        if let Some(open) = open_cell.borrow_mut().take() {
+                            open(workbench, window, cx);
+                        }
+                    }
+                })
+            };
+            let decline_action: crate::agent_requests::RequestAction = {
+                let pending_cell = pending_cell.clone();
+                Box::new(move |_, _, _| {
+                    drop(pending_cell.borrow_mut().take());
+                })
+            };
+            let close_pending = pending_cell.clone();
+            let req = crate::agent_requests::PendingRequest::new(
+                crate::agent_requests::RequestKind::OpenWorkspace,
+                format!("Open workspace · {name}"),
+                who,
+                Some(folder_display.clone()),
+                Some(folder_display),
+                "Review…",
+                Some("Open"),
+                "Decline",
+                move || cancel_reply.is_closed(),
+                review_action,
+                Some(approve_action),
+                decline_action,
+                move || {
+                    if let Some(mut pending) = close_pending.borrow_mut().take() {
+                        pending.declined = "The window closed.".into();
+                        drop(pending);
+                    }
+                },
+            );
+            self.enqueue_agent_request(req, window, cx);
+            return;
         }
         let workbench = cx.entity().downgrade();
         crate::tasks::confirm(
@@ -405,6 +484,9 @@ impl Workbench {
             Kind::Scratch => "Scratch".to_string(),
             Kind::Folder => format!("{name} ({})", workspace.root.display()),
         };
+        let workspace_repo =
+            (workspace.kind == Kind::Folder).then(|| workspace.root.to_string_lossy().into_owned());
+        let cancel_reply = reply.clone();
         let pending = Pending {
             reply,
             declined: format!("The user kept {name} open."),
@@ -413,15 +495,109 @@ impl Workbench {
         if !crate::agent_notify::app_in_front(cx) {
             window.request_attention();
         }
+        let close_confirmed = move |workbench: &mut Workbench,
+                                    pending: Rc<std::cell::RefCell<Option<Pending>>>,
+                                    window: &mut Window,
+                                    cx: &mut Context<Workbench>| {
+            // Then unsaved files and running commands, as closing
+            // it yourself asks.
+            workbench.confirm_close(
+                crate::close_flow::Target::Workspace(id),
+                impulse_kit::close_risk::CloseRiskAction::CloseTab,
+                Default::default(),
+                window,
+                cx,
+                Rc::new(move |w, window, cx| {
+                    let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) else {
+                        return;
+                    };
+                    let name = w.workspaces[index].name();
+                    w.remove_workspace(index, true, window, cx);
+                    w.offer_undo_close(window, cx);
+                    if let Some(pending) = pending.borrow_mut().take() {
+                        pending.answer(ControlResponse::ok_message(format!(
+                            "Closed {name}. The user can Undo."
+                        )));
+                    }
+                }),
+            );
+        };
+        let question = format!(
+            "{who} wants to close the workspace {what} and its {tabs} tab{}. You can Undo it.",
+            if tabs == 1 { "" } else { "s" }
+        );
+        if crate::agent_requests::uses_inbox_prompts(cx) {
+            let pending_cell = Rc::new(std::cell::RefCell::new(Some(pending)));
+            let review_action: crate::agent_requests::RequestAction = {
+                let (name, question, pending_cell) =
+                    (name.clone(), question.clone(), pending_cell.clone());
+                Box::new(move |_, window, cx| {
+                    let workbench = cx.entity().downgrade();
+                    crate::tasks::confirm(
+                        window,
+                        cx,
+                        format!("Close {name}?"),
+                        question,
+                        "Close Workspace",
+                        "Keep Open",
+                        true,
+                        move |yes, window, cx| {
+                            if !yes {
+                                return drop(pending_cell.borrow_mut().take());
+                            }
+                            let pending = pending_cell.clone();
+                            let _ = workbench.update(cx, |workbench, cx| {
+                                close_confirmed(workbench, pending, window, cx)
+                            });
+                        },
+                    );
+                })
+            };
+            let approve_action: crate::agent_requests::RequestAction = {
+                let pending_cell = pending_cell.clone();
+                Box::new(move |workbench, window, cx| {
+                    close_confirmed(workbench, pending_cell, window, cx);
+                })
+            };
+            let decline_action: crate::agent_requests::RequestAction = {
+                let pending_cell = pending_cell.clone();
+                Box::new(move |_, _, _| {
+                    drop(pending_cell.borrow_mut().take());
+                })
+            };
+            let close_pending = pending_cell.clone();
+            let req = crate::agent_requests::PendingRequest::new(
+                crate::agent_requests::RequestKind::CloseWorkspace,
+                format!("Close workspace · {name}"),
+                who,
+                workspace_repo,
+                Some(format!(
+                    "{what} ({tabs} tab{})",
+                    if tabs == 1 { "" } else { "s" }
+                )),
+                "Review…",
+                Some("Close"),
+                "Keep Open",
+                move || cancel_reply.is_closed(),
+                review_action,
+                Some(approve_action),
+                decline_action,
+                move || {
+                    if let Some(mut pending) = close_pending.borrow_mut().take() {
+                        pending.declined = "The window closed.".into();
+                        drop(pending);
+                    }
+                },
+            );
+            self.enqueue_agent_request(req, window, cx);
+            return;
+        }
         let workbench = cx.entity().downgrade();
         crate::tasks::confirm(
             window,
             cx,
             format!("Close {name}?"),
-            format!(
-                "{who} wants to close the workspace {what} and its {tabs} tab{}. You can Undo it.",
-                if tabs == 1 { "" } else { "s" }
-            ),
+            question,
             "Close Workspace",
             "Keep Open",
             true,
@@ -431,28 +607,7 @@ impl Workbench {
                 }
                 let pending = Rc::new(std::cell::RefCell::new(Some(pending)));
                 let _ = workbench.update(cx, |workbench, cx| {
-                    // Then unsaved files and running commands, as closing
-                    // it yourself asks.
-                    workbench.confirm_close(
-                        crate::close_flow::Target::Workspace(id),
-                        impulse_kit::close_risk::CloseRiskAction::CloseTab,
-                        Default::default(),
-                        window,
-                        cx,
-                        Rc::new(move |w, window, cx| {
-                            let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) else {
-                                return;
-                            };
-                            let name = w.workspaces[index].name();
-                            w.remove_workspace(index, true, window, cx);
-                            w.offer_undo_close(window, cx);
-                            if let Some(pending) = pending.borrow_mut().take() {
-                                pending.answer(ControlResponse::ok_message(format!(
-                                    "Closed {name}. The user can Undo."
-                                )));
-                            }
-                        }),
-                    );
+                    close_confirmed(workbench, pending, window, cx)
                 });
             },
         );

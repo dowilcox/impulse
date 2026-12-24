@@ -144,6 +144,12 @@ pub const BUILTINS: &[Builtin] = &[
         "Cmd+Shift+U",
     ),
     b(
+        "review_next_agent_request",
+        "Review Next Agent Request",
+        "Navigation",
+        "",
+    ),
+    b(
         "switch_workspace",
         "Switch Workspace…",
         "Navigation",
