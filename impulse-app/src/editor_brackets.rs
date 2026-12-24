@@ -18,10 +18,10 @@ pub(crate) struct Brackets {
     pub guides: Rc<Vec<Guide>>,
 }
 
-/// The colors, from the theme's mode.
+/// The colors, derived from the active theme and chrome palette.
 #[derive(Clone, Copy)]
 pub(crate) struct BracketColors {
-    /// Monaco's three bracket colors.
+    /// Three cycling bracket colors from `bracket_pairs::palette_for_theme`.
     pub levels: [Hsla; 3],
     /// `editorBracketMatch.border` and `.background`.
     pub match_border: Hsla,
@@ -29,18 +29,29 @@ pub(crate) struct BracketColors {
 }
 
 impl BracketColors {
-    pub fn new(dark: bool) -> Self {
-        let hex = |h: &str| crate::workbench_chrome::hsla(impulse_kit::chrome::Rgba::from_hex(h));
-        let levels = if dark {
-            bracket_pairs::DARK
-        } else {
-            bracket_pairs::LIGHT
-        }
-        .map(hex);
+    pub fn from_theme(
+        theme: &impulse_kit::theme::ResolvedTheme,
+        palette: &impulse_kit::chrome::ChromePalette,
+    ) -> Self {
+        let bp = bracket_pairs::palette_for_theme(theme);
         BracketColors {
-            levels,
-            match_border: hex(if dark { "#888888" } else { "#B9B9B9" }),
-            match_background: hex("#0064001a"),
+            levels: bp.levels.map(crate::workbench_chrome::hsla),
+            match_border: crate::workbench_chrome::hsla(palette.hairline_strong),
+            match_background: crate::workbench_chrome::hsla(palette.selection),
+        }
+    }
+
+    pub fn from_app(cx: &gpui_kit::App) -> Self {
+        if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+            Self::from_theme(&chrome.theme, &chrome.palette)
+        } else {
+            use gpui_kit::component::ActiveTheme as _;
+            let theme = cx.theme();
+            BracketColors {
+                levels: [theme.yellow, theme.magenta, theme.blue],
+                match_border: theme.input,
+                match_background: theme.selection.opacity(0.5),
+            }
         }
     }
 }

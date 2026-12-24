@@ -77,9 +77,14 @@ pub(crate) struct GitLayer {
     line_fills: Rc<Vec<(std::ops::RangeInclusive<usize>, Hsla)>>,
     /// Bracket pair colors (kept here as they follow the same edits).
     brackets: Option<TextDecorationCollection>,
+    /// The last scanned bracket token ranges and levels, kept so theme or
+    /// contrast changes can re-color them without re-lexing the document.
+    bracket_tokens: Option<Vec<(std::ops::Range<usize>, impulse_kit::bracket_pairs::Color)>>,
     /// The pairs and their guides, for the matching-bracket box and the
     /// bracket pair guides (`editor_brackets`).
     bracket_pairs: crate::editor_brackets::Brackets,
+    /// Whether `apply_marks` has run at least once for this buffer.
+    marks_computed: bool,
     /// The links' underlines (`editor_links`).
     links: Option<TextDecorationCollection>,
     /// The conflict markers' labels colored as Monaco's tokenizer colors
@@ -172,38 +177,50 @@ pub(crate) fn scan_brackets(
     })
 }
 
-/// Scanned brackets as the pair colors (Monaco's three, unmatched ones
-/// red) to decorate the text with, and the pairs and guides to paint.
-pub(crate) fn bracket_marks(
-    scanned: ScannedBrackets,
-    dark: bool,
-) -> (Vec<TextDecoration>, crate::editor_brackets::Brackets) {
+/// Build text decorations for `brackets` using the active theme's
+/// WCAG-checked bracket palette (`impulse_kit::bracket_pairs::palette_for_theme`).
+fn bracket_decorations(
+    brackets: &[(std::ops::Range<usize>, impulse_kit::bracket_pairs::Color)],
+    cx: &App,
+) -> Vec<TextDecoration> {
     use impulse_kit::bracket_pairs::{self, Color};
-    let (brackets, pairs, guides) = scanned;
-    let hex = |h: &str| crate::workbench_chrome::hsla(impulse_kit::chrome::Rgba::from_hex(h));
-    let levels = if dark {
-        bracket_pairs::DARK
+    let (levels, unexpected) = if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>()
+    {
+        let palette = bracket_pairs::palette_for_theme(&chrome.theme);
+        (
+            palette.levels.map(crate::workbench_chrome::hsla),
+            crate::workbench_chrome::hsla(palette.unexpected),
+        )
     } else {
-        bracket_pairs::LIGHT
-    }
-    .map(hex);
-    let unexpected = hex(bracket_pairs::UNEXPECTED);
-    let decorations = brackets
-        .into_iter()
+        let theme = cx.theme();
+        ([theme.yellow, theme.magenta, theme.blue], theme.danger)
+    };
+    brackets
+        .iter()
         .map(|(range, color)| {
-            let color = match color {
+            let color = match *color {
                 Color::Level(depth) => levels[depth % 3],
                 Color::Unexpected => unexpected,
             };
             TextDecoration::new(
-                range,
+                range.clone(),
                 gpui_kit::HighlightStyle {
                     color: Some(color),
                     ..Default::default()
                 },
             )
         })
-        .collect();
+        .collect()
+}
+
+/// Scanned brackets as theme-derived pair colors to decorate the text with,
+/// and the pairs and guides to paint.
+pub(crate) fn bracket_marks(
+    scanned: ScannedBrackets,
+    cx: &App,
+) -> (Vec<TextDecoration>, crate::editor_brackets::Brackets) {
+    let (brackets, pairs, guides) = scanned;
+    let decorations = bracket_decorations(&brackets, cx);
     let painted = crate::editor_brackets::Brackets {
         guides: std::rc::Rc::new(guides),
         pairs: std::rc::Rc::new(pairs),
@@ -316,6 +333,7 @@ impl EditorTab {
     }
 
     fn apply_marks(&mut self, marks: Marks, cx: &mut Context<Self>) {
+        self.git.marks_computed = true;
         self.git.hunks = Rc::new(marks.hunks);
         if let Some(start) = self.git.peek {
             if !self.git.hunks.iter().any(|h| h.new_start == start) {
@@ -351,17 +369,20 @@ impl EditorTab {
         marks.set(underlines, cx);
     }
 
-    /// Color bracket pairs by depth (`bracket_pair_colorization`, Monaco's
-    /// three colors), unmatched ones red.
+    /// Color bracket pairs by depth (`bracket_pair_colorization`), using
+    /// the active theme's WCAG-checked bracket palette.
     fn paint_brackets(&mut self, scanned: Option<ScannedBrackets>, cx: &mut Context<Self>) {
         let Some(scanned) = scanned else {
             if let Some(marks) = self.git.brackets.as_ref() {
                 marks.clear(cx);
             }
+            self.git.bracket_tokens = None;
             self.git.bracket_pairs = Default::default();
             return;
         };
-        let (decorations, painted) = bracket_marks(scanned, cx.theme().mode.is_dark());
+        let tokens = scanned.0.clone();
+        let (decorations, painted) = bracket_marks(scanned, cx);
+        self.git.bracket_tokens = Some(tokens);
         self.git.bracket_pairs = painted;
         let marks = self.git.brackets.get_or_insert_with(|| {
             self.state.update(cx, |state, cx| {
@@ -371,19 +392,49 @@ impl EditorTab {
         marks.set(decorations, cx);
     }
 
-    /// Tint each conflict's lines across the editor, as Monaco's whole-line
-    /// decorations do: the current side green, the incoming blue, the
-    /// marker lines in the modified color.
+    /// Re-apply theme-dependent decorations (bracket pair colors, merge
+    /// conflict line tints, and conflict marker labels) after a theme,
+    /// contrast, or bracket-colorization setting change.
+    pub(crate) fn retheme_git(&mut self, brackets_on: bool, cx: &mut Context<Self>) {
+        if !brackets_on {
+            self.paint_brackets(None, cx);
+        } else if let Some(tokens) = self.git.bracket_tokens.clone() {
+            let decorations = bracket_decorations(&tokens, cx);
+            let marks = self.git.brackets.get_or_insert_with(|| {
+                self.state.update(cx, |state, cx| {
+                    state.create_decorations_collection(Vec::new(), cx)
+                })
+            });
+            marks.set(decorations, cx);
+        } else if self.git.marks_computed {
+            self.update_git_marks(cx);
+        }
+        self.paint_conflicts(cx);
+        self.paint_conflict_labels(cx);
+    }
+
+    /// Tint each conflict's lines across the editor using the active theme's
+    /// semantic palette: current side in `git_added`, incoming side in
+    /// `info` (`theme.blue`), and marker/base lines in `git_modified`.
     fn paint_conflicts(&mut self, cx: &mut Context<Self>) {
-        let Some(colors) = cx.try_global::<GitColors>().copied() else {
-            return;
-        };
+        let (added, incoming_base, modified) =
+            if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+                let p = &chrome.palette;
+                (
+                    crate::workbench_chrome::hsla(p.git_added),
+                    crate::workbench_chrome::hsla(p.info),
+                    crate::workbench_chrome::hsla(p.git_modified),
+                )
+            } else if let Some(colors) = cx.try_global::<GitColors>().copied() {
+                (colors.added, cx.theme().info, colors.modified)
+            } else {
+                return;
+            };
         let (current, incoming, marker) = (
-            colors.added.opacity(0.13),
-            gpui_kit::rgb(0x7aa2f7).into(),
-            colors.modified.opacity(0.18 * 0.85),
+            added.opacity(0.13),
+            incoming_base.opacity(0.15),
+            modified.opacity(0.18 * 0.85),
         );
-        let incoming: Hsla = Hsla::opacity(&incoming, 0.15);
         let mut fills = Vec::new();
         for block in &self.git.conflicts {
             let current_end = block.base.unwrap_or(block.middle);
@@ -549,7 +600,7 @@ impl EditorTab {
         let brackets = (!self.git.bracket_pairs.pairs.is_empty()).then(|| {
             (
                 self.git.bracket_pairs.clone(),
-                crate::editor_brackets::BracketColors::new(cx.theme().mode.is_dark()),
+                crate::editor_brackets::BracketColors::from_app(cx),
             )
         });
         let margin = {
@@ -558,12 +609,7 @@ impl EditorTab {
                 .show_right_margin
                 .then_some(settings.right_margin_position.max(1) as usize)
         };
-        // Monaco's `editorRuler.foreground`, which Swift's themes don't set.
-        let margin_color: gpui_kit::Hsla = if cx.theme().mode.is_dark() {
-            gpui_kit::rgb(0x5a5a5a).into()
-        } else {
-            gpui_kit::rgb(0xd3d3d3).into()
-        };
+        let margin_color = cx.theme().border;
         let tab = cx.entity().downgrade();
         let sticky = {
             let settings = crate::settings_store::SettingsStore::get(cx);
@@ -965,9 +1011,15 @@ impl EditorTab {
         let index = self.git.conflicts.iter().position(|b| b.start == start)?;
         let block = self.git.conflicts[index].clone();
         let count = self.git.conflicts.len();
-        let theme = cx.theme();
-        let color = theme.foreground.opacity(0.9);
-        let muted = theme.foreground.opacity(0.72);
+        let (color, muted) = if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+            (
+                crate::workbench_chrome::hsla(chrome.palette.text),
+                crate::workbench_chrome::hsla(chrome.palette.text_secondary),
+            )
+        } else {
+            let theme = cx.theme();
+            (theme.foreground, theme.muted_foreground)
+        };
         // Swift's .git-peek-button: transparent with a faint border, 16 px
         // tall in the bar's 11.5 px text.
         let button = |id: &'static str, label: &'static str| {

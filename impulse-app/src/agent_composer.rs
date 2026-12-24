@@ -245,6 +245,25 @@ impl AgentComposer {
         }
     }
 
+    /// Re-apply theme, chrome palette, and editor colors at runtime.
+    pub fn set_theme(
+        &mut self,
+        theme: ResolvedTheme,
+        palette: ChromePalette,
+        cx: &mut Context<Self>,
+    ) {
+        let font_size = (SettingsStore::get(cx).terminal_font_size - 1).max(6) as f32;
+        let colors = crate::command_editor::EditorColors::new(&theme);
+        self.editor.update(cx, |editor, cx| {
+            editor.colors = colors;
+            editor.font_size = px(font_size);
+            cx.notify();
+        });
+        self.theme = theme;
+        self.palette = palette;
+        cx.notify();
+    }
+
     fn text(&self, cx: &gpui_kit::App) -> String {
         self.editor.read(cx).text().to_string()
     }

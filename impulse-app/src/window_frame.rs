@@ -86,10 +86,11 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
     }
     let supported = window.window_controls();
     let button = |id: &'static str, name: IconName, danger: bool| {
-        let (hover, pressed) = if danger {
-            (hsla(p.danger), hsla(p.danger.opacity(0.85)))
+        let (hover, pressed, hover_text) = if danger {
+            let fg = hsla(p.danger.readable_text());
+            (hsla(p.danger), hsla(p.danger.opacity(0.85)), Some(fg))
         } else {
-            (hsla(p.hover), hsla(p.pressed))
+            (hsla(p.hover), hsla(p.pressed), None)
         };
         div()
             .id(id)
@@ -100,8 +101,20 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
             .size(px(24.))
             .rounded_full()
             .text_color(hsla(p.text_secondary))
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(pressed))
+            .hover(move |s| {
+                let s = s.bg(hover);
+                match hover_text {
+                    Some(fg) => s.text_color(fg),
+                    None => s,
+                }
+            })
+            .active(move |s| {
+                let s = s.bg(pressed);
+                match hover_text {
+                    Some(fg) => s.text_color(fg),
+                    None => s,
+                }
+            })
             .block_mouse_except_scroll()
             // Not a drag of the window.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {

@@ -201,6 +201,21 @@ pub(crate) fn apply_editor_options(
     let colors = {
         let theme = cx.theme();
         let style = &theme.highlight_theme.style;
+        let (inlay_hint, inlay_hint_background, snippet_tabstop) =
+            if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+                let p = &chrome.palette;
+                (
+                    crate::workbench_chrome::hsla(p.text_tertiary),
+                    crate::workbench_chrome::hsla(p.hover),
+                    crate::workbench_chrome::hsla(p.selection),
+                )
+            } else {
+                (
+                    theme.muted_foreground,
+                    theme.muted_foreground.opacity(0.12),
+                    theme.selection.opacity(0.5),
+                )
+            };
         EditorColors {
             line_number: style.editor_line_number,
             active_line_number: style.editor_active_line_number,
@@ -209,20 +224,9 @@ pub(crate) fn apply_editor_options(
             inactive_selection: Some(theme.selection.opacity(0.5)),
             // `editorCursor.background`: the editor's background.
             block_caret_text: Some(theme.background),
-            // Monaco's `editorInlayHint.foreground` and `.background` (the
-            // badge background at 10%), and its
-            // `editor.snippetTabstopHighlightBackground`.
-            inlay_hint: Some(gpui_kit::rgb(0x969696).into()),
-            inlay_hint_background: Some(if theme.mode.is_dark() {
-                gpui_kit::rgba(0x4d4d4d1a).into()
-            } else {
-                gpui_kit::rgba(0xc4c4c41a).into()
-            }),
-            snippet_tabstop: Some(if theme.mode.is_dark() {
-                gpui_kit::rgba(0x7c7c7c4d).into()
-            } else {
-                gpui_kit::rgba(0x0a326433).into()
-            }),
+            inlay_hint: Some(inlay_hint),
+            inlay_hint_background: Some(inlay_hint_background),
+            snippet_tabstop: Some(snippet_tabstop),
         }
     };
     state.set_editor_colors(colors, cx);
@@ -524,7 +528,10 @@ impl EditorTab {
         if settings.editor_breadcrumbs && self.symbols.is_empty() && self.primary_link().is_some() {
             self.refresh_symbols(std::time::Duration::ZERO, cx);
         }
-        // The theme may have changed with the settings.
+        // The theme or contrast may have changed with the settings: refresh
+        // brackets, conflict tints/labels, find bar, and any open Diff View.
+        self.retheme_git(settings.bracket_pair_colorization, cx);
+        self.apply_diff_settings(settings, window, cx);
         self.find_retheme(cx);
         // Without a language server, the document's own words (settings.json
         // keeps its schema's completions).

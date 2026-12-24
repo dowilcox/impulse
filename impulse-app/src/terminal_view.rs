@@ -1301,10 +1301,17 @@ impl TerminalView {
         self.font = terminal_font(&settings.terminal_font_family);
         self.metrics = measure(&self.font, settings.terminal_font_size as f32, window);
         let colors = EditorColors::new(&theme);
-        self.editor
-            .update(cx, |editor, _| editor.colors = colors.clone());
+        self.editor.update(cx, |editor, cx| {
+            editor.colors = colors.clone();
+            cx.notify();
+        });
         if let Some(find) = &self.find {
             find.set_colors(colors, cx);
+        }
+        if let Some(composer) = &self.agent.composer {
+            composer.update(cx, |composer, cx| {
+                composer.set_theme(theme.clone(), palette.clone(), cx);
+            });
         }
         self.theme = theme;
         self.palette = palette;
@@ -2447,6 +2454,7 @@ fn colors(theme: &ResolvedTheme) -> TerminalColors {
     TerminalColors {
         foreground: rgb_color(&theme.terminal_fg),
         background: rgb_color(&theme.terminal_bg),
+        cursor: rgb_color(&theme.cursor),
         palette: palette16,
     }
 }
@@ -2867,6 +2875,9 @@ struct Frame {
     /// The 16 ANSI colors, when bold text in one of the first 8 takes its
     /// bright twin (`terminal_bold_is_bright`).
     bright_bold: Option<[RgbColor; 16]>,
+    /// Minimum WCAG contrast ratio (1.0–21.0) enforced on rendered cells after
+    /// BOLD-is-bright, INVERSE, and DIM.
+    minimum_contrast: f32,
     /// Images programs show, when there are any.
     images: Option<FrameImages>,
     /// Image textures no longer shown, to give back to the GPU.
@@ -3067,11 +3078,7 @@ impl Frame {
                     } else {
                         1
                     };
-                    let cell_bg = if cell.flags.contains(CellFlags::INVERSE) {
-                        cell.fg
-                    } else {
-                        cell.bg
-                    };
+                    let cell_bg = resolve_cell_pair(cell, self.bright_bold.as_ref()).1;
                     if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) || cell_bg == bg {
                         col += 1;
                         continue;
@@ -3080,11 +3087,7 @@ impl Frame {
                     col += span;
                     while col < grid.cols {
                         let next = grid.cell(row, col);
-                        let next_bg = if next.flags.contains(CellFlags::INVERSE) {
-                            next.fg
-                        } else {
-                            next.bg
-                        };
+                        let next_bg = resolve_cell_pair(next, self.bright_bold.as_ref()).1;
                         if next_bg != cell_bg {
                             break;
                         }
@@ -3232,7 +3235,7 @@ impl Frame {
                         crate::terminal_glyphs::paint(
                             cell.ch,
                             Bounds::new(cell_origin(row, col), size(m.width, m.height)),
-                            cell_color(cell, self.bright_bold.as_ref()),
+                            cell_color(cell, self.bright_bold.as_ref(), self.minimum_contrast),
                             window,
                         );
                     }
@@ -3287,7 +3290,8 @@ impl Frame {
                 .cursor
                 .filter(|(r, c, _)| !self.hide_cursor && *r < rows && *c < grid.cols)
             {
-                let cursor = cell_hsla(rgb_color(&self.theme.cursor));
+                let cursor_rgba = KitRgba::from_hex(&self.theme.cursor);
+                let cursor: Hsla = rgba(cursor_rgba).into();
                 let at = cell_origin(row, col);
                 let wide = grid.cell(row, col).flags.contains(CellFlags::WIDE_CHAR);
                 let width = if wide { m.width * 2. } else { m.width };
@@ -3302,33 +3306,32 @@ impl Frame {
                         )),
                         _ => {
                             window.paint_quad(fill(Bounds::new(at, size(width, m.height)), cursor));
-                            // The character under it in its own weight and
-                            // slant, in its cell's background color (the
-                            // foreground when it's inverse).
+                            // Paint the glyph under a solid block cursor with
+                            // a contrast-safe text color against the cursor
+                            // fill rather than raw `cell.bg`, which can clash
+                            // with accent cursors or inverse cells.
                             let cell = grid.cell(row, col);
-                            let color = cell_hsla(if cell.flags.contains(CellFlags::INVERSE) {
-                                cell.fg
-                            } else {
-                                cell.bg
-                            });
-                            if crate::terminal_glyphs::is_geometric(cell.ch) {
-                                crate::terminal_glyphs::paint(
-                                    cell.ch,
-                                    Bounds::new(at, size(m.width, m.height)),
-                                    color,
-                                    window,
-                                );
-                            } else {
-                                let mut shaped = ShapedRow::default();
-                                self.paint_text(
-                                    &mut shaped,
-                                    grid,
-                                    row,
-                                    col..col + 1,
-                                    Some(color),
-                                    origin,
-                                    window,
-                                );
+                            if !cell.flags.contains(CellFlags::HIDDEN) {
+                                let color = block_cursor_text_color(cursor_rgba);
+                                if crate::terminal_glyphs::is_geometric(cell.ch) {
+                                    crate::terminal_glyphs::paint(
+                                        cell.ch,
+                                        Bounds::new(at, size(m.width, m.height)),
+                                        color,
+                                        window,
+                                    );
+                                } else {
+                                    let mut shaped = ShapedRow::default();
+                                    self.paint_text(
+                                        &mut shaped,
+                                        grid,
+                                        row,
+                                        col..col + 1,
+                                        Some(color),
+                                        origin,
+                                        window,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3529,6 +3532,7 @@ impl Frame {
                 }
             }
         }
+        let color_flags = CellFlags::BOLD | CellFlags::INVERSE | CellFlags::DIM | CellFlags::HIDDEN;
         let baseline = origin.y + self.layout.top(row) + m.ascent;
         for run in &line.runs {
             for glyph in &run.glyphs {
@@ -3544,7 +3548,20 @@ impl Frame {
                     window.paint_emoji(at, run.font_id, glyph.id, m.font_size)
                 } else {
                     let color = color.unwrap_or_else(|| {
-                        cell_color(grid.cell(row, col), self.bright_bold.as_ref())
+                        let cell = grid.cell(row, col);
+                        let key = (cell.fg, cell.bg, cell.flags & color_flags);
+                        match shaped.last_color {
+                            Some((cached_key, cached_color)) if cached_key == key => cached_color,
+                            _ => {
+                                let computed = cell_color(
+                                    cell,
+                                    self.bright_bold.as_ref(),
+                                    self.minimum_contrast,
+                                );
+                                shaped.last_color = Some((key, computed));
+                                computed
+                            }
+                        }
                     });
                     window.paint_glyph(at, run.font_id, glyph.id, m.font_size, color)
                 };
@@ -3566,12 +3583,13 @@ impl Frame {
     ) {
         let cells = grid.row_cells(row);
         let bright = self.bright_bold.as_ref();
+        let min_contrast = self.minimum_contrast;
         let m = self.metrics;
         let top = origin.y + self.layout.top(row);
         let x = |col: usize| origin.x + m.width * col as f32;
         let underlines = line_spans(cells, |cell| {
             let kind = underline_kind(cell.flags)?;
-            let color = cell_color(cell, bright);
+            let color = cell_color(cell, bright, min_contrast);
             let color = cell.underline.map_or(color, |c| Hsla {
                 a: color.a,
                 ..cell_hsla(c)
@@ -3585,7 +3603,7 @@ impl Frame {
         let strikes = line_spans(cells, |cell| {
             cell.flags
                 .contains(CellFlags::STRIKETHROUGH)
-                .then(|| cell_color(cell, bright))
+                .then(|| cell_color(cell, bright, min_contrast))
         });
         for (start, end, color) in strikes {
             window.paint_quad(fill(
@@ -3610,6 +3628,10 @@ struct ShapedRow {
     starts: Vec<(usize, usize)>,
     /// Each column's own character's x in the shaped line.
     base_x: Vec<Option<Pixels>>,
+    /// One-entry cache of `(fg, bg, color_flags) -> Hsla` across glyphs and
+    /// rows in a frame so repeated low-contrast text avoids re-running the
+    /// OKLCH contrast search on every glyph.
+    last_color: Option<((RgbColor, RgbColor, CellFlags), Hsla)>,
 }
 
 impl ShapedRow {
@@ -3681,29 +3703,119 @@ impl ShapedRow {
     }
 }
 
-/// A cell's text color: the background when it's inverse, bold in one of
-/// the 8 normal ANSI colors in its bright twin (`terminal_bold_is_bright`),
-/// dimmed, or clear when hidden.
-fn cell_color(cell: &Cell, bright_bold: Option<&[RgbColor; 16]>) -> Hsla {
-    let f = cell.flags;
-    let mut fg = if f.contains(CellFlags::INVERSE) {
-        cell.bg
+/// Contrast-safe glyph color over a solid block cursor fill.
+fn block_cursor_text_color(cursor: KitRgba) -> Hsla {
+    rgba(cursor.readable_text()).into()
+}
+
+/// Selection wash derived from `theme.selection` instead of the chrome accent.
+///
+/// Terminal selection is painted behind text without recoloring cell glyphs,
+/// so opaque `#rrggbb` custom values are mapped to a translucent wash (25%
+/// light / 35% dark), alpha is bounded to `[0.14, 0.55]` (boosted slightly for
+/// Increase Contrast), and if compositing over `terminal_bg` would drop
+/// `terminal_fg` below the target contrast (`min(base, 3.5)`, or `4.5` with
+/// Increase Contrast), alpha is reduced until selected text stays legible.
+fn terminal_selection_color(theme: &ResolvedTheme, increase_contrast: bool) -> KitRgba {
+    let raw = KitRgba::from_hex(&theme.selection);
+    let base_alpha = if raw.a >= 0.99 {
+        if theme.is_light {
+            0.25
+        } else {
+            0.35
+        }
     } else {
-        cell.fg
+        raw.a.clamp(0.14, 0.55)
     };
+    let mut alpha = if increase_contrast {
+        (base_alpha + 0.10).min(0.55)
+    } else {
+        base_alpha
+    };
+    let bg = KitRgba::from_hex(&theme.terminal_bg);
+    let fg = KitRgba::from_hex(&theme.terminal_fg);
+    let min_ratio = fg
+        .contrast_ratio(bg)
+        .min(if increase_contrast { 4.5 } else { 3.5 });
+    let contrast_at = |a: f32| fg.contrast_ratio(bg.mix(raw, a));
+    if contrast_at(alpha) < min_ratio {
+        let (mut lo, mut hi) = (0.0f32, alpha);
+        for _ in 0..12 {
+            let mid = 0.5 * (lo + hi);
+            if contrast_at(mid) >= min_ratio {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        alpha = lo;
+    }
+    raw.opacity(alpha)
+}
+
+/// Composite `fg` over opaque `bg` at `alpha` in sRGB.
+fn blend_over(fg: RgbColor, bg: RgbColor, alpha: f32) -> RgbColor {
+    let mix = |f: u8, b: u8| {
+        (f as f32 * alpha + b as f32 * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    RgbColor::new(mix(fg.r, bg.r), mix(fg.g, bg.g), mix(fg.b, bg.b))
+}
+
+/// Resolve a cell's painted `(fg, bg)` pair in order:
+/// 1. `BOLD` + `terminal_bold_is_bright` upgrades ANSI 0–7 foregrounds to 8–15.
+/// 2. `INVERSE` swaps fg and bg.
+fn resolve_cell_pair(cell: &Cell, bright_bold: Option<&[RgbColor; 16]>) -> (RgbColor, RgbColor) {
+    let f = cell.flags;
+    let mut fg = cell.fg;
     if let Some(palette) = bright_bold.filter(|_| f.contains(CellFlags::BOLD)) {
         if let Some(i) = palette[..8].iter().position(|c| *c == fg) {
             fg = palette[i + 8];
         }
     }
-    let mut color = cell_hsla(fg);
-    if f.contains(CellFlags::DIM) {
-        color.a *= 0.6;
+    if f.contains(CellFlags::INVERSE) {
+        (cell.bg, fg)
+    } else {
+        (fg, cell.bg)
     }
+}
+
+/// A cell's text color, applying `BOLD`-is-bright, `INVERSE`, `DIM`, and
+/// `minimum_contrast` in order so contrast is evaluated on the actual rendered
+/// foreground over the actual rendered background.
+fn cell_color(cell: &Cell, bright_bold: Option<&[RgbColor; 16]>, minimum_contrast: f32) -> Hsla {
+    let f = cell.flags;
+    let (fg, bg) = resolve_cell_pair(cell, bright_bold);
     if f.contains(CellFlags::HIDDEN) {
-        color.a = 0.0;
+        return Hsla {
+            a: 0.0,
+            ..cell_hsla(fg)
+        };
     }
-    color
+    if f.contains(CellFlags::DIM) {
+        let dimmed = blend_over(fg, bg, 0.6);
+        if minimum_contrast > 1.0
+            && fg != bg
+            && TerminalBackend::contrast_ratio(dimmed, bg) < minimum_contrast
+        {
+            let seed = if dimmed == bg { fg } else { dimmed };
+            return cell_hsla(TerminalBackend::apply_minimum_contrast(
+                seed,
+                bg,
+                minimum_contrast,
+            ));
+        }
+        return Hsla {
+            a: 0.6,
+            ..cell_hsla(fg)
+        };
+    }
+    cell_hsla(TerminalBackend::apply_minimum_contrast(
+        fg,
+        bg,
+        minimum_contrast,
+    ))
 }
 
 /// SGR 4's underline styles (4:1 to 4:5). An OSC 8 link isn't one: it's
@@ -4332,7 +4444,10 @@ impl TerminalView {
                                     font: view.font.clone(),
                                     theme: view.theme.clone(),
                                     accent: view.palette.accent,
-                                    selection: view.palette.selection_strong,
+                                    selection: terminal_selection_color(
+                                        &view.theme,
+                                        crate::display_options::increase_contrast(cx),
+                                    ),
                                     focused,
                                     // The input bar owns the caret while
                                     // it stands in for the prompt.
@@ -4344,6 +4459,8 @@ impl TerminalView {
                                     bright_bold: settings
                                         .terminal_bold_is_bright
                                         .then(|| colors(&view.theme).palette),
+                                    minimum_contrast: (settings.terminal_minimum_contrast as f32)
+                                        .clamp(1.0, 21.0),
                                     draw_rows: view.draw_rows,
                                     y_offset: view.y_offset,
                                     cut_to: (view.part_row > 0.0).then_some(view.size.1 as usize),
@@ -5040,7 +5157,9 @@ mod text_tests {
             cell('f', CellFlags::DOUBLE_UNDERLINE),
         ];
         let spans = line_spans(&cells, |cell| {
-            let color = cell.underline.map_or(cell_color(cell, None), cell_hsla);
+            let color = cell
+                .underline
+                .map_or(cell_color(cell, None, 1.0), cell_hsla);
             Some((underline_kind(cell.flags)?, color))
         });
         let kinds: Vec<_> = spans.iter().map(|(s, e, (k, _))| (*s, *e, *k)).collect();
@@ -5085,6 +5204,206 @@ mod text_tests {
         assert_eq!(chip_font_size(px(14.)), px(12.));
         assert_eq!(chip_font_size(px(13.)), px(11.));
         assert_eq!(chip_font_size(px(15.)), px(13.));
+    }
+
+    fn hsla_to_rgb(c: Hsla) -> RgbColor {
+        let rgba: Rgba = c.into();
+        RgbColor::new(
+            (rgba.r * 255.0).round() as u8,
+            (rgba.g * 255.0).round() as u8,
+            (rgba.b * 255.0).round() as u8,
+        )
+    }
+
+    #[test]
+    fn cell_color_orders_bold_inverse_dim_and_minimum_contrast() {
+        let mut palette = [RgbColor::new(0, 0, 0); 16];
+        // Normal blue (low contrast on dark bg) and bright blue (high contrast).
+        palette[4] = RgbColor::new(30, 50, 120);
+        palette[12] = RgbColor::new(110, 165, 255);
+        // Normal yellow (high contrast on light bg) and bright yellow (low contrast on light bg).
+        palette[3] = RgbColor::new(130, 95, 0);
+        palette[11] = RgbColor::new(240, 230, 110);
+
+        let dark_bg = RgbColor::new(20, 22, 30);
+        let light_bg = RgbColor::new(248, 250, 253);
+
+        // 1. BOLD + bold_is_bright promotes ANSI 0..8 -> 8..16 BEFORE contrast
+        //    check: normal blue upgrades cleanly to bright blue (unchanged since
+        //    bright blue already passes 4.5:1 on dark_bg).
+        let bold_blue = Cell {
+            ch: 'a',
+            fg: palette[4],
+            bg: dark_bg,
+            flags: CellFlags::BOLD,
+            underline: None,
+        };
+        let rendered = cell_color(&bold_blue, Some(&palette), 4.5);
+        assert_eq!(hsla_to_rgb(rendered), palette[12]);
+
+        //    Promoted bright yellow on light_bg fails 4.5:1, so minimum_contrast
+        //    must still adjust the promoted color to meet 4.5:1.
+        let bold_yellow = Cell {
+            ch: 'y',
+            fg: palette[3],
+            bg: light_bg,
+            flags: CellFlags::BOLD,
+            underline: None,
+        };
+        let rendered_y = cell_color(&bold_yellow, Some(&palette), 4.5);
+        assert!(TerminalBackend::contrast_ratio(hsla_to_rgb(rendered_y), light_bg) >= 4.5);
+
+        // 2. INVERSE swaps fg and bg BEFORE contrast adjustment: the painted
+        //    background (cell.fg) stays untouched while the painted foreground
+        //    (cell.bg) is adjusted against it.
+        let inverse_cell = Cell {
+            ch: 'i',
+            fg: RgbColor::new(40, 50, 80), // painted bg
+            bg: RgbColor::new(50, 55, 70), // painted fg (low contrast!)
+            flags: CellFlags::INVERSE,
+            underline: None,
+        };
+        let (inv_fg, inv_bg) = resolve_cell_pair(&inverse_cell, None);
+        assert_eq!(inv_bg, RgbColor::new(40, 50, 80));
+        assert_eq!(inv_fg, RgbColor::new(50, 55, 70));
+        let rendered_inv = cell_color(&inverse_cell, None, 4.5);
+        assert!(TerminalBackend::contrast_ratio(hsla_to_rgb(rendered_inv), inv_bg) >= 4.5);
+
+        //    BOLD | INVERSE promotes cell.fg BEFORE swapping, so the painted
+        //    background becomes the bright twin.
+        let bold_inv = Cell {
+            ch: 'b',
+            fg: palette[4],
+            bg: dark_bg,
+            flags: CellFlags::BOLD | CellFlags::INVERSE,
+            underline: None,
+        };
+        let (_, bold_inv_bg) = resolve_cell_pair(&bold_inv, Some(&palette));
+        assert_eq!(bold_inv_bg, palette[12]);
+
+        // 3. DIM preserves 0.6 alpha when the composited dim color already passes
+        //    minimum_contrast, and raises contrast when dimming would drop below it.
+        let dim_high = Cell {
+            ch: 'd',
+            fg: RgbColor::new(240, 240, 245),
+            bg: dark_bg,
+            flags: CellFlags::DIM,
+            underline: None,
+        };
+        let rendered_dim_high = cell_color(&dim_high, None, 3.0);
+        assert!((rendered_dim_high.a - 0.6).abs() < 0.01);
+        let composited_high =
+            blend_over(hsla_to_rgb(rendered_dim_high), dark_bg, rendered_dim_high.a);
+        assert!(TerminalBackend::contrast_ratio(composited_high, dark_bg) >= 3.0);
+
+        let dim_low = Cell {
+            ch: 'm',
+            fg: RgbColor::new(105, 110, 120), // passes 3.0 undimmed, fails 3.0 when dimmed
+            bg: dark_bg,
+            flags: CellFlags::DIM,
+            underline: None,
+        };
+        assert!(TerminalBackend::contrast_ratio(dim_low.fg, dark_bg) >= 3.0);
+        assert!(
+            TerminalBackend::contrast_ratio(blend_over(dim_low.fg, dark_bg, 0.6), dark_bg) < 3.0
+        );
+        let rendered_dim_low = cell_color(&dim_low, None, 3.0);
+        let composited_low = blend_over(hsla_to_rgb(rendered_dim_low), dark_bg, rendered_dim_low.a);
+        assert!(TerminalBackend::contrast_ratio(composited_low, dark_bg) >= 3.0);
+
+        // 4. INVERSE | DIM evaluates dimmed foreground against the swapped bg.
+        let inv_dim = Cell {
+            ch: 'x',
+            fg: RgbColor::new(220, 225, 235), // painted bg (light)
+            bg: RgbColor::new(115, 120, 130), // painted fg: passes undimmed (~3.1), fails dimmed
+            flags: CellFlags::INVERSE | CellFlags::DIM,
+            underline: None,
+        };
+        let (_, inv_dim_bg) = resolve_cell_pair(&inv_dim, None);
+        let rendered_inv_dim = cell_color(&inv_dim, None, 3.0);
+        let composited_inv_dim = blend_over(
+            hsla_to_rgb(rendered_inv_dim),
+            inv_dim_bg,
+            rendered_inv_dim.a,
+        );
+        assert!(TerminalBackend::contrast_ratio(composited_inv_dim, inv_dim_bg) >= 3.0);
+
+        // 5. Intentional hidden (fg == bg) and HIDDEN flag are preserved.
+        let same = Cell {
+            ch: 's',
+            fg: dark_bg,
+            bg: dark_bg,
+            flags: CellFlags::DIM,
+            underline: None,
+        };
+        assert_eq!(hsla_to_rgb(cell_color(&same, None, 4.5)), dark_bg);
+        let hidden = Cell {
+            ch: 'h',
+            fg: RgbColor::new(255, 255, 255),
+            bg: dark_bg,
+            flags: CellFlags::HIDDEN,
+            underline: None,
+        };
+        assert_eq!(cell_color(&hidden, None, 4.5).a, 0.0);
+    }
+
+    #[test]
+    fn selection_color_respects_theme_and_keeps_text_legible() {
+        for name in impulse_kit::theme::builtin_theme_names() {
+            let theme = impulse_kit::theme::builtin_theme(name).unwrap();
+            let raw = KitRgba::from_hex(&theme.selection);
+            let bg = KitRgba::from_hex(&theme.terminal_bg);
+            let fg = KitRgba::from_hex(&theme.terminal_fg);
+
+            let sel = terminal_selection_color(&theme, false);
+            assert!(
+                (sel.r - raw.r).abs() < 1e-4
+                    && (sel.g - raw.g).abs() < 1e-4
+                    && (sel.b - raw.b).abs() < 1e-4,
+                "{name}"
+            );
+            assert!(sel.a >= 0.14 && sel.a <= 0.55, "{name}: alpha {}", sel.a);
+            let ratio = fg.contrast_ratio(bg.mix(sel, sel.a));
+            assert!(ratio >= 3.5, "{name}: selection contrast {ratio:.2} < 3.5");
+
+            let sel_hc = terminal_selection_color(&theme, true);
+            let ratio_hc = fg.contrast_ratio(bg.mix(sel_hc, sel_hc.a));
+            assert!(
+                ratio_hc >= fg.contrast_ratio(bg).min(4.5) - 0.01,
+                "{name} (high contrast): selection contrast {ratio_hc:.2}"
+            );
+        }
+
+        // Opaque hostile selection (#ffffff over dark bg with light fg) is
+        // converted to a translucent wash and guarded for legibility.
+        let mut custom = impulse_kit::theme::builtin_theme("tokyo-night").unwrap();
+        custom.selection = "#ffffff".into();
+        custom.terminal_bg = "#303030".into();
+        custom.terminal_fg = "#cccccc".into();
+        let sel = terminal_selection_color(&custom, false);
+        assert!(
+            sel.a < 0.35,
+            "expected contrast guard to lower alpha, got {}",
+            sel.a
+        );
+        let bg = KitRgba::from_hex(&custom.terminal_bg);
+        let fg = KitRgba::from_hex(&custom.terminal_fg);
+        assert!(fg.contrast_ratio(bg.mix(sel, sel.a)) >= 3.5);
+    }
+
+    #[test]
+    fn block_cursor_text_is_readable_for_every_builtin_theme() {
+        for name in impulse_kit::theme::builtin_theme_names() {
+            let theme = impulse_kit::theme::builtin_theme(name).unwrap();
+            let cursor = KitRgba::from_hex(&theme.cursor);
+            let text_rgba: Rgba = block_cursor_text_color(cursor).into();
+            let text = KitRgba::new(text_rgba.r, text_rgba.g, text_rgba.b, text_rgba.a);
+            assert!(
+                text.contrast_ratio(cursor) >= 4.5,
+                "{name}: cursor text contrast {:.2} < 4.5",
+                text.contrast_ratio(cursor)
+            );
+        }
     }
 }
 
