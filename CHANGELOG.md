@@ -2,6 +2,18 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 1.9.0
+
+Non-interruptive multi-project agent workflows, top-right toast notifications, an always-visible titlebar Agent Activity button, and an opt-in setting to allow all inter-agent messages.
+
+### Improvements
+
+- **Non-modal agent approval queue (`agent_request_prompts`)**: Agent requests (`create_task`, `archive_task`, `send_to_task`, `open_workspace`, `close_workspace`) now queue cleanly in the titlebar **Agents** inbox by default (`inbox`; `modal` restores legacy immediate dialogs) instead of stealing keyboard focus mid-keystroke. Multiple concurrent requests from parallel agents queue together, announce themselves with non-blocking top-right toasts, surface in the Dock badge and collapsed sidebar repository badges, and support both **Review…** (opening the full sheet/dialog on demand) and 1-click **Approve**, **Send**, **Land** / **Clean Up**, and **Decline** actions—plus keyboard triage (`↑`/`↓`/`↩`/`A`/`D`) and the **Review Next Agent Request** command.
+- **Silent background task creation and Finish**: Agent-initiated `create_task` (both auto-created in trusted projects and approved from the inbox) and `finish_task` now open workspaces, Finish tabs, and check terminals in the background without switching your active workspace, active tab, or keyboard focus. Background Finishes pause quietly if project settings or ignored files need confirmation, surface a **Ready to finish** chip on the task's sidebar row and in the Agents inbox, and announce outcomes (including 1-click **Push for Review** success or any background failure) via top-right toasts.
+- **Top-right toast placement and hover-to-pause (`toast_position`)**: Toast notifications now default to **Top right** (`top_right`) below the titlebar so they never cover the terminal input bar, shell prompt, or agent composers, with **Top center**, **Bottom right**, and **Bottom center** also available in **Settings ▸ General ▸ Window**. Hovering over a toast pauses auto-dismiss so actionable toasts don't vanish mid-click.
+- **Always-visible titlebar Agent Activity button**: Added a compact **Agent Activity** (`git-fork`) button next to the **Agents** pill in the titlebar for one-click access to the live Agent Activity tab (now also showing **Pending Approvals & Ready to Finish**), with an amber dot for pending approvals, Finish-ready tasks, or draft-held messages, a working dot for active waits or running subagents, and a live summary tooltip.
+- **Allow all inter-agent messages (`agent_task_messages = "always"`)**: Added an opt-in **Allow all (any task or project)** choice (off by default; `ask` remains the default) that delivers inter-agent messages across any task or repository without popups while keeping deadlock detection, draft protection, sender framing, and a silent 50-message/turn circuit breaker.
+
 ## 1.8.1
 
 Layout, alignment, and typography polish for the Agents popover.
