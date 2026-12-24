@@ -321,13 +321,26 @@ impl ChromePalette {
         let panel = bg_lch.step_lightness(f64::from(light_or(-0.018, -0.025)));
         let content = bg;
         let raised = bg_lch.step_lightness(f64::from(light_or(-0.045, 0.045)));
-        let overlay = bg_lch.step_lightness(f64::from(light_or(0.018, 0.025)));
+        let overlay = if is_light {
+            let lifted = bg_lch.step_lightness(0.018);
+            if (Oklch::from_rgba(lifted).l - bg_lch.l).abs() < 0.010 {
+                bg_lch.step_lightness(-0.010)
+            } else {
+                lifted
+            }
+        } else {
+            bg_lch.step_lightness(0.025)
+        };
         let surfaces = [content, panel, chrome, raised, overlay];
 
-        let accent = Rgba::from_hex(&theme.accent);
+        let semantic_ratio = if increase_contrast { 5.0 } else { 4.5 };
+        let semantic =
+            |hex: &str| ensure_contrast(Rgba::from_hex(hex), &surfaces, semantic_ratio, is_light);
+
+        let accent = semantic(&theme.accent);
         let muted = Rgba::from_hex(&theme.fg_muted);
         let comment = Rgba::from_hex(&theme.fg_comment);
-        let git_added = Rgba::from_hex(&theme.git_added);
+        let git_added = semantic(&theme.git_added);
 
         let text = ensure_contrast(
             fg,
@@ -354,6 +367,20 @@ impl ChromePalette {
             is_light,
         );
 
+        let selection_alpha = light_or(0.14, 0.18) + 0.14 * boost;
+        let mut selection_strong_alpha = light_or(0.24, 0.3) + 0.15 * boost;
+        let min_strong_alpha = light_or(0.18, 0.22);
+        while selection_strong_alpha > min_strong_alpha {
+            let worst = [content, panel]
+                .iter()
+                .map(|&s| text.contrast_ratio(s.mix(accent, selection_strong_alpha)))
+                .fold(f32::INFINITY, f32::min);
+            if worst >= 4.5 {
+                break;
+            }
+            selection_strong_alpha = (selection_strong_alpha - 0.02).max(min_strong_alpha);
+        }
+
         Self {
             window: chrome,
             chrome,
@@ -365,8 +392,8 @@ impl ChromePalette {
             hairline_strong: oklch_mix(bg, fg, 0.24 + 0.22 * boost),
             hover: fg.opacity(light_or(0.06, 0.07) + 0.06 * boost),
             pressed: fg.opacity(light_or(0.1, 0.12) + 0.08 * boost),
-            selection: accent.opacity(light_or(0.14, 0.18) + 0.14 * boost),
-            selection_strong: accent.opacity(light_or(0.24, 0.3) + 0.15 * boost),
+            selection: accent.opacity(selection_alpha),
+            selection_strong: accent.opacity(selection_strong_alpha),
             focus_ring: accent.opacity(0.75 + 0.25 * boost),
             text,
             text_secondary,
@@ -374,17 +401,17 @@ impl ChromePalette {
             text_on_accent: accent.readable_text(),
             accent,
             accent_soft: accent.opacity(0.16 + 0.12 * boost),
-            success: Rgba::from_hex(&theme.green),
-            warning: Rgba::from_hex(&theme.yellow),
-            danger: Rgba::from_hex(&theme.red),
-            info: Rgba::from_hex(&theme.blue),
-            working: Rgba::from_hex(&theme.magenta),
-            attention: Rgba::from_hex(&theme.orange),
+            success: semantic(&theme.green),
+            warning: semantic(&theme.yellow),
+            danger: semantic(&theme.red),
+            info: semantic(&theme.blue),
+            working: semantic(&theme.magenta),
+            attention: semantic(&theme.orange),
             git_added,
-            git_modified: Rgba::from_hex(&theme.git_modified),
-            git_deleted: Rgba::from_hex(&theme.git_deleted),
-            git_renamed: Rgba::from_hex(&theme.git_renamed),
-            git_conflict: Rgba::from_hex(&theme.git_conflict),
+            git_modified: semantic(&theme.git_modified),
+            git_deleted: semantic(&theme.git_deleted),
+            git_renamed: semantic(&theme.git_renamed),
+            git_conflict: semantic(&theme.git_conflict),
             git_untracked: git_added.opacity(0.8),
             is_light,
         }
@@ -500,12 +527,16 @@ mod tests {
 
     #[test]
     fn all_builtin_themes_meet_wcag_aa_contrast() {
-        let names = crate::theme::available_themes();
-        assert_eq!(names.len(), 19, "expected all 19 built-in themes");
+        let names = crate::theme::builtin_theme_names();
+        assert!(!names.is_empty(), "expected built-in themes");
         for name in names {
-            let theme = crate::theme::builtin_theme(&name).unwrap();
+            let theme = crate::theme::builtin_theme(name).unwrap();
             for increase_contrast in [false, true] {
                 let p = ChromePalette::new(&theme, increase_contrast);
+                assert_ne!(
+                    p.overlay, p.content,
+                    "{name} (contrast={increase_contrast}): overlay must not collapse to content"
+                );
                 let surfaces = [
                     ("content", p.content),
                     ("panel", p.panel),
@@ -533,6 +564,34 @@ mod tests {
                     assert!(
                         tertiary >= 3.0,
                         "{name} (contrast={increase_contrast}): text_tertiary on {surface_name} is {tertiary:.2} < 3.0"
+                    );
+                    for (sem_name, sem_color) in [
+                        ("accent", p.accent),
+                        ("success", p.success),
+                        ("warning", p.warning),
+                        ("danger", p.danger),
+                        ("info", p.info),
+                        ("working", p.working),
+                        ("attention", p.attention),
+                        ("git_added", p.git_added),
+                        ("git_modified", p.git_modified),
+                        ("git_deleted", p.git_deleted),
+                        ("git_renamed", p.git_renamed),
+                        ("git_conflict", p.git_conflict),
+                    ] {
+                        let ratio = sem_color.contrast_ratio(surface);
+                        assert!(
+                            ratio >= 4.5,
+                            "{name} (contrast={increase_contrast}): {sem_name} on {surface_name} is {ratio:.2} < 4.5"
+                        );
+                    }
+                }
+                for (surface_name, surface) in [("content", p.content), ("panel", p.panel)] {
+                    let sel_bg = surface.mix(p.accent, p.selection_strong.a);
+                    let sel_ratio = p.text.contrast_ratio(sel_bg);
+                    assert!(
+                        sel_ratio >= 4.5,
+                        "{name} (contrast={increase_contrast}): text on selection_strong/{surface_name} is {sel_ratio:.2} < 4.5"
                     );
                 }
             }

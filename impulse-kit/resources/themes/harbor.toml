@@ -2,10 +2,10 @@
 # Cream content card floating on a blue-slate canvas; hue carries meaning:
 # copper = accent/time-pressure, indigo = interactive/syntax, red only for
 # danger, green only for success. Colors converted from the design's oklch
-# tokens to sRGB hex. Every text tone is audited to WCAG AA (>=4.5:1) against
-# BOTH the cream card and the slate canvas — the copper accent was deepened
-# from oklch(56%) so it also clears 4.5:1 as text on the canvas. Don't lighten
-# any text tone.
+# tokens to sRGB hex. Every text and palette tone is audited to WCAG AA
+# (>=4.5:1) against BOTH the cream card and the slate canvas — copper,
+# orange, and green were deepened so they also clear 4.5:1 as text on the
+# canvas and raised chrome. Don't lighten any text tone.
 name = "Harbor"
 variant = "light"
 
@@ -14,9 +14,9 @@ bg = "#f8fafd"      # card    oklch(98.5% 0.004 240)
 fg = "#222935"      # ink     oklch(28% 0.025 260)
 accent = "#924b1c"  # copper  oklch(~48% 0.12 52) — AA on card + canvas
 red = "#ac3131"     # danger  oklch(51% 0.16 25) — AA on card + canvas
-orange = "#9b4805"  # copper-deep oklch(50% 0.13 50)
+orange = "#944404"  # copper-deep oklch(~48% 0.13 50) — AA on card + canvas
 yellow = "#924b1c"  # copper  oklch(~48% 0.12 52)
-green = "#267b4c"   # success oklch(52% 0.11 155)
+green = "#0c6a3c"   # success oklch(~46% 0.11 155) — AA on card + canvas
 cyan = "#005366"    # teal    oklch(40% 0.09 215)
 blue = "#3959a6"    # indigo  oklch(48% 0.13 265)
 magenta = "#503975" # purple  oklch(40% 0.1 300)
@@ -45,15 +45,15 @@ keyword = "#503975"   # purple
 function = "#3959a6"  # indigo
 type = "#924b1c"      # copper
 string = "#095c34"    # success-text oklch(42% 0.1 155)
-number = "#9b4805"
-constant = "#9b4805"
+number = "#944404"
+constant = "#944404"
 comment = "#565f69"
 operator = "#005366"  # teal
 tag = "#a5292b"       # danger-text
 attribute = "#924b1c"
 variable = "#222935"
 delimiter = "#4d5662"
-escape = "#9b4805"
+escape = "#944404"
 regexp = "#a5292b"
 link = "#3959a6"
 
@@ -69,7 +69,7 @@ white = "#6c7278"        # oklch(55% 0.012 248) — 4.65:1 on the cream card
 bright_black = "#565f69" # faint
 bright_red = "#ac3131"
 bright_green = "#267b4c"
-bright_yellow = "#924b1c"  # same as yellow — the lighter copper fails 4.5:1
+bright_yellow = "#a75923"  # lighter copper oklch(55% 0.12 52) — 4.90:1 on the cream card
 bright_blue = "#4e71c0"    # oklch(56% 0.13 265)
 bright_magenta = "#674f8d" # oklch(48% 0.1 300)
 bright_cyan = "#006a7d"    # oklch(48% 0.09 215)

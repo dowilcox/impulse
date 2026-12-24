@@ -1,17 +1,17 @@
 {
   "bg": "#ffffff",
-  "blockquote_fg": "#69727c",
+  "blockquote_fg": "#5f6872",
   "border": "#eef0f3",
   "code_bg": "#f4f6f8",
   "code_font_family": "'JetBrains Mono', monospace",
   "fg": "#1f2328",
   "font_family": "Inter, system-ui, sans-serif",
   "heading": "#0a3069",
-  "hljs_comment": "#69727c",
+  "hljs_comment": "#5f6872",
   "hljs_function": "#0965d3",
-  "hljs_keyword": "#8250df",
-  "hljs_number": "#bc4c00",
-  "hljs_string": "#1a7f37",
-  "hljs_type": "#996700",
+  "hljs_keyword": "#7c49d8",
+  "hljs_number": "#b24700",
+  "hljs_string": "#0f7931",
+  "hljs_type": "#8e5f00",
   "link": "#0965d3"
 }
