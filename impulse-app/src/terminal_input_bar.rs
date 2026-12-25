@@ -994,58 +994,76 @@ impl TerminalView {
         } else {
             "Run a command…".into()
         };
-        let cwd = self.cwd_option();
-        let lookup = self.lookup.clone();
         // A pasted script shows up to 30% of the window before it scrolls.
         let max_lines = (((window.viewport_size().height * 0.3) / line_height).floor() as usize)
             .clamp(MIN_EDITOR_LINES, MAX_EDITOR_LINES);
-        if self.editor.read(cx).masked != password {
+        let (masked_changed, needs_editor_sync) = {
+            let editor = self.editor.read(cx);
+            let cwd_ref = (!self.cwd.is_empty()).then_some(self.cwd.as_str());
+            let masked_changed = editor.masked != password;
+            let needs_sync = editor.placeholder != placeholder
+                || masked_changed
+                || editor.font != font
+                || editor.font_size != font_size
+                || editor.fixed_line_height != Some(line_height)
+                || editor.max_lines != max_lines
+                || (running && editor.suggestion.is_some())
+                || editor.lookup.as_ref().map(|(_, c)| c.as_deref()) != Some(cwd_ref);
+            (masked_changed, needs_sync)
+        };
+        if masked_changed {
             self.bar.history_index = None;
             self.bar.saved_draft.clear();
             self.bar.completions.clear();
             self.bar.completion_span = None;
         }
-        self.editor.update(cx, |editor, cx| {
-            let mut changed = false;
-            if editor.placeholder != placeholder {
-                editor.placeholder = placeholder;
-                changed = true;
-            }
-            if editor.masked != password {
-                // Swift drops the draft on both flips: a half-typed command
-                // mustn't go out as the password, nor a half-typed password
-                // show in plain text (or come back with Undo).
-                editor.masked = password;
-                editor.reset(cx);
-                changed = true;
-            }
-            if editor.font != font
-                || editor.font_size != font_size
-                || editor.fixed_line_height != Some(line_height)
-            {
-                editor.font = font;
-                editor.font_size = font_size;
-                editor.fixed_line_height = Some(line_height);
-                changed = true;
-            }
-            if editor.max_lines != max_lines {
-                editor.max_lines = max_lines;
-                changed = true;
-            }
-            if running && editor.suggestion.is_some() {
-                editor.suggestion = None;
-                changed = true;
-            }
-            if editor.lookup.as_ref().map(|(_, c)| c) != Some(&cwd) {
-                editor.lookup = Some((lookup, cwd));
-            }
-            if changed {
-                cx.notify();
-            }
-        });
+        if needs_editor_sync {
+            let cwd = self.cwd_option();
+            let lookup = self.lookup.clone();
+            self.editor.update(cx, |editor, cx| {
+                let mut changed = false;
+                if editor.placeholder != placeholder {
+                    editor.placeholder = placeholder;
+                    changed = true;
+                }
+                if editor.masked != password {
+                    // Swift drops the draft on both flips: a half-typed command
+                    // mustn't go out as the password, nor a half-typed password
+                    // show in plain text (or come back with Undo).
+                    editor.masked = password;
+                    editor.reset(cx);
+                    changed = true;
+                }
+                if editor.font != font
+                    || editor.font_size != font_size
+                    || editor.fixed_line_height != Some(line_height)
+                {
+                    editor.font = font;
+                    editor.font_size = font_size;
+                    editor.fixed_line_height = Some(line_height);
+                    changed = true;
+                }
+                if editor.max_lines != max_lines {
+                    editor.max_lines = max_lines;
+                    changed = true;
+                }
+                if running && editor.suggestion.is_some() {
+                    editor.suggestion = None;
+                    changed = true;
+                }
+                if editor.lookup.as_ref().map(|(_, c)| c) != Some(&cwd) {
+                    editor.lookup = Some((lookup, cwd));
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        }
 
-        let text_empty = self.editor.read(cx).text().is_empty();
-        let text_lines = self.editor.read(cx).text().trim_end().lines().count();
+        let (text_empty, text_lines) = {
+            let text = self.editor.read(cx).text();
+            (text.is_empty(), text.trim_end().lines().count())
+        };
         let p = &self.palette;
         let width = self.bar.width.clone();
         let chip_row = self.chip_row(cx);
@@ -1276,8 +1294,7 @@ impl TerminalView {
     /// (in `"divergent"` with no differences or `"hidden"`), so the history
     /// button moves inline beside the input box.
     fn chip_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mode = SettingsStore::get(cx).terminal_input_chips.clone();
-        if mode == "hidden" {
+        if SettingsStore::get(cx).terminal_input_chips == "hidden" {
             return None;
         }
         let p = &self.palette;
@@ -1291,8 +1308,9 @@ impl TerminalView {
             .flatten()
             .filter(|r| r.changed > 0);
         let diff = review.as_ref().map(|r| (r.changed, r.added, r.removed));
+        let mode = &SettingsStore::get(cx).terminal_input_chips;
         let (show_shell, show_cwd, show_branch, show_diff, show_exit) = chip_visibility(
-            &mode,
+            mode,
             &self.shell_name,
             &self.cwd,
             self.branch.as_deref(),
@@ -1664,26 +1682,9 @@ pub fn command_text(command: &str) -> Option<String> {
     })
 }
 
-/// The prompt mark: SF Symbols' chevron.right at 12 points semibold, about
-/// 6.5 by 10.5 with a 2pt line (Lucide's at that size is thinner).
+/// The prompt mark: Lucide's `chevron-right` at 14pt, cached in the SVG sprite atlas.
 fn prompt_chevron(color: KitRgba) -> AnyElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds: gpui_kit::Bounds<Pixels>, _, window, _| {
-            let at = |x: f32, y: f32| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
-            let mut path = gpui_kit::PathBuilder::stroke(px(2.));
-            path.move_to(at(1.2, 1.25));
-            path.line_to(at(5.7, 5.5));
-            path.line_to(at(1.2, 9.75));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, hsla(color));
-            }
-        },
-    )
-    .w(px(7.))
-    .h(px(11.))
-    .flex_none()
-    .into_any_element()
+    crate::workbench_chrome::icon("chevron-right", 14., color).into_any_element()
 }
 
 /// A line as the Return key would end it (`TerminalTab.typedLine`): every

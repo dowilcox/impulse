@@ -69,10 +69,18 @@ pub(crate) fn get() -> &'static Resources {
 /// (`icons/<name>.svg`). They're compiled in, so no install step has to
 /// copy them, and they live apart from `vendor/lucide/`, which
 /// `scripts/vendor-lucide.sh` writes.
-const OWN_ICONS: [(&str, &[u8]); 2] = [
+const OWN_ICONS: [(&str, &[u8]); 4] = [
     (
         "flag-checkered.svg",
         include_bytes!("../../assets/icons/impulse/flag-checkered.svg"),
+    ),
+    (
+        "progress-arc.svg",
+        include_bytes!("../../assets/icons/impulse/progress-arc.svg"),
+    ),
+    (
+        "spinner-spokes.svg",
+        include_bytes!("../../assets/icons/impulse/spinner-spokes.svg"),
     ),
     (
         "symbol-variable.svg",
@@ -86,4 +94,22 @@ pub(crate) fn own_icon(file: &str) -> Option<&'static [u8]> {
         .iter()
         .find(|(name, _)| *name == file)
         .map(|(_, svg)| *svg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_icons_include_progress_arc_and_spinner_spokes() {
+        for name in ["progress-arc.svg", "spinner-spokes.svg"] {
+            let bytes = own_icon(name).unwrap_or_else(|| panic!("missing {name}"));
+            let svg = std::str::from_utf8(bytes).expect("valid utf-8 svg");
+            assert!(svg.contains("<svg"), "{name} should contain <svg");
+            assert!(
+                svg.contains(r#"viewBox="0 0 24 24""#),
+                "{name} should declare a 24x24 viewBox"
+            );
+        }
+    }
 }

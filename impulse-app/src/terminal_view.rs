@@ -1222,6 +1222,16 @@ impl TerminalView {
         self.backend.transcript(max_rows, true)
     }
 
+    /// Title shown in window chrome: strips leading/trailing animated TUI
+    /// spinner glyphs when a recognized coding agent owns the terminal.
+    pub(crate) fn chrome_title(&self) -> &str {
+        if self.agent.agent.is_some() {
+            strip_agent_title_spinners(&self.title)
+        } else {
+            &self.title
+        }
+    }
+
     /// The shell waits at its prompt in the foreground, so a command typed
     /// into it reaches the shell and not a running program (Swift's
     /// `isAtPrompt`). Without shell integration commands aren't marked;
@@ -1233,12 +1243,13 @@ impl TerminalView {
     pub(crate) fn chrome_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.title.hash(&mut hasher);
+        self.chrome_title().hash(&mut hasher);
         self.cwd.hash(&mut hasher);
         self.takes_grid().hash(&mut hasher);
         self.command_running.hash(&mut hasher);
         self.at_prompt().hash(&mut hasher);
-        format!("{:?}{:?}", self.progress, self.session_status).hash(&mut hasher);
+        hash_progress(&self.progress, &mut hasher);
+        self.session_status.hash(&mut hasher);
         self.agent.agent.hash(&mut hasher);
         self.agent.machine.state().hash(&mut hasher);
         self.agent.needs_attention.hash(&mut hasher);
@@ -1322,8 +1333,12 @@ impl TerminalView {
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for event in self.backend.poll_events() {
-            // Output alone is damage below, or a frame has drawn it.
-            changed |= !matches!(event, TerminalEvent::Wakeup);
+            // Output alone is damage below, or a frame has drawn it; pure
+            // spinner-only title ticks on an agent don't dirty the grid.
+            changed |= !matches!(
+                event,
+                TerminalEvent::Wakeup | TerminalEvent::TitleChanged(_)
+            );
             self.agent_observe(&event, cx);
             match event {
                 TerminalEvent::CwdChanged(path) => {
@@ -1371,6 +1386,13 @@ impl TerminalView {
                 TerminalEvent::ShellNames(names) => self.lookup.set_names(names),
                 TerminalEvent::ShellPath(path) => self.lookup.set_path(&path),
                 TerminalEvent::TitleChanged(title) => {
+                    let shown_changed = if self.agent.agent.is_some() {
+                        strip_agent_title_spinners(&self.title)
+                            != strip_agent_title_spinners(&title)
+                    } else {
+                        self.title != title
+                    };
+                    changed |= shown_changed;
                     self.title = title;
                     cx.emit(TerminalViewEvent::TitleChanged);
                 }
@@ -4342,8 +4364,7 @@ impl TerminalView {
         // For screen readers (Swift's renderer is an accessible read-only
         // text area): the screen's lines, worked out only while assistive
         // technology is attached.
-        let screen_text = window
-            .is_a11y_active()
+        let screen_text = crate::display_options::screen_reader_active(window)
             .then(|| self.grid_now())
             .flatten()
             .map(|grid| {
@@ -4354,7 +4375,7 @@ impl TerminalView {
         div()
             .id("terminal")
             .role(gpui_kit::Role::Terminal)
-            .aria_label(format!("Terminal, {}", self.title))
+            .aria_label(format!("Terminal, {}", self.chrome_title()))
             .when_some(screen_text, |d, text| d.aria_value(text))
             .track_focus(&self.focus)
             .relative()
@@ -4696,10 +4717,64 @@ impl gpui_kit::Focusable for TerminalView {
     }
 }
 
+/// Whether `c` is an animated TUI spinner glyph commonly placed in terminal
+/// window titles by coding agents (Braille, quadrant/arc/clock, star/dot).
+/// ASCII `/`, `-`, `\`, and `.` are intentionally excluded so file paths and
+/// `...` ellipses are never stripped.
+pub(crate) fn is_title_spinner_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2800}'..='\u{28FF}'
+            | '\u{25D0}'..='\u{25D3}'
+            | '\u{25DC}'..='\u{25DF}'
+            | '\u{25F0}'..='\u{25F7}'
+            | '✳'
+            | '✽'
+            | '✶'
+            | '✢'
+            | '✻'
+            | '✼'
+            | '❇'
+            | '✦'
+            | '✧'
+            | '∗'
+            | '·'
+    )
+}
+
+/// Strip leading and trailing whitespace and animated spinner glyphs from an
+/// agent terminal's title without allocating.
+pub(crate) fn strip_agent_title_spinners(title: &str) -> &str {
+    title.trim_matches(|c: char| c.is_whitespace() || is_title_spinner_glyph(c))
+}
+
+/// Hash an optional OSC 9;4 progress value without heap allocation.
+pub(crate) fn hash_progress<H: std::hash::Hasher>(
+    progress: &Option<(impulse_terminal::osc_scanner::ProgressState, Option<u8>)>,
+    hasher: &mut H,
+) {
+    use impulse_terminal::osc_scanner::ProgressState;
+    use std::hash::Hash as _;
+    match progress {
+        None => 0u8.hash(hasher),
+        Some((state, percent)) => {
+            let tag = match state {
+                ProgressState::Hidden => 1u8,
+                ProgressState::Normal => 2u8,
+                ProgressState::Error => 3u8,
+                ProgressState::Indeterminate => 4u8,
+                ProgressState::Paused => 5u8,
+            };
+            tag.hash(hasher);
+            percent.hash(hasher);
+        }
+    }
+}
+
 /// A program's status (iTerm2's OSC 21337, the Swift
 /// `TerminalSessionStatus`): its text, the indicator's and the status's
 /// colors (`#RRGGBB`) and a detail.
-#[derive(Clone, Default, PartialEq, Debug)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct SessionStatus {
     pub status: String,
     pub indicator: Option<String>,
@@ -5405,6 +5480,54 @@ mod text_tests {
                 text.contrast_ratio(cursor)
             );
         }
+    }
+
+    #[test]
+    fn strip_agent_title_spinners_handles_agent_tuis_and_preserves_paths() {
+        // Claude Code quadrant, star, and middle-dot spinners stabilize to the task title.
+        for prefix in [
+            "◐", "◓", "◑", "◒", "✳", "✽", "✶", "✢", "✻", "✼", "❇", "✦", "✧", "∗", "·",
+        ] {
+            let raw = format!("{prefix} Fix GPU rendering");
+            assert_eq!(strip_agent_title_spinners(&raw), "Fix GPU rendering");
+        }
+        // Arc and clock spinners.
+        for prefix in ["◜", "◝", "◞", "◟", "◰", "◴", "◷"] {
+            let raw = format!("{prefix} Thinking");
+            assert_eq!(strip_agent_title_spinners(&raw), "Thinking");
+        }
+        // Gemini CLI / Codex / Pi Braille spinners (including blank Braille U+2800).
+        for prefix in [
+            "\u{2800}", "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠿",
+        ] {
+            let raw = format!(" {prefix} Refactor chrome parts ");
+            assert_eq!(strip_agent_title_spinners(&raw), "Refactor chrome parts");
+        }
+        // Trailing spinners.
+        assert_eq!(
+            strip_agent_title_spinners("Running tests ⠋"),
+            "Running tests"
+        );
+        assert_eq!(
+            strip_agent_title_spinners("◐ Compiling crate ◓"),
+            "Compiling crate"
+        );
+        // File paths, hyphens, slashes, backslashes, and ASCII ellipses are untouched.
+        assert_eq!(
+            strip_agent_title_spinners("/home/user/foo-bar..."),
+            "/home/user/foo-bar..."
+        );
+        assert_eq!(
+            strip_agent_title_spinners(r"C:\src\foo-bar\main.rs"),
+            r"C:\src\foo-bar\main.rs"
+        );
+        assert_eq!(
+            strip_agent_title_spinners("✳ /home/user/foo-bar..."),
+            "/home/user/foo-bar..."
+        );
+        // Pure-spinner titles collapse cleanly to empty string.
+        assert_eq!(strip_agent_title_spinners("⠋"), "");
+        assert_eq!(strip_agent_title_spinners("  ◐ ✳ \u{2800}  "), "");
     }
 }
 

@@ -94,14 +94,15 @@ impl Render for RingLayer {
                 let turn = crate::agent_views::ring_turn();
                 for part in parts {
                     for ring in part.read(cx).rings.borrow().iter() {
-                        window.with_content_mask(Some(ring.mask.clone()), |window| {
-                            super::paint_ring(
+                        window.with_content_mask(Some(ring.mask), |window| {
+                            super::paint_ring_in(
                                 ring.bounds,
                                 None,
                                 ring.color,
                                 ring.line_width,
                                 turn,
                                 window,
+                                cx,
                             )
                         });
                     }
@@ -204,7 +205,7 @@ pub(crate) fn kept<V: Render>(
     style: StyleRefinement,
     window: &Window,
 ) -> AnyElement {
-    if window.is_a11y_active() || overlay_shown(window) {
+    if crate::display_options::screen_reader_active(window) || overlay_shown(window) {
         let mut place: Div = div();
         *place.style() = style;
         return place.child(view.clone()).into_any_element();
@@ -220,6 +221,53 @@ fn overlay_shown(window: &Window) -> bool {
 #[cfg(not(debug_assertions))]
 fn overlay_shown(_: &Window) -> bool {
     false
+}
+
+/// Zero-allocation snapshot of what the chrome parts show of a terminal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TerminalFollowKey {
+    chrome_key: u64,
+    cwd_hash: u64,
+    workspace_key: u64,
+    window_agent_key: u64,
+}
+
+impl TerminalFollowKey {
+    fn of(t: &crate::terminal_view::TerminalView) -> Self {
+        let cwd_hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            t.cwd.hash(&mut hasher);
+            hasher.finish()
+        };
+        let workspace_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            crate::terminal_view::hash_progress(&t.progress, &mut hasher);
+            t.agent.needs_attention.hash(&mut hasher);
+            t.agent.agent.hash(&mut hasher);
+            t.agent.machine.state().hash(&mut hasher);
+            t.agent.subagents.revision().hash(&mut hasher);
+            hasher.finish()
+        };
+        let window_agent_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (
+                &t.agent.agent,
+                t.agent.machine.state(),
+                t.agent.machine.since(),
+                t.agent.needs_attention,
+                &t.agent.status_message,
+                t.agent.subagents.revision(),
+            )
+                .hash(&mut hasher);
+            hasher.finish()
+        };
+        Self {
+            chrome_key: t.chrome_key(),
+            cwd_hash,
+            workspace_key,
+            window_agent_key,
+        }
+    }
 }
 
 impl Workbench {
@@ -293,6 +341,62 @@ impl Workbench {
             if shown != now {
                 shown = now;
                 cx.notify();
+            }
+        })
+        .detach();
+    }
+
+    /// Selective chrome-part invalidation for a terminal: avoids heap
+    /// allocations on terminal notifications and refreshes only the chrome
+    /// parts whose displayed state actually changed.
+    pub(crate) fn follow_terminal(
+        terminal: &Entity<crate::terminal_view::TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut shown = Some(TerminalFollowKey::of(terminal.read(cx)));
+        cx.observe(terminal, move |workbench, terminal, cx| {
+            let now = TerminalFollowKey::of(terminal.read(cx));
+            if shown.as_ref() == Some(&now) {
+                return;
+            }
+            let prev = shown.replace(now);
+            let ws_index = workbench.workspaces.iter().position(|ws| {
+                ws.all_surfaces().any(|s| {
+                    s.terminal()
+                        .is_some_and(|t| t.entity_id() == terminal.entity_id())
+                })
+            });
+            let in_active_ws = ws_index == Some(workbench.active);
+            let agent_changed = prev
+                .as_ref()
+                .is_none_or(|p| p.window_agent_key != now.window_agent_key);
+            let ws_row_changed = prev
+                .as_ref()
+                .is_none_or(|p| p.workspace_key != now.workspace_key);
+            let cwd_changed = prev.as_ref().is_none_or(|p| p.cwd_hash != now.cwd_hash);
+            if in_active_ws || agent_changed || workbench.inbox_shown.get() {
+                workbench.refresh_part(Part::Titlebar, cx);
+            }
+            if ws_row_changed
+                || ws_index.is_some_and(|idx| {
+                    workbench.workspaces[idx].expanded
+                        || (idx == workbench.active
+                            && crate::settings_store::SettingsStore::get(cx).sidebar_tabs)
+                })
+            {
+                workbench.refresh_part(Part::Workspaces, cx);
+            }
+            if cwd_changed
+                && workbench
+                    .focused_surface()
+                    .and_then(crate::workspace::Surface::terminal)
+                    .is_some_and(|f| f.entity_id() == terminal.entity_id())
+            {
+                workbench.refresh_part(Part::StatusBar, cx);
+                if workbench.workspace().kind == crate::workspace::Kind::Scratch {
+                    workbench.refresh_part(Part::PanelHeader, cx);
+                    workbench.refresh_part(Part::Panel, cx);
+                }
             }
         })
         .detach();
