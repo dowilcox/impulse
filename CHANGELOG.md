@@ -4,7 +4,7 @@ All notable changes to Impulse are documented in this file.
 
 ## Unreleased
 
-A major upgrade to themes and appearance, unified Agent Activity and Agents menu, hook-driven agent lifecycle tooling, and GPU rendering performance.
+A major upgrade to themes and appearance, unified Agent Activity and Agents menu, native Mermaid diagrams in Markdown preview, hook-driven agent lifecycle tooling, and GPU rendering performance.
 
 ### Improvements
 
@@ -17,6 +17,7 @@ A major upgrade to themes and appearance, unified Agent Activity and Agents menu
 - **Answer goes to the question**: a blocked agent says what it asks in its row, and **Answer** (A) takes you to its terminal with the keyboard there, from the menu as well.
 - **Clear messages**: hides finished messages, also after a restart, without deleting replies agents may still read. Replies saved for archived tasks are hidden by themselves; Z shows everything.
 - **Hook-driven lifecycle notifications and MCP event tools**: parent agents now receive automatic lifecycle notes (`agent_task_notifications`) when child tasks finish silently, fail, ask for permission, reach Ready to finish, or exit, backed by a 500-event ring buffer, `last-turn.json` persistence, Claude Code `PermissionRequest` / `SessionEnd` hooks, symmetric `followers ∪ WaitGraph` cycle detection, and the new `subscribe_task` / `poll_agent_events` MCP tools (`impulse tasks subscribe` and `impulse tasks events`).
+- **Native Mermaid diagrams in Markdown preview**: fenced ` ```mermaid ` blocks (`flowchart`/`graph`, `sequenceDiagram`, `stateDiagram`/`stateDiagram-v2`, `classDiagram`, `erDiagram`, `pie`, and `gantt`) now render natively offline in Rust as theme-aware SVGs rasterized off the main thread, with a **Source** toggle to inspect the raw code, automatic dark/light theme updates, and clean fallback to the code block on unsupported or invalid syntax.
 - **GPU rendering and power optimizations**: replaced per-frame path tessellation for progress rings and terminal rounded box-drawing corners with device-pixel-snapped quads and rotated SVG atlas sprites, scoped terminal chrome invalidation to only affected parts, gated Linux AccessKit de-caching on screen-reader status (failing open when probes are unavailable), and unified spinner ticks onto a shared clock that pauses in background windows, when Reduce Motion is on, or when no working ring is visible.
 
 ### Changes
@@ -33,6 +34,7 @@ A major upgrade to themes and appearance, unified Agent Activity and Agents menu
 - In a narrow window the titlebar's search field is only its icon, so it no longer pushes the window's own buttons out on Linux.
 - On Linux, where Impulse draws the window's frame, a signature's popup at the window's right edge is no longer cut off, and a tall Workspaces section or New Task sheet keeps to the window's height.
 - Reviewing a turn still running no longer lists files that were untracked before it began as deleted, while preserving rename detection, staged `Added` status, and force-added ignored files.
+- Fixed rounded corners and selection rings in Settings ▸ Appearance so the specimen card's header and ANSI footer strips sit flush inside its rounded border and active slot cards/theme pills draw crisp concentric selection halos.
 
 ## 1.9.0
 
