@@ -57,10 +57,8 @@ impl AgentCounts {
             Some(AgentNeed::Blocked) => self.blocked += 1,
             Some(AgentNeed::HeldMessages) => self.held += 1,
             None if state == AgentState::Done => self.finished += 1,
+            None if state == AgentState::Working => self.working += 1,
             None => {}
-        }
-        if state == AgentState::Working {
-            self.working += 1;
         }
     }
 
@@ -142,6 +140,15 @@ mod tests {
         assert_eq!(counts.needs_you(), 1);
         assert_eq!((counts.blocked, counts.held), (1, 0));
         assert_eq!(agent_need(AgentState::Exited, true), None);
+
+        // Working while holding messages counts once under needs_you, not
+        // also under working.
+        let mut working_held = AgentCounts::default();
+        working_held.add_agent(AgentState::Working, true);
+        assert_eq!(working_held.agents, 1);
+        assert_eq!(working_held.needs_you(), 1);
+        assert_eq!((working_held.held, working_held.working), (1, 0));
+        assert_eq!(working_held.summary().as_deref(), Some("1 needs you"));
     }
 
     #[test]

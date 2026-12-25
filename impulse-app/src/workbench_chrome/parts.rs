@@ -11,7 +11,7 @@
 //! `follow` for a pane's view, observers for the stores, and
 //! `sync_chrome` for what is only known as a frame is drawn.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 
@@ -41,6 +41,9 @@ pub(crate) struct ChromePart {
     workbench: WeakEntity<Workbench>,
     /// Where it shows working rings, as last drawn.
     rings: Rings,
+    /// Shared with `ChromeParts` so `Workbench::has_chrome_rings` never
+    /// re-entrantly borrows the `ChromePart` entity during its own render.
+    has_rings: Rc<Cell<bool>>,
 }
 
 /// A working ring's place in a part: the part only notes it, and
@@ -56,14 +59,20 @@ struct Ring {
 type Rings = Rc<RefCell<Vec<Ring>>>;
 
 thread_local! {
-    /// The rings of the part whose elements are being made.
-    static MAKING: RefCell<Option<Rings>> = const { RefCell::new(None) };
+    /// The rings of the part whose elements are being made, plus whether any
+    /// `ring_place` was emitted during the current `ChromePart::render`.
+    static MAKING: RefCell<Option<(Rings, bool)>> = const { RefCell::new(None) };
 }
 
 /// The place of a working ring in the part being drawn, or `None` outside
 /// one (a popover, a pane), where the ring is painted with what's around it.
 pub(crate) fn ring_place(size: f32, line_width: f32, color: KitRgba) -> Option<AnyElement> {
-    let rings = MAKING.with(|m| m.borrow().clone())?;
+    let rings = MAKING.with(|m| {
+        let mut guard = m.borrow_mut();
+        let (rings, any) = guard.as_mut()?;
+        *any = true;
+        Some(rings.clone())
+    })?;
     let place = gpui_kit::canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -120,11 +129,18 @@ impl Render for ChromePart {
         // GPUI draws a kept view once the root's render has returned, so
         // the workbench is free.
         self.rings = Default::default();
-        MAKING.with(|m| *m.borrow_mut() = Some(self.rings.clone()));
+        self.has_rings.set(false);
+        MAKING.with(|m| *m.borrow_mut() = Some((self.rings.clone(), false)));
         let drawn = self
             .workbench
             .update(cx, |workbench, cx| workbench.draw_part(part, window, cx));
-        MAKING.with(|m| *m.borrow_mut() = None);
+        let any_rings = MAKING.with(|m| m.borrow_mut().take().is_some_and(|(_, any)| any));
+        self.has_rings.set(any_rings);
+        if any_rings {
+            let _ = self
+                .workbench
+                .update(cx, |workbench, cx| workbench.start_spinner(window, cx));
+        }
         div().size_full().flex().flex_col().children(drawn.ok())
     }
 }
@@ -136,6 +152,8 @@ pub(crate) struct ChromeParts {
     panel_header: Entity<ChromePart>,
     panel: Entity<ChromePart>,
     status_bar: Entity<ChromePart>,
+    titlebar_has_rings: Rc<Cell<bool>>,
+    workspaces_has_rings: Rc<Cell<bool>>,
     rings: Entity<RingLayer>,
     /// What `sync_chrome` last saw.
     seen: Option<Seen>,
@@ -164,20 +182,25 @@ struct Seen {
 impl ChromeParts {
     pub(crate) fn new(cx: &mut Context<Workbench>) -> Self {
         let workbench = cx.weak_entity();
-        let mut part = |part| {
+        let mut part = |part, has_rings: Rc<Cell<bool>>| {
             let workbench = workbench.clone();
             cx.new(|_| ChromePart {
                 part,
                 workbench,
                 rings: Default::default(),
+                has_rings,
             })
         };
+        let titlebar_has_rings = Rc::new(Cell::new(false));
+        let workspaces_has_rings = Rc::new(Cell::new(false));
         ChromeParts {
-            titlebar: part(Part::Titlebar),
-            workspaces: part(Part::Workspaces),
-            panel_header: part(Part::PanelHeader),
-            panel: part(Part::Panel),
-            status_bar: part(Part::StatusBar),
+            titlebar: part(Part::Titlebar, titlebar_has_rings.clone()),
+            workspaces: part(Part::Workspaces, workspaces_has_rings.clone()),
+            panel_header: part(Part::PanelHeader, Rc::new(Cell::new(false))),
+            panel: part(Part::Panel, Rc::new(Cell::new(false))),
+            status_bar: part(Part::StatusBar, Rc::new(Cell::new(false))),
+            titlebar_has_rings,
+            workspaces_has_rings,
             rings: cx.new(|_| RingLayer { parts: Vec::new() }),
             seen: None,
             editor: None,
@@ -224,11 +247,17 @@ fn overlay_shown(_: &Window) -> bool {
 }
 
 /// Zero-allocation snapshot of what the chrome parts show of a terminal.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TerminalFollowKey {
-    chrome_key: u64,
+    /// Tab-displayed fields (`chrome_title`, `takes_grid`, `progress`,
+    /// `session_status`, `agent`, `state`, `needs_attention`).
+    tab_key: u64,
+    /// Terminal working directory (shown in `StatusBar` and Scratch `Panel`).
     cwd_hash: u64,
+    /// Workspace-row fields (`progress`, `needs_attention`, `agent`, `state`,
+    /// `has_running_subagent`).
     workspace_key: u64,
+    /// Window-level agent summary (`agents_button` in `Titlebar`).
     window_agent_key: u64,
 }
 
@@ -239,33 +268,60 @@ impl TerminalFollowKey {
             t.cwd.hash(&mut hasher);
             hasher.finish()
         };
+        let has_running_subagent = t.agent.subagents.running_count() > 0;
         let workspace_key = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             crate::terminal_view::hash_progress(&t.progress, &mut hasher);
             t.agent.needs_attention.hash(&mut hasher);
             t.agent.agent.hash(&mut hasher);
             t.agent.machine.state().hash(&mut hasher);
-            t.agent.subagents.revision().hash(&mut hasher);
+            has_running_subagent.hash(&mut hasher);
             hasher.finish()
         };
         let window_agent_key = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (
-                &t.agent.agent,
-                t.agent.machine.state(),
-                t.agent.machine.since(),
-                t.agent.needs_attention,
-                &t.agent.status_message,
-                t.agent.subagents.revision(),
-            )
-                .hash(&mut hasher);
+            (&t.agent.agent, t.agent.machine.state()).hash(&mut hasher);
             hasher.finish()
         };
         Self {
-            chrome_key: t.chrome_key(),
+            tab_key: t.chrome_key(),
             cwd_hash,
             workspace_key,
             window_agent_key,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TerminalChromeRefresh {
+    titlebar: bool,
+    workspaces: bool,
+    status_bar: bool,
+    scratch_panel: bool,
+}
+
+impl TerminalChromeRefresh {
+    fn for_change(
+        prev: Option<TerminalFollowKey>,
+        now: TerminalFollowKey,
+        in_active_ws: bool,
+        tabs_in_sidebar: bool,
+        ws_tabs_visible_in_sidebar: bool,
+        is_focused_terminal: bool,
+        is_scratch_workspace: bool,
+    ) -> Self {
+        if prev == Some(now) {
+            return Self::default();
+        }
+        let tab_changed = prev.is_none_or(|p| p.tab_key != now.tab_key);
+        let agent_changed = prev.is_none_or(|p| p.window_agent_key != now.window_agent_key);
+        let ws_row_changed = prev.is_none_or(|p| p.workspace_key != now.workspace_key);
+        let cwd_changed = prev.is_none_or(|p| p.cwd_hash != now.cwd_hash);
+        Self {
+            titlebar: agent_changed || (tab_changed && in_active_ws && !tabs_in_sidebar),
+            workspaces: ws_row_changed || (tab_changed && ws_tabs_visible_in_sidebar),
+            status_bar: cwd_changed && is_focused_terminal,
+            scratch_panel: cwd_changed && is_focused_terminal && is_scratch_workspace,
         }
     }
 }
@@ -279,6 +335,13 @@ impl Workbench {
         window: &Window,
     ) -> AnyElement {
         kept(self.parts.part(part), place(Default::default()), window)
+    }
+
+    /// Whether any chrome part currently shown by `RingLayer` has working rings
+    /// on screen.
+    pub(crate) fn has_chrome_rings(&self) -> bool {
+        self.parts.titlebar_has_rings.get()
+            || (self.sidebar_shown && self.parts.workspaces_has_rings.get())
     }
 
     /// The working rings of the titlebar and the workspaces' rows, drawn
@@ -353,7 +416,7 @@ impl Workbench {
         let mut shown = Some(TerminalFollowKey::of(terminal.read(cx)));
         cx.observe(terminal, move |workbench, terminal, cx| {
             let now = TerminalFollowKey::of(terminal.read(cx));
-            if shown.as_ref() == Some(&now) {
+            if shown == Some(now) {
                 return;
             }
             let prev = shown.replace(now);
@@ -364,36 +427,37 @@ impl Workbench {
                 })
             });
             let in_active_ws = ws_index == Some(workbench.active);
-            let agent_changed = prev
-                .as_ref()
-                .is_none_or(|p| p.window_agent_key != now.window_agent_key);
-            let ws_row_changed = prev
-                .as_ref()
-                .is_none_or(|p| p.workspace_key != now.workspace_key);
-            let cwd_changed = prev.as_ref().is_none_or(|p| p.cwd_hash != now.cwd_hash);
-            if in_active_ws || agent_changed {
+            let tabs_in_sidebar = workbench.tabs_in_sidebar(cx);
+            let ws_tabs_visible_in_sidebar = ws_index.is_some_and(|idx| {
+                workbench.workspaces[idx].expanded || (idx == workbench.active && tabs_in_sidebar)
+            });
+            let is_focused_terminal = workbench
+                .focused_surface()
+                .and_then(crate::workspace::Surface::terminal)
+                .is_some_and(|f| f.entity_id() == terminal.entity_id());
+            let is_scratch_workspace =
+                workbench.workspace().kind == crate::workspace::Kind::Scratch;
+            let refresh = TerminalChromeRefresh::for_change(
+                prev,
+                now,
+                in_active_ws,
+                tabs_in_sidebar,
+                ws_tabs_visible_in_sidebar,
+                is_focused_terminal,
+                is_scratch_workspace,
+            );
+            if refresh.titlebar {
                 workbench.refresh_part(Part::Titlebar, cx);
             }
-            if ws_row_changed
-                || ws_index.is_some_and(|idx| {
-                    workbench.workspaces[idx].expanded
-                        || (idx == workbench.active
-                            && crate::settings_store::SettingsStore::get(cx).sidebar_tabs)
-                })
-            {
+            if refresh.workspaces {
                 workbench.refresh_part(Part::Workspaces, cx);
             }
-            if cwd_changed
-                && workbench
-                    .focused_surface()
-                    .and_then(crate::workspace::Surface::terminal)
-                    .is_some_and(|f| f.entity_id() == terminal.entity_id())
-            {
+            if refresh.status_bar {
                 workbench.refresh_part(Part::StatusBar, cx);
-                if workbench.workspace().kind == crate::workspace::Kind::Scratch {
-                    workbench.refresh_part(Part::PanelHeader, cx);
-                    workbench.refresh_part(Part::Panel, cx);
-                }
+            }
+            if refresh.scratch_panel {
+                workbench.refresh_part(Part::PanelHeader, cx);
+                workbench.refresh_part(Part::Panel, cx);
             }
         })
         .detach();
@@ -554,5 +618,131 @@ impl Workbench {
     /// A part of its own height, the width of what it's in.
     pub(crate) fn bar(&self, part: Part, height: f32, window: &Window) -> AnyElement {
         self.chrome_part(part, |s| s.w_full().flex_none().h(px(height)), window)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TerminalChromeRefresh, TerminalFollowKey};
+
+    fn base_key() -> TerminalFollowKey {
+        TerminalFollowKey {
+            tab_key: 1,
+            cwd_hash: 2,
+            workspace_key: 3,
+            window_agent_key: 4,
+        }
+    }
+
+    #[test]
+    fn unchanged_key_refreshes_nothing() {
+        let k = base_key();
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(k), k, true, false, true, true, true),
+            TerminalChromeRefresh::default()
+        );
+    }
+
+    #[test]
+    fn cwd_only_change_never_refreshes_titlebar_or_workspaces() {
+        let prev = base_key();
+        let next = TerminalFollowKey {
+            cwd_hash: 99,
+            ..prev
+        };
+        // Focused terminal in folder workspace: only StatusBar refreshes.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, true, true, false),
+            TerminalChromeRefresh {
+                status_bar: true,
+                ..Default::default()
+            }
+        );
+        // Focused terminal in Scratch workspace: StatusBar + Scratch panel refresh.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, true, true, true),
+            TerminalChromeRefresh {
+                status_bar: true,
+                scratch_panel: true,
+                ..Default::default()
+            }
+        );
+        // Unfocused terminal: nothing refreshes.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, true, false, true),
+            TerminalChromeRefresh::default()
+        );
+    }
+
+    #[test]
+    fn tab_only_change_skips_titlebar_when_tabs_in_sidebar() {
+        let prev = base_key();
+        let next = TerminalFollowKey {
+            tab_key: 42,
+            ..prev
+        };
+        // Tabs in titlebar, collapsed sidebar workspace: Titlebar only.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, false, true, false),
+            TerminalChromeRefresh {
+                titlebar: true,
+                ..Default::default()
+            }
+        );
+        // Tabs in sidebar: Titlebar skipped, Workspaces refreshed.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, true, true, true, false),
+            TerminalChromeRefresh {
+                workspaces: true,
+                ..Default::default()
+            }
+        );
+        // Background collapsed workspace: neither Titlebar nor Workspaces.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, false, false, false, false, false),
+            TerminalChromeRefresh::default()
+        );
+        // Background expanded workspace: Workspaces only.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, false, false, true, false, false),
+            TerminalChromeRefresh {
+                workspaces: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn workspace_row_only_change_refreshes_workspaces_only() {
+        let prev = base_key();
+        let next = TerminalFollowKey {
+            workspace_key: 77,
+            ..prev
+        };
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, false, true, false),
+            TerminalChromeRefresh {
+                workspaces: true,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn window_agent_change_always_refreshes_titlebar() {
+        let prev = base_key();
+        let next = TerminalFollowKey {
+            window_agent_key: 88,
+            ..prev
+        };
+        // Even in a background workspace with tabs in sidebar, Titlebar updates
+        // its window-level Agents button.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, false, true, false, false, false),
+            TerminalChromeRefresh {
+                titlebar: true,
+                ..Default::default()
+            }
+        );
     }
 }

@@ -692,22 +692,9 @@ impl Workbench {
         let next = waiting[start % waiting.len()].terminal.clone();
         self.reveal_terminal(&next, window, cx);
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn labels_match_the_swift_app() {
-        assert_eq!(state_label(AgentState::NeedsInput), "Needs your input");
-        assert_eq!(state_label(AgentState::Done), "Finished");
-    }
-}
-
-impl crate::workbench::Workbench {
-    /// Turn the working rings while an agent in this window works and the
-    /// window is in front. Looked at as each frame is drawn: an agent
+    /// Turn the working rings while a working ring is visible in this window
+    /// and the window is in front. Looked at as each frame is drawn: an agent
     /// starting to work, the window coming to the front and Reduce Motion
     /// going off each draw one.
     pub(crate) fn start_spinner(
@@ -740,12 +727,48 @@ impl crate::workbench::Workbench {
     fn rings_turn(&self, window: &gpui_kit::Window, cx: &App) -> bool {
         window.is_window_active()
             && !crate::display_options::reduce_motion()
-            && self.workspaces.iter().any(|workspace| {
-                workspace.subagent(cx).is_some_and(|s| s.is_running())
-                    || workspace
-                        .all_surfaces()
-                        .filter_map(Surface::terminal)
-                        .any(|t| t.read(cx).agent.machine.state() == AgentState::Working)
-            })
+            && (self.has_chrome_rings() || self.has_visible_pane_header_ring(cx))
+    }
+
+    fn has_visible_pane_header_ring(&self, cx: &App) -> bool {
+        if self.activity_surface().is_some() {
+            return false;
+        }
+        let Some(tab) = self.workspace().active_tab() else {
+            return false;
+        };
+        let pane_headers = match crate::settings_store::SettingsStore::get(cx)
+            .pane_headers
+            .as_str()
+        {
+            "always" => true,
+            "never" => false,
+            _ => tab.panes.len() > 1,
+        };
+        if !pane_headers {
+            return false;
+        }
+        if let Some(zoomed) = tab.zoomed.filter(|z| tab.panes.contains_key(z)) {
+            return tab
+                .panes
+                .get(&zoomed)
+                .and_then(Surface::terminal)
+                .is_some_and(|t| t.read(cx).agent.state() == Some(AgentState::Working));
+        }
+        tab.panes
+            .values()
+            .filter_map(Surface::terminal)
+            .any(|t| t.read(cx).agent.state() == Some(AgentState::Working))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_match_the_swift_app() {
+        assert_eq!(state_label(AgentState::NeedsInput), "Needs your input");
+        assert_eq!(state_label(AgentState::Done), "Finished");
     }
 }

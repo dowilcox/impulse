@@ -209,6 +209,9 @@ pub struct AgentActivityView {
     header: Entity<ActivityBar>,
     footer: Entity<ActivityBar>,
     detail: Entity<ActivityDetail>,
+    detail_scrollbar: Entity<ActivityScrollbar>,
+    detail_scroll_dirty: Rc<Cell<bool>>,
+    detail_scroll_dragging: Rc<Cell<bool>>,
     scrollbar: Entity<ActivityScrollbar>,
     rings: Entity<ActivityRings>,
     scroll_dirty: Rc<Cell<bool>>,
@@ -298,8 +301,30 @@ impl AgentActivityView {
         let header = cx.new(|_| bar(BarKind::Header));
         let footer = cx.new(|_| bar(BarKind::Footer));
         let detail_bottom = Rc::new(Cell::new(0.));
-        let detail =
-            cx.new(|_| ActivityDetail::new(palette.clone(), host.clone(), detail_bottom.clone()));
+        let detail_list = ActivityDetail::new_list_state();
+        let detail_scroll_dirty = Rc::new(Cell::new(false));
+        let detail_scroll_dragging = Rc::new(Cell::new(false));
+        let detail_handle = SharedListScroll {
+            list: detail_list.clone(),
+            scroll_dirty: detail_scroll_dirty.clone(),
+            dragging: detail_scroll_dragging.clone(),
+        };
+        let detail_scrollbar = cx.new(|_| ActivityScrollbar {
+            handle: detail_handle,
+        });
+        let detail_bar = detail_scrollbar.downgrade();
+        detail_list.set_scroll_handler(move |_, _, cx| {
+            let _ = detail_bar.update(cx, |_, cx| cx.notify());
+        });
+        let detail = cx.new(|_| {
+            ActivityDetail::new(
+                palette.clone(),
+                host.clone(),
+                detail_bottom.clone(),
+                detail_list,
+                detail_scrollbar.downgrade(),
+            )
+        });
         let rings = cx.new(|_| ActivityRings { rings: rings_buf });
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let focus = cx.focus_handle();
@@ -323,6 +348,9 @@ impl AgentActivityView {
             header,
             footer,
             detail,
+            detail_scrollbar,
+            detail_scroll_dirty,
+            detail_scroll_dragging,
             scrollbar,
             rings,
             scroll_dirty,
@@ -348,6 +376,7 @@ impl AgentActivityView {
             spinner: None,
             _focus_out: focus_out,
         };
+        view.sync_detail_place(cx);
         view.start_refresh(wake_rx, cx);
         view
     }
@@ -477,6 +506,12 @@ impl AgentActivityView {
             self.ui.selected = next;
             listing = make(self);
         }
+        let mut reset_detail = false;
+        if self.in_detail && !self.ui.selected.as_ref().is_some_and(RowKey::has_detail) {
+            self.in_detail = false;
+            self.sync_detail_place(cx);
+            reset_detail = true;
+        }
         let spinners_changed = self.has_spinners != listing.spins;
         self.has_spinners = listing.spins;
         self.running = listing.running;
@@ -488,7 +523,7 @@ impl AgentActivityView {
         self.show_bars(cx);
         self.show_detail(cx);
         let resized = self.mode == Mode::Menu && height != self.content.read(cx).height();
-        if spinners_changed || resized {
+        if reset_detail || spinners_changed || resized {
             cx.notify();
         }
     }
@@ -678,9 +713,20 @@ impl AgentActivityView {
         self.refresh_now(cx);
     }
 
+    fn sync_detail_place(&self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Menu {
+            return;
+        }
+        let (narrow, active) = (!self.is_wide(), self.in_detail);
+        self.detail
+            .update(cx, |detail, cx| detail.set_place(narrow, active, cx));
+    }
+
     fn set_in_detail(&mut self, to: bool, cx: &mut Context<Self>) {
+        let to = to && self.mode == Mode::Full;
         if self.in_detail != to {
             self.in_detail = to;
+            self.sync_detail_place(cx);
             cx.notify();
         }
     }
@@ -787,9 +833,11 @@ impl AgentActivityView {
         let Some(row) = self.selected_row(cx) else {
             return;
         };
-        match (row.key(), act_for_key(&row, "enter")) {
-            (Some(key), Some(act)) => self.perform(&key, act, window, cx),
-            _ => self.set_in_detail(true, cx),
+        match open_decision(&row, self.mode) {
+            OpenDecision::Perform(key, act) => self.perform(&key, act, window, cx),
+            OpenDecision::Expand => self.expand(None, window, cx),
+            OpenDecision::EnterDetail => self.set_in_detail(true, cx),
+            OpenDecision::None => {}
         }
     }
 
@@ -957,17 +1005,23 @@ impl AgentActivityView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.with_workbench(window, cx, move |w, window, cx| {
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            // Resolve before `workbench.update`: when `STORE.terminals` misses
+            // (closed terminal or non-agent shell), `terminal_for_pane` reads
+            // `session::workbenches(cx)` and would double-borrow `workbench`.
             let terminal = (!pane.is_empty())
                 .then(|| agent_messages::terminal_for_pane(&pane, cx))
                 .flatten();
-            if let Some(terminal) = terminal {
-                return w.reveal_terminal(&terminal, window, cx);
-            }
-            match folder.filter(|f| !f.is_empty() && Path::new(f).is_dir()) {
-                Some(folder) => w.open_workspace(Path::new(&folder), window, cx),
-                None => w.set_notice("That terminal is closed.".into(), cx),
-            }
+            let _ = workbench.update(cx, |w, cx| {
+                if let Some(terminal) = terminal {
+                    return w.reveal_terminal(&terminal, window, cx);
+                }
+                match folder.filter(|f| !f.is_empty() && Path::new(f).is_dir()) {
+                    Some(folder) => w.open_workspace(Path::new(&folder), window, cx),
+                    None => w.set_notice("That terminal is closed.".into(), cx),
+                }
+            });
         });
     }
 
@@ -1147,7 +1201,8 @@ impl AgentActivityView {
     }
 
     fn key(&mut self, key: &str, held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let scroll = self.in_detail.then_some(match key {
+        let in_detail = self.in_detail && self.shows_detail(cx);
+        let scroll = in_detail.then_some(match key {
             "j" | "down" => (0., 1.),
             "k" | "up" => (0., -1.),
             "pagedown" => (1., 0.),
@@ -1170,7 +1225,7 @@ impl AgentActivityView {
             "end" => self.move_selection(isize::MAX, cx),
             "right" | "l" | "space" => self.go_in(window, cx),
             "left" | "h" => self.go_out(window, cx),
-            "escape" if self.in_detail => self.leave_detail(window, cx),
+            "escape" if in_detail => self.leave_detail(window, cx),
             // In a pane it isn't Escape's to close.
             "escape" if self.placement == Placement::Pinned => return false,
             "escape" => self.close(window, cx),
@@ -1238,13 +1293,14 @@ impl AgentActivityView {
             ) => self.toggle(&key, cx),
             (Row::Section { .. }, _) => self.move_selection(1, cx),
             _ if self.mode == Mode::Menu => self.expand(None, window, cx),
-            _ => self.set_in_detail(true, cx),
+            (_, Some(key)) if key.has_detail() => self.set_in_detail(true, cx),
+            _ => {}
         }
     }
 
     /// ← leaves the detail, closes what's open, and goes to the heading.
     fn go_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.in_detail {
+        if self.in_detail && self.shows_detail(cx) {
             return self.leave_detail(window, cx);
         }
         match self.selected_row(cx) {
@@ -1451,6 +1507,43 @@ impl AgentActivityView {
             .child(self.rings.clone())
     }
 
+    /// The detail with its scrollbar over it, kept as drawn except while
+    /// dragging the scrollbar thumb.
+    fn detail_pane(
+        &mut self,
+        wide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let dragging = self.detail_scroll_dragging.get();
+        let detail = if self.detail_scroll_dirty.take() || dragging {
+            if !dragging {
+                let detail = self.detail.clone();
+                App::defer(cx, move |cx| detail.update(cx, |_, cx| cx.notify()));
+            }
+            div()
+                .size_full()
+                .child(self.detail.clone())
+                .into_any_element()
+        } else {
+            kept(
+                &self.detail,
+                StyleRefinement::default().size_full(),
+                window,
+            )
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(wide, |d| {
+                d.border_l_1().border_color(hsla(self.palette.hairline))
+            })
+            .child(detail)
+            .child(self.detail_scrollbar.clone())
+    }
+
     #[cfg(debug_assertions)]
     pub(crate) fn debug_state(&self, window: &Window, cx: &App) -> serde_json::Value {
         let rows: Vec<serde_json::Value> = self
@@ -1506,6 +1599,28 @@ impl AgentActivityView {
     }
 }
 
+/// What pressing Return (or clicking in the Agents menu) does on `row`.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenDecision {
+    Perform(RowKey, Act),
+    Expand,
+    EnterDetail,
+    None,
+}
+
+fn open_decision(row: &Row, mode: Mode) -> OpenDecision {
+    match (row.key(), act_for_key(row, "enter")) {
+        (Some(key), Some(act)) => OpenDecision::Perform(key, act),
+        (Some(key), None) if mode == Mode::Menu => match row.actions().first() {
+            Some(first) => OpenDecision::Perform(key, first.act),
+            None => OpenDecision::Expand,
+        },
+        (None, None) if mode == Mode::Menu => OpenDecision::Expand,
+        (Some(key), None) if key.has_detail() => OpenDecision::EnterDetail,
+        _ => OpenDecision::None,
+    }
+}
+
 /// The row to select in `rows` when the one at `was` is gone, or at first.
 fn selection_after(rows: &[Row], was: Option<usize>) -> Option<RowKey> {
     let row = |row: &Row| {
@@ -1542,12 +1657,8 @@ impl Render for AgentActivityView {
         let full = || StyleRefinement::default().size_full();
         let wide = self.is_wide();
         let detail_shown = self.shows_detail(cx);
-        let (narrow, active) = (!wide, self.in_detail);
-        if detail_shown {
-            self.detail
-                .update(cx, |detail, cx| detail.set_place(narrow, active, cx));
-        }
         let list = (!detail_shown || wide).then(|| self.list_pane(window, cx));
+        let detail = detail_shown.then(|| self.detail_pane(wide, window, cx));
         let p = self.palette.clone();
         let body = div()
             .flex()
@@ -1561,19 +1672,10 @@ impl Render for AgentActivityView {
                     list.flex_1()
                 }
             }))
-            .when(detail_shown, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .when(wide, |d| d.border_l_1().border_color(hsla(p.hairline)))
-                        .child(kept(&self.detail, full(), window)),
-                )
-            });
+            .children(detail);
 
         // Its size, known only once it's laid out: across the threshold it
-        // is drawn again.
+        // is drawn again and the detail's placement updates outside draw.
         let measure = {
             let (width, bottom) = (self.width.clone(), self.header_bottom.clone());
             let view = cx.weak_entity();
@@ -1584,7 +1686,10 @@ impl Render for AgentActivityView {
                     bottom.set(f32::from(bounds.origin.y) + HEADER_HEIGHT);
                     if (before >= WIDE) != (now >= WIDE) {
                         window.defer(cx, move |_, cx| {
-                            let _ = view.update(cx, |_, cx| cx.notify());
+                            let _ = view.update(cx, |view, cx| {
+                                view.sync_detail_place(cx);
+                                cx.notify();
+                            });
                         });
                     }
                 },
@@ -1669,5 +1774,22 @@ mod tests {
             Some(RowKey::Section(SectionKey::NeedsYou))
         );
         assert_eq!(selection_after(&[Row::Empty], None), None);
+    }
+
+    #[test]
+    fn open_decision_never_enters_detail_in_menu_mode() {
+        // Standalone wait has no "enter" action, only `OpenOther` ("g").
+        let standalone = wait(7);
+        assert_eq!(
+            open_decision(&standalone, Mode::Menu),
+            OpenDecision::Perform(RowKey::Wait(7), Act::OpenOther)
+        );
+        assert_eq!(
+            open_decision(&standalone, Mode::Full),
+            OpenDecision::EnterDetail
+        );
+        // Empty row in Menu expands rather than entering detail.
+        assert_eq!(open_decision(&Row::Empty, Mode::Menu), OpenDecision::Expand);
+        assert_eq!(open_decision(&Row::Empty, Mode::Full), OpenDecision::None);
     }
 }

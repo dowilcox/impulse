@@ -334,13 +334,30 @@ impl Painter {
         if urls.is_empty() {
             return styled.into_any_element();
         }
+        let tip_ranges = ranges.clone();
+        let tip_urls = urls.clone();
         self.texts += 1;
         InteractiveText::new(("prose-text", self.texts), styled)
             .on_click(ranges, move |n, window, cx| {
                 crate::links::open(&urls[n], "An agent's text", window, cx)
             })
+            .tooltip(move |index, window, cx| {
+                let shown = link_tooltip(index, &tip_ranges, &tip_urls)?;
+                Some(crate::workbench_chrome::tooltip(shown)(window, cx))
+            })
             .into_any_element()
     }
+}
+
+/// The revealed target URL for hovering byte `index` inside an interactive
+/// text's clickable link `ranges`.
+fn link_tooltip(
+    index: usize,
+    ranges: &[std::ops::Range<usize>],
+    urls: &[String],
+) -> Option<String> {
+    let n = ranges.iter().position(|r| r.contains(&index))?;
+    Some(impulse_kit::hidden_text::revealed(&urls[n]))
 }
 
 #[cfg(test)]
@@ -372,16 +389,37 @@ mod tests {
 
     #[test]
     fn only_links_that_lead_somewhere_are_links() {
-        let prose = Prose::new("[a](https://a.example) [b](src/b.rs) [c](src/c.rs:12)".into());
+        let prose = Prose::new(
+            "[a](https://a.example) [b](src/b.rs) [c](src/c.rs:12) [d](Makefile:12)".into(),
+        );
         let Part::Paragraph(text) = &prose.parts[0] else {
             unreachable!()
         };
-        assert_eq!(&*text.text, "a b c");
+        assert_eq!(&*text.text, "a b c d");
         let links: Vec<_> = text
             .spans
             .iter()
             .filter_map(|s| s.link.as_deref())
             .collect();
         assert_eq!(links, ["https://a.example"]);
+    }
+
+    #[test]
+    fn link_tooltip_reveals_hidden_characters_and_ignores_plain_text() {
+        let ranges = [4..10, 14..20];
+        let urls = [
+            "https://a.example/\u{202E}file".to_string(),
+            "https://b.example/ok".to_string(),
+        ];
+        assert_eq!(link_tooltip(0, &ranges, &urls), None);
+        assert_eq!(
+            link_tooltip(5, &ranges, &urls).as_deref(),
+            Some("https://a.example/\\u{202E}file")
+        );
+        assert_eq!(link_tooltip(10, &ranges, &urls), None);
+        assert_eq!(
+            link_tooltip(15, &ranges, &urls).as_deref(),
+            Some("https://b.example/ok")
+        );
     }
 }

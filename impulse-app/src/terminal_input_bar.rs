@@ -984,7 +984,7 @@ impl TerminalView {
         let running = self.command_running;
         let password = self.password;
         if running && !password {
-            self.tick_spinner(cx);
+            self.tick_spinner(window, cx);
         }
         let (font, font_size, line_height) = input_font(window, cx);
         let placeholder: SharedString = if password {
@@ -1145,24 +1145,33 @@ impl TerminalView {
     }
 
     /// Step the spinner eight times a second, as the macOS one turns, while
-    /// the command runs and the bar is drawn: a notify only per step rather
-    /// than an animation's every frame, since a dev server can run for hours.
-    fn tick_spinner(&mut self, cx: &mut Context<Self>) {
+    /// the command runs, the window is active, Reduce Motion is off, and the
+    /// bar is drawn: a notify only per step rather than an animation's every
+    /// frame, since a dev server can run for hours.
+    fn tick_spinner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.bar.spinner_drawn = Some(Instant::now());
-        if self.bar.spinner_ticking {
+        if self.bar.spinner_ticking
+            || !window.is_window_active()
+            || crate::display_options::reduce_motion()
+        {
             return;
         }
         self.bar.spinner_ticking = true;
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(125))
                 .await;
-            let go_on = this.update(cx, |view, cx| {
+            let go_on = this.update_in(cx, |view, window, cx| {
                 let drawn = view
                     .bar
                     .spinner_drawn
                     .is_some_and(|at| at.elapsed() < Duration::from_millis(500));
-                if !view.command_running || view.password || !drawn {
+                if !view.command_running
+                    || view.password
+                    || !drawn
+                    || !window.is_window_active()
+                    || crate::display_options::reduce_motion()
+                {
                     view.bar.spinner_ticking = false;
                     return false;
                 }
