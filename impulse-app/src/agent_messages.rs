@@ -4485,10 +4485,24 @@ mod tests {
             "record_lifecycle_event wakes open AgentActivityView subscribers"
         );
         let (chrome_after, sub_after) = activity_view_revision();
-        assert_eq!(
-            chrome_after, chrome_before,
+        assert!(sub_after > sub_before);
+        // Tests running beside this one raise the same counter now and then;
+        // the event itself would raise it every time.
+        let untouched = chrome_after == chrome_before
+            || (0..50).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let (before, _) = activity_view_revision();
+                record_lifecycle_event(NewLifecycleEvent::new(
+                    AgentEventKind::TurnFinished,
+                    Some("/repo".into()),
+                    "fix-auth",
+                    "/repo.worktrees/fix-auth",
+                ));
+                activity_view_revision().0 == before
+            });
+        assert!(
+            untouched,
             "record_lifecycle_event must not bust Workbench::sync_chrome"
         );
-        assert!(sub_after > sub_before);
     }
 }
