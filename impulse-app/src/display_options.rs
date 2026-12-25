@@ -16,9 +16,11 @@
 //! Windows observe the `IncreaseContrast` and `SystemAppearance` globals to
 //! rebuild their palette.
 
+#[cfg(any(not(target_os = "macos"), test))]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 #[cfg(not(target_os = "macos"))]
-use std::sync::{atomic::AtomicU8, Arc};
+use std::sync::Arc;
 
 use gpui_kit::{App, Global};
 
@@ -52,16 +54,40 @@ pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+const SCREEN_READER_UNKNOWN: u8 = 0;
+#[cfg(any(not(target_os = "macos"), test))]
+const SCREEN_READER_DISABLED: u8 = 1;
+#[cfg(any(not(target_os = "macos"), test))]
+const SCREEN_READER_ENABLED: u8 = 2;
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn screen_reader_state_from_option(enabled: Option<bool>) -> u8 {
+    match enabled {
+        None => SCREEN_READER_UNKNOWN,
+        Some(false) => SCREEN_READER_DISABLED,
+        Some(true) => SCREEN_READER_ENABLED,
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn linux_screen_reader_allows_active(state: u8) -> bool {
+    state != SCREEN_READER_DISABLED
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn apply_linux_screen_reader_state(slot: &AtomicU8, next: u8) -> bool {
+    let prev = slot.swap(next, Ordering::Relaxed);
+    linux_screen_reader_allows_active(prev) != linux_screen_reader_allows_active(next)
+}
+
 /// Linux AT-SPI `org.a11y.Status.ScreenReaderEnabled` (distinct from
 /// `IsEnabled`, which desktop toolkits and utilities turn on without Orca).
+/// Stored as a 3-state `AtomicU8` (`Unknown` / `Disabled` / `Enabled`) so
+/// missing `gdbus`/`gsettings` or slow startup timeouts fail open instead of
+/// disabling AccessKit de-caching and terminal `AccessibleText`.
 #[cfg(not(target_os = "macos"))]
-static LINUX_SCREEN_READER_ENABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn linux_screen_reader_enabled() -> bool {
-    LINUX_SCREEN_READER_ENABLED.load(Ordering::Relaxed)
-}
+static LINUX_SCREEN_READER_STATE: AtomicU8 = AtomicU8::new(SCREEN_READER_UNKNOWN);
 
 /// Whether an assistive screen reader is actively attached to `window`.
 #[cfg(target_os = "macos")]
@@ -73,11 +99,12 @@ pub(crate) fn screen_reader_active(window: &gpui_kit::Window) -> bool {
 ///
 /// On Linux (`accesskit_unix`), `window.is_a11y_active()` becomes `true`
 /// whenever `org.a11y.Status.IsEnabled` is `true` (enabled by toolkits, zoom,
-/// and password managers even with no screen reader running), so we also
-/// require `ScreenReaderEnabled`.
+/// and password managers even with no screen reader running), so we also check
+/// `ScreenReaderEnabled` and fail open when its state is unknown.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn screen_reader_active(window: &gpui_kit::Window) -> bool {
-    window.is_a11y_active() && linux_screen_reader_enabled()
+    window.is_a11y_active()
+        && linux_screen_reader_allows_active(LINUX_SCREEN_READER_STATE.load(Ordering::Relaxed))
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -268,10 +295,10 @@ fn update_bit(
 fn follow_screen_reader(cx: &mut App) {
     use std::io::BufRead as _;
 
-    let (tx, rx) = async_channel::unbounded::<bool>();
+    let (tx, rx) = async_channel::unbounded::<u8>();
     cx.spawn(async move |cx| {
-        while let Ok(enabled) = rx.recv().await {
-            if LINUX_SCREEN_READER_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        while let Ok(state) = rx.recv().await {
+            if apply_linux_screen_reader_state(&LINUX_SCREEN_READER_STATE, state) {
                 cx.update(|cx| cx.refresh_windows());
             }
         }
@@ -279,49 +306,68 @@ fn follow_screen_reader(cx: &mut App) {
     .detach();
 
     std::thread::spawn(move || {
-        if let Some(enabled) = read_a11y_screen_reader() {
-            if tx.send_blocking(enabled).is_err() {
-                return;
-            }
+        let a11y_raw = read_a11y_screen_reader_raw();
+        let initial = a11y_raw
+            .as_deref()
+            .and_then(parse_a11y_screen_reader_get)
+            .or_else(read_gsettings_screen_reader);
+        if tx
+            .send_blocking(screen_reader_state_from_option(initial))
+            .is_err()
+        {
+            return;
         }
 
-        let mut command = std::process::Command::new("gdbus");
-        command.args([
-            "monitor",
-            "--session",
-            "--dest",
-            "org.a11y.Bus",
-            "--object-path",
-            "/org/a11y/bus",
-        ]);
-        configure_monitor_command(&mut command);
-        if let Ok(mut child) = command.spawn() {
-            let mut receiver_dropped = false;
-            if let Some(stdout) = child.stdout.take() {
-                for line in std::io::BufReader::new(stdout)
-                    .lines()
-                    .map_while(Result::ok)
-                {
-                    let Some(change) = parse_a11y_screen_reader_changed(&line) else {
-                        continue;
-                    };
-                    let Some(val) = change.or_else(read_a11y_screen_reader) else {
-                        continue;
-                    };
-                    if tx.send_blocking(val).is_err() {
-                        receiver_dropped = true;
-                        break;
+        // Only monitor `org.a11y.Bus` when the initial probe succeeded; if the
+        // bus name is absent, fall back directly to `gsettings monitor` rather
+        // than blocking indefinitely in `gdbus monitor` on an unowned name.
+        if a11y_raw.is_some() {
+            let mut command = std::process::Command::new("gdbus");
+            command.args([
+                "monitor",
+                "--session",
+                "--dest",
+                "org.a11y.Bus",
+                "--object-path",
+                "/org/a11y/bus",
+            ]);
+            configure_monitor_command(&mut command);
+            if let Ok(mut child) = command.spawn() {
+                let mut receiver_dropped = false;
+                if let Some(stdout) = child.stdout.take() {
+                    for line in std::io::BufReader::new(stdout)
+                        .lines()
+                        .map_while(Result::ok)
+                    {
+                        let Some(event) = parse_a11y_monitor_line(&line) else {
+                            continue;
+                        };
+                        let state = match event {
+                            A11yMonitorEvent::Changed(val) => {
+                                screen_reader_state_from_option(Some(val))
+                            }
+                            A11yMonitorEvent::Invalidated | A11yMonitorEvent::OwnerAppeared => {
+                                screen_reader_state_from_option(read_a11y_screen_reader())
+                            }
+                            A11yMonitorEvent::OwnerLost => {
+                                screen_reader_state_from_option(read_gsettings_screen_reader())
+                            }
+                        };
+                        if tx.send_blocking(state).is_err() {
+                            receiver_dropped = true;
+                            break;
+                        }
                     }
                 }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            if receiver_dropped || tx.is_closed() {
-                return;
+                let _ = child.kill();
+                let _ = child.wait();
+                if receiver_dropped || tx.is_closed() {
+                    return;
+                }
             }
         }
 
-        // Fallback when `gdbus` is unavailable or exited early.
+        // Fallback when `org.a11y.Bus` is unavailable or `gdbus` exited early.
         let mut fallback = std::process::Command::new("gsettings");
         fallback.args([
             "monitor",
@@ -337,8 +383,13 @@ fn follow_screen_reader(cx: &mut App) {
                 .lines()
                 .map_while(Result::ok)
             {
-                let val = line.rsplit(':').next().map(str::trim) == Some("true");
-                if tx.send_blocking(val).is_err() {
+                let Some(val) = parse_gsettings_bool(&line) else {
+                    continue;
+                };
+                if tx
+                    .send_blocking(screen_reader_state_from_option(Some(val)))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -800,6 +851,53 @@ fn parse_a11y_screen_reader_changed(line: &str) -> Option<Option<bool>> {
     None
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum A11yMonitorEvent {
+    Changed(bool),
+    Invalidated,
+    OwnerAppeared,
+    OwnerLost,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_a11y_monitor_line(line: &str) -> Option<A11yMonitorEvent> {
+    if let Some(change) = parse_a11y_screen_reader_changed(line) {
+        return Some(match change {
+            Some(val) => A11yMonitorEvent::Changed(val),
+            None => A11yMonitorEvent::Invalidated,
+        });
+    }
+    if line.contains("is now owned by") {
+        return Some(A11yMonitorEvent::OwnerAppeared);
+    }
+    if line.contains("does not have an owner") {
+        return Some(A11yMonitorEvent::OwnerLost);
+    }
+    None
+}
+
+/// Parse a boolean value from `gsettings get` (`true`/`false`) or
+/// `gsettings monitor` (`key: true`/`key: false`).
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_gsettings_bool(s: &str) -> Option<bool> {
+    match s.rsplit(':').next()?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_gsettings_screen_reader() -> Option<bool> {
+    read_gsettings_raw(
+        "org.gnome.desktop.a11y.applications",
+        "screen-reader-enabled",
+    )
+    .as_deref()
+    .and_then(parse_gsettings_bool)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn read_a11y_screen_reader_raw() -> Option<String> {
     let output = std::process::Command::new("gdbus")
@@ -832,13 +930,7 @@ fn read_a11y_screen_reader() -> Option<bool> {
     read_a11y_screen_reader_raw()
         .as_deref()
         .and_then(parse_a11y_screen_reader_get)
-        .or_else(|| {
-            read_gsettings_raw(
-                "org.gnome.desktop.a11y.applications",
-                "screen-reader-enabled",
-            )
-            .map(|s| s.trim() == "true")
-        })
+        .or_else(read_gsettings_screen_reader)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1159,5 +1251,108 @@ mod tests {
             None
         );
         assert_eq!(parse_a11y_screen_reader_changed(""), None);
+    }
+
+    #[test]
+    fn linux_screen_reader_three_state_transitions() {
+        assert_eq!(screen_reader_state_from_option(None), SCREEN_READER_UNKNOWN);
+        assert_eq!(
+            screen_reader_state_from_option(Some(false)),
+            SCREEN_READER_DISABLED
+        );
+        assert_eq!(
+            screen_reader_state_from_option(Some(true)),
+            SCREEN_READER_ENABLED
+        );
+
+        // Unknown fails open so missing gdbus/gsettings or slow startup doesn't
+        // disable AccessKit de-caching or terminal AccessibleText.
+        assert!(linux_screen_reader_allows_active(SCREEN_READER_UNKNOWN));
+        assert!(!linux_screen_reader_allows_active(SCREEN_READER_DISABLED));
+        assert!(linux_screen_reader_allows_active(SCREEN_READER_ENABLED));
+
+        let slot = AtomicU8::new(SCREEN_READER_UNKNOWN);
+        // Unknown -> Enabled: effective active state stays true (no refresh).
+        assert!(!apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_ENABLED
+        ));
+        assert_eq!(slot.load(Ordering::Relaxed), SCREEN_READER_ENABLED);
+
+        // Enabled -> Disabled: effective state flips true -> false (refresh).
+        assert!(apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_DISABLED
+        ));
+        assert_eq!(slot.load(Ordering::Relaxed), SCREEN_READER_DISABLED);
+
+        // Disabled -> Disabled: no change.
+        assert!(!apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_DISABLED
+        ));
+
+        // Disabled -> Unknown (owner lost, gsettings unavailable): fails open (refresh).
+        assert!(apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_UNKNOWN
+        ));
+        assert!(linux_screen_reader_allows_active(
+            slot.load(Ordering::Relaxed)
+        ));
+
+        // Unknown -> Disabled -> Enabled: both flip effective state.
+        assert!(apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_DISABLED
+        ));
+        assert!(apply_linux_screen_reader_state(
+            &slot,
+            SCREEN_READER_ENABLED
+        ));
+    }
+
+    #[test]
+    fn parse_a11y_monitor_line_events() {
+        assert_eq!(
+            parse_a11y_monitor_line(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <true>}, @as [])"
+            ),
+            Some(A11yMonitorEvent::Changed(true))
+        );
+        assert_eq!(
+            parse_a11y_monitor_line(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', @a{sv} {}, ['ScreenReaderEnabled'])"
+            ),
+            Some(A11yMonitorEvent::Invalidated)
+        );
+        assert_eq!(
+            parse_a11y_monitor_line("The name org.a11y.Bus is now owned by :1.42"),
+            Some(A11yMonitorEvent::OwnerAppeared)
+        );
+        assert_eq!(
+            parse_a11y_monitor_line("The name org.a11y.Bus does not have an owner"),
+            Some(A11yMonitorEvent::OwnerLost)
+        );
+        assert_eq!(
+            parse_a11y_monitor_line("Monitoring signals on object /org/a11y/bus owned by :1.15"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_gsettings_bool_values() {
+        assert_eq!(parse_gsettings_bool("true"), Some(true));
+        assert_eq!(parse_gsettings_bool("false\n"), Some(false));
+        assert_eq!(
+            parse_gsettings_bool("screen-reader-enabled: true"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_gsettings_bool("screen-reader-enabled: false"),
+            Some(false)
+        );
+        assert_eq!(parse_gsettings_bool("screen-reader-enabled: maybe"), None);
+        assert_eq!(parse_gsettings_bool(""), None);
     }
 }
