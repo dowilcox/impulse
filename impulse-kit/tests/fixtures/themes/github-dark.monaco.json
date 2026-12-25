@@ -1,36 +1,36 @@
 {
   "base": "vs-dark",
   "colors": {
-    "editor.background": "#090d13",
+    "editor.background": "#0d1117",
     "editor.foreground": "#e6edf3",
-    "editor.lineHighlightBackground": "#131820",
-    "editor.selectionBackground": "#79c0ff30",
-    "editorCursor.foreground": "#56D0F0",
-    "editorGutter.background": "#090d13",
-    "editorHoverWidget.background": "#050709",
+    "editor.lineHighlightBackground": "#161b22",
+    "editor.selectionBackground": "#58a6ff35",
+    "editorCursor.foreground": "#58a6ff",
+    "editorGutter.background": "#0d1117",
+    "editorHoverWidget.background": "#080b10",
     "editorLineNumber.activeForeground": "#e6edf3",
-    "editorLineNumber.foreground": "#8b949e",
-    "editorSuggestWidget.background": "#050709",
-    "editorSuggestWidget.selectedBackground": "#131820",
-    "editorWidget.background": "#050709",
+    "editorLineNumber.foreground": "#848d97",
+    "editorSuggestWidget.background": "#080b10",
+    "editorSuggestWidget.selectedBackground": "#161b22",
+    "editorWidget.background": "#080b10",
     "impulse.diffAddedColor": "#7ee787",
     "impulse.diffDeletedColor": "#ff7b72",
     "impulse.diffModifiedColor": "#ffa657",
-    "minimap.background": "#050709",
-    "scrollbarSlider.activeBackground": "#8b949eA0",
-    "scrollbarSlider.background": "#8b949e40",
-    "scrollbarSlider.hoverBackground": "#8b949e80"
+    "minimap.background": "#080b10",
+    "scrollbarSlider.activeBackground": "#848d97A0",
+    "scrollbarSlider.background": "#848d9740",
+    "scrollbarSlider.hoverBackground": "#848d9780"
   },
   "inherit": true,
   "rules": [
     {
       "font_style": "italic",
-      "foreground": "8b949e",
+      "foreground": "848d97",
       "token": "comment"
     },
     {
       "font_style": "italic",
-      "foreground": "8b949e",
+      "foreground": "848d97",
       "token": "comment.doc"
     },
     {
@@ -126,7 +126,7 @@
       "token": "attribute.value"
     },
     {
-      "foreground": "56D0F0",
+      "foreground": "56d4dd",
       "token": "string.key"
     },
     {
@@ -134,19 +134,19 @@
       "token": "string.link"
     },
     {
-      "foreground": "56D0F0",
+      "foreground": "56d4dd",
       "token": "operator"
     },
     {
-      "foreground": "56D0F0",
+      "foreground": "56d4dd",
       "token": "keyword.operator"
     },
     {
-      "foreground": "56D0F0",
+      "foreground": "56d4dd",
       "token": "variable.predefined"
     },
     {
-      "foreground": "56D0F0",
+      "foreground": "56d4dd",
       "token": "predefined"
     },
     {
@@ -227,7 +227,7 @@
       "token": "emphasis"
     },
     {
-      "foreground": "8b949e",
+      "foreground": "a5aeb8",
       "token": "delimiter"
     },
     {

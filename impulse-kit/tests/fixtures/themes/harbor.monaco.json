@@ -78,35 +78,35 @@
       "token": "keyword.modifier"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "keyword.constant"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "number"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "number.hex"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "number.float"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "number.binary"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "number.octal"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "constant"
     },
     {
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "string.escape"
     },
     {
@@ -232,7 +232,7 @@
     },
     {
       "font_style": "bold",
-      "foreground": "9b4805",
+      "foreground": "944404",
       "token": "strong"
     }
   ]

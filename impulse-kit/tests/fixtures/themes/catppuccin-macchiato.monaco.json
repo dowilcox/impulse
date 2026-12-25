@@ -1,0 +1,239 @@
+{
+  "base": "vs-dark",
+  "colors": {
+    "editor.background": "#24273a",
+    "editor.foreground": "#cad3f5",
+    "editor.lineHighlightBackground": "#363a4f",
+    "editor.selectionBackground": "#8aadf440",
+    "editorCursor.foreground": "#8bd5ca",
+    "editorGutter.background": "#24273a",
+    "editorHoverWidget.background": "#1e2030",
+    "editorLineNumber.activeForeground": "#cad3f5",
+    "editorLineNumber.foreground": "#9ea6c3",
+    "editorSuggestWidget.background": "#1e2030",
+    "editorSuggestWidget.selectedBackground": "#363a4f",
+    "editorWidget.background": "#1e2030",
+    "impulse.diffAddedColor": "#88bf77",
+    "impulse.diffDeletedColor": "#ed8796",
+    "impulse.diffModifiedColor": "#eed49f",
+    "minimap.background": "#1e2030",
+    "scrollbarSlider.activeBackground": "#9ea6c3A0",
+    "scrollbarSlider.background": "#9ea6c340",
+    "scrollbarSlider.hoverBackground": "#9ea6c380"
+  },
+  "inherit": true,
+  "rules": [
+    {
+      "font_style": "italic",
+      "foreground": "9ea6c3",
+      "token": "comment"
+    },
+    {
+      "font_style": "italic",
+      "foreground": "9ea6c3",
+      "token": "comment.doc"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.control"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.declaration"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.type"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.other"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.flow"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.block"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.try"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.catch"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.choice"
+    },
+    {
+      "foreground": "c6a0f6",
+      "token": "keyword.modifier"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "keyword.constant"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "number"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "number.hex"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "number.float"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "number.binary"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "number.octal"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "constant"
+    },
+    {
+      "foreground": "f5a97f",
+      "token": "string.escape"
+    },
+    {
+      "foreground": "a6da95",
+      "token": "string"
+    },
+    {
+      "foreground": "a6da95",
+      "token": "string.heredoc"
+    },
+    {
+      "foreground": "a6da95",
+      "token": "string.raw"
+    },
+    {
+      "foreground": "a6da95",
+      "token": "attribute.value"
+    },
+    {
+      "foreground": "8bd5ca",
+      "token": "string.key"
+    },
+    {
+      "foreground": "8aadf4",
+      "token": "string.link"
+    },
+    {
+      "foreground": "8bd5ca",
+      "token": "operator"
+    },
+    {
+      "foreground": "8bd5ca",
+      "token": "keyword.operator"
+    },
+    {
+      "foreground": "8bd5ca",
+      "token": "variable.predefined"
+    },
+    {
+      "foreground": "8bd5ca",
+      "token": "predefined"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "type"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "type.identifier"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "class"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "annotation"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "namespace"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "constructor"
+    },
+    {
+      "foreground": "eed49f",
+      "token": "attribute.name"
+    },
+    {
+      "foreground": "8aadf4",
+      "token": "function"
+    },
+    {
+      "foreground": "8aadf4",
+      "token": "function.declaration"
+    },
+    {
+      "foreground": "8aadf4",
+      "token": "function.call"
+    },
+    {
+      "foreground": "8aadf4",
+      "token": "predefined.function"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "string.escape.invalid"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "string.invalid"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "regexp"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "tag"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "metatag"
+    },
+    {
+      "foreground": "ed8796",
+      "token": "invalid"
+    },
+    {
+      "foreground": "cad3f5",
+      "token": "variable"
+    },
+    {
+      "font_style": "italic",
+      "foreground": "cad3f5",
+      "token": "emphasis"
+    },
+    {
+      "foreground": "b8c0e0",
+      "token": "delimiter"
+    },
+    {
+      "font_style": "bold",
+      "foreground": "f5a97f",
+      "token": "strong"
+    }
+  ]
+}

@@ -422,7 +422,7 @@ The Advanced page links to the two places where you edit settings that don't fit
 
 ## Themes
 
-A theme colors the whole window: the window chrome, the editor, the terminal (including its 16 ANSI colors), Markdown previews, the input bar's syntax colors and the review diff. Impulse has 19 built-in themes and loads your own from a folder.
+A theme colors the whole window: the window chrome, the editor, the terminal (including its 16 ANSI colors), Markdown previews, the input bar's syntax colors and the review diff. Impulse includes 39 built-in themes (26 dark and 13 light) and loads your own from a folder.
 
 ### Choose a theme
 
@@ -437,31 +437,51 @@ You can also set `color_scheme` in `settings.json` to a theme's id. The theme ch
 
 ![Sample window chrome for several built-in themes](images/settings-and-themes-theme-gallery.png)
 
-| Theme             | `color_scheme` id   | Variant |
-| ----------------- | ------------------- | ------- |
-| Kanagawa          | `kanagawa`          | dark    |
-| Rosé Pine         | `rose-pine`         | dark    |
-| Nord (default)    | `nord`              | dark    |
-| Gruvbox           | `gruvbox`           | dark    |
-| Tokyo Night       | `tokyo-night`       | dark    |
-| Tokyo Night Storm | `tokyo-night-storm` | dark    |
-| Catppuccin Mocha  | `catppuccin-mocha`  | dark    |
-| Dracula           | `dracula`           | dark    |
-| Solarized Dark    | `solarized-dark`    | dark    |
-| One Dark          | `one-dark`          | dark    |
-| Ayu Dark          | `ayu-dark`          | dark    |
-| Everforest Dark   | `everforest-dark`   | dark    |
-| GitHub Dark       | `github-dark`       | dark    |
-| Monokai Pro       | `monokai-pro`       | dark    |
-| Palenight         | `palenight`         | dark    |
-| Solarized Light   | `solarized-light`   | light   |
-| Catppuccin Latte  | `catppuccin-latte`  | light   |
-| GitHub Light      | `github-light`      | light   |
-| Harbor            | `harbor`            | light   |
+| Theme                | `color_scheme` id      | Variant |
+| -------------------- | ---------------------- | ------- |
+| Kanagawa             | `kanagawa`             | dark    |
+| Kanagawa Dragon      | `kanagawa-dragon`      | dark    |
+| Rosé Pine            | `rose-pine`            | dark    |
+| Rosé Pine Moon       | `rose-pine-moon`       | dark    |
+| Nord (default)       | `nord`                 | dark    |
+| Gruvbox              | `gruvbox`              | dark    |
+| Tokyo Night          | `tokyo-night`          | dark    |
+| Tokyo Night Storm    | `tokyo-night-storm`    | dark    |
+| Tokyo Night Moon     | `tokyo-night-moon`     | dark    |
+| Catppuccin Mocha     | `catppuccin-mocha`     | dark    |
+| Catppuccin Macchiato | `catppuccin-macchiato` | dark    |
+| Catppuccin Frappé    | `catppuccin-frappe`    | dark    |
+| Dracula              | `dracula`              | dark    |
+| Solarized Dark       | `solarized-dark`       | dark    |
+| One Dark             | `one-dark`             | dark    |
+| Ayu Dark             | `ayu-dark`             | dark    |
+| Ayu Mirage           | `ayu-mirage`           | dark    |
+| Everforest Dark      | `everforest-dark`      | dark    |
+| GitHub Dark          | `github-dark`          | dark    |
+| GitHub Dark Dimmed   | `github-dark-dimmed`   | dark    |
+| Monokai Pro          | `monokai-pro`          | dark    |
+| Palenight            | `palenight`            | dark    |
+| Harbor Dark          | `harbor-dark`          | dark    |
+| Flexoki Dark         | `flexoki-dark`         | dark    |
+| Modus Vivendi        | `modus-vivendi`        | dark    |
+| Vesper               | `vesper`               | dark    |
+| Harbor               | `harbor`               | light   |
+| Kanagawa Lotus       | `kanagawa-lotus`       | light   |
+| Rosé Pine Dawn       | `rose-pine-dawn`       | light   |
+| Gruvbox Light        | `gruvbox-light`        | light   |
+| Tokyo Night Day      | `tokyo-night-day`      | light   |
+| Catppuccin Latte     | `catppuccin-latte`     | light   |
+| Solarized Light      | `solarized-light`      | light   |
+| One Light            | `one-light`            | light   |
+| Ayu Light            | `ayu-light`            | light   |
+| Everforest Light     | `everforest-light`     | light   |
+| GitHub Light         | `github-light`         | light   |
+| Flexoki Light        | `flexoki-light`        | light   |
+| Modus Operandi       | `modus-operandi`       | light   |
 
 The menu lists them in this order. A theme's variant also sets the window's light or dark appearance.
 
-The four light themes switch the whole window, chrome included, to a light appearance. Here is Harbor:
+The 13 light themes switch the whole window, chrome included, to a light appearance. Here is Harbor:
 
 ![Impulse in the Harbor theme: a light window with the file tree and src/forecast.ts in the editor](images/settings-and-themes-harbor.png)
 
@@ -475,7 +495,7 @@ Themes are TOML files. To add one:
 2. Save a theme file there, for example `campfire.toml`. The file name without `.toml`, in lowercase, is the theme's id: `Campfire.toml` is the theme `campfire`.
 3. In **Settings › Appearance**, choose it from the **Theme** menu. If the Settings tab was already open, close it and open it again so the menu picks up the new file.
 
-The **Theme** menu lists your theme by its id, each word capitalized: `campfire.toml` shows as **Campfire**, `night-owl.toml` as **Night Owl**. Your themes are listed after the built-in ones.
+The **Theme** menu lists your theme using the `name` field from the file (falling back to the capitalized id if the file can't be read). Your themes are listed after the built-in ones.
 
 A file with the same id as a built-in theme (for example `nord.toml`) replaces that built-in theme.
 
@@ -588,7 +608,7 @@ All optional. These color the editor, previews and diffs.
 
 Optional, but if you include it you must give all 16 colors: `black`, `red`, `green`, `yellow`, `blue`, `magenta`, `cyan`, `white`, `bright_black`, `bright_red`, `bright_green`, `bright_yellow`, `bright_blue`, `bright_magenta`, `bright_cyan` and `bright_white`. The names match Alacritty, Ghostty and Kitty, so you can copy a palette from those.
 
-Without a `[terminal]` table, Impulse builds the 16 colors from the palette: black is `bg` lightened by 10%, red through cyan (normal and bright) are the palette hues, white is `fg_muted`, bright black is `fg_comment`, and bright white is `fg`. The terminal's default text and background are always `fg` and `bg`.
+Without a `[terminal]` table, Impulse builds the 16 colors from the palette. On dark themes, black is `bg` lightened by 10%, bright black is `fg_comment`, white is `fg_muted`, bright white is `fg`, and the bright chromatic colors are lightened slightly from the palette hues. On light themes, black is `fg`, bright black is `fg_muted`, white is `bg` darkened by 10%, bright white is `bg` lightened slightly, and the bright chromatic colors are deepened slightly. The terminal's default text and background are always `fg` and `bg`.
 
 ## Customize keyboard shortcuts
 

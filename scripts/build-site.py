@@ -424,6 +424,7 @@ class Site:
             "repo": REPO_URL,
             "site_url": SITE_URL,
             "year": time.strftime("%Y"),
+            "theme_count": str(len(list(THEMES.glob("*.toml")))),
             **values,
         }
         values.setdefault("home", values["root"] or "./")
@@ -525,7 +526,7 @@ class Site:
         self._write("assets/search-index.js", f"window.IMPULSE_SEARCH={data};\n")
 
     def _write_themes(self) -> None:
-        """Lightweight palette swatches for the homepage's 19-theme explorer,
+        """Lightweight palette swatches for the homepage's built-in theme explorer,
         read directly from impulse-kit/resources/themes/*.toml."""
         themes = []
         for path in sorted(THEMES.glob("*.toml")):

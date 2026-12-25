@@ -1,0 +1,72 @@
+# Harbor Dark — Impulse's dark companion to the Harbor design system.
+# Deep blue-slate content card floating on a deeper slate canvas; hue carries
+# the same meaning as Harbor in low light: illuminated copper = accent and
+# active cues, harbor indigo = interactive/syntax, coral red only for danger,
+# forest-mint green only for success. Every text tone is audited to WCAG AA
+# (>=4.5:1) across the card, canvas, highlight track, and raised chrome.
+name = "Harbor Dark"
+variant = "dark"
+
+[palette]
+bg = "#1b212c"      # deep blue-slate card
+fg = "#e6ecf5"      # soft-cream mist ink
+accent = "#e69a63"  # illuminated copper
+red = "#f27c7c"     # coral danger
+orange = "#e89c5a"  # warm amber
+yellow = "#eab066"  # illuminated gold-amber
+green = "#6fd199"   # signal forest-mint
+cyan = "#6cccd6"    # deep sea teal
+blue = "#85a8f0"    # harbor indigo
+magenta = "#b89ce8" # twilight purple
+
+[ui]
+bg_dark = "#121720"      # deeper slate canvas — window chrome / sidebar
+bg_highlight = "#262e3d" # hover / active line highlight track
+bg_surface = "#121720"   # canvas — titlebar blends with the tab bar
+border = "#303a4b"
+fg_muted = "#b2bfd1"
+fg_comment = "#8c9bb0"
+selection = "#85a8f040"  # harbor indigo @ 25%
+cursor = "#e69a63"       # illuminated copper
+git_added = "#6fd199"
+git_modified = "#e69a63"
+git_deleted = "#f27c7c"
+git_renamed = "#85a8f0"
+git_conflict = "#f27c7c"
+git_ignored = "#8c9bb0"
+surface_style = "card"
+
+[syntax]
+keyword = "#b89ce8"   # twilight purple
+function = "#85a8f0"  # harbor indigo
+type = "#eab066"      # warm amber
+string = "#6fd199"    # signal forest-mint
+number = "#e89c5a"    # copper amber
+constant = "#e89c5a"
+comment = "#8c9bb0"
+operator = "#6cccd6"  # deep sea teal
+tag = "#f27c7c"       # coral danger
+attribute = "#eab066"
+variable = "#e6ecf5"
+delimiter = "#b2bfd1"
+escape = "#e89c5a"
+regexp = "#f27c7c"
+link = "#85a8f0"
+
+[terminal]
+black = "#121720"
+red = "#f27c7c"
+green = "#6fd199"
+yellow = "#eab066"
+blue = "#85a8f0"
+magenta = "#b89ce8"
+cyan = "#6cccd6"
+white = "#b2bfd1"
+bright_black = "#647285"
+bright_red = "#ff9896"
+bright_green = "#78e9a9"
+bright_yellow = "#ffc57d"
+bright_blue = "#9dbdff"
+bright_magenta = "#cdb0ff"
+bright_cyan = "#6fe4f0"
+bright_white = "#f2f6fc"
