@@ -291,6 +291,15 @@ fn trim_scrollback<T>(term: &mut Term<T>, max: usize) -> usize {
 /// (`ESC [ ? 6 c`), leaves `kitten icat` waiting forever.
 const DEVICE_ATTRIBUTES: &str = "\x1b[?62;22c";
 
+/// Mode 2031 DSR report for the current color scheme: `2` = light, `1` = dark.
+fn color_scheme_report(is_light: bool) -> &'static str {
+    if is_light {
+        "\x1b[?997;2n"
+    } else {
+        "\x1b[?997;1n"
+    }
+}
+
 /// The image store, even if a thread panicked holding it.
 fn lock_images(images: &Mutex<ImageStore>) -> std::sync::MutexGuard<'_, ImageStore> {
     images.lock().unwrap_or_else(|e| e.into_inner())
@@ -397,6 +406,10 @@ struct OutputPipeline {
     images_enabled: Arc<AtomicBool>,
     /// A cell's size in device pixels (`pack_cell`).
     cell_pixels: Arc<AtomicU32>,
+    /// Whether DEC private mode 2031 (color-scheme change reporting) is on.
+    color_scheme_reporting: Arc<AtomicBool>,
+    /// Current theme polarity (`true` = light, `false` = dark).
+    is_light: Arc<AtomicBool>,
     replies: Replies,
     changes: Arc<GridChanges>,
     /// The alternate screen was showing after the last output.
@@ -422,7 +435,16 @@ impl OutputPipeline {
             images: Arc::new(Mutex::new(ImageStore::new(Arc::new(|| {})))),
             images_enabled: Arc::new(AtomicBool::new(true)),
             cell_pixels: Arc::new(AtomicU32::new(pack_cell(8, 16))),
+            color_scheme_reporting: Arc::new(AtomicBool::new(false)),
+            is_light: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Share the backend's Mode 2031 reporting state and theme polarity.
+    fn with_color_scheme(mut self, reporting: Arc<AtomicBool>, is_light: Arc<AtomicBool>) -> Self {
+        self.color_scheme_reporting = reporting;
+        self.is_light = is_light;
+        self
     }
 
     /// Share the backend's images, their setting and the cell size.
@@ -668,6 +690,7 @@ impl OutputPipeline {
                     }
                 }
                 OscEvent::FullReset => {
+                    self.color_scheme_reporting.store(false, Ordering::Release);
                     if lock_images(&self.images).reset() {
                         let _ = event_tx.send(TerminalEvent::ImagesChanged);
                     }
@@ -678,6 +701,22 @@ impl OutputPipeline {
                 OscEvent::CellSizeRequest => {
                     let (width, height) = self.cell_size();
                     self.replies.send(format!("\x1b[6;{height};{width}t"));
+                }
+                OscEvent::ColorSchemeReporting(enabled) => {
+                    self.color_scheme_reporting
+                        .store(enabled, Ordering::Release);
+                }
+                OscEvent::ColorSchemeQuery => {
+                    let is_light = self.is_light.load(Ordering::Acquire);
+                    self.replies.send(color_scheme_report(is_light).into());
+                }
+                OscEvent::DecrqmColorScheme => {
+                    let reply = if self.color_scheme_reporting.load(Ordering::Acquire) {
+                        "\x1b[?2031;1$y"
+                    } else {
+                        "\x1b[?2031;2$y"
+                    };
+                    self.replies.send(reply.into());
                 }
             }
 
@@ -1747,6 +1786,10 @@ pub struct TerminalBackend {
     images_enabled: Arc<AtomicBool>,
     /// A cell's size in device pixels (`pack_cell`), for the reader thread.
     cell_pixels: Arc<AtomicU32>,
+    /// Whether DEC private mode 2031 (color-scheme change reporting) is on.
+    color_scheme_reporting: Arc<AtomicBool>,
+    /// Current theme polarity (`true` = light, `false` = dark).
+    is_light: Arc<AtomicBool>,
 }
 
 /// Most command blocks without command text one poll passes on (the
@@ -1934,9 +1977,13 @@ impl TerminalBackend {
         };
         let images_enabled = Arc::new(AtomicBool::new(config.images));
         let cell_pixels = Arc::new(AtomicU32::new(pack_cell(cell_width, cell_height)));
+        let color_scheme_reporting = Arc::new(AtomicBool::new(false));
+        let is_light = Arc::new(AtomicBool::new(config.colors.is_light()));
         let images_clone = Arc::clone(&images);
         let images_enabled_clone = Arc::clone(&images_enabled);
         let cell_pixels_clone = Arc::clone(&cell_pixels);
+        let color_scheme_reporting_clone = Arc::clone(&color_scheme_reporting);
+        let is_light_clone = Arc::clone(&is_light);
         let term_clone = Arc::clone(&term);
         let blocks_clone = Arc::clone(&blocks);
         let history_clone = Arc::clone(&history);
@@ -1971,6 +2018,7 @@ impl TerminalBackend {
                     max_scrollback,
                     shell_nonce,
                     (images_clone, images_enabled_clone, cell_pixels_clone),
+                    (color_scheme_reporting_clone, is_light_clone),
                     replies,
                 );
             })
@@ -2004,6 +2052,8 @@ impl TerminalBackend {
             images,
             images_enabled,
             cell_pixels,
+            color_scheme_reporting,
+            is_light,
         }
     }
 
@@ -2041,12 +2091,14 @@ impl TerminalBackend {
             Arc<AtomicBool>,
             Arc<AtomicU32>,
         ),
+        (color_scheme_reporting, is_light): (Arc<AtomicBool>, Arc<AtomicBool>),
         replies: Replies,
     ) {
         let mut buf = [0u8; 0x10000]; // 64KB read buffer
         let mut pipeline = OutputPipeline::new(Some(shell_nonce), max_scrollback, replies)
             .with_images(Arc::clone(&images), images_enabled, cell_pixels)
-            .with_changes(Arc::clone(&changes));
+            .with_changes(Arc::clone(&changes))
+            .with_color_scheme(color_scheme_reporting, is_light);
 
         let mut input_mode = InputModeWatch::new();
 
@@ -3180,6 +3232,11 @@ impl TerminalBackend {
         if let Ok(mut palette) = self.query_colors.write() {
             *palette = self.colors.palette;
         }
+        let new_is_light = config.colors.is_light();
+        let prev = self.is_light.swap(new_is_light, Ordering::AcqRel);
+        if new_is_light != prev && self.color_scheme_reporting.load(Ordering::Acquire) {
+            self.reply(color_scheme_report(new_is_light).as_bytes());
+        }
     }
 
     /// Configured minimum WCAG contrast ratio (1.0–21.0) for the renderer.
@@ -3934,6 +3991,7 @@ mod tests {
                 background: RgbColor::new(0, 0, 0),
                 cursor: RgbColor::new(255, 255, 255),
                 palette: [RgbColor::new(255, 240, 224); 16],
+                is_light: None,
             },
             ..TerminalConfig::default()
         };
@@ -4242,6 +4300,170 @@ mod tests {
         assert_eq!(replies[0], super::DEVICE_ATTRIBUTES);
         assert!(replies[1].starts_with("\x1b[>"), "{replies:?}");
         assert_eq!(row_text(&term, 0), "xy");
+    }
+
+    #[test]
+    fn color_scheme_mode_2031_queries_reset_and_live_notifications() {
+        use super::{
+            GridChanges, OutputPipeline, ReaderState, ShellProcess, TerminalBackend, TerminalSearch,
+        };
+        use crate::blocks::CommandBlockTracker;
+        use crate::graphics::ImageStore;
+        use crate::history::{CommandHistoryContext, CommandHistoryStore};
+        use alacritty_terminal::sync::FairMutex;
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        use std::sync::Mutex;
+
+        let dark_config = TerminalConfig {
+            colors: TerminalColors {
+                background: RgbColor::new(31, 31, 40),
+                is_light: Some(false),
+                ..TerminalColors::default()
+            },
+            ..TerminalConfig::default()
+        };
+        let dark_config_2 = TerminalConfig {
+            colors: TerminalColors {
+                background: RgbColor::new(20, 22, 28),
+                is_light: Some(false),
+                ..TerminalColors::default()
+            },
+            ..TerminalConfig::default()
+        };
+        let light_config = TerminalConfig {
+            colors: TerminalColors {
+                background: RgbColor::new(245, 245, 245),
+                is_light: Some(true),
+                ..TerminalColors::default()
+            },
+            ..TerminalConfig::default()
+        };
+        let light_config_2 = TerminalConfig {
+            colors: TerminalColors {
+                background: RgbColor::new(250, 248, 240),
+                is_light: Some(true),
+                ..TerminalColors::default()
+            },
+            ..TerminalConfig::default()
+        };
+
+        let (sink, event_rx) = test_sink();
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let replies = Replies(cmd_tx.clone());
+        let replied = || -> Vec<String> {
+            cmd_rx
+                .try_iter()
+                .filter_map(|msg| match msg {
+                    BackendMsg::Reply(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let colors = ConfiguredColors::from_config(&dark_config);
+        let query_colors = Arc::new(RwLock::new(colors.palette));
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let proxy = EventProxy {
+            event_tx: sink.clone(),
+            replies: replies.clone(),
+            wakeup_pending: Arc::clone(&wakeup_pending),
+            query_colors: Arc::clone(&query_colors),
+        };
+        let term = Arc::new(FairMutex::new(term_with_scrollback(100, 20, 5, proxy)));
+        let blocks = Arc::new(Mutex::new(CommandBlockTracker::new()));
+        let history = Arc::new(Mutex::new(CommandHistoryStore::new()));
+        let images = Arc::new(Mutex::new(ImageStore::new(Arc::new(|| {}))));
+        let images_enabled = Arc::new(AtomicBool::new(true));
+        let cell_pixels = Arc::new(AtomicU32::new(super::pack_cell(8, 16)));
+        let color_scheme_reporting = Arc::new(AtomicBool::new(false));
+        let is_light = Arc::new(AtomicBool::new(dark_config.colors.is_light()));
+
+        let mut backend = TerminalBackend {
+            term: Arc::clone(&term),
+            cmd_tx,
+            poller: None,
+            event_rx,
+            read_thread: Mutex::new(None),
+            reader_state: ReaderState::default(),
+            cols: 20,
+            rows: 5,
+            cell_width: 8,
+            cell_height: 16,
+            colors,
+            query_colors,
+            shell: Arc::new(ShellProcess::new()),
+            search: Mutex::new(TerminalSearch::new()),
+            blocks: Arc::clone(&blocks),
+            history: Arc::clone(&history),
+            wakeup_pending,
+            password_input: Arc::new(AtomicBool::new(false)),
+            force_full_damage: AtomicBool::new(true),
+            extra_row: AtomicBool::new(false),
+            changes: Arc::new(GridChanges::default()),
+            damage_version: AtomicU64::new(0),
+            notifier: Arc::clone(&sink.notifier),
+            images,
+            images_enabled,
+            cell_pixels,
+            color_scheme_reporting: Arc::clone(&color_scheme_reporting),
+            is_light: Arc::clone(&is_light),
+        };
+
+        let context = CommandHistoryContext::default();
+        let mut pipeline = OutputPipeline::new(None, 100, replies)
+            .with_color_scheme(color_scheme_reporting, is_light);
+        let mut process = |bytes: &[u8]| {
+            let mut guard = term.lock();
+            pipeline.process(&mut guard, bytes, &blocks, &history, &context, &sink);
+        };
+
+        // Mode 2031 off: DSR 996 still replies (dark), DECRQM replies reset (2)
+        // with no double-reply from alacritty, and surrounding text renders.
+        process(b"a\x1b[?996nb\x1b[?2031$pc");
+        assert_eq!(replied(), ["\x1b[?997;1n", "\x1b[?2031;2$y"]);
+        assert_eq!(row_text(&term.lock(), 0), "abc");
+
+        // Mode 2031 off: polarity changes do NOT emit live notifications,
+        // though DSR 996 reflects the updated polarity.
+        backend.set_colors(&light_config);
+        assert!(replied().is_empty());
+        process(b"\x1b[?996n");
+        assert_eq!(replied(), ["\x1b[?997;2n"]);
+
+        // Enable Mode 2031 (combined with alt-screen 1049): DECRQM now replies set (1).
+        process(b"\x1b[?1049;2031h\x1b[?2031$p\x1b[?996n");
+        assert_eq!(replied(), ["\x1b[?2031;1$y", "\x1b[?997;2n"]);
+
+        // Same polarity (light -> different light): NO notification.
+        backend.set_colors(&light_config_2);
+        assert!(replied().is_empty());
+
+        // Polarity flip light -> dark: emits dark notification.
+        backend.set_colors(&dark_config);
+        assert_eq!(replied(), ["\x1b[?997;1n"]);
+
+        // Same polarity (dark -> different dark): NO notification.
+        backend.set_colors(&dark_config_2);
+        assert!(replied().is_empty());
+
+        // Polarity flip dark -> light: emits light notification.
+        backend.set_colors(&light_config);
+        assert_eq!(replied(), ["\x1b[?997;2n"]);
+
+        // ESC c (FullReset) disables Mode 2031: DECRQM replies 2 and flips don't emit.
+        process(b"\x1bc\x1b[?2031$p");
+        assert_eq!(replied(), ["\x1b[?2031;2$y"]);
+        backend.set_colors(&dark_config);
+        assert!(replied().is_empty());
+
+        // Re-enable and explicitly disable with CSI ? 2031 l.
+        process(b"\x1b[?2031h");
+        backend.set_colors(&light_config);
+        assert_eq!(replied(), ["\x1b[?997;2n"]);
+        process(b"\x1b[?2031l\x1b[?2031$p");
+        assert_eq!(replied(), ["\x1b[?2031;2$y"]);
+        backend.set_colors(&dark_config);
+        assert!(replied().is_empty());
     }
 
     #[test]

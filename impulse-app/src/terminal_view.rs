@@ -2456,6 +2456,7 @@ fn colors(theme: &ResolvedTheme) -> TerminalColors {
         background: rgb_color(&theme.terminal_bg),
         cursor: rgb_color(&theme.cursor),
         palette: palette16,
+        is_light: Some(theme.is_light),
     }
 }
 
