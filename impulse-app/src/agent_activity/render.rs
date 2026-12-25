@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, ListAlignment,
+    div, prelude::*, px, AnyElement, App, ClipboardItem, Context, Div, FontWeight, ListAlignment,
     ListOffset, ListState, MouseButton, SharedString, Stateful, WeakEntity, Window,
 };
 use impulse_kit::agents::state_machine::AgentState;
@@ -118,43 +118,37 @@ impl ActivityContent {
         }
         cx.notify();
     }
+}
 
-    fn focus_pane_or_folder(
-        &self,
-        pane: &str,
-        folder: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !pane.is_empty() {
-            if let Some(terminal) = agent_messages::terminal_for_pane(pane, cx) {
-                let _ = self
-                    .workbench
-                    .update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
-                return;
-            }
-        }
-        if let Some(folder) = folder.filter(|f| !f.is_empty() && Path::new(f).is_dir()) {
-            let path = Path::new(folder).to_path_buf();
-            let _ = self
-                .workbench
-                .update(cx, |w, cx| w.open_workspace(&path, window, cx));
-        }
-    }
-
-    fn focus_terminal(
-        &self,
-        terminal: &WeakEntity<TerminalView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(terminal) = terminal.upgrade() else {
+fn focus_pane_or_folder(
+    workbench: &WeakEntity<Workbench>,
+    pane: &str,
+    folder: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !pane.is_empty() {
+        if let Some(terminal) = agent_messages::terminal_for_pane(pane, cx) {
+            let _ = workbench.update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
             return;
-        };
-        let _ = self
-            .workbench
-            .update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
+        }
     }
+    if let Some(folder) = folder.filter(|f| !f.is_empty() && Path::new(f).is_dir()) {
+        let path = Path::new(folder).to_path_buf();
+        let _ = workbench.update(cx, |w, cx| w.open_workspace(&path, window, cx));
+    }
+}
+
+fn focus_terminal(
+    workbench: &WeakEntity<Workbench>,
+    terminal: &WeakEntity<TerminalView>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(terminal) = terminal.upgrade() else {
+        return;
+    };
+    let _ = workbench.update(cx, |w, cx| w.reveal_terminal(&terminal, window, cx));
 }
 
 impl Render for ActivityContent {
@@ -221,9 +215,9 @@ impl Render for ActivityContent {
                         },
                         p,
                     )
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(move |_, _, cx| {
                         let _ = host.update(cx, |v, cx| v.toggle_repo_scope(cx));
-                    })),
+                    }),
                 )
                 .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(hsla(p.hairline)));
         }
@@ -235,7 +229,6 @@ impl Render for ActivityContent {
                 ActivityFilter::All,
                 active_filter == ActivityFilter::All,
                 p.text_secondary,
-                cx,
             ))
             .child(self.render_filter_button(
                 "act-filter-needs-you",
@@ -247,7 +240,6 @@ impl Render for ActivityContent {
                 } else {
                     p.text_tertiary
                 },
-                cx,
             ))
             .child(self.render_filter_button(
                 "act-filter-agents",
@@ -261,7 +253,6 @@ impl Render for ActivityContent {
                 } else {
                     p.text_tertiary
                 },
-                cx,
             ))
             .child(self.render_filter_button(
                 "act-filter-waits",
@@ -273,7 +264,6 @@ impl Render for ActivityContent {
                 } else {
                     p.text_tertiary
                 },
-                cx,
             ))
             .child(self.render_filter_button(
                 "act-filter-subagents",
@@ -287,7 +277,6 @@ impl Render for ActivityContent {
                 } else {
                     p.text_tertiary
                 },
-                cx,
             ))
             .child(self.render_filter_button(
                 "act-filter-messages",
@@ -299,14 +288,13 @@ impl Render for ActivityContent {
                 } else {
                     p.text_tertiary
                 },
-                cx,
             ));
 
         let rows = self.rows.clone();
         let list = gpui_kit::list(
             self.list.clone(),
-            cx.processor(move |view, index: usize, _, cx| match rows.get(index) {
-                Some(row) => view.render_row(row, cx),
+            cx.processor(move |view, index: usize, _, _| match rows.get(index) {
+                Some(row) => view.render_row(row),
                 None => div().into_any_element(),
             }),
         )
@@ -342,13 +330,12 @@ impl ActivityContent {
         target: ActivityFilter,
         active: bool,
         tint: KitRgba,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let host = self.host.clone();
         filter_pill(id, label, active, tint, &self.palette)
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 let _ = host.update(cx, |v, cx| v.click_filter(target, cx));
-            }))
+            })
             .into_any_element()
     }
 
@@ -409,7 +396,7 @@ impl ActivityContent {
             .into_any_element()
     }
 
-    fn render_row(&self, row: &ActivityRow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, row: &ActivityRow) -> AnyElement {
         let p = &self.palette;
         match row {
             ActivityRow::TopSpacer => div().h(px(16.)).w_full().into_any_element(),
@@ -454,9 +441,9 @@ impl ActivityContent {
                             .bg(hsla(p.chrome))
                             .cursor_pointer()
                             .hover(|s| s.bg(hsla(p.hover)))
-                            .on_click(cx.listener(move |_, _, _, cx| {
+                            .on_click(move |_, _, cx| {
                                 let _ = host.update(cx, |v, cx| v.toggle_section(sec, cx));
-                            }))
+                            })
                             .child(icon(
                                 if *collapsed {
                                     "chevron-right"
@@ -517,7 +504,6 @@ impl ActivityContent {
                 *is_first,
                 *is_last,
                 *is_last_section,
-                cx,
             ),
             ActivityRow::PendingFinish {
                 finish,
@@ -525,14 +511,9 @@ impl ActivityContent {
                 is_first,
                 is_last,
                 is_last_section,
-            } => self.render_pending_finish(
-                finish,
-                *selected,
-                *is_first,
-                *is_last,
-                *is_last_section,
-                cx,
-            ),
+            } => {
+                self.render_pending_finish(finish, *selected, *is_first, *is_last, *is_last_section)
+            }
             ActivityRow::NeedsInput {
                 entry,
                 age,
@@ -547,7 +528,6 @@ impl ActivityContent {
                 *is_first,
                 *is_last,
                 *is_last_section,
-                cx,
             ),
             ActivityRow::HeldDraft {
                 entry,
@@ -555,9 +535,7 @@ impl ActivityContent {
                 is_first,
                 is_last,
                 is_last_section,
-            } => {
-                self.render_held_draft(entry, *selected, *is_first, *is_last, *is_last_section, cx)
-            }
+            } => self.render_held_draft(entry, *selected, *is_first, *is_last, *is_last_section),
             ActivityRow::FleetRepoHeader {
                 repo_key,
                 repo_name,
@@ -591,7 +569,6 @@ impl ActivityContent {
                 *is_first,
                 *is_last,
                 *is_last_section,
-                cx,
             ),
             ActivityRow::Wait {
                 wait,
@@ -599,7 +576,7 @@ impl ActivityContent {
                 is_first,
                 is_last,
                 is_last_section,
-            } => self.render_wait(wait, *selected, *is_first, *is_last, *is_last_section, cx),
+            } => self.render_wait(wait, *selected, *is_first, *is_last, *is_last_section),
             ActivityRow::Subagent {
                 entry,
                 duration_label,
@@ -616,7 +593,6 @@ impl ActivityContent {
                 *is_first,
                 *is_last,
                 *is_last_section,
-                cx,
             ),
             ActivityRow::Message {
                 msg,
@@ -634,12 +610,10 @@ impl ActivityContent {
                 *is_first,
                 *is_last,
                 *is_last_section,
-                cx,
             ),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_pending_request(
         &self,
         req: &PendingRequestSummary,
@@ -648,7 +622,6 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let req_id = req.id;
@@ -667,10 +640,10 @@ impl ActivityContent {
             .px(px(12.))
             .py(px(10.))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 let key = RowKey::PendingRequest(req_id);
                 let _ = host_sel.update(cx, |v, cx| v.select_row(key, cx));
-            }))
+            })
             .child(
                 div()
                     .pt(px(2.))
@@ -733,12 +706,12 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = review_wb.update(cx, |w, cx| {
                                 w.review_agent_request(req_id, window, cx);
                             });
-                        })),
+                        }),
                     )
                     .when_some(approve_label, |d, label| {
                         d.child(
@@ -750,14 +723,12 @@ impl ActivityContent {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(
-                                move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = approve_wb.update(cx, |w, cx| {
-                                        w.approve_agent_request(req_id, window, cx);
-                                    });
-                                },
-                            )),
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = approve_wb.update(cx, |w, cx| {
+                                    w.approve_agent_request(req_id, window, cx);
+                                });
+                            }),
                         )
                     })
                     .child(
@@ -769,12 +740,12 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let _ = decline_wb.update(cx, |w, cx| {
                                 w.decline_agent_request(req_id, window, cx);
                             });
-                        })),
+                        }),
                     ),
             );
         self.card_row_frame(selected, is_last, is_last_section, row)
@@ -787,7 +758,6 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::PendingFinish(finish.view_id);
@@ -824,10 +794,10 @@ impl ActivityContent {
             .px(px(12.))
             .py(px(10.))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 let _ =
                     host_sel.update(cx, |v, cx| v.select_row(RowKey::PendingFinish(view_id), cx));
-            }))
+            })
             .child(div().pt(px(2.)).child(icon("flag-checkered", 13., tint)))
             .child(
                 div()
@@ -877,14 +847,14 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             if let Some(view) = view_open.upgrade() {
                                 let _ = open_wb.update(cx, |w, cx| {
                                     w.reveal_finish_tab(&view, window, cx);
                                 });
                             }
-                        })),
+                        }),
                     )
                     .when_some(one_click, |d, label| {
                         d.child(
@@ -896,23 +866,20 @@ impl ActivityContent {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(
-                                move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(view) = view_land.upgrade() {
-                                        let _ = land_wb.update(cx, |w, cx| {
-                                            w.start_finish_in_background(view, window, cx);
-                                        });
-                                    }
-                                },
-                            )),
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(view) = view_land.upgrade() {
+                                    let _ = land_wb.update(cx, |w, cx| {
+                                        w.start_finish_in_background(view, window, cx);
+                                    });
+                                }
+                            }),
                         )
                     }),
             );
         self.card_row_frame(selected, is_last, is_last_section, row)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_needs_input(
         &self,
         entry: &NeedsInputEntry,
@@ -921,7 +888,6 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::NeedsInput(entry.terminal_id);
@@ -930,6 +896,8 @@ impl ActivityContent {
         let term_steer = entry.terminal.clone();
         let term_review = entry.terminal.clone();
         let host_steer = self.host.clone();
+        let wb_row = self.workbench.clone();
+        let wb_go = self.workbench.clone();
         let wb_review = self.workbench.clone();
         let pane_id = entry.pane_id.clone();
         let agent_name = entry.agent_name.clone();
@@ -951,9 +919,9 @@ impl ActivityContent {
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.focus_terminal(&term_row, window, cx);
-            }))
+            .on_click(move |_, window, cx| {
+                focus_terminal(&wb_row, &term_row, window, cx);
+            })
             .child(div().pt(px(2.)).child(crate::agent_views::agent_glyph(
                 AgentState::NeedsInput,
                 13.,
@@ -1007,7 +975,7 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let pane_id = pane_id.clone();
                             let target = format!("{agent_name} ({ws_name})");
@@ -1016,7 +984,7 @@ impl ActivityContent {
                             let _ = host_steer.update(cx, |v, cx| {
                                 v.toggle_steer(term, pane_id, target, root, trusted, window, cx);
                             });
-                        })),
+                        }),
                     )
                     .when(has_turns, |d| {
                         d.child(
@@ -1028,16 +996,14 @@ impl ActivityContent {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(
-                                move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(t) = term_review.upgrade() {
-                                        let _ = wb_review.update(cx, |w, cx| {
-                                            w.review_last_agent_turn(Some(t), window, cx);
-                                        });
-                                    }
-                                },
-                            )),
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(t) = term_review.upgrade() {
+                                    let _ = wb_review.update(cx, |w, cx| {
+                                        w.review_last_agent_turn(Some(t), window, cx);
+                                    });
+                                }
+                            }),
                         )
                     })
                     .child(
@@ -1049,12 +1015,10 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_terminal(&term_go, window, cx);
-                            },
-                        )),
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            focus_terminal(&wb_go, &term_go, window, cx);
+                        }),
                     ),
             );
         self.card_row_frame(selected, is_last, is_last_section, row)
@@ -1067,13 +1031,14 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::HeldDraft(entry.terminal_id);
         let term_row = entry.terminal.clone();
         let term_go = entry.terminal.clone();
         let term_insert = entry.terminal.clone();
+        let wb_row = self.workbench.clone();
+        let wb_go = self.workbench.clone();
         let host_refresh = self.host.clone();
         let pane_id = entry.pane_id.clone();
 
@@ -1087,9 +1052,9 @@ impl ActivityContent {
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.focus_terminal(&term_row, window, cx);
-            }))
+            .on_click(move |_, window, cx| {
+                focus_terminal(&wb_row, &term_row, window, cx);
+            })
             .child(div().pt(px(2.)).child(icon("inbox", 13., p.attention)))
             .child(
                 div()
@@ -1139,12 +1104,10 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.focus_terminal(&term_go, window, cx);
-                            },
-                        )),
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            focus_terminal(&wb_go, &term_go, window, cx);
+                        }),
                     )
                     .child(
                         chrome_button(
@@ -1155,7 +1118,7 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, _, cx| {
+                        .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             if let Some(terminal) = term_insert.upgrade() {
                                 let pid = pane_id.clone();
@@ -1165,7 +1128,7 @@ impl ActivityContent {
                                 agent_messages::bump_activity();
                                 let _ = host_refresh.update(cx, |v, cx| v.refresh_now(cx));
                             }
-                        })),
+                        }),
                     ),
             );
         self.card_row_frame(selected, is_last, is_last_section, row)
@@ -1228,7 +1191,6 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::FleetAgent(entry.terminal_id);
@@ -1237,6 +1199,7 @@ impl ActivityContent {
         let term_review = entry.terminal.clone();
         let host_steer = self.host.clone();
         let host_overlaps = self.host.clone();
+        let wb_row = self.workbench.clone();
         let wb_review = self.workbench.clone();
         let wb_finish = self.workbench.clone();
         let wb_problems = self.workbench.clone();
@@ -1354,12 +1317,12 @@ impl ActivityContent {
                         })
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |_, _, window, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ = host_overlaps.update(cx, |v, cx| {
                             v.open_overlaps_dialog(ws_id, window, cx);
                         });
-                    }))
+                    })
                     .child(icon("triangle-alert", 10., p.warning))
                     .child(
                         div()
@@ -1411,7 +1374,7 @@ impl ActivityContent {
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.danger.opacity(0.24))))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |_, _, window, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         let _ = wb_problems.update(cx, |w, cx| {
                             if let Some(ix) = w.workspaces.iter().position(|ws| ws.id == ws_id) {
@@ -1419,7 +1382,7 @@ impl ActivityContent {
                             }
                             w.show_problems(window, cx);
                         });
-                    }))
+                    })
                     .child(icon("triangle-alert", 10., p.danger))
                     .child(
                         div()
@@ -1443,9 +1406,9 @@ impl ActivityContent {
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.focus_terminal(&term_row, window, cx);
-            }))
+            .on_click(move |_, window, cx| {
+                focus_terminal(&wb_row, &term_row, window, cx);
+            })
             .when(entry.depth > 0, |d| {
                 d.child(
                     div()
@@ -1500,7 +1463,7 @@ impl ActivityContent {
                             false,
                             p,
                         )
-                        .on_click(cx.listener(move |_, _, window, cx| {
+                        .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             let pane_id = pane_id.clone();
                             let target = format!("{agent_name} ({ws_name})");
@@ -1509,7 +1472,7 @@ impl ActivityContent {
                             let _ = host_steer.update(cx, |v, cx| {
                                 v.toggle_steer(term, pane_id, target, root, trusted, window, cx);
                             });
-                        })),
+                        }),
                     )
                     .when(entry.turn_count > 0, |d| {
                         d.child(
@@ -1521,16 +1484,14 @@ impl ActivityContent {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(
-                                move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(t) = term_review.upgrade() {
-                                        let _ = wb_review.update(cx, |w, cx| {
-                                            w.review_last_agent_turn(Some(t), window, cx);
-                                        });
-                                    }
-                                },
-                            )),
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(t) = term_review.upgrade() {
+                                    let _ = wb_review.update(cx, |w, cx| {
+                                        w.review_last_agent_turn(Some(t), window, cx);
+                                    });
+                                }
+                            }),
                         )
                     })
                     .when(entry.is_task, |d| {
@@ -1543,17 +1504,15 @@ impl ActivityContent {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(
-                                move |_, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let _ = wb_finish.update(cx, |w, cx| {
-                                        let ix = w.workspaces.iter().position(|ws| ws.id == ws_id);
-                                        if ix.is_some() {
-                                            w.open_finish_task(ix, window, cx);
-                                        }
-                                    });
-                                },
-                            )),
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = wb_finish.update(cx, |w, cx| {
+                                    let ix = w.workspaces.iter().position(|ws| ws.id == ws_id);
+                                    if ix.is_some() {
+                                        w.open_finish_task(ix, window, cx);
+                                    }
+                                });
+                            }),
                         )
                     }),
             );
@@ -1567,12 +1526,13 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::Wait(wait.wait_id);
         let wait_id = wait.wait_id;
         let host_sel = self.host.clone();
+        let wb_from = self.workbench.clone();
+        let wb_to = self.workbench.clone();
         let waiter_pane = wait.waiter_pane.clone();
         let target_pane = wait.target_pane.clone();
 
@@ -1584,17 +1544,17 @@ impl ActivityContent {
             .px(px(12.))
             .py(px(8.))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 let _ = host_sel.update(cx, |v, cx| v.select_row(RowKey::Wait(wait_id), cx));
-            }))
+            })
             .child(self.ring_placeholder(12., 1.5))
             .child(
                 pane_chip(row_key.element_id("act-wait-from"), &wait.waiter_label, p)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, window, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        view.focus_pane_or_folder(&waiter_pane, None, window, cx);
-                    })),
+                        focus_pane_or_folder(&wb_from, &waiter_pane, None, window, cx);
+                    }),
             )
             .child(
                 div()
@@ -1605,10 +1565,10 @@ impl ActivityContent {
             .child(
                 pane_chip(row_key.element_id("act-wait-to"), &wait.target_label, p)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |view, _, window, cx| {
+                    .on_click(move |_, window, cx| {
                         cx.stop_propagation();
-                        view.focus_pane_or_folder(&target_pane, None, window, cx);
-                    })),
+                        focus_pane_or_folder(&wb_to, &target_pane, None, window, cx);
+                    }),
             );
         self.card_row_frame(selected, is_last, is_last_section, row)
     }
@@ -1623,13 +1583,14 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::Subagent(sub.parent_id, sub.subagent_id.clone());
         let parent_for_row = sub.parent_terminal.clone();
         let parent_for_chip = sub.parent_terminal.clone();
         let host_expand = self.host.clone();
+        let wb_row = self.workbench.clone();
+        let wb_chip = self.workbench.clone();
         let wb_worktree = self.workbench.clone();
 
         let has_report = sub.result.as_ref().is_some_and(|r| !r.trim().is_empty());
@@ -1721,10 +1682,10 @@ impl ActivityContent {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
-                                        view.focus_terminal(&parent_for_chip, window, cx);
-                                    }))
+                                        focus_terminal(&wb_chip, &parent_for_chip, window, cx);
+                                    })
                                     .child(format!(
                                         "{} · {}",
                                         sub.workspace_name, sub.parent_agent
@@ -1778,15 +1739,13 @@ impl ActivityContent {
                                     false,
                                     p,
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, window, cx| {
-                                        cx.stop_propagation();
-                                        let path = Path::new(&folder).to_path_buf();
-                                        let _ = wb_worktree.update(cx, |w, cx| {
-                                            w.open_workspace(&path, window, cx);
-                                        });
-                                    },
-                                )),
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    let path = Path::new(&folder).to_path_buf();
+                                    let _ = wb_worktree.update(cx, |w, cx| {
+                                        w.open_workspace(&path, window, cx);
+                                    });
+                                }),
                             )
                         })
                         .when_some(report_to_copy, |d, report| {
@@ -1799,14 +1758,12 @@ impl ActivityContent {
                                     false,
                                     p,
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            report.clone(),
-                                        ));
-                                    },
-                                )),
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        report.clone(),
+                                    ));
+                                }),
                             )
                         }),
                 )
@@ -1829,14 +1786,14 @@ impl ActivityContent {
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |view, _, window, cx| {
+            .on_click(move |_, window, cx| {
                 if has_report {
                     let key = expand_key.clone();
                     let _ = host_expand.update(cx, |v, cx| v.toggle_subagent_expand(key, cx));
                 } else {
-                    view.focus_terminal(&parent_for_row, window, cx);
+                    focus_terminal(&wb_row, &parent_for_row, window, cx);
                 }
-            }))
+            })
             .child(top_line)
             .when_some(
                 sub.result.as_ref().filter(|_| expanded && has_report),
@@ -1869,12 +1826,13 @@ impl ActivityContent {
         is_first: bool,
         is_last: bool,
         is_last_section: bool,
-        cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let row_key = RowKey::Message(msg.key.clone());
         let msg_key = msg.key.clone();
         let host_toggle = self.host.clone();
+        let wb_from = self.workbench.clone();
+        let wb_to = self.workbench.clone();
 
         let sender_pane = msg.sender_pane.clone();
         let sender_folder = msg.sender_folder.clone();
@@ -1911,10 +1869,10 @@ impl ActivityContent {
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .when(!is_first, |d| d.border_t_1().border_color(hsla(p.hairline)))
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .on_click(move |_, _, cx| {
                 let key = msg_key.clone();
                 let _ = host_toggle.update(cx, |v, cx| v.toggle_message_expand(key, cx));
-            }))
+            })
             .child(
                 div()
                     .flex()
@@ -1933,29 +1891,31 @@ impl ActivityContent {
                     .child(
                         pane_chip(row_key.element_id("act-msg-from"), &msg.sender_label, p)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |view, _, window, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                view.focus_pane_or_folder(
+                                focus_pane_or_folder(
+                                    &wb_from,
                                     &sender_pane,
                                     sender_folder.as_deref(),
                                     window,
                                     cx,
                                 );
-                            })),
+                            }),
                     )
                     .child(icon("chevron-right", 11., p.text_tertiary))
                     .child(
                         pane_chip(row_key.element_id("act-msg-to"), &msg.target_label, p)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |view, _, window, cx| {
+                            .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                view.focus_pane_or_folder(
+                                focus_pane_or_folder(
+                                    &wb_to,
                                     &target_pane,
                                     target_folder.as_deref(),
                                     window,
                                     cx,
                                 );
-                            })),
+                            }),
                     )
                     .child(badge(msg.status.label(), fg, bg))
                     .when(msg.is_note, |d| {
@@ -1976,10 +1936,10 @@ impl ActivityContent {
             .when(!body_to_show.is_empty(), |d| {
                 d.child(
                     div()
-                        .pl(px(17.))
+                        .ml(px(17.))
                         .when(expanded, |b| {
-                            b.py(px(6.))
-                                .pr(px(8.))
+                            b.px(px(8.))
+                                .py(px(6.))
                                 .rounded(px(6.))
                                 .bg(hsla(p.content))
                                 .border_1()
@@ -2016,7 +1976,7 @@ impl ActivityContent {
             .when_some(failure_note, |d, note| {
                 d.child(
                     div()
-                        .pl(px(17.))
+                        .ml(px(17.))
                         .text_size(px(11.))
                         .text_color(hsla(p.text_tertiary))
                         .child(note),
@@ -2025,7 +1985,7 @@ impl ActivityContent {
             .when(expanded, |d| {
                 d.child(
                     action_cluster()
-                        .pl(px(17.))
+                        .ml(px(17.))
                         .pt(px(2.))
                         .when(!copy_body.is_empty(), |c| {
                             c.child(
@@ -2037,14 +1997,12 @@ impl ActivityContent {
                                     false,
                                     p,
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_body.clone(),
-                                        ));
-                                    },
-                                )),
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_body.clone(),
+                                    ));
+                                }),
                             )
                         })
                         .when_some(copy_reply, |c, reply_str| {
@@ -2057,14 +2015,12 @@ impl ActivityContent {
                                     false,
                                     p,
                                 )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            reply_str.clone(),
-                                        ));
-                                    },
-                                )),
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        reply_str.clone(),
+                                    ));
+                                }),
                             )
                         }),
                 )

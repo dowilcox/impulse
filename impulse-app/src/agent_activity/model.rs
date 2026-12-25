@@ -240,7 +240,6 @@ pub(crate) struct FleetAgentEntry {
     pub terminal_id: EntityId,
     pub pane_id: String,
     pub workspace_id: u64,
-    pub workspace_index: usize,
     pub workspace_root: PathBuf,
     pub trusted: bool,
     pub workspace_name: String,
@@ -270,7 +269,6 @@ impl PartialEq for FleetAgentEntry {
         self.terminal_id == other.terminal_id
             && self.pane_id == other.pane_id
             && self.workspace_id == other.workspace_id
-            && self.workspace_index == other.workspace_index
             && self.workspace_root == other.workspace_root
             && self.trusted == other.trusted
             && self.workspace_name == other.workspace_name
@@ -874,7 +872,8 @@ pub(crate) fn diff_hunks<T: PartialEq>(old: &[T], new: &[T]) -> Vec<(Range<usize
 
 /// Computes the new row index corresponding to `old_top_ix` after applying
 /// `hunks` (accounting for insertions/deletions in hunks strictly before
-/// `old_top_ix`, and clamping within `new_len`).
+/// `old_top_ix`, clamping within any replacement hunk containing `old_top_ix`,
+/// and clamping within `new_len`).
 pub(crate) fn adjusted_scroll_top_index(
     old_top_ix: usize,
     new_len: usize,
@@ -888,8 +887,15 @@ pub(crate) fn adjusted_scroll_top_index(
         .filter(|(r, _)| r.end <= old_top_ix)
         .map(|(r, new_count)| *new_count as isize - r.len() as isize)
         .sum();
-    let shifted = (old_top_ix as isize + delta_before).max(0) as usize;
-    shifted.min(new_len - 1)
+    let shifted = if let Some((r, new_count)) = hunks.iter().find(|(r, _)| r.contains(&old_top_ix))
+    {
+        let within = (old_top_ix - r.start).min(new_count.saturating_sub(1));
+        r.start as isize + delta_before + within as isize
+    } else {
+        old_top_ix as isize + delta_before
+    };
+    let clamped = shifted.max(0) as usize;
+    clamped.min(new_len - 1)
 }
 
 fn diff_slice<T: PartialEq>(
@@ -1609,6 +1615,18 @@ mod tests {
         let hunks_del = vec![(1..5, 0), (10..11, 1)];
         assert_eq!(adjusted_scroll_top_index(10, 16, &hunks_del), 6);
         assert_eq!(adjusted_scroll_top_index(10, 0, &hunks_del), 0);
+
+        // Shrinking a 15-row section (10..25) to 2 replacement rows while scrolled
+        // to old row 18 clamps within the replacement hunk (index 11), never
+        // overshooting into unrelated rows below the collapsed section!
+        let hunks_shrink = vec![(10..25, 2)];
+        assert_eq!(adjusted_scroll_top_index(10, 17, &hunks_shrink), 10);
+        assert_eq!(adjusted_scroll_top_index(11, 17, &hunks_shrink), 11);
+        assert_eq!(adjusted_scroll_top_index(18, 17, &hunks_shrink), 11);
+
+        // Deleting rows 10..25 completely (`new_count == 0`) lands on index 10.
+        let hunks_collapse = vec![(10..25, 0)];
+        assert_eq!(adjusted_scroll_top_index(18, 15, &hunks_collapse), 10);
     }
 
     #[test]

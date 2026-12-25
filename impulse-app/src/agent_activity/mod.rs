@@ -447,10 +447,9 @@ impl AgentActivityView {
                         let direct = t.read(cx).direct;
                         if direct {
                             t.update(cx, |tv, cx| tv.paste_into_program(text, *submit, cx));
-                        } else if *submit {
-                            let cmd = text.clone();
-                            t.update(cx, |tv, cx| tv.run_checked(cmd, false, cx));
                         } else {
+                            // Never execute a natural-language prompt as a shell
+                            // command if the agent exited back to the shell prompt.
                             t.update(cx, |tv, cx| tv.set_draft(text, cx));
                         }
                     }
@@ -611,13 +610,28 @@ impl AgentActivityView {
                 }
             }
         };
-        let (row_ix, next_key) = self.actionable[next_pos].clone();
-        self.ui.selected = Some(next_key);
+        let next_key = self.actionable[next_pos].1.clone();
+        self.ui.selected = Some(next_key.clone());
         self.refresh_now(cx);
-        self.content.update(cx, |content, cx| {
-            content.list.scroll_to_reveal_item(row_ix);
-            let _ = content.scrollbar.update(cx, |_, cx| cx.notify());
-            cx.notify();
+        if let Some((row_ix, _)) = self.actionable.iter().find(|(_, k)| *k == next_key) {
+            let row_ix = *row_ix;
+            self.content.update(cx, |content, cx| {
+                content.list.scroll_to_reveal_item(row_ix);
+                let _ = content.scrollbar.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        }
+    }
+
+    fn defer_workbench(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    ) {
+        let wb = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = wb.update(cx, |w, cx| f(w, window, cx));
         });
     }
 
@@ -641,50 +655,51 @@ impl AgentActivityView {
                     self.toggle_subagent_expand((entry.parent_id, entry.subagent_id), cx);
                 } else if !space_only {
                     if let Some(t) = entry.parent_terminal.upgrade() {
-                        let _ = self
-                            .workbench
-                            .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                        self.defer_workbench(window, cx, move |w, window, cx| {
+                            w.reveal_terminal(&t, window, cx);
+                        });
                     }
                 }
             }
             ActivityRow::FleetAgent { entry, .. } => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_terminal(&t, window, cx);
+                    });
                 }
             }
             ActivityRow::NeedsInput { entry, .. } => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_terminal(&t, window, cx);
+                    });
                 }
             }
             ActivityRow::HeldDraft { entry, .. } => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_terminal(&t, window, cx);
+                    });
                 }
             }
             ActivityRow::Wait { wait, .. } => {
                 if let Some(t) = agent_messages::terminal_for_pane(&wait.waiter_pane, cx) {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_terminal(&t, window, cx);
+                    });
                 }
             }
             ActivityRow::PendingRequest { req, .. } => {
-                let _ = self
-                    .workbench
-                    .update(cx, |w, cx| w.review_agent_request(req.id, window, cx));
+                let req_id = req.id;
+                self.defer_workbench(window, cx, move |w, window, cx| {
+                    w.review_agent_request(req_id, window, cx);
+                });
             }
             ActivityRow::PendingFinish { finish, .. } => {
                 if let Some(v) = finish.view.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_finish_tab(&v, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_finish_tab(&v, window, cx);
+                    });
                 }
             }
             _ => {}
@@ -697,21 +712,21 @@ impl AgentActivityView {
         };
         match row {
             ActivityRow::PendingRequest { req, .. } if req.approve_label.is_some() => {
-                let _ = self
-                    .workbench
-                    .update(cx, |w, cx| w.approve_agent_request(req.id, window, cx));
+                let req_id = req.id;
+                self.defer_workbench(window, cx, move |w, window, cx| {
+                    w.approve_agent_request(req_id, window, cx);
+                });
             }
             ActivityRow::PendingFinish { finish, .. } => {
                 if let Some(v) = finish.view.upgrade() {
-                    if finish.one_click_label.is_some() {
-                        let _ = self.workbench.update(cx, |w, cx| {
+                    let one_click = finish.one_click_label.is_some();
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        if one_click {
                             w.start_finish_in_background(v, window, cx);
-                        });
-                    } else {
-                        let _ = self
-                            .workbench
-                            .update(cx, |w, cx| w.reveal_finish_tab(&v, window, cx));
-                    }
+                        } else {
+                            w.reveal_finish_tab(&v, window, cx);
+                        }
+                    });
                 }
             }
             ActivityRow::HeldDraft { entry, .. } => {
@@ -724,9 +739,9 @@ impl AgentActivityView {
             }
             ActivityRow::NeedsInput { entry, .. } => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_terminal(&t, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_terminal(&t, window, cx);
+                    });
                 }
             }
             _ => {}
@@ -737,9 +752,10 @@ impl AgentActivityView {
         let Some(ActivityRow::PendingRequest { req, .. }) = self.selected_row(cx) else {
             return;
         };
-        let _ = self
-            .workbench
-            .update(cx, |w, cx| w.decline_agent_request(req.id, window, cx));
+        let req_id = req.id;
+        self.defer_workbench(window, cx, move |w, window, cx| {
+            w.decline_agent_request(req_id, window, cx);
+        });
     }
 
     fn review_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -748,29 +764,30 @@ impl AgentActivityView {
         };
         match row {
             ActivityRow::PendingRequest { req, .. } => {
-                let _ = self
-                    .workbench
-                    .update(cx, |w, cx| w.review_agent_request(req.id, window, cx));
+                let req_id = req.id;
+                self.defer_workbench(window, cx, move |w, window, cx| {
+                    w.review_agent_request(req_id, window, cx);
+                });
             }
             ActivityRow::PendingFinish { finish, .. } => {
                 if let Some(v) = finish.view.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.reveal_finish_tab(&v, window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.reveal_finish_tab(&v, window, cx);
+                    });
                 }
             }
             ActivityRow::FleetAgent { entry, .. } if entry.turn_count > 0 => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.review_last_agent_turn(Some(t), window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.review_last_agent_turn(Some(t), window, cx);
+                    });
                 }
             }
             ActivityRow::NeedsInput { entry, .. } if entry.turn_count > 0 => {
                 if let Some(t) = entry.terminal.upgrade() {
-                    let _ = self
-                        .workbench
-                        .update(cx, |w, cx| w.review_last_agent_turn(Some(t), window, cx));
+                    self.defer_workbench(window, cx, move |w, window, cx| {
+                        w.review_last_agent_turn(Some(t), window, cx);
+                    });
                 }
             }
             _ => {}
@@ -1021,8 +1038,11 @@ impl AgentActivityView {
                                 move |view, _, window, cx| {
                                     view.close_steer(window, cx);
                                     if let Some(t) = term_reveal.upgrade() {
-                                        let _ = wb_reveal.update(cx, |w, cx| {
-                                            w.compose_for_terminal(&t, window, cx);
+                                        let wb = wb_reveal.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = wb.update(cx, |w, cx| {
+                                                w.compose_for_terminal(&t, window, cx);
+                                            });
                                         });
                                     }
                                 },

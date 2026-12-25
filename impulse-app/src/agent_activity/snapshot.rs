@@ -26,7 +26,7 @@ use crate::agent_messages::{self, ActivitySnapshot};
 use crate::agent_requests::InboxPendingItem;
 use crate::repository_state::RepositoryStore;
 use crate::workbench::Workbench;
-use crate::workspace::Surface;
+use crate::workspace::{Kind, Surface};
 
 /// Interactive view state owned by `AgentActivityView` and baked into rows so
 /// `ActivityContent::render` stays 100% pure and cacheable.
@@ -118,7 +118,6 @@ pub(crate) struct SnapshotState {
 
 struct WorkspaceMeta {
     workspace_id: u64,
-    workspace_index: usize,
     canonical_root: String,
     root: PathBuf,
     trusted: bool,
@@ -138,6 +137,41 @@ struct WorkspaceMeta {
     terminals: Vec<gpui_kit::Entity<crate::terminal_view::TerminalView>>,
 }
 
+/// Counts LSP error diagnostics owned by `root`:
+/// - `Kind::Scratch` workspaces (`$HOME`) always report `0` errors so unrelated
+///   files anywhere under `$HOME` never pollute Scratch.
+/// - For `Kind::Folder` workspaces, assigns each diagnostic only to the deepest
+///   open `Kind::Folder` workspace root containing it.
+fn count_lsp_errors_for_root(
+    root: &Path,
+    is_scratch: bool,
+    folder_roots: &[&Path],
+    error_paths: &[String],
+) -> usize {
+    if is_scratch || error_paths.is_empty() {
+        return 0;
+    }
+    let root_components = root.components().count();
+    error_paths
+        .iter()
+        .filter(|p| {
+            let path = Path::new(p.as_str());
+            path.starts_with(root)
+                && !folder_roots.iter().any(|other| {
+                    *other != root
+                        && other.components().count() > root_components
+                        && path.starts_with(other)
+                })
+        })
+        .count()
+}
+
+/// Returns whether a workspace should count as a distinct repository in
+/// `counts.repo_count` (skipping `Kind::Scratch` unless it hosts a live agent).
+fn should_count_workspace_repo(kind: Kind, has_live_agent: bool) -> bool {
+    kind != Kind::Scratch || has_live_agent
+}
+
 pub(crate) fn build_snapshot_state(
     workbench_weak: &WeakEntity<Workbench>,
     cache: &mut ActivityCache,
@@ -150,9 +184,19 @@ pub(crate) fn build_snapshot_state(
     let now_instant = Instant::now();
     let now_system = SystemTime::now();
 
-    // Determine active workspace's repository key & label from our owning Workbench.
+    // Determine active workspace's repository key & label and collect workspace
+    // metadata scoped to our owning `Workbench` window (preventing per-window
+    // `ws.id` collisions and ensuring every row action targets `self.workbench`).
     let mut current_repo_key: Option<String> = None;
     let mut current_repo_name: Option<String> = None;
+    let mut workspaces_meta: Vec<WorkspaceMeta> = Vec::new();
+    let mut repo_keys_seen: Vec<String> = Vec::new();
+    let mut common_dirs: Vec<String> = Vec::new();
+    let mut pane_to_repo: HashMap<String, String> = HashMap::new();
+    let mut ws_id_to_repo: HashMap<u64, String> = HashMap::new();
+    let mut folder_labels: HashMap<String, String> = HashMap::new();
+    let mut known_workspace_names: HashMap<String, String> = HashMap::new();
+
     if let Some(wb_entity) = workbench_weak.upgrade() {
         let wb = wb_entity.read(cx);
         if let Some(ws) = wb.workspaces.get(wb.active) {
@@ -162,20 +206,6 @@ pub(crate) fn build_snapshot_state(
             current_repo_key = Some(rkey);
             current_repo_name = Some(rname);
         }
-    }
-
-    // Collect workspace metadata, pane->repo maps, folder->label maps, and LSP error counts
-    // across all open workbenches.
-    let mut workspaces_meta: Vec<WorkspaceMeta> = Vec::new();
-    let mut repo_keys_seen: Vec<String> = Vec::new();
-    let mut common_dirs: Vec<String> = Vec::new();
-    let mut pane_to_repo: HashMap<String, String> = HashMap::new();
-    let mut ws_id_to_repo: HashMap<u64, String> = HashMap::new();
-    let mut folder_labels: HashMap<String, String> = HashMap::new();
-    let mut known_workspace_names: HashMap<String, String> = HashMap::new();
-
-    for (wb_entity, _) in crate::session::workbenches(cx) {
-        let wb = wb_entity.read(cx);
 
         // O(1) fast-path check for LSP errors; only traverse problems if errors > 0!
         let problem_store = wb.problems.read(cx);
@@ -190,11 +220,35 @@ pub(crate) fn build_snapshot_state(
             Vec::new()
         };
 
-        for (ws_index, ws) in wb.workspaces.iter().enumerate() {
+        let folder_roots: Vec<&Path> = wb
+            .workspaces
+            .iter()
+            .filter(|w| w.kind != Kind::Scratch)
+            .map(|w| w.root.as_path())
+            .collect();
+
+        for ws in &wb.workspaces {
             let canon = task_registry::canonical(&ws.root.to_string_lossy());
             let repo_key = ws.task.common_dir.clone().unwrap_or_else(|| canon.clone());
             let repo_name = ws.task.repository_name().unwrap_or_else(|| ws.name());
-            if !repo_keys_seen.contains(&repo_key) {
+
+            let terminals: Vec<_> = ws
+                .all_surfaces()
+                .filter_map(Surface::terminal)
+                .cloned()
+                .collect();
+            let mut has_live_agent = false;
+            for term in &terminals {
+                let tracker = &term.read(cx).agent;
+                if tracker.agent.is_some() && tracker.machine.state() != AgentState::Exited {
+                    has_live_agent = true;
+                }
+                pane_to_repo.insert(tracker.id.clone(), repo_key.clone());
+            }
+
+            if should_count_workspace_repo(ws.kind, has_live_agent)
+                && !repo_keys_seen.contains(&repo_key)
+            {
                 repo_keys_seen.push(repo_key.clone());
             }
             if let Some(common) = &ws.task.common_dir {
@@ -204,10 +258,12 @@ pub(crate) fn build_snapshot_state(
             }
 
             let ws_name = ws.name();
-            known_workspace_names.insert(canon.clone(), ws_name.clone());
-            folder_labels
-                .entry(canon.clone())
-                .or_insert_with(|| ws_name.clone());
+            if ws.kind != Kind::Scratch {
+                known_workspace_names.insert(canon.clone(), ws_name.clone());
+                folder_labels
+                    .entry(canon.clone())
+                    .or_insert_with(|| ws_name.clone());
+            }
             ws_id_to_repo.insert(ws.id, repo_key.clone());
 
             let trusted = wb.trust.is_trusted(&canon);
@@ -218,7 +274,9 @@ pub(crate) fn build_snapshot_state(
                 .and_then(clean_task_brief)
                 .map(str::to_string);
 
-            let diff_stat = RepositoryStore::summary_existing(&ws.root, cx)
+            let diff_stat = (ws.kind != Kind::Scratch)
+                .then(|| RepositoryStore::summary_existing(&ws.root, cx))
+                .flatten()
                 .filter(|s| s.changed > 0)
                 .map(|s| (s.added, s.removed));
 
@@ -260,28 +318,15 @@ pub(crate) fn build_snapshot_state(
                 )
             };
 
-            let lsp_errors = if all_error_paths.is_empty() {
-                0
-            } else {
-                all_error_paths
-                    .iter()
-                    .filter(|p| Path::new(p.as_str()).starts_with(&ws.root))
-                    .count()
-            };
-
-            let terminals: Vec<_> = ws
-                .all_surfaces()
-                .filter_map(Surface::terminal)
-                .cloned()
-                .collect();
-            for term in &terminals {
-                let pane_id = term.read(cx).agent.id.clone();
-                pane_to_repo.insert(pane_id, repo_key.clone());
-            }
+            let lsp_errors = count_lsp_errors_for_root(
+                &ws.root,
+                ws.kind == Kind::Scratch,
+                &folder_roots,
+                &all_error_paths,
+            );
 
             workspaces_meta.push(WorkspaceMeta {
                 workspace_id: ws.id,
-                workspace_index: ws_index,
                 canonical_root: canon,
                 root: ws.root.clone(),
                 trusted,
@@ -593,7 +638,6 @@ pub(crate) fn build_snapshot_state(
                     terminal_id: info.terminal.entity_id(),
                     pane_id: info.terminal.read(cx).agent.id.clone(),
                     workspace_id: raw.ws.workspace_id,
-                    workspace_index: raw.ws.workspace_index,
                     workspace_root: raw.ws.root.clone(),
                     trusted: raw.ws.trusted,
                     workspace_name: raw.ws.name.clone(),
@@ -1003,5 +1047,55 @@ pub(crate) fn build_snapshot_state(
         running_subagent_instants,
         bucketed_instants,
         bucketed_systems,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_workspace_is_excluded_from_repo_count_unless_running_live_agent() {
+        assert!(!should_count_workspace_repo(Kind::Scratch, false));
+        assert!(should_count_workspace_repo(Kind::Scratch, true));
+        assert!(should_count_workspace_repo(Kind::Folder, false));
+        assert!(should_count_workspace_repo(Kind::Folder, true));
+    }
+
+    #[test]
+    fn scratch_and_nested_roots_assign_lsp_errors_only_to_deepest_folder_workspace() {
+        let home = Path::new("/home/user");
+        let outer = Path::new("/home/user/code/monorepo");
+        let inner = Path::new("/home/user/code/monorepo/packages/web");
+        let worktree = Path::new("/home/user/code/monorepo.worktrees/task-1");
+        let folder_roots = vec![outer, inner, worktree];
+
+        let errors = vec![
+            "/home/user/code/monorepo/src/lib.rs".to_string(),
+            "/home/user/code/monorepo/packages/web/app.ts".to_string(),
+            "/home/user/code/monorepo.worktrees/task-1/src/lib.rs".to_string(),
+            "/home/user/other/stray.rs".to_string(),
+        ];
+
+        // Scratch ($HOME) always reports 0 errors!
+        assert_eq!(
+            count_lsp_errors_for_root(home, true, &folder_roots, &errors),
+            0
+        );
+        // Outer repo gets only its direct error (not inner `packages/web` or `.worktrees/task-1`)!
+        assert_eq!(
+            count_lsp_errors_for_root(outer, false, &folder_roots, &errors),
+            1
+        );
+        // Nested folder workspace gets its own error!
+        assert_eq!(
+            count_lsp_errors_for_root(inner, false, &folder_roots, &errors),
+            1
+        );
+        // Linked task worktree gets its own error!
+        assert_eq!(
+            count_lsp_errors_for_root(worktree, false, &folder_roots, &errors),
+            1
+        );
     }
 }
