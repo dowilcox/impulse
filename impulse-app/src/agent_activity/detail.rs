@@ -734,13 +734,11 @@ impl ActivityDetail {
         let p = &self.palette;
         match row {
             Row::Request { request, .. } => body()
-                .children(
-                    request
-                        .summary
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .map(|s| self.paragraph(s, p.text)),
-                )
+                .children(request.summary.clone().filter(|s| !s.is_empty()).map(|s| {
+                    // Whole, with what would hide in it written out.
+                    let lines = s.lines().map(impulse_kit::hidden_text::revealed);
+                    self.paragraph(lines.collect::<Vec<_>>().join("\n"), p.text)
+                }))
                 .children(request.repository.clone().map(|r| {
                     self.block(
                         "Repository",

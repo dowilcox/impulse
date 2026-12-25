@@ -2408,7 +2408,7 @@ impl Workbench {
             MessageDecision::Ask => {
                 let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
                 if crate::agent_requests::uses_inbox_prompts(cx) {
-                    let preview = compact_preview(&new.body, 120);
+                    let preview = new.body.trim().to_string();
                     let requester = new.sender_label.clone();
                     let target_name = new.target_name.clone();
                     let sender_pane_id = new.sender.clone();

@@ -65,6 +65,8 @@ pub(crate) struct PendingRequestSummary {
     pub title: String,
     pub requester: String,
     pub repository: Option<String>,
+    /// What it asks for, whole: a message's text, a task's brief. Whoever
+    /// shows less of it says so.
     pub summary: Option<String>,
     pub review_label: &'static str,
     pub approve_label: Option<&'static str>,
@@ -344,7 +346,11 @@ impl Workbench {
     ) -> u64 {
         let title = request.title.clone();
         let detail = match &request.summary {
-            Some(summary) if !summary.is_empty() => format!("{} — {summary}", request.requester),
+            Some(summary) if !summary.is_empty() => format!(
+                "{} — {}",
+                request.requester,
+                crate::agent_activity::shown_text(summary, 120)
+            ),
             _ => request.requester.clone(),
         };
         let decline_label = request.decline_label;

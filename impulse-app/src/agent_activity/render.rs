@@ -18,8 +18,8 @@ use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
 use super::model::{adjusted_scroll_top_index, diff_hunks};
 use super::rows::{
-    finished_label, Act, AgentEntry, Mode, RepoScope, Row, RowAction, RowKey, SectionKey,
-    EMPTY_TEXT, EMPTY_TITLE,
+    finished_label, summary_lines, Act, AgentEntry, Mode, RepoScope, Row, RowAction, RowKey,
+    SectionKey, EMPTY_TEXT, EMPTY_TITLE, SUMMARY_LINE_HEIGHT,
 };
 use super::{ActivityRing, ActivityScrollbar, AgentActivityView, Placement, Rings};
 use crate::agent_messages::MessageDeliveryStatus;
@@ -274,12 +274,7 @@ impl ActivityContent {
                 0,
                 icon(request.kind.icon(), 14., p.attention).into_any_element(),
                 request.title.clone().into(),
-                match &request.summary {
-                    Some(summary) if !summary.is_empty() => {
-                        format!("{} — {summary}", request.requester).into()
-                    }
-                    _ => request.requester.clone().into(),
-                },
+                request.requester.clone().into(),
                 vec![self.age(age)],
             ),
             Row::Finish { finish, selected } => self.two_lines(
@@ -297,7 +292,7 @@ impl ActivityContent {
                 )
                 .into_any_element(),
                 finish.headline().into(),
-                format!("{} — {}", finish.place(), finish.detail).into(),
+                finish.place().into(),
                 Vec::new(),
             ),
             Row::Agent {
@@ -575,6 +570,19 @@ impl ActivityContent {
                         line(headline, 12.5, p.text)
                             .when(row.needs_you(), |d| d.font_weight(FontWeight::SEMIBOLD)),
                     )
+                    .children(row.summary().map(|summary| {
+                        let lines = summary_lines(&summary);
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .max_h(px(SUMMARY_LINE_HEIGHT * lines as f32))
+                            .text_size(px(11.5))
+                            .line_height(px(SUMMARY_LINE_HEIGHT))
+                            .text_color(hsla(p.text))
+                            .text_ellipsis()
+                            .line_clamp(lines)
+                            .child(summary)
+                    }))
                     .child(
                         div()
                             .flex()

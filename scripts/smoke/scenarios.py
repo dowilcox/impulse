@@ -2680,6 +2680,8 @@ def check_agent_activity(run) -> None:
     requested = run.dump("requested")
     run.expect(len(requested["pendingRequests"]) == 1 and view("requested")["counts"].startswith("2 need you"),
                "a request counts as needing the user", (requested["pendingRequests"], view("requested")["counts"]))
+    asked = activity_rows(view("requested"), ACTIVITY_MESSAGE)
+    run.expect(any(row["needsYou"] for row in asked), "the request's row says the message", says(view("requested")))
     run.expect(not [t for t in requested["toasts"] if "add-trail-photos" in json.dumps(t)],
                "no toast for a request the view is showing", requested["toasts"])
     run.expect(requested["sheets"] == [], "nor a dialog", requested["sheets"])

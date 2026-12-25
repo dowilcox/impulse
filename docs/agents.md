@@ -122,7 +122,7 @@ The list has:
 - **Each repository's agents**, with the ones in the main checkout first and each task's under the agent that started it. An agent's running subagents and what it's waiting for sit under it, and finished subagents are folded into one line.
 - **Messages** [between agents](#messages-between-agents), newest first.
 
-Each row leads with what the agent asks, does or last said, then names the agent and its workspace, with its uncommitted changes and how long it has been that way. Its main action is a button, and the others show when you hover or select it, or right-click it. Everything else about it is in the detail.
+Each row leads with what the agent asks, does or last said, then names the agent and its workspace, with its uncommitted changes and how long it has been that way. A request also shows what it asks for, a message's text say, on up to three lines; one that ends in "…" goes on, and its detail, or **Review…** (Return), shows all of it. A row's main action is a button, and the others show when you hover or select it, or right-click it. Everything else about it is in the detail.
 
 **The detail** of the selected row is on the right: the last lines of the agent's terminal, the files its latest turn changed, its messages, and its task's brief, branch, servers, problems and files that other workspaces change too. In a narrow window it takes the list's place: press → to open it and ← to go back.
 

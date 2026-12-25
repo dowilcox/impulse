@@ -22,7 +22,7 @@ Agent Activity and the titlebar's Agents menu are one thing now.
 
 - "Needs you" means the same everywhere: blocked agents, requests, tasks ready to finish and messages held behind a draft. Agents that finished are counted apart.
 - A blocked agent's row says what it asks permission for, and the titlebar counts it.
-- The text of a request no longer runs under its buttons in a narrow window.
+- The text of a request no longer runs under its buttons in a narrow window, and a message or a new task's brief shows on lines of its own beside its Send or Approve button.
 - A message sent from a composer to an agent that's asking something no longer presses Return, which could accept its highlighted choice.
 - A request's toast isn't shown while you're looking at the request, and toasts no longer cover Agent Activity's buttons.
 - Reviewing a turn still running no longer lists files that were untracked before it began as deleted.

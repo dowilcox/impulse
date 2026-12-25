@@ -487,6 +487,13 @@ pub(crate) enum Row {
 /// empty state's. Fixed, so nothing in a row can push another away, the
 /// menu knows its height, and a row's place is known before it's drawn.
 pub(crate) const ROW_HEIGHT: f32 = 48.;
+/// A line of what a request asks for, at most `SUMMARY_LINES` of them.
+pub(crate) const SUMMARY_LINE_HEIGHT: f32 = 16.;
+const SUMMARY_LINES: usize = 3;
+/// More than fits even in a wide window, so what's cut off ends in "…".
+const SUMMARY_CHARS: usize = 600;
+/// What fits on a line of the menu beside the actions.
+const SUMMARY_LINE_CHARS: usize = 42;
 const SECTION_HEIGHT: f32 = 32.;
 const LINE_HEIGHT: f32 = 26.;
 const EMPTY_HEIGHT: f32 = 132.;
@@ -512,14 +519,26 @@ impl Row {
     pub(crate) fn height(&self) -> f32 {
         match self {
             Self::Section { .. } => SECTION_HEIGHT,
-            Self::Request { .. }
-            | Self::Finish { .. }
-            | Self::Agent { .. }
-            | Self::Message { .. } => ROW_HEIGHT,
+            Self::Request { .. } | Self::Finish { .. } => {
+                let lines = self.summary().map_or(0, |s| summary_lines(&s));
+                ROW_HEIGHT + SUMMARY_LINE_HEIGHT * lines as f32
+            }
+            Self::Agent { .. } | Self::Message { .. } => ROW_HEIGHT,
             Self::Subagent { .. } | Self::Finished { .. } | Self::Wait { .. } => LINE_HEIGHT,
             Self::Empty => EMPTY_HEIGHT,
             Self::End => END_HEIGHT,
         }
+    }
+
+    /// What a request or a Finish asks the user to agree to. It has lines of
+    /// its own, before who asks: the main action is beside it.
+    pub(crate) fn summary(&self) -> Option<String> {
+        let text = match self {
+            Self::Request { request, .. } => request.summary.as_deref()?,
+            Self::Finish { finish, .. } => &finish.detail,
+            _ => return None,
+        };
+        Some(shown_text(text, SUMMARY_CHARS)).filter(|s| !s.is_empty())
     }
 
     /// It stops something until the user acts.
@@ -573,9 +592,16 @@ impl Row {
         match self {
             Self::Section { title, count, .. } => format!("{title}, {count}"),
             Self::Request { request, age, .. } => {
-                format!("{}, asked by {}, {age}", request.title, request.requester)
+                let asks = self.summary().map_or(String::new(), |s| format!(": {s}"));
+                format!(
+                    "{}{asks}, asked by {}, {age}",
+                    request.title, request.requester
+                )
             }
-            Self::Finish { finish, .. } => format!("{}, {}", finish.headline(), finish.place()),
+            Self::Finish { finish, .. } => {
+                let asks = self.summary().map_or(String::new(), |s| format!(": {s}"));
+                format!("{}{asks}, {}", finish.headline(), finish.place())
+            }
             Self::Agent { agent, age, .. } => format!(
                 "{}, {}: {}, {age}",
                 agent.place(),
@@ -608,6 +634,22 @@ impl Row {
             Self::End => String::new(),
         }
     }
+}
+
+/// The lines a row keeps for `summary`, by its length, as rows have their
+/// height before they're laid out. What needs more is cut with an "…".
+pub(crate) fn summary_lines(summary: &str) -> usize {
+    summary
+        .chars()
+        .count()
+        .div_ceil(SUMMARY_LINE_CHARS)
+        .min(SUMMARY_LINES)
+}
+
+/// Another program's text on one line, at most `max` characters of it and
+/// then "…", with characters that hide or rearrange text written out.
+pub(crate) fn shown_text(text: &str, max: usize) -> String {
+    impulse_kit::hidden_text::revealed(&compact_preview(text, max))
 }
 
 pub(crate) const EMPTY_TITLE: &str = "No agents running";
@@ -1335,6 +1377,55 @@ mod tests {
         let keys = keys(&rows(&facts, &ListUi::default()));
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&RowKey::Request(7)));
+    }
+
+    fn row_of(summary: &str, mode: Mode) -> Row {
+        let mut asked = request(7);
+        asked.summary = Some(summary.into());
+        let facts = Facts {
+            requests: vec![asked],
+            ..Default::default()
+        };
+        let now = Instant::now();
+        list(&facts, &ListUi::default(), mode, now, SystemTime::now())
+            .rows
+            .into_iter()
+            .find(|r| r.key() == Some(RowKey::Request(7)))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_request_says_what_it_asks_before_who_asks() {
+        let row = row_of("Delete the\nold \u{202E}cache", Mode::Menu);
+        assert!(
+            row.spoken().starts_with(
+                "Send a message: Delete the old \\u{202E}cache, asked by Codex in main"
+            ),
+            "{}",
+            row.spoken()
+        );
+        assert!(row_of(&"x".repeat(5000), Mode::Full)
+            .spoken()
+            .contains("x…, asked by"));
+    }
+
+    #[test]
+    fn a_menu_row_has_room_for_what_a_request_asks() {
+        let bare = row_of("", Mode::Menu);
+        assert_eq!((bare.summary(), bare.height()), (None, ROW_HEIGHT));
+        for (text, lines) in [
+            ("short", 1.),
+            (&*"word ".repeat(12), 2.),
+            (&*"word ".repeat(500), 3.),
+        ] {
+            for mode in [Mode::Menu, Mode::Full] {
+                let row = row_of(text, mode);
+                assert!(row.summary().unwrap().starts_with(&text[..5]));
+                assert_eq!(row.height(), ROW_HEIGHT + lines * SUMMARY_LINE_HEIGHT);
+            }
+        }
+        let whole = row_of(&"word ".repeat(500), Mode::Menu).summary().unwrap();
+        assert!(whole.ends_with('…'), "a cut one says so");
     }
 
     #[test]
