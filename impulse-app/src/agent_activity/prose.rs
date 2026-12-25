@@ -1,8 +1,9 @@
 //! What an agent wrote, as formatted Markdown in the detail: its last
 //! message, a subagent's report, a message between agents and its reply.
 //!
-//! The text isn't trusted. [`markdown_blocks::parse_message`] leaves raw HTML
-//! out, a picture is its description and is never loaded, code has no Run
+//! The text isn't trusted, and nothing it says is dropped:
+//! [`markdown_blocks::parse_message`] gives HTML as the text that was typed
+//! and writes out characters that would hide some of it. A picture is its description and is never loaded, code has no Run
 //! button, and links go through [`crate::links`]. Long code lines wrap, so
 //! nothing here scrolls but the detail, a list whose rows are a text's parts:
 //! only those on screen are laid out, however long it is.
@@ -62,13 +63,8 @@ enum Marker {
 
 impl Prose {
     pub(super) fn new(source: SharedString) -> Rc<Self> {
-        let mut parts = parts(markdown_blocks::parse_message(&source));
-        if parts.is_empty() && !source.trim().is_empty() {
-            // Nothing but HTML: as it was typed, rather than nothing.
-            parts.push(Part::Code(source.trim().to_string().into()));
-        }
         // Each item of a list a part of its own.
-        let parts = parts
+        let parts = parts(markdown_blocks::parse_message(&source))
             .into_iter()
             .flat_map(|part| match part {
                 Part::List(items, _) => items
@@ -134,7 +130,15 @@ fn parts(blocks: Vec<Block>) -> Vec<Part> {
             Block::Heading { level, text } => Part::Heading(level, linked(text)),
             Block::Paragraph(text) => Part::Paragraph(linked(text)),
             Block::Image { url, alt } => {
-                Part::Picture(if alt.trim().is_empty() { url } else { alt }.into())
+                let address = || impulse_kit::hidden_text::revealed_prose(&url);
+                Part::Picture(
+                    if alt.trim().is_empty() {
+                        address()
+                    } else {
+                        alt
+                    }
+                    .into(),
+                )
             }
             Block::Code { text, .. } => Part::Code(text.into()),
             Block::Quote(blocks) => Part::Quote(parts(blocks)),
@@ -344,23 +348,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn html_and_pictures_are_left_out_of_what_is_drawn() {
+    fn html_is_text_and_pictures_are_their_descriptions() {
         let prose = Prose::new(
             "<script>x</script>\n\nSee ![a chart](https://example.com/c.png) <b>now</b>.\n\n\
              ![alone](file:///etc/passwd)\n\n![](/tmp/c.png)"
                 .into(),
         );
-        assert_eq!(prose.debug_parts(), ["paragraph", "picture", "picture"]);
-        let Part::Paragraph(text) = &prose.parts[0] else {
+        assert_eq!(
+            prose.debug_parts(),
+            ["paragraph", "paragraph", "picture", "picture"]
+        );
+        let (Part::Paragraph(script), Part::Paragraph(text)) = (&prose.parts[0], &prose.parts[1])
+        else {
             unreachable!()
         };
-        assert_eq!(&*text.text, "See a chart now.");
-        let Part::Picture(alone) = &prose.parts[1] else {
+        assert_eq!(&*script.text, "<script>x</script>");
+        assert_eq!(&*text.text, "See a chart <b>now</b>.");
+        let Part::Picture(alone) = &prose.parts[2] else {
             unreachable!()
         };
         assert_eq!(alone, "alone");
-        // Only HTML: its source, not an empty section.
-        assert_eq!(Prose::new("<b>\nhi\n</b>".into()).debug_parts(), ["code"]);
     }
 
     #[test]

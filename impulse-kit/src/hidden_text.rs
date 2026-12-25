@@ -80,6 +80,47 @@ pub fn revealed(text: &str) -> String {
     shown
 }
 
+/// `text` with what hides or reorders it written out, as [`revealed`] does,
+/// but for prose, whatever its language: line ends stay, and so do
+/// characters ordinary writing needs. Those are a joiner or non-joiner
+/// between two visible characters outside ASCII (joined emoji, Persian,
+/// Hindi), and the direction marks of a text with right-to-left letters,
+/// which, unlike overrides, embeddings and isolates, reorder no letters.
+pub fn revealed_prose(text: &str) -> String {
+    if !text.chars().any(|c| c != '\n' && is_hidden(c)) {
+        return text.to_string();
+    }
+    let right_to_left = text.chars().any(is_right_to_left);
+    let visible = |c: char| !c.is_ascii() && !c.is_whitespace() && !is_hidden(c);
+    let mut shown = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let needed = match c {
+            '\n' => true,
+            '\u{200C}' | '\u{200D}' => {
+                let before = shown.chars().next_back();
+                before.is_some_and(|b| visible(b) || is_variation_selector(b))
+                    && chars.peek().is_some_and(|after| visible(*after))
+            }
+            '\u{200E}' | '\u{200F}' | '\u{061C}' => right_to_left,
+            _ => false,
+        };
+        if needed {
+            shown.push(c);
+        } else {
+            push_revealed(&mut shown, c);
+        }
+    }
+    shown
+}
+
+/// A letter of a right-to-left script: Hebrew, Arabic, Syriac, Thaana, N'Ko
+/// and their neighbors.
+fn is_right_to_left(c: char) -> bool {
+    matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}')
+        && !is_hidden(c)
+}
+
 /// Push `c` onto `out`, written out when it's hidden; a variation selector
 /// is kept as it is right after a character it varies (an emoji's
 /// `\u{FE0F}`), judged by what `out` ends with, so a written-out
@@ -110,6 +151,26 @@ mod tests {
             "a\\u{200B}b\\u{FEFF}c\\u{1B}[31m"
         );
         assert_eq!(revealed("tab\tand café ✓ 日本"), "tab\tand café ✓ 日本");
+    }
+
+    #[test]
+    fn prose_keeps_what_its_language_needs() {
+        for ordinary in [
+            "One\n\ttwo café ✓ 日本",
+            "👩\u{200D}💻 and 🏳\u{FE0F}\u{200D}🌈 and ❤\u{FE0F}",
+            "می\u{200C}خواهم",
+            "क्\u{200D}ष",
+            "שלום C++\u{200E} עולם",
+        ] {
+            assert_eq!(revealed_prose(ordinary), ordinary);
+        }
+        assert_eq!(
+            revealed_prose("a\u{202E}b\u{200B}c\u{200D}d\u{200F}\n"),
+            "a\\u{202E}b\\u{200B}c\\u{200D}d\\u{200F}\n"
+        );
+        // Also among letters that go right to left.
+        assert_eq!(revealed_prose("ש\u{202E}ל"), "ש\\u{202E}ל");
+        assert_eq!(revealed_prose("é\u{200D}\u{200D}é"), "é\\u{200D}\\u{200D}é");
     }
 
     #[test]

@@ -109,7 +109,7 @@ case "$mode" in
     hook Stop "{$s,\"last_assistant_message\":\"All 12 trail tests pass.\"}"
     ;;
   explains)
-    # A long reply in Markdown, with what Impulse leaves out of it; a key
+    # A long reply in Markdown, with HTML and a hidden character; a key
     # starts another turn, which goes on.
     s='"session_id":"demo-session"'
     hook UserPromptSubmit "{$s}"
@@ -119,7 +119,7 @@ case "$mode" in
     reply+='1. `forecastFor()` looks in the map first\n2. A miss asks the service:\n   - with the key, above 1500 m\n   - without it, below\n3. An error is ~~kept~~ never kept\n\n'
     reply+='```ts\nconst cached = cache.get(trailId);\nif (cached && Date.now() - cached.at < TEN_MINUTES) return { ...cached.forecast, fromCache: true, age: Date.now() - cached.at };\n```\n\n'
     reply+='| Case | Calls | Time |\n|:--|--:|--:|\n| Hit | 0 | 1 ms |\n| Miss | 1 | 240 ms |\n\n> A restart empties it.\n\n- [x] Tests pass\n- [ ] A size limit\n\n'
-    reply+='<script>alert(1)</script>\n\n![A chart of the hits](https://example.com/hits.png)\n\n---\n\nNothing else reads the map.'
+    reply+='The <Cache> component takes a Map<string, Forecast>. <!-- not cleared --> Mind the \u202ehidden\u202c.\n\n<script>alert(1)</script>\n\n![A chart of the hits](https://example.com/hits.png)\n\n---\n\nNothing else reads the map.'
     hook Stop "{$s,\"last_assistant_message\":\"$reply\"}"
     printf '%s>%s ' "$cyan" "$reset"
     IFS= read -rsn1

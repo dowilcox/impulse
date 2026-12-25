@@ -2777,9 +2777,9 @@ def check_agent_answer(run) -> None:
     run.expect(reply.exists() and "Answer 1." in reply.read_text(), "an agent still reads a cleared reply",
                reply.read_text() if reply.exists() else None)
     shown = view("formatted")["shown"]
-    run.expect(shown["formatted"] == [["heading", "paragraph", "list", "code", "table", "quote", "list", "picture",
-                                       "rule", "paragraph"]],
-               "a reply's Markdown is formatted, without its HTML", shown["formatted"])
+    run.expect(shown["formatted"] == [["heading", "paragraph", "list", "code", "table", "quote", "list",
+                                       "paragraph", "paragraph", "picture", "rule", "paragraph"]],
+               "a reply's Markdown is formatted, its HTML as text", shown["formatted"])
     ends = [view(name)["shown"]["scrolled"] for name in ("scrolled", "top")]
     run.expect(ends[0] > 0 and ends[1] == 0, "End and Home scroll it", ends)
     said = view("next-turn")["shown"].get("says") or ""

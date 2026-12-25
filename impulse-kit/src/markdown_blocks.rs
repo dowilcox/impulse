@@ -6,6 +6,8 @@
 
 use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
 
+use crate::hidden_text::revealed_prose;
+
 /// One run of text and how it looks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -111,24 +113,62 @@ pub fn parse(source: &str) -> Vec<Block> {
 }
 
 /// A message someone typed or an agent wrote, as blocks: as [`parse`] reads
-/// it, but a line's end stays one, as in the terminal it was written for.
-/// One too large to parse is a single paragraph of what it says.
+/// it, but with nothing it says left out. A line's end stays one, as in the
+/// terminal it was written for; HTML, comments included, is the text that
+/// was typed; and characters that would hide or reorder what it says are
+/// written out ([`crate::hidden_text::revealed_prose`]). One too large to
+/// parse is a single paragraph of what it says.
 pub fn parse_message(source: &str) -> Vec<Block> {
-    if source.len() > crate::markdown_preview::MAX_MARKDOWN_SIZE {
-        return vec![Block::Paragraph(vec![Span {
-            text: source.to_string(),
+    let typed = || {
+        vec![Block::Paragraph(vec![Span {
+            text: revealed_prose(source.trim()),
             ..Span::default()
-        }])];
+        }])]
+    };
+    if source.len() > crate::markdown_preview::MAX_MARKDOWN_SIZE {
+        return typed();
     }
     let arena = comrak::Arena::new();
     let root = document(&arena, source);
-    for node in root.descendants() {
-        let mut data = node.data_mut();
-        if matches!(data.value, NodeValue::SoftBreak) {
-            data.value = NodeValue::LineBreak;
+    let nodes: Vec<_> = root.descendants().collect();
+    for node in nodes {
+        let mut html = None;
+        {
+            let value = &mut node.data_mut().value;
+            match value {
+                NodeValue::SoftBreak => *value = NodeValue::LineBreak,
+                NodeValue::Text(text) => {
+                    let shown = revealed_prose(text);
+                    if shown != **text {
+                        *value = NodeValue::Text(shown.into());
+                    }
+                }
+                NodeValue::Code(code) => code.literal = revealed_prose(&code.literal),
+                NodeValue::CodeBlock(code) => {
+                    code.literal = revealed_prose(&code.literal.replace("\r\n", "\n"));
+                }
+                NodeValue::HtmlInline(html) => {
+                    let typed = revealed_prose(&html.replace("\r\n", "\n"));
+                    *value = NodeValue::Text(typed.into());
+                }
+                NodeValue::HtmlBlock(block) => {
+                    let typed = block.literal.replace("\r\n", "\n");
+                    html = Some(revealed_prose(typed.trim_end_matches('\n')));
+                    *value = NodeValue::Paragraph;
+                }
+                _ => {}
+            }
+        }
+        if let Some(html) = html {
+            node.append(arena.alloc(NodeValue::Text(html.into()).into()));
         }
     }
-    blocks(root, 0)
+    let blocks = blocks(root, 0);
+    // Link definitions alone make no block.
+    if blocks.is_empty() && !source.trim().is_empty() {
+        return typed();
+    }
+    blocks
 }
 
 fn document<'a>(arena: &'a comrak::Arena<'a>, source: &str) -> &'a AstNode<'a> {
@@ -451,15 +491,94 @@ mod tests {
             .unwrap_or(0)
     }
 
+    /// Every text in `blocks`, a line to each.
+    fn texts(blocks: &[Block]) -> Vec<String> {
+        let joined = |spans: &Inlines| spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        blocks
+            .iter()
+            .flat_map(|block| match block {
+                Block::Heading { text, .. } | Block::Paragraph(text) => vec![joined(text)],
+                Block::Code { text, .. } => vec![text.clone()],
+                Block::Quote(inner) => texts(inner),
+                Block::List { items, .. } => items.iter().flat_map(|i| texts(&i.blocks)).collect(),
+                Block::Table { header, rows, .. } => header
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .map(joined)
+                    .collect(),
+                Block::Image { alt, .. } => vec![alt.clone()],
+                Block::Rule => Vec::new(),
+            })
+            .collect()
+    }
+
     #[test]
-    fn a_message_keeps_its_lines_and_leaves_html_out() {
-        let text = |blocks: &[Block]| match blocks {
-            [Block::Paragraph(spans)] => spans.iter().map(|s| s.text.as_str()).collect::<String>(),
-            other => panic!("{other:?}"),
-        };
-        let source = "One <img src=x> line\nand **another**\n\n<div onclick=\"x\">hidden</div>";
-        assert_eq!(text(&parse_message(source)), "One  line\nand another");
-        assert_eq!(text(&parse(source)), "One  line and another");
+    fn a_message_shows_html_as_typed_and_the_preview_leaves_it_out() {
+        let line = "Use the <Button> component with Vec<String> here. <!-- secret note --> Done.";
+        assert_eq!(texts(&parse_message(line)), [line]);
+        assert_eq!(
+            texts(&parse(line)),
+            ["Use the  component with Vec here.  Done."]
+        );
+
+        // Blocks, their lines kept, and nothing in them read as Markdown.
+        for html in [
+            "<!-- one\n\ntwo -->",
+            "<script>\nalert(\"**x**\")\n</script>",
+            "<div onclick=\"x\">\n  <b>hi</b>\n</div>",
+        ] {
+            assert_eq!(texts(&parse_message(html)), [html]);
+            assert_eq!(parse(html), []);
+        }
+        assert_eq!(
+            texts(&parse_message("One <b>line</b>\nand **another**")),
+            ["One <b>line</b>\nand another"]
+        );
+    }
+
+    #[test]
+    fn a_message_shows_html_wherever_it_is() {
+        let source = "# A <h> heading\n\n- item <i>\n- <!-- in a list -->\n\n\
+                      > quote <q>\n>\n> <div>\n> in it\n> </div>\n\n\
+                      | a <th> | b |\n|--|--|\n| Vec<u8> | c |\n\n\
+                      [a <link>](https://a.example)\n\n![a <picture>](p.png)\n\n\
+                      **bold <em>**";
+        assert_eq!(
+            texts(&parse_message(source)),
+            [
+                "A <h> heading",
+                "item <i>",
+                "<!-- in a list -->",
+                "quote <q>",
+                "<div>\nin it\n</div>",
+                "a <th>",
+                "b",
+                "Vec<u8>",
+                "c",
+                "a <link>",
+                "a <picture>",
+                "bold <em>"
+            ]
+        );
+        assert!(!format!("{:?}", parse(source)).contains('<'));
+    }
+
+    #[test]
+    fn a_message_writes_out_what_hides_text() {
+        assert_eq!(
+            texts(&parse_message(
+                "a\u{200B}b `c\u{202E}d` &#x202E;e\n\n```\nf\u{2066}\n```\n\n<g\u{200B}>"
+            )),
+            [
+                "a\\u{200B}b c\\u{202E}d \\u{202E}e",
+                "f\\u{2066}",
+                "<g\\u{200B}>"
+            ]
+        );
+        // Nothing but a link's definition, which makes no text.
+        let hidden = "[//]: # (a note)";
+        assert_eq!(texts(&parse_message(hidden)), [hidden]);
+        assert_eq!(parse_message(" \n"), []);
     }
 
     #[test]
