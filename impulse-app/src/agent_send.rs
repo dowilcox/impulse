@@ -166,8 +166,8 @@ impl TerminalView {
                 // If the agent or TUI exited during the 50 ms window, never
                 // press Return and run pasted text in the shell.
                 let is_direct_now = view.takes_grid();
-                let has_live_agent = view.agent.agent.is_some()
-                    && view.agent.state() != Some(AgentState::Exited);
+                let has_live_agent =
+                    view.agent.agent.is_some() && view.agent.state() != Some(AgentState::Exited);
                 if !can_submit_paste(
                     was_direct,
                     had_agent,

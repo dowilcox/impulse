@@ -823,8 +823,8 @@ pub(crate) fn load_saved_replies(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let saved: SavedReplies = serde_json::from_slice(&data)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let saved: SavedReplies =
+        serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(saved.replies))
 }
 

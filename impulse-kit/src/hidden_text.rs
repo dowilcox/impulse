@@ -220,10 +220,7 @@ mod tests {
             "C++\\u{200E}"
         );
         // Overrides are still escaped even in RTL context.
-        assert_eq!(
-            revealed_prose_with_rtl("C++\u{202E}", true),
-            "C++\\u{202E}"
-        );
+        assert_eq!(revealed_prose_with_rtl("C++\u{202E}", true), "C++\\u{202E}");
         assert!(has_right_to_left("שלום"));
         assert!(!has_right_to_left("C++"));
     }

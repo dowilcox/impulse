@@ -127,15 +127,47 @@ fn a_snapshot_diff_detects_renames_staged_additions_and_force_added_ignored_file
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let summary: Vec<_> = files
         .iter()
-        .map(|f| (f.path.as_str(), f.old_path.as_deref(), f.status, f.added, f.removed))
+        .map(|f| {
+            (
+                f.path.as_str(),
+                f.old_path.as_deref(),
+                f.status,
+                f.added,
+                f.removed,
+            )
+        })
         .collect();
     assert_eq!(
         summary,
         vec![
-            ("forced.ignored", None, ChangeStatus::Added, Some(2), Some(0)),
-            ("plain_untracked.txt", None, ChangeStatus::Untracked, Some(1), Some(0)),
-            ("renamed.txt", Some("rename_me.txt"), ChangeStatus::Renamed, Some(0), Some(0)),
-            ("staged_new.txt", None, ChangeStatus::Added, Some(1), Some(0)),
+            (
+                "forced.ignored",
+                None,
+                ChangeStatus::Added,
+                Some(2),
+                Some(0)
+            ),
+            (
+                "plain_untracked.txt",
+                None,
+                ChangeStatus::Untracked,
+                Some(1),
+                Some(0)
+            ),
+            (
+                "renamed.txt",
+                Some("rename_me.txt"),
+                ChangeStatus::Renamed,
+                Some(0),
+                Some(0)
+            ),
+            (
+                "staged_new.txt",
+                None,
+                ChangeStatus::Added,
+                Some(1),
+                Some(0)
+            ),
         ]
     );
 
@@ -190,8 +222,18 @@ fn a_snapshot_diff_detects_renames_staged_additions_and_force_added_ignored_file
         streamed,
         vec![
             ("forced.ignored".into(), None, ChangeStatus::Added, 2),
-            ("plain_untracked.txt".into(), None, ChangeStatus::Untracked, 1),
-            ("renamed.txt".into(), Some("rename_me.txt".into()), ChangeStatus::Renamed, 0),
+            (
+                "plain_untracked.txt".into(),
+                None,
+                ChangeStatus::Untracked,
+                1
+            ),
+            (
+                "renamed.txt".into(),
+                Some("rename_me.txt".into()),
+                ChangeStatus::Renamed,
+                0
+            ),
             ("staged_new.txt".into(), None, ChangeStatus::Added, 1),
         ]
     );

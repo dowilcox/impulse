@@ -1526,11 +1526,7 @@ impl AgentActivityView {
                 .child(self.detail.clone())
                 .into_any_element()
         } else {
-            kept(
-                &self.detail,
-                StyleRefinement::default().size_full(),
-                window,
-            )
+            kept(&self.detail, StyleRefinement::default().size_full(), window)
         };
         div()
             .relative()

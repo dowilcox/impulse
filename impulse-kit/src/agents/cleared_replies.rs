@@ -196,8 +196,7 @@ mod tests {
         )
         .unwrap();
         clear(&common, [key(&a), key(&b)]).unwrap();
-        let raw: Cleared =
-            serde_json::from_slice(&std::fs::read(path(&common)).unwrap()).unwrap();
+        let raw: Cleared = serde_json::from_slice(&std::fs::read(path(&common)).unwrap()).unwrap();
         assert_eq!(raw.replies, vec![key(&a), key(&b)]);
 
         // Corrupt replies.json: clear must not prune existing cleared keys.

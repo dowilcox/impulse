@@ -199,7 +199,10 @@ pub fn diffs_in_scope(
     // file is diffed by itself.
     let mut listed = HashSet::new();
     let mut twice = HashSet::new();
-    for path in diff.deltas().filter_map(|d| Some(file_change(&d, None)?.path)) {
+    for path in diff
+        .deltas()
+        .filter_map(|d| Some(file_change(&d, None)?.path))
+    {
         if let Some(path) = listed.replace(path) {
             twice.insert(path);
         }
@@ -712,7 +715,9 @@ fn scope_diff<'r>(
                 // snapshot holds but the index doesn't (an untracked file)
                 // would count as deleted, and what differs from the index
                 // only as it did then as changed.
-                None => return snapshot_workdir_diff(repo, &from_tree, options, pathspec, diff_options),
+                None => {
+                    return snapshot_workdir_diff(repo, &from_tree, options, pathspec, diff_options)
+                }
             }
         }
     };

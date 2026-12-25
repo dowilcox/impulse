@@ -206,12 +206,14 @@ fn container_rtl<'a>(node: &'a AstNode<'a>) -> bool {
             )
         })
         .unwrap_or(node);
-    container.descendants().any(|desc| match &desc.data().value {
-        NodeValue::Text(t) => has_right_to_left(t),
-        NodeValue::Code(c) => has_right_to_left(&c.literal),
-        NodeValue::HtmlInline(h) => has_right_to_left(h),
-        _ => false,
-    })
+    container
+        .descendants()
+        .any(|desc| match &desc.data().value {
+            NodeValue::Text(t) => has_right_to_left(t),
+            NodeValue::Code(c) => has_right_to_left(&c.literal),
+            NodeValue::HtmlInline(h) => has_right_to_left(h),
+            _ => false,
+        })
 }
 
 fn reveal_block_metadata(blocks: &mut [Block]) {
@@ -739,7 +741,9 @@ mod tests {
         );
         // message_text / push_text falls back to the escaped URL when alt is empty.
         assert_eq!(
-            message_text("![](https://a.example/\u{202E}x.png)").0.trim_end(),
+            message_text("![](https://a.example/\u{202E}x.png)")
+                .0
+                .trim_end(),
             "https://a.example/\\u{202E}x.png"
         );
         let code = parse_message("```rust\u{202E}x\nlet a = 1;\n```");

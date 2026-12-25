@@ -39,8 +39,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{div, prelude::*, px, App, AsyncApp, Context, Entity, EntityId, WeakEntity, Window};
 use impulse_kit::agents::event_log::{
     truncate_cleanly, would_create_follower_cycle, would_create_wait_cycle, write_last_turn,
-    AgentEventKind, AgentEventLog, EventFilter, FollowerEdge, FollowerEventMask,
-    NewLifecycleEvent, SavedLastTurn,
+    AgentEventKind, AgentEventLog, EventFilter, FollowerEdge, FollowerEventMask, NewLifecycleEvent,
+    SavedLastTurn,
 };
 use impulse_kit::agents::state_machine::{AgentHook, AgentState};
 use impulse_kit::agents::task_messages::{
@@ -887,21 +887,18 @@ fn answer_when_replied(
         return send(&reply, message_answer(&message, None, json));
     }
     let edge = match caller {
-        Some(caller) => match start_wait_edge(
-            &caller,
-            std::slice::from_ref(&message.target),
-            current,
-            cx,
-        ) {
-            Ok(edge) => {
-                bump_activity();
-                Edge(Some(edge))
+        Some(caller) => {
+            match start_wait_edge(&caller, std::slice::from_ref(&message.target), current, cx) {
+                Ok(edge) => {
+                    bump_activity();
+                    Edge(Some(edge))
+                }
+                Err(_) => {
+                    let note = circle_note(&message);
+                    return send(&reply, message_answer(&message, Some(&note), json));
+                }
             }
-            Err(_) => {
-                let note = circle_note(&message);
-                return send(&reply, message_answer(&message, Some(&note), json));
-            }
-        },
+        }
         None => Edge(None),
     };
     let rx = subscribe_lifecycle();
@@ -2557,8 +2554,9 @@ impl Workbench {
                     if !crate::agent_notify::app_in_front(cx) {
                         window.request_attention();
                     }
-                    type DeliverFn =
-                        Box<dyn for<'a> FnOnce(String, Option<(EntityId, &'a Workbench)>, &mut App)>;
+                    type DeliverFn = Box<
+                        dyn for<'a> FnOnce(String, Option<(EntityId, &'a Workbench)>, &mut App),
+                    >;
                     let deliver_cell: Rc<RefCell<Option<DeliverFn>>> =
                         Rc::new(RefCell::new(Some(Box::new(deliver))));
                     let cancel_reply = reply.clone();
@@ -3029,13 +3027,15 @@ impl Workbench {
                         events: remaining.names().into_iter().map(String::from).collect(),
                         note: None,
                     };
-                    return send(&reply, ControlResponse::answer(&answer, answer.text(), json));
+                    return send(
+                        &reply,
+                        ControlResponse::answer(&answer, answer.text(), json),
+                    );
                 }
 
                 let settings = SettingsStore::get(cx);
                 let target_main = task_registry::canonical(&resolved.main);
-                let from_other_repository =
-                    caller_repo.as_deref() != Some(target_main.as_str());
+                let from_other_repository = caller_repo.as_deref() != Some(target_main.as_str());
                 let target_trusted = workbench.trust.is_trusted(&resolved.main);
                 let caller_trusted = caller_repo
                     .as_deref()
@@ -3065,7 +3065,10 @@ impl Workbench {
                             events: effective.names().into_iter().map(String::from).collect(),
                             note: None,
                         };
-                        send(&reply, ControlResponse::answer(&answer, answer.text(), json));
+                        send(
+                            &reply,
+                            ControlResponse::answer(&answer, answer.text(), json),
+                        );
                     }
                     Err(err) => failure(&reply, err),
                 }
@@ -4768,10 +4771,8 @@ mod tests {
 
     #[test]
     fn events_filter_rejects_non_git_place_and_preserves_repo_scoping() {
-        let base = std::env::temp_dir().join(format!(
-            "impulse-events-filter-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("impulse-events-filter-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let non_git_dir = base.join("scratch");
         let repo_dir = base.join("repo");
@@ -4796,9 +4797,11 @@ mod tests {
             .success());
         let canonical_repo = task_registry::canonical(&repo_path);
 
-        let all_filter =
-            build_events_filter(&repo_path, false, &[], Default::default()).unwrap();
-        assert_eq!(all_filter.repository.as_deref(), Some(canonical_repo.as_str()));
+        let all_filter = build_events_filter(&repo_path, false, &[], Default::default()).unwrap();
+        assert_eq!(
+            all_filter.repository.as_deref(),
+            Some(canonical_repo.as_str())
+        );
         assert!(all_filter.tasks.is_empty());
 
         let main_filter = build_events_filter(

@@ -265,9 +265,7 @@ impl AgentStateMachine {
             && !matches!(
                 event,
                 AgentEvent::Exited
-                    | AgentEvent::Hook(
-                        AgentHook::SessionStarted | AgentHook::ConversationStarted
-                    )
+                    | AgentEvent::Hook(AgentHook::SessionStarted | AgentHook::ConversationStarted)
             )
         {
             return false;
