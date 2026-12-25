@@ -4,6 +4,7 @@
 //! Impulse's MCP server in its own configuration, the tasks agents ask
 //! for, and the messages they send each other.
 
+pub mod counts;
 pub mod event_log;
 pub mod foundation_json;
 pub mod hook_events;
