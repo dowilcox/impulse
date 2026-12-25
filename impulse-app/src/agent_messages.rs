@@ -38,8 +38,9 @@ use futures::FutureExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{div, prelude::*, px, App, AsyncApp, Context, Entity, EntityId, WeakEntity, Window};
 use impulse_kit::agents::event_log::{
-    truncate_cleanly, would_create_follower_cycle, write_last_turn, AgentEventKind, AgentEventLog,
-    EventFilter, FollowerEdge, FollowerEventMask, NewLifecycleEvent, SavedLastTurn,
+    truncate_cleanly, would_create_follower_cycle, would_create_wait_cycle, write_last_turn,
+    AgentEventKind, AgentEventLog, EventFilter, FollowerEdge, FollowerEventMask,
+    NewLifecycleEvent, SavedLastTurn,
 };
 use impulse_kit::agents::state_machine::{AgentHook, AgentState};
 use impulse_kit::agents::task_messages::{
@@ -82,6 +83,9 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(2);
 const TASK_STARTING_GRACE: Duration = Duration::from_secs(20);
 /// Maximum characters of a child's `last_turn_message` included in a lifecycle note.
 const LIFECYCLE_NOTE_MESSAGE_LIMIT: usize = 3_000;
+/// Maximum number of archived task folders retained in `Store::told_archived`
+/// for Undo/Restore notifications.
+const MAX_TOLD_ARCHIVED: usize = 64;
 
 /// Per-follower subscription entry on a task workspace folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +169,8 @@ struct Store {
     followers: HashMap<String, Vec<FollowerEntry>>,
     /// The followers that heard a task was archived, who hear if it's restored.
     told_archived: HashMap<String, Vec<FollowerEntry>>,
+    /// Insertion order for bounding `told_archived`.
+    told_archived_order: VecDeque<String>,
     /// Explicit `(follower_folder, child_folder)` unsubscriptions so `TaskRecord::requested_from`
     /// fallback doesn't re-subscribe an agent that unsubscribed.
     unsubscribed: HashSet<(String, String)>,
@@ -385,8 +391,9 @@ pub(crate) fn markdown_preview(text: &str, max_chars: usize) -> String {
     let (start, more) = impulse_kit::markdown_blocks::message_text(text);
     let mut preview = compact_preview(&start, max_chars);
     if preview.is_empty() {
-        // Marks alone: a rule, an empty heading.
-        return compact_preview(text, max_chars);
+        // Marks alone: a rule, an empty heading. Still reveal hidden/bidi characters.
+        let revealed = impulse_kit::hidden_text::revealed_prose(text);
+        return compact_preview(&revealed, max_chars);
     }
     if more && !preview.ends_with('…') {
         preview.push('…');
@@ -579,7 +586,7 @@ fn short(pane: &str) -> String {
 
 /// The text as the agent gets it: no control characters but tab and line
 /// ends, as a paste carries them.
-fn cleaned(text: &str) -> String {
+pub(crate) fn cleaned(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
         .filter(|c| matches!(c, '\t' | '\n') || !impulse_kit::shell::quoting::is_control(*c))
@@ -879,10 +886,11 @@ fn answer_when_replied(
         return send(&reply, message_answer(&message, None, json));
     }
     let edge = match caller {
-        Some(caller) => match with(|s| {
-            s.graph
-                .start(&caller, std::slice::from_ref(&message.target))
-        }) {
+        Some(caller) => match start_wait_edge(
+            &caller,
+            std::slice::from_ref(&message.target),
+            cx,
+        ) {
             Ok(edge) => {
                 bump_activity();
                 Edge(Some(edge))
@@ -1044,6 +1052,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
         if with(|s| s.held.remove(pane)) {
             bump_activity();
             notify_terminal(pane, cx);
+            cx.defer(crate::badge::update);
         }
         return;
     };
@@ -1169,14 +1178,17 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
                 .map(|m| m.text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n\n---\n\n");
-            with(|s| {
+            let was_held = with(|s| {
                 for message in &queued {
                     s.mailbox.delivered(&message.id);
                 }
                 s.typed.insert(pane.to_string(), Instant::now());
-                s.held.remove(pane);
+                s.held.remove(pane)
             });
             bump_activity();
+            if was_held {
+                cx.defer(crate::badge::update);
+            }
             // Sent with Return only at a prompt the agent reported: at one
             // that's only guessed (silence, a stopped spinner) an approval
             // may be open, and the Return would answer it. Then it waits
@@ -1210,6 +1222,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             if with(|s| s.held.insert(pane.to_string())) {
                 bump_activity();
                 notify_terminal(pane, cx);
+                cx.defer(crate::badge::update);
             }
         }
         Typing::Never => agent_gone(pane, &format!("{agent} quit before taking it.")),
@@ -1342,6 +1355,12 @@ pub(crate) fn agent_gone(pane: &str, why: &str) {
     with(|s| {
         s.allowances.forget(pane);
         s.mailbox.agent_gone(pane, why);
+        s.terminals.remove(pane);
+        s.typed.remove(pane);
+        s.followers.retain(|_, entries| {
+            entries.retain(|e| e.pane != pane);
+            !entries.is_empty()
+        });
         s.inbox.remove(pane);
         s.inbox_seen.remove(pane);
         s.stop_blocks.remove(pane);
@@ -1376,12 +1395,15 @@ pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Cont
         .map(|m| m.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n---\n\n");
-    with(|s| {
+    let was_held = with(|s| {
         for message in &queued {
             s.mailbox.delivered(&message.id);
         }
-        s.held.remove(pane);
+        s.held.remove(pane)
     });
+    if was_held {
+        gpui_kit::App::defer(cx, crate::badge::update);
+    }
     terminal.paste_into_program(&format!("\n\n{text}"), false, cx);
     cx.notify();
 }
@@ -1800,6 +1822,53 @@ fn all_pane_folders(current: Option<(EntityId, &Workbench)>, cx: &App) -> HashMa
     map
 }
 
+fn pane_has_live_agent(s: &Store, pane: &str, cx: &App) -> bool {
+    let Some(terminal) = s.terminals.get(pane).and_then(|w| w.upgrade()) else {
+        return false;
+    };
+    let tracker = &terminal.read(cx).agent;
+    tracker.agent.is_some() && tracker.state() != Some(AgentState::Exited)
+}
+
+fn live_follower_edges(s: &Store, cx: &App) -> Vec<FollowerEdge> {
+    s.followers
+        .iter()
+        .flat_map(|(target, entries)| {
+            entries
+                .iter()
+                .filter(|e| pane_has_live_agent(s, &e.pane, cx))
+                .map(move |e| FollowerEdge {
+                    follower_pane: e.pane.clone(),
+                    follower_folder: e.folder.clone(),
+                    target_folder: target.clone(),
+                })
+        })
+        .collect()
+}
+
+fn start_wait_edge(caller: &str, targets: &[String], cx: &App) -> Result<u64, ()> {
+    let pane_folders = all_pane_folders(None, cx);
+    with(|s| {
+        let existing_followers = live_follower_edges(s, cx);
+        let wait_edges: Vec<(String, String)> = s
+            .graph
+            .edges()
+            .iter()
+            .map(|(_, from, to)| (from.clone(), to.clone()))
+            .collect();
+        if would_create_wait_cycle(
+            caller,
+            targets,
+            &existing_followers,
+            &wait_edges,
+            &pane_folders,
+        ) {
+            return Err(());
+        }
+        s.graph.start(caller, targets).map_err(|_| ())
+    })
+}
+
 pub(crate) fn follow_task_with_mask(
     folder: &str,
     terminal: &Entity<TerminalView>,
@@ -1821,17 +1890,7 @@ pub(crate) fn follow_task_with_mask(
     let pane_folders = all_pane_folders(current, cx);
 
     let cycle = with(|s| {
-        let existing: Vec<FollowerEdge> = s
-            .followers
-            .iter()
-            .flat_map(|(target, entries)| {
-                entries.iter().map(move |e| FollowerEdge {
-                    follower_pane: e.pane.clone(),
-                    follower_folder: e.folder.clone(),
-                    target_folder: target.clone(),
-                })
-            })
-            .collect();
+        let existing = live_follower_edges(s, cx);
         let wait_edges: Vec<(String, String)> = s
             .graph
             .edges()
@@ -1932,12 +1991,26 @@ fn send_note(pane: &str, agent: &str, folder: &str, text: &str, cx: &mut App) {
     pump(pane, cx);
 }
 
+fn record_told_archived(s: &mut Store, folder: String, entries: Vec<FollowerEntry>) {
+    s.told_archived_order.retain(|f| f != &folder);
+    s.told_archived_order.push_back(folder.clone());
+    s.told_archived.insert(folder, entries);
+    while s.told_archived.len() > MAX_TOLD_ARCHIVED {
+        if let Some(oldest) = s.told_archived_order.pop_front() {
+            s.told_archived.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
 /// An archived task is back (Undo, Restore Task): the agents told it was
 /// archived are told that too, or never hear of either, and are told again
 /// when it's next archived.
 pub(crate) fn tell_task_restored(folder: &str, cx: &mut App) {
     let folder = task_registry::canonical(folder);
     let told = with(|s| {
+        s.told_archived_order.retain(|f| f != &folder);
         let told = s.told_archived.remove(&folder).unwrap_or_default();
         s.followers.insert(folder.clone(), told.clone());
         told
@@ -2022,8 +2095,11 @@ impl Workbench {
             }
         }
         with(|s| {
+            // Clear explicit unsubscriptions for this archived task so they
+            // don't accumulate or affect a future task at the same path.
+            s.unsubscribed.retain(|(_, child)| child != &folder);
             let entries = told.iter().map(|(entry, _)| entry.clone()).collect();
-            s.told_archived.insert(folder.clone(), entries);
+            record_told_archived(s, folder.clone(), entries);
         });
         if !notifications_enabled(cx) {
             return;
@@ -2147,10 +2223,13 @@ pub(crate) fn start_waiting(caller: &str, folder: &str, cx: &App) -> Result<Opti
     if targets.is_empty() {
         return Ok(None);
     }
-    with(|s| s.graph.start(caller, &targets))
-        .map(Some)
+    start_wait_edge(caller, &targets, cx)
+        .map(|edge| {
+            bump_activity();
+            Some(edge)
+        })
         .map_err(|_| {
-            "its agent is waiting for your reply, so waiting for it would hang you both. Finish your turn so your reply reaches it; wait again afterwards.".to_string()
+            "its agent is waiting for your reply (or following this workspace), so waiting for it would form a cycle and hang you both. Finish your turn so your reply reaches it; wait again afterwards.".to_string()
         })
 }
 
@@ -2468,7 +2547,7 @@ impl Workbench {
                         Box::new(move |workbench, window, cx| {
                             if let Some(deliver) = deliver_cell.borrow_mut().take() {
                                 workbench.ask_about_message_dialog(
-                                    id, sender, at_cap, false, deliver, reply, window, cx,
+                                    id, sender, at_cap, false, json, deliver, reply, window, cx,
                                 );
                             }
                         })
@@ -2552,7 +2631,9 @@ impl Workbench {
                 }
                 let id = with(|s| s.mailbox.add(new, false, SystemTime::now()));
                 bump_activity();
-                self.ask_about_message_dialog(id, sender, at_cap, true, deliver, reply, window, cx);
+                self.ask_about_message_dialog(
+                    id, sender, at_cap, true, json, deliver, reply, window, cx,
+                );
             }
         }
     }
@@ -2568,6 +2649,7 @@ impl Workbench {
         sender: Sender,
         at_cap: bool,
         from_modal_queue: bool,
+        json: bool,
         deliver: impl FnOnce(String, &mut App) + 'static,
         reply: ReplyTo,
         window: &mut Window,
@@ -2670,7 +2752,7 @@ impl Workbench {
                 });
                 bump_activity();
                 if let Some(message) = with(|s| s.mailbox.get(&id).cloned()) {
-                    send(&reply_for_no, message_answer(&message, None, false));
+                    send(&reply_for_no, message_answer(&message, None, json));
                 }
             })
         };
@@ -2853,13 +2935,23 @@ impl Workbench {
             Err(err) => return failure(&reply, err),
         };
         let explicit_events = !events.is_empty();
-        let work = cx.background_spawn(async move { resolve_anywhere(&place, &task) });
-        cx.spawn_in(window, async move |_, cx| {
-            let resolved = match work.await {
-                Ok(resolved) => resolved,
+        let caller_root = self
+            .workspace_of_terminal(&terminal)
+            .map(|w| w.root.to_string_lossy().into_owned());
+        let work = cx.background_spawn(async move {
+            let resolved = resolve_anywhere(&place, &task)?;
+            let (caller_repo, _) = caller_root
+                .as_deref()
+                .map(sender_repository)
+                .unwrap_or((None, false));
+            Ok::<_, String>((resolved, caller_repo))
+        });
+        cx.spawn_in(window, async move |workbench, cx| {
+            let (resolved, caller_repo) = match work.await {
+                Ok(found) => found,
                 Err(message) => return failure(&reply, message),
             };
-            let _ = cx.update(|_, cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
                 let (pane, has_agent) = {
                     let tracker = &terminal.read(cx).agent;
                     (tracker.id.clone(), tracker.agent.is_some())
@@ -2870,7 +2962,8 @@ impl Workbench {
                         "No coding agent is running in this terminal to receive lifecycle notes.",
                     );
                 }
-                let follower_folder = terminal_workspace_folder(&terminal, None, cx);
+                let follower_folder =
+                    terminal_workspace_folder(&terminal, Some((cx.entity_id(), workbench)), cx);
                 if unsubscribe {
                     let remaining = with(|s| {
                         let mut kept_mask = FollowerEventMask::none();
@@ -2905,17 +2998,38 @@ impl Workbench {
                     return send(&reply, ControlResponse::answer(&answer, answer.text(), json));
                 }
 
-                match follow_task_with_mask(&resolved.folder, &terminal, mask, None, cx) {
+                let settings = SettingsStore::get(cx);
+                let target_main = task_registry::canonical(&resolved.main);
+                let from_other_repository =
+                    caller_repo.as_deref() != Some(target_main.as_str());
+                let target_trusted = workbench.trust.is_trusted(&resolved.main);
+                let caller_trusted = caller_repo
+                    .as_deref()
+                    .is_some_and(|r| workbench.trust.is_trusted(r));
+                if let Err(why) = check_subscribe_policy(
+                    settings.agent_task_notifications != "off",
+                    MessageSetting::from_setting(&settings.agent_task_messages),
+                    caller_trusted,
+                    target_trusted,
+                    from_other_repository,
+                ) {
+                    return failure(&reply, why);
+                }
+
+                match follow_task_with_mask(
+                    &resolved.folder,
+                    &terminal,
+                    mask,
+                    Some((cx.entity_id(), workbench)),
+                    cx,
+                ) {
                     Ok(effective) => {
-                        let note = (!notifications_enabled(cx)).then(|| {
-                            "Note: agent_task_notifications is currently \"off\" in Settings, so automatic lifecycle notes are muted until re-enabled.".to_string()
-                        });
                         let answer = SubscribeTaskAnswer {
                             task: resolved.name,
                             path: resolved.folder,
                             subscribed: true,
                             events: effective.names().into_iter().map(String::from).collect(),
-                            note,
+                            note: None,
                         };
                         send(&reply, ControlResponse::answer(&answer, answer.text(), json));
                     }
@@ -2953,41 +3067,7 @@ impl Workbench {
         };
         let explicit_repo = request.arguments.contains_key("repository");
         let work = cx.background_spawn(async move {
-            let repo_root = impulse_git::branches::repo_root(&place).map(|r| {
-                task_registry::canonical(&crate::tasks::main_checkout_root(r.trim_end_matches('/')))
-            });
-            if explicit_repo && repo_root.is_none() {
-                return Err(format!("{place} isn't in a git repository."));
-            }
-            let mut task_set = std::collections::BTreeSet::new();
-            for target in &tasks {
-                match resolve_anywhere(&place, target) {
-                    Ok(resolved) => {
-                        task_set.insert(resolved.folder);
-                    }
-                    Err(err) => {
-                        if let Target::Named(name) = target {
-                            if let Some(ended) = crate::tasks::ended_task(&place, name) {
-                                task_set.insert(task_registry::canonical(&ended.path));
-                                task_set.insert(ended.name().to_string());
-                                continue;
-                            }
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            Ok::<_, String>(EventFilter {
-                // If specific cross-repo tasks were resolved by absolute path, let
-                // `task_set` govern unless `--repo` / `repository` was explicit.
-                repository: if task_set.is_empty() || explicit_repo {
-                    repo_root
-                } else {
-                    None
-                },
-                tasks: task_set,
-                kinds: parsed_kinds,
-            })
+            build_events_filter(&place, explicit_repo, &tasks, parsed_kinds)
         });
         cx.spawn(async move |_, cx| {
             let filter = match work.await {
@@ -3019,7 +3099,7 @@ impl Workbench {
 
             let rx = subscribe_lifecycle();
             let initial = with(|s| s.event_log.poll(cursor, &filter));
-            if !initial.events.is_empty() || !wait {
+            if !initial.events.is_empty() || initial.dropped_older || !wait {
                 let ans = to_answer(initial);
                 return send(&reply, ControlResponse::answer(&ans, ans.text(), json));
             }
@@ -3042,7 +3122,7 @@ impl Workbench {
                     return;
                 }
                 let slice = with(|s| s.event_log.poll(cursor, &filter));
-                if !slice.events.is_empty() {
+                if !slice.events.is_empty() || slice.dropped_older {
                     let ans = to_answer(slice);
                     return send(&reply, ControlResponse::answer(&ans, ans.text(), json));
                 }
@@ -3050,6 +3130,103 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+/// Trust and policy gate for `subscribe_task`, aligned with `send_to_task` so
+/// untrusted repositories cannot silently subscribe to another repository's
+/// tasks and read their `last_turn_message` or permission details.
+fn check_subscribe_policy(
+    notifications_enabled: bool,
+    message_setting: MessageSetting,
+    caller_trusted: bool,
+    target_trusted: bool,
+    from_other_repository: bool,
+) -> Result<(), String> {
+    if !notifications_enabled {
+        return Err(
+            "Task lifecycle notifications are turned off in Impulse's settings (agent_task_notifications)."
+                .into(),
+        );
+    }
+    if !target_trusted {
+        return Err(
+            "Subscribing to tasks in an untrusted repository isn't allowed; trust the repository first."
+                .into(),
+        );
+    }
+    if from_other_repository {
+        if !caller_trusted {
+            return Err(
+                "An untrusted workspace can't subscribe to tasks in another repository.".into(),
+            );
+        }
+        if message_setting == MessageSetting::Off {
+            return Err(
+                "Subscribing to tasks in another repository is turned off in Impulse's settings (agent_task_messages)."
+                    .into(),
+            );
+        }
+        if message_setting != MessageSetting::Always {
+            return Err(
+                "Subscribing to tasks in another repository requires both repositories to be trusted and agent_task_messages set to \"always\"."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve an `EventFilter` for `poll_agent_events` / `impulse tasks events`.
+/// Never produces an unscoped `EventFilter { repository: None, tasks: empty }`
+/// when `place` is outside a git repository (e.g. Scratch), and preserves
+/// `repository: repo_root` whenever all requested tasks belong to `place`'s
+/// repository.
+fn build_events_filter(
+    place: &str,
+    explicit_repo: bool,
+    tasks: &[Target],
+    kinds: std::collections::BTreeSet<AgentEventKind>,
+) -> Result<EventFilter, String> {
+    let repo_root = impulse_git::branches::repo_root(place).map(|r| {
+        task_registry::canonical(&crate::tasks::main_checkout_root(r.trim_end_matches('/')))
+    });
+    if explicit_repo && repo_root.is_none() {
+        return Err(format!("{place} isn't in a git repository."));
+    }
+    let mut task_set = std::collections::BTreeSet::new();
+    let mut has_cross_repo_task = false;
+    for target in tasks {
+        match resolve_anywhere(place, target) {
+            Ok(resolved) => {
+                let resolved_main = task_registry::canonical(&resolved.main);
+                if repo_root.as_deref() != Some(resolved_main.as_str()) {
+                    has_cross_repo_task = true;
+                }
+                task_set.insert(resolved.folder);
+            }
+            Err(err) => {
+                if let Target::Named(name) = target {
+                    if let Some(ended) = crate::tasks::ended_task(place, name) {
+                        task_set.insert(task_registry::canonical(&ended.path));
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    if repo_root.is_none() && task_set.is_empty() {
+        return Err(format!("{place} isn't in a git repository."));
+    }
+    Ok(EventFilter {
+        repository: if explicit_repo || !has_cross_repo_task {
+            repo_root
+        } else {
+            None
+        },
+        tasks: task_set,
+        kinds,
+    })
 }
 
 // MARK: Hook-driven parent-agent lifecycle notifications & event log helpers
@@ -3114,30 +3291,47 @@ pub(crate) fn emit_folder_event(
     record_lifecycle_event(ev);
 }
 
-/// Persist `.git/impulse/tasks/<task>/last-turn.json` in the background when
-/// `folder` is a worktree task (and persistence is enabled).
+static LAST_TURN_WRITER: OnceLock<std::sync::mpsc::Sender<(String, SavedLastTurn)>> =
+    OnceLock::new();
+
+fn write_last_turn_for_folder_sync(folder: &str, saved: &SavedLastTurn) {
+    let Some(root) = impulse_git::branches::repo_root(folder) else {
+        return;
+    };
+    let root = task_registry::canonical(root.trim_end_matches('/'));
+    let main = task_registry::canonical(&crate::tasks::main_checkout_root(&root));
+    if root == main {
+        return;
+    }
+    let Some(common) = impulse_git::branches::common_git_directory(&main) else {
+        return;
+    };
+    let task_name = name_of(&root);
+    if let Err(err) = write_last_turn(&common, &task_name, saved) {
+        log::warn!("Couldn't save last-turn.json for {task_name}: {err}");
+    }
+}
+
+/// Persist `.git/impulse/tasks/<task>/last-turn.json` via a single serialized
+/// background worker so rapid transitions never overwrite newer state with
+/// older state.
 pub(crate) fn persist_last_turn_for_folder(folder: &str, saved: SavedLastTurn) {
     if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
         return;
     }
     let folder = task_registry::canonical(folder);
-    std::thread::spawn(move || {
-        let Some(root) = impulse_git::branches::repo_root(&folder) else {
-            return;
-        };
-        let root = task_registry::canonical(root.trim_end_matches('/'));
-        let main = task_registry::canonical(&crate::tasks::main_checkout_root(&root));
-        if root == main {
-            return;
-        }
-        let Some(common) = impulse_git::branches::common_git_directory(&main) else {
-            return;
-        };
-        let task_name = name_of(&root);
-        if let Err(err) = write_last_turn(&common, &task_name, &saved) {
-            log::warn!("Couldn't save last-turn.json for {task_name}: {err}");
-        }
+    let tx = LAST_TURN_WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, SavedLastTurn)>();
+        let _ = std::thread::Builder::new()
+            .name("impulse-last-turn-writer".into())
+            .spawn(move || {
+                while let Ok((folder, saved)) = rx.recv() {
+                    write_last_turn_for_folder_sync(&folder, &saved);
+                }
+            });
+        tx
     });
+    let _ = tx.send((folder, saved));
 }
 
 /// Pure loop-prevention predicate for silent turn-end notifications
@@ -4536,5 +4730,168 @@ mod tests {
             untouched,
             "record_lifecycle_event must not bust Workbench::sync_chrome"
         );
+    }
+
+    #[test]
+    fn events_filter_rejects_non_git_place_and_preserves_repo_scoping() {
+        let base = std::env::temp_dir().join(format!(
+            "impulse-events-filter-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let non_git_dir = base.join("scratch");
+        let repo_dir = base.join("repo");
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let non_git_path = non_git_dir.to_string_lossy().to_string();
+        let repo_path = repo_dir.to_string_lossy().to_string();
+
+        // Scratch / non-git folder with no tasks must error instead of
+        // producing an unscoped EventFilter { repository: None, tasks: empty }.
+        let err = build_events_filter(&non_git_path, false, &[], Default::default())
+            .expect_err("non-git place without tasks must fail");
+        assert!(err.contains("isn't in a git repository"));
+
+        // Inside a real git repository, requesting a relative task keeps
+        // `repository: Some(repo_root)` instead of clearing it.
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_path)
+            .status()
+            .unwrap()
+            .success());
+        let canonical_repo = task_registry::canonical(&repo_path);
+
+        let all_filter =
+            build_events_filter(&repo_path, false, &[], Default::default()).unwrap();
+        assert_eq!(all_filter.repository.as_deref(), Some(canonical_repo.as_str()));
+        assert!(all_filter.tasks.is_empty());
+
+        let main_filter = build_events_filter(
+            &repo_path,
+            false,
+            &[Target::MainCheckout],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            main_filter.repository.as_deref(),
+            Some(canonical_repo.as_str())
+        );
+        assert!(main_filter.tasks.contains(&canonical_repo));
+
+        // An explicit cross-repo absolute path from another directory clears
+        // `repository` (unless `--repo` was explicit) and scopes to that canonical path.
+        let cross = build_events_filter(
+            &non_git_path,
+            false,
+            &[Target::Named(repo_path.clone())],
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(cross.repository, None);
+        assert!(cross.tasks.contains(&canonical_repo));
+        assert_eq!(cross.tasks.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subscribe_policy_enforces_trust_and_cross_repo_rules() {
+        // Notifications off always refuses.
+        assert!(check_subscribe_policy(false, MessageSetting::Always, true, true, false).is_err());
+
+        // Untrusted target repo always refuses.
+        assert!(check_subscribe_policy(true, MessageSetting::Always, true, false, false).is_err());
+
+        // Same trusted repo is allowed under ask / trusted_projects / always.
+        assert!(check_subscribe_policy(true, MessageSetting::Ask, true, true, false).is_ok());
+        assert!(
+            check_subscribe_policy(true, MessageSetting::TrustedProjects, true, true, false)
+                .is_ok()
+        );
+        assert!(check_subscribe_policy(true, MessageSetting::Always, true, true, false).is_ok());
+
+        // Cross-repo from an untrusted workspace is refused even under Always.
+        assert!(check_subscribe_policy(true, MessageSetting::Always, false, true, true).is_err());
+
+        // Cross-repo from a trusted workspace is refused under Ask / TrustedProjects / Off.
+        assert!(check_subscribe_policy(true, MessageSetting::Ask, true, true, true).is_err());
+        assert!(
+            check_subscribe_policy(true, MessageSetting::TrustedProjects, true, true, true)
+                .is_err()
+        );
+        assert!(check_subscribe_policy(true, MessageSetting::Off, true, true, true).is_err());
+
+        // Cross-repo succeeds only when both repos are trusted and policy is Always.
+        assert!(check_subscribe_policy(true, MessageSetting::Always, true, true, true).is_ok());
+    }
+
+    #[test]
+    fn agent_gone_prunes_followers_and_typed() {
+        let folder = "/tmp/impulse-prune-test-target";
+        with(|s| {
+            s.typed.insert("gone-pane".into(), Instant::now());
+            s.followers.insert(
+                folder.into(),
+                vec![
+                    FollowerEntry {
+                        pane: "gone-pane".into(),
+                        folder: "/tmp/impulse-prune-caller".into(),
+                        mask: FollowerEventMask::all(),
+                    },
+                    FollowerEntry {
+                        pane: "other-pane".into(),
+                        folder: "/tmp/impulse-prune-other".into(),
+                        mask: FollowerEventMask::all(),
+                    },
+                ],
+            );
+        });
+        agent_gone("gone-pane", "The terminal closed.");
+        with(|s| {
+            assert!(!s.typed.contains_key("gone-pane"));
+            let remaining = s.followers.get(folder).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].pane, "other-pane");
+        });
+
+        // Removing the last follower drops the empty folder entry.
+        agent_gone("other-pane", "The terminal closed.");
+        with(|s| {
+            assert!(!s.followers.contains_key(folder));
+        });
+    }
+
+    #[test]
+    fn markdown_preview_reveals_hidden_characters_in_empty_markdown_fallback() {
+        // A thematic break plus a link reference definition yields only a
+        // `Block::Rule`, so `message_text` is empty and hits the fallback path
+        // which must still reveal bidi/invisible characters via `revealed_prose`.
+        let hidden = "---\n[x]: https://example.com \"\u{202E}\"";
+        let (start, _) = impulse_kit::markdown_blocks::message_text(hidden);
+        assert!(start.trim().is_empty());
+        let preview = markdown_preview(hidden, 120);
+        assert!(
+            !preview.contains('\u{202E}'),
+            "raw bidi override must not leak into preview: {preview:?}"
+        );
+        assert!(
+            preview.contains("\\u{202E}"),
+            "hidden character should be revealed in preview: {preview:?}"
+        );
+    }
+
+    #[test]
+    fn told_archived_is_bounded() {
+        let mut store = Store::default();
+        for i in 0..(MAX_TOLD_ARCHIVED + 10) {
+            record_told_archived(&mut store, format!("/repo.worktrees/t{i}"), Vec::new());
+        }
+        assert_eq!(store.told_archived.len(), MAX_TOLD_ARCHIVED);
+        assert!(!store.told_archived.contains_key("/repo.worktrees/t0"));
+        assert!(store
+            .told_archived
+            .contains_key(&format!("/repo.worktrees/t{}", MAX_TOLD_ARCHIVED + 9)));
     }
 }

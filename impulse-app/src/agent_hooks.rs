@@ -453,6 +453,9 @@ pub fn disabled_mcp_tools(settings: &impulse_kit::settings::Settings) -> Vec<&'s
     if settings.agent_task_messages == "off" {
         off.extend(["send_to_task", "get_task_reply"]);
     }
+    if settings.agent_task_notifications == "off" {
+        off.push("subscribe_task");
+    }
     if settings.agent_workspaces == "off" {
         off.extend(["open_workspace", "close_workspace"]);
     }
@@ -1494,7 +1497,8 @@ fn apply_hook(
                             Some(&t.agent.id),
                             agent_name.as_deref(),
                             None,
-                            args.get("message").map(|m| truncate_cleanly(m, 300)),
+                            args.get("message")
+                                .map(|m| truncate_cleanly(&crate::agent_messages::cleaned(m), 300)),
                             Vec::new(),
                         );
                     }
@@ -1589,7 +1593,8 @@ fn apply_hook(
                     Some(&t.agent.id),
                     agent_name.as_deref(),
                     None,
-                    args.get("message").map(|m| truncate_cleanly(m, 300)),
+                    args.get("message")
+                        .map(|m| truncate_cleanly(&crate::agent_messages::cleaned(m), 300)),
                     Vec::new(),
                 );
             }
@@ -1612,7 +1617,7 @@ fn apply_hook(
                         .or_else(|| args.get("toolDescription"))
                         .or_else(|| args.get("toolInput"))
                         .or_else(|| args.get("message"))
-                        .map(|d| truncate_cleanly(d, 400))
+                        .map(|d| truncate_cleanly(&crate::agent_messages::cleaned(d), 400))
                         .filter(|d| !d.is_empty());
                     if detail.is_some() {
                         t.agent.last_permission_detail = detail;
@@ -1666,6 +1671,17 @@ fn apply_hook(
         // Record turn telemetry, persistence, event log, and follower lifecycle
         // triggers whenever a hook reports a real turn end.
         if let Some(ended_hook) = &raw_hook_before_continue {
+            if matches!(ended_hook, AgentHook::AwaitingSubagents) {
+                let pending_msg = args
+                    .get("message")
+                    .map(|m| crate::agent_messages::cleaned(m))
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                t.agent.awaiting_subagents_message = pending_msg.clone();
+                if let Some(msg) = pending_msg {
+                    t.agent.last_turn_message = Some(msg);
+                }
+            }
             let turn_end = match ended_hook {
                 AgentHook::Stopped
                     if matches!(event, "Interrupted" | "session.execution.interrupted") =>
@@ -1674,26 +1690,33 @@ fn apply_hook(
                 }
                 AgentHook::Stopped => Some(TurnEnd::Finished),
                 AgentHook::Interrupted => Some(TurnEnd::Interrupted),
-                AgentHook::Failed(err) => Some(TurnEnd::Failed(err.clone())),
+                AgentHook::Failed(err) => {
+                    let clean_err = crate::agent_messages::cleaned(err);
+                    Some(TurnEnd::Failed(clean_err.trim().to_string()))
+                }
                 _ => None,
             };
             if let Some(ended) = turn_end {
                 t.agent.reports_by_hook = true;
                 t.agent.completed_turns += 1;
                 t.agent.last_turn_exited = false;
+                t.agent.awaiting_subagents_message = None;
                 t.agent
                     .pending_hook_notes
                     .retain(|(conv, note)| conv.is_some() || !note.starts_with("Impulse ["));
-                if let Some(msg) = args
+                let this_turn_message = args
                     .get("message")
-                    .map(|m| m.trim())
+                    .map(|m| crate::agent_messages::cleaned(m))
+                    .map(|m| m.trim().to_string())
                     .filter(|m| !m.is_empty())
-                {
-                    t.agent.last_turn_message = Some(msg.to_string());
-                } else if let TurnEnd::Failed(err) = &ended {
-                    if !err.trim().is_empty() {
-                        t.agent.last_turn_message = Some(err.trim().to_string());
-                    }
+                    .or_else(|| match &ended {
+                        TurnEnd::Failed(err) if !err.is_empty() => Some(err.clone()),
+                        _ => None,
+                    });
+                // Preserve UI "Previous message" on empty turn ends while only
+                // persisting/emitting `this_turn_message` for the turn that just ended.
+                if let Some(msg) = &this_turn_message {
+                    t.agent.last_turn_message = Some(msg.clone());
                 }
                 t.agent.last_turn_end = Some(ended.clone());
                 let agent_display = t
@@ -1711,7 +1734,7 @@ fn apply_hook(
                 crate::agent_messages::persist_last_turn_for_folder(
                     &t.cwd,
                     SavedLastTurn {
-                        last_message: t.agent.last_turn_message.clone(),
+                        last_message: this_turn_message.clone(),
                         turn_ended: t.agent.turn_ended_label().map(String::from),
                         last_tool: t.agent.last_tool.clone(),
                         agent: Some(agent_display.clone()),
@@ -1725,8 +1748,7 @@ fn apply_hook(
                             Some(&pane),
                             Some(&agent_display),
                             t.agent.last_tool.as_deref(),
-                            t.agent
-                                .last_turn_message
+                            this_turn_message
                                 .as_deref()
                                 .map(|m| truncate_cleanly(m, 400)),
                             Vec::new(),
@@ -1746,7 +1768,7 @@ fn apply_hook(
                     TurnEnd::Interrupted => {}
                 }
                 let finished_origin = t.agent.turn_origin.clone();
-                let last_msg = t.agent.last_turn_message.clone();
+                let last_msg = this_turn_message;
                 let last_tool = t.agent.last_tool.clone();
                 let messaged = t.agent.messaged_folders_this_turn.clone();
                 let called_finish = t.agent.called_finish_this_turn;
@@ -1773,40 +1795,75 @@ fn apply_hook(
         }
         if delivered.is_some() {
             // It carries on with the message(s) delivered by the Stop hook.
-            hook = Some(AgentHook::PromptSubmitted);
             let origin = next_origin.unwrap_or(crate::agent_tracker::TurnOrigin::SystemNote);
             t.agent
                 .pending_hook_notes
                 .retain(|(conv, _)| conv.is_some());
-            if matches!(
-                t.agent.machine.state(),
-                AgentState::Working | AgentState::NeedsInput
-            ) {
-                t.agent.turn_origin = origin;
-                t.agent.messaged_folders_this_turn.clear();
-                t.agent.called_finish_this_turn = false;
-                let agent_display = t
-                    .agent
-                    .agent
-                    .as_ref()
-                    .map(|a| a.display_name.clone())
-                    .unwrap_or_else(|| "Agent".into());
-                crate::agent_messages::emit_folder_event(
-                    AgentEventKind::TurnStarted,
-                    &t.cwd,
-                    Some(&pane),
-                    Some(&agent_display),
-                    None,
-                    None,
-                    Vec::new(),
-                );
-            } else {
-                t.agent.next_turn_origin = Some(origin);
+            match t.agent.machine.state() {
+                AgentState::NeedsInput => {
+                    // Transition NeedsInput -> Working first so InputResolved
+                    // and input cleanup happen before the continuation TurnStarted.
+                    t.agent_hook(AgentHook::PromptSubmitted, agent.as_deref(), cx);
+                    let agent_display = t
+                        .agent
+                        .agent
+                        .as_ref()
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_else(|| "Agent".into());
+                    crate::agent_checkpoints::turn_ended(&pane);
+                    crate::agent_checkpoints::turn_started(&pane, &agent_display, &t.cwd);
+                    t.agent.turn_origin = origin;
+                    t.agent.messaged_folders_this_turn.clear();
+                    t.agent.called_finish_this_turn = false;
+                    t.agent.last_turn_exited = false;
+                    t.agent.awaiting_subagents_message = None;
+                    crate::agent_messages::emit_folder_event(
+                        AgentEventKind::TurnStarted,
+                        &t.cwd,
+                        Some(&pane),
+                        Some(&agent_display),
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                    hook = None;
+                }
+                AgentState::Working => {
+                    let agent_display = t
+                        .agent
+                        .agent
+                        .as_ref()
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_else(|| "Agent".into());
+                    crate::agent_checkpoints::turn_ended(&pane);
+                    crate::agent_checkpoints::turn_started(&pane, &agent_display, &t.cwd);
+                    t.agent.turn_origin = origin;
+                    t.agent.messaged_folders_this_turn.clear();
+                    t.agent.called_finish_this_turn = false;
+                    t.agent.last_turn_exited = false;
+                    t.agent.awaiting_subagents_message = None;
+                    crate::agent_messages::emit_folder_event(
+                        AgentEventKind::TurnStarted,
+                        &t.cwd,
+                        Some(&pane),
+                        Some(&agent_display),
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                    hook = Some(AgentHook::PromptSubmitted);
+                }
+                _ => {
+                    t.agent.next_turn_origin = Some(origin);
+                    hook = Some(AgentHook::PromptSubmitted);
+                }
             }
         }
         if matches!(hook, Some(AgentHook::SessionEnded)) {
-            t.agent.reports_by_hook = true;
-            t.end_agent(cx);
+            if t.agent.agent.is_some() {
+                t.agent.reports_by_hook = true;
+                t.end_agent(cx);
+            }
             return (clash, None, subagents_changed);
         }
         if let Some(hook) = hook {
@@ -2484,9 +2541,15 @@ mod tests {
         assert!(disabled_mcp_tools(&settings).is_empty());
         settings.agent_tool_terminal_output = "off".into();
         settings.agent_task_creation = "off".into();
+        settings.agent_task_notifications = "off".into();
         assert_eq!(
             disabled_mcp_tools(&settings),
-            vec!["create_task", "list_command_blocks", "get_block_output"]
+            vec![
+                "create_task",
+                "list_command_blocks",
+                "get_block_output",
+                "subscribe_task",
+            ]
         );
     }
 

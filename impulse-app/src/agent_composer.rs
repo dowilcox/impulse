@@ -557,16 +557,18 @@ impl TerminalView {
             cx.new(|cx| AgentComposer::new(pane_id, target, root, trusted, theme, palette, cx));
         cx.subscribe(
             &composer,
-            |view, _, event: &ComposerEvent, cx| match event {
+            |view, composer, event: &ComposerEvent, cx| match event {
                 ComposerEvent::Send { text, submit } => {
                     let sent = view.paste_into_program(text, *submit, cx);
                     if !sent {
+                        // Refused (e.g. agent is blocked on an input prompt):
+                        // restore the draft and keep the composer open.
+                        composer.update(cx, |c, cx| c.set_text(text.clone(), cx));
                         let agent = view.agent.agent.as_ref().map(|a| a.display_name.clone());
                         cx.emit(crate::agent_tracker::AgentSignal::ReturnHeld(
                             agent.unwrap_or_default(),
                         ));
-                    }
-                    if *submit {
+                    } else if *submit {
                         view.close_composer(cx);
                     }
                 }

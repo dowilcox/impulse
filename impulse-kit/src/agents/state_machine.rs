@@ -239,6 +239,7 @@ impl AgentStateMachine {
             AgentEvent::Hook(
                 AgentHook::SessionStarted
                     | AgentHook::ConversationStarted
+                    | AgentHook::PermissionRequested(_)
                     | AgentHook::Stopped
                     | AgentHook::Failed(_)
                     | AgentHook::Interrupted
@@ -260,7 +261,15 @@ impl AgentStateMachine {
     }
 
     fn apply(&mut self, event: AgentEvent, now: Instant) -> bool {
-        if self.state == AgentState::Exited && event != AgentEvent::Exited {
+        if self.state == AgentState::Exited
+            && !matches!(
+                event,
+                AgentEvent::Exited
+                    | AgentEvent::Hook(
+                        AgentHook::SessionStarted | AgentHook::ConversationStarted
+                    )
+            )
+        {
             return false;
         }
         match event {
@@ -270,18 +279,14 @@ impl AgentStateMachine {
                 self.hooks_active = true;
                 self.last_hook = Some(now);
                 self.reported_by_status = false;
-                if !matches!(
-                    hook,
-                    AgentHook::UsedTool(_)
-                        | AgentHook::Notification(_)
-                        | AgentHook::PermissionRequested(_)
-                ) {
+                if !matches!(hook, AgentHook::UsedTool(_) | AgentHook::Notification(_)) {
                     self.awaiting_subagents = false;
                 }
                 match hook {
                     AgentHook::SessionStarted => self.transition(AgentState::Idle, now),
                     AgentHook::ConversationStarted => {
-                        self.state == AgentState::Done && self.transition(AgentState::Idle, now)
+                        matches!(self.state, AgentState::Done | AgentState::Exited)
+                            && self.transition(AgentState::Idle, now)
                     }
                     AgentHook::SessionEnded => self.transition(AgentState::Exited, now),
                     AgentHook::AwaitingSubagents => {
@@ -1508,5 +1513,33 @@ mod tests {
         // SessionEnded transitions straight to Exited.
         assert!(hook(&mut machine, AgentHook::SessionEnded, c.at(12.0)));
         assert_eq!(machine.state(), AgentState::Exited);
+
+        // A live SessionStarted hook recovers from Exited (e.g. soft session end / resume).
+        assert!(hook(&mut machine, AgentHook::SessionStarted, c.at(13.0)));
+        assert_eq!(machine.state(), AgentState::Idle);
+        assert!(machine.ready_reported());
+    }
+
+    #[test]
+    fn permission_requested_marks_reported_after_heuristic_needs_input() {
+        let c = clock();
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        // Heuristic notification enters NeedsInput with reported = false.
+        assert!(machine.handle(
+            AgentEvent::Notification("Claude needs your permission to use Bash".into()),
+            c.at(1.0)
+        ));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+        assert!(!machine.reported);
+
+        // Authoritative PermissionRequested hook confirms NeedsInput without
+        // changing state and still marks `reported = true`.
+        assert!(!hook(
+            &mut machine,
+            AgentHook::PermissionRequested(Some("Bash".into())),
+            c.at(2.0)
+        ));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+        assert!(machine.reported);
     }
 }

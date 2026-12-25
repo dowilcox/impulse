@@ -292,6 +292,13 @@ fn follow_events(mut request: impulse_protocol::ControlRequest, socket_path: &st
                 request
                     .arguments
                     .insert("cursor".into(), answer.cursor.to_string());
+                if answer.dropped_older {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "impulse: older lifecycle events were dropped (cursor reset to {})",
+                        answer.cursor
+                    );
+                }
                 let mut out = io::stdout().lock();
                 for event in &answer.events {
                     let line = if json_mode {

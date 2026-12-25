@@ -138,6 +138,9 @@ pub(crate) struct AgentTracker {
     pub agy_subagents: HashSet<String>,
     /// Last assistant message captured at turn end (`Stop` / transcript).
     pub(crate) last_turn_message: Option<String>,
+    /// Message captured when a `Stop` hook became `AwaitingSubagents`, used if
+    /// the turn ends via synthetic stop once subagent reports time out.
+    pub(crate) awaiting_subagents_message: Option<String>,
     /// How the most recent completed turn ended.
     pub(crate) last_turn_end: Option<TurnEnd>,
     /// True when the agent exited mid-turn before completing a turn end.
@@ -197,6 +200,7 @@ impl Default for AgentTracker {
             pending_hook_notes: Vec::new(),
             agy_subagents: HashSet::new(),
             last_turn_message: None,
+            awaiting_subagents_message: None,
             last_turn_end: None,
             last_turn_exited: false,
             last_tool: None,
@@ -243,6 +247,21 @@ impl AgentTracker {
         self.agent
             .as_ref()
             .and_then(|_| self.machine.requested_tool())
+    }
+
+    /// Clear per-session turn telemetry when an agent exits or a fresh agent
+    /// attaches to the terminal.
+    pub(crate) fn reset_session_telemetry(&mut self, preserve_pending_origin: bool) {
+        self.last_turn_message = None;
+        self.awaiting_subagents_message = None;
+        self.last_turn_end = None;
+        self.last_turn_exited = false;
+        self.last_tool = None;
+        self.last_permission_detail = None;
+        self.shared_file_notes.clear();
+        if !preserve_pending_origin || self.next_turn_origin.is_none() {
+            self.turn_origin = TurnOrigin::UserInteractive;
+        }
     }
 
     /// Wire label for `turnEnded` ("finished", "failed", "interrupted", or "exited").
@@ -628,6 +647,7 @@ impl TerminalView {
                 }
                 AgentKind::new(id, &name, &[], &[])
             });
+            self.agent.reset_session_telemetry(true);
             self.agent.agent = Some(kind);
             self.agent.machine = AgentStateMachine::new(Instant::now());
             self.agent.from_hooks = true;
@@ -654,12 +674,14 @@ impl TerminalView {
             .handle(AgentEvent::Exited, Instant::now());
         self.record_turn_boundary(before, AgentState::Exited);
         crate::agent_messages::clear_task_starting(&cwd);
-        let tracker = &mut self.agent;
-        if matches!(before, AgentState::Working | AgentState::NeedsInput)
-            || tracker.last_turn_end.is_none()
+        let ended_label = if matches!(before, AgentState::Working | AgentState::NeedsInput)
+            || self.agent.last_turn_end.is_none()
         {
-            tracker.last_turn_exited = true;
-        }
+            Some("exited".to_string())
+        } else {
+            self.agent.turn_ended_label().map(String::from)
+        };
+        let tracker = &mut self.agent;
         tracker.agent = None;
         tracker.from_hooks = false;
         tracker.reports_by_hook = false;
@@ -676,21 +698,16 @@ impl TerminalView {
         tracker.report_wait = None;
         tracker.needs_input_timer = None;
         tracker.needs_input_notified_panes.clear();
-        tracker.last_permission_detail = None;
         tracker.next_turn_origin = None;
         tracker.messaged_folders_this_turn.clear();
         tracker.called_finish_this_turn = false;
         tracker.completed_turns = 0;
+        tracker.reset_session_telemetry(false);
         // Text queued for this agent isn't for whatever runs next.
         tracker.pending_text.clear();
         tracker.draft = DraftGuard::default();
         if let Some(agent) = before_agent {
             crate::agent_messages::agent_gone(&pane, &format!("{agent} quit before answering."));
-            let ended_label = if self.agent.last_turn_exited {
-                Some("exited".to_string())
-            } else {
-                self.agent.turn_ended_label().map(String::from)
-            };
             crate::agent_messages::persist_last_turn_for_folder(
                 &cwd,
                 SavedLastTurn {
@@ -773,6 +790,7 @@ impl TerminalView {
         }
         self.end_agent(cx);
         if let Some(found) = found {
+            self.agent.reset_session_telemetry(true);
             self.agent.agent = Some(found);
             self.agent.machine = AgentStateMachine::new(Instant::now());
             cx.emit(AgentSignal::Changed);
@@ -819,7 +837,7 @@ impl TerminalView {
                             .map(|a| a.display_name.clone())
                             .unwrap_or_else(|| "Agent".into());
                         let origin = view.agent.turn_origin.clone();
-                        let last_msg = view.agent.last_turn_message.clone();
+                        let last_msg = view.agent.awaiting_subagents_message.take();
                         let last_tool = view.agent.last_tool.clone();
                         let messaged = view.agent.messaged_folders_this_turn.clone();
                         let called_finish = view.agent.called_finish_this_turn;
@@ -949,6 +967,7 @@ impl TerminalView {
             self.agent.messaged_folders_this_turn.clear();
             self.agent.called_finish_this_turn = false;
             self.agent.last_turn_exited = false;
+            self.agent.awaiting_subagents_message = None;
             crate::agent_messages::emit_folder_event(
                 AgentEventKind::TurnStarted,
                 &self.cwd,
@@ -1026,6 +1045,7 @@ impl TerminalView {
         } else {
             self.agent.needs_input_timer = None;
             self.agent.needs_input_notified_panes.clear();
+            self.agent.last_permission_detail = None;
         }
 
         // Only at a real turn end: a timeout's Idle may be mid-run.
@@ -1040,6 +1060,7 @@ impl TerminalView {
             {
                 self.agent.completed_turns += 1;
                 self.agent.last_turn_exited = false;
+                self.agent.awaiting_subagents_message = None;
                 let ended = if state == AgentState::Idle {
                     TurnEnd::Interrupted
                 } else {
@@ -1052,7 +1073,7 @@ impl TerminalView {
                 crate::agent_messages::persist_last_turn_for_folder(
                     &self.cwd,
                     SavedLastTurn {
-                        last_message: self.agent.last_turn_message.clone(),
+                        last_message: None,
                         turn_ended: self.agent.turn_ended_label().map(String::from),
                         last_tool: self.agent.last_tool.clone(),
                         agent: Some(agent_name.clone()),
@@ -1065,7 +1086,7 @@ impl TerminalView {
                         Some(&self.agent.id),
                         Some(&agent_name),
                         self.agent.last_tool.as_deref(),
-                        self.agent.last_turn_message.clone(),
+                        None,
                         Vec::new(),
                     );
                 }
@@ -1074,7 +1095,7 @@ impl TerminalView {
                     agent_name.clone(),
                     self.agent.turn_origin.clone(),
                     ended,
-                    self.agent.last_turn_message.clone(),
+                    None,
                     self.agent.last_tool.clone(),
                     self.agent.messaged_folders_this_turn.clone(),
                     self.agent.called_finish_this_turn,
@@ -1220,5 +1241,34 @@ mod tests {
                 AgentState::Idle
             ]
         );
+    }
+
+    #[test]
+    fn reset_session_telemetry_clears_stale_turn_fields() {
+        let mut tracker = AgentTracker::default();
+        tracker.last_turn_message = Some("old reply".into());
+        tracker.awaiting_subagents_message = Some("pending reply".into());
+        tracker.last_turn_end = Some(TurnEnd::Finished);
+        tracker.last_turn_exited = true;
+        tracker.last_tool = Some("Bash".into());
+        tracker.last_permission_detail = Some("rm -rf".into());
+        tracker.shared_file_notes.insert("src/main.rs".into());
+        tracker.turn_origin = TurnOrigin::AgentMessage("pane-1".into());
+        tracker.next_turn_origin = Some(TurnOrigin::InitialBrief);
+
+        // On attach with a queued InitialBrief, preserve turn_origin if set
+        // while clearing stale telemetry from any prior agent.
+        tracker.reset_session_telemetry(true);
+        assert_eq!(tracker.last_turn_message, None);
+        assert_eq!(tracker.awaiting_subagents_message, None);
+        assert_eq!(tracker.last_turn_end, None);
+        assert!(!tracker.last_turn_exited);
+        assert_eq!(tracker.last_tool, None);
+        assert_eq!(tracker.last_permission_detail, None);
+        assert!(tracker.shared_file_notes.is_empty());
+
+        // On end_agent (`preserve_pending_origin = false`), turn_origin also resets.
+        tracker.reset_session_telemetry(false);
+        assert_eq!(tracker.turn_origin, TurnOrigin::UserInteractive);
     }
 }

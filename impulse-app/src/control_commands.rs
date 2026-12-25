@@ -120,7 +120,7 @@ impl Workbench {
         // runs git, as `split` does.
         // So does sending another agent a message, which it acts on.
         let changes_tasks = request.command == "tasks"
-            && ["new", "finish", "archive", "send"]
+            && ["new", "finish", "archive", "send", "subscribe"]
                 .iter()
                 .any(|k| args.contains_key(*k));
         // Another repository's tasks, named by `--repo` or a task's path,
@@ -384,6 +384,12 @@ impl Workbench {
     /// again without it (once it's out of its tab).
     pub(crate) fn surface_closed(&mut self, surface: &Surface, cx: &mut gpui_kit::App) {
         if let Some(terminal) = surface.terminal() {
+            let (pane, cwd) = {
+                let view = terminal.read(cx);
+                (view.agent.id.clone(), view.cwd.clone())
+            };
+            crate::agent_messages::agent_gone(&pane, "The terminal closed.");
+            crate::agent_messages::clear_task_starting(&cwd);
             crate::agent_notify::clear(terminal.entity_id().as_u64(), cx);
             cx.defer(crate::badge::update);
         }
