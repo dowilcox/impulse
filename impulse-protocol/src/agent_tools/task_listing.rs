@@ -56,6 +56,67 @@ pub struct Workspace {
     /// The first line of the brief it was started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
+    /// The agent's last turn message (or preview), when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// How the last turn ended: "finished", "failed", "interrupted" or "exited".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ended: Option<String>,
+    /// The last tool reported by the agent's hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    /// Whether an agent in this workspace is currently waiting for user
+    /// input or permission.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_input: bool,
+    /// The tool awaiting permission when `needs_input` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tool: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One of the workspaces waited on by `wait_for_task` (`impulse tasks wait`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitedTask {
+    pub task: String,
+    pub path: String,
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ended: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    pub agents: Vec<super::messages::AgentPane>,
+}
+
+/// What `wait_for_task` (`impulse tasks wait`) returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitAnswer {
+    /// The first workspace that stopped (or paused needing input), or the first named.
+    pub task: String,
+    /// False when waiting stopped early (timeout, wait-graph cycle, or `needs_input`).
+    pub stopped: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ended: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    pub tasks: Vec<WaitedTask>,
 }
 
 fn plural(count: impl Into<i64>) -> &'static str {
@@ -116,10 +177,20 @@ impl TaskListing {
             lines.push(branch);
             lines.push(format!("  {}", workspace.path));
             if let Some(agent) = &workspace.agent {
-                lines.push(format!(
+                let mut line = format!(
                     "  {agent}: {}",
                     workspace.agent_state.as_deref().unwrap_or("running")
-                ));
+                );
+                if workspace.needs_input {
+                    if let Some(tool) = workspace
+                        .requested_tool
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                    {
+                        line += &format!(" (tool: {tool})");
+                    }
+                }
+                lines.push(line);
             }
             if let Some(requested_by) = &workspace.requested_by {
                 lines.push(format!("  started at the request of {requested_by}"));

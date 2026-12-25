@@ -11,6 +11,7 @@
 
 mod blocks;
 mod comments;
+mod events;
 mod messages;
 mod problems;
 mod project;
@@ -23,6 +24,7 @@ use serde::Serialize;
 
 pub use blocks::{Block, BlockList, BlockOutput, Terminal};
 pub use comments::{code_fence, CommentEntry, CommentList, Resolution, ReviewComment, Side};
+pub use events::{AgentEventsAnswer, PolledAgentEvent, SubscribeTaskAnswer};
 pub use messages::{AgentPane, TaskMessage};
 pub use problems::{grouped, Counts, Problem, ProblemEntry, ProblemList, Severity};
 pub use project::{
@@ -30,7 +32,7 @@ pub use project::{
     UnsavedList,
 };
 pub use task_detail::{Commit, TaskDetail};
-pub use task_listing::{hook_reply, TaskListing, Workspace};
+pub use task_listing::{hook_reply, TaskListing, WaitAnswer, WaitedTask, Workspace};
 pub use turns::{Turn, TurnList};
 pub use workspaces::{
     CurrentEditor, EditorContext, OpenEditor, OpenedTerminal, Selection, WindowWorkspace,

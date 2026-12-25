@@ -25,6 +25,16 @@
         ]
       }
     ],
+    "PermissionRequest" : [
+      {
+        "hooks" : [
+          {
+            "command" : "[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook claude || true",
+            "type" : "command"
+          }
+        ]
+      }
+    ],
     "PostToolUse" : [
       {
         "hooks" : [
@@ -45,6 +55,16 @@
           }
         ],
         "matcher" : "Edit|Write|MultiEdit|NotebookEdit|Bash|Agent|Task"
+      }
+    ],
+    "SessionEnd" : [
+      {
+        "hooks" : [
+          {
+            "command" : "[ -n \"$IMPULSE_CLI\" ] && \"$IMPULSE_CLI\" hook claude || true",
+            "type" : "command"
+          }
+        ]
       }
     ],
     "SessionStart" : [

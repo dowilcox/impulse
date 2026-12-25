@@ -54,6 +54,10 @@ impl TaskMessage {
 
 /// An agent in a workspace, as `tasks show` lists it: the id `--pane`
 /// (send_to_task's `pane`) takes.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPane {
@@ -61,6 +65,16 @@ pub struct AgentPane {
     pub agent: String,
     /// "working", "needs input", "finished" or "idle".
     pub state: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ended: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
 }
 
 #[cfg(test)]

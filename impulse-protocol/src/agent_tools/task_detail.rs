@@ -37,6 +37,26 @@ pub struct TaskDetail {
     /// --pane` takes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<AgentPane>,
+    /// The agent's last turn message (persisted across restarts in `last-turn.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// How the last turn ended: "finished", "failed", "interrupted" or "exited".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ended: Option<String>,
+    /// The last tool reported by the agent's hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool: Option<String>,
+    /// Whether an agent in this workspace is currently waiting for user
+    /// input or permission.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_input: bool,
+    /// The tool awaiting permission when `needs_input` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_tool: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,10 +84,25 @@ impl TaskDetail {
         // Drop the listing's "repo: 1 workspace" header and blank line.
         lines.drain(..lines.len().min(2));
         for agent in &self.agents {
-            lines.push(format!(
+            let mut line = format!(
                 "  {} in terminal {} ({})",
                 agent.agent, agent.pane, agent.state
-            ));
+            );
+            if agent.needs_input {
+                if let Some(tool) = agent.requested_tool.as_deref().filter(|t| !t.is_empty()) {
+                    line += &format!(" [asking to use {tool}]");
+                }
+            }
+            lines.push(line);
+        }
+        if let Some(ended) = self.turn_ended.as_deref().filter(|e| !e.is_empty()) {
+            let mut line = format!("  last turn: {ended}");
+            if let Some(tool) = self.last_tool.as_deref().filter(|t| !t.is_empty()) {
+                line += &format!(" (last tool: {tool})");
+            }
+            lines.push(line);
+        } else if let Some(tool) = self.last_tool.as_deref().filter(|t| !t.is_empty()) {
+            lines.push(format!("  last tool: {tool}"));
         }
         if let Some(merged) = self.merged {
             lines.push(
@@ -115,6 +150,11 @@ impl TaskDetail {
             lines.push(String::new());
             lines.push("Brief:".to_string());
             lines.extend(brief.split('\n').map(|line| format!("  {line}")));
+        }
+        if let Some(last) = self.last_message.as_deref().filter(|m| !m.is_empty()) {
+            lines.push(String::new());
+            lines.push("Last message:".to_string());
+            lines.extend(last.split('\n').map(|line| format!("  {line}")));
         }
         lines.join("\n")
     }

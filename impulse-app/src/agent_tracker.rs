@@ -12,10 +12,11 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, Task, Window};
+use impulse_kit::agents::event_log::{AgentEventKind, SavedLastTurn};
 use impulse_kit::agents::known_agents::{self, AgentKind};
 use impulse_kit::agents::state_machine::{AgentEvent, AgentHook, AgentState, AgentStateMachine};
 use impulse_kit::agents::subagents::Subagents;
-use impulse_kit::agents::task_messages::DraftGuard;
+use impulse_kit::agents::task_messages::{DraftGuard, TurnEnd};
 use impulse_terminal::osc_scanner::ProgressState;
 use impulse_terminal::TerminalEvent;
 
@@ -55,6 +56,23 @@ const BELL_INTERVAL: Duration = Duration::from_millis(250);
 /// Until the terminal is looked at, at most one bell or program
 /// notification per this interval.
 const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(5);
+/// Debounce before sending a follower `NeedsInput` lifecycle note so rapid
+/// interactive approvals don't spam the parent agent.
+const NEEDS_INPUT_DEBOUNCE: Duration = Duration::from_secs(6);
+
+/// What initiated the current (or most recent) agent turn in a terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TurnOrigin {
+    /// Started on the task's initial brief (`create_task` / `TaskSheet` brief).
+    InitialBrief,
+    /// Started by delivering an inter-agent `Mailbox` message (`send_to_task`).
+    AgentMessage(String),
+    /// Started solely by delivering a one-way `Mailbox::add_note` system note.
+    SystemNote,
+    /// Started interactively by the user in the terminal.
+    #[default]
+    UserInteractive,
+}
 
 /// A terminal's agent and attention state.
 pub(crate) struct AgentTracker {
@@ -115,6 +133,33 @@ pub(crate) struct AgentTracker {
     /// Antigravity's subagents: conversations of their own that report
     /// through the same hooks, which change the subagents, not the agent.
     pub agy_subagents: HashSet<String>,
+    /// Last assistant message captured at turn end (`Stop` / transcript).
+    pub(crate) last_turn_message: Option<String>,
+    /// How the most recent completed turn ended.
+    pub(crate) last_turn_end: Option<TurnEnd>,
+    /// True when the agent exited mid-turn before completing a turn end.
+    pub(crate) last_turn_exited: bool,
+    /// Last tool reported by the agent's hooks.
+    pub(crate) last_tool: Option<String>,
+    /// What started the current (or last) turn.
+    pub(crate) turn_origin: TurnOrigin,
+    /// Queued origin for the next turn (set by brief typing, Mailbox paste, or user Return).
+    pub(crate) next_turn_origin: Option<TurnOrigin>,
+    /// Canonical workspace folders this agent sent `send_to_task` messages to during the current turn.
+    pub(crate) messaged_folders_this_turn: HashSet<String>,
+    /// Whether this agent called `finish_task` during the current turn.
+    pub(crate) called_finish_this_turn: bool,
+    /// Number of turns completed in this agent session.
+    pub(crate) completed_turns: usize,
+    /// Tool input / prompt summary captured when entering `NeedsInput`.
+    pub(crate) last_permission_detail: Option<String>,
+    /// Last shell command / child exit code observed in this terminal.
+    pub(crate) last_exit_code: Option<i32>,
+    /// Panes that already received an early `NeedsInput` wakeup (`wait_for_task`)
+    /// during the current `NeedsInput` pause, so the 6 s debounce timer skips them.
+    pub(crate) needs_input_notified_panes: HashSet<String>,
+    /// 6-second debounce timer before notifying followers about `NeedsInput`.
+    needs_input_timer: Option<Task<()>>,
 }
 
 impl Default for AgentTracker {
@@ -148,6 +193,19 @@ impl Default for AgentTracker {
             toolbelt_tick: None,
             pending_hook_notes: Vec::new(),
             agy_subagents: HashSet::new(),
+            last_turn_message: None,
+            last_turn_end: None,
+            last_turn_exited: false,
+            last_tool: None,
+            turn_origin: TurnOrigin::UserInteractive,
+            next_turn_origin: None,
+            messaged_folders_this_turn: HashSet::new(),
+            called_finish_this_turn: false,
+            completed_turns: 0,
+            last_permission_detail: None,
+            last_exit_code: None,
+            needs_input_notified_panes: HashSet::new(),
+            needs_input_timer: None,
         }
     }
 }
@@ -175,6 +233,26 @@ impl AgentTracker {
     /// The id the block tools name the terminal by.
     pub fn short_id(&self) -> String {
         self.id.to_lowercase().chars().take(8).collect()
+    }
+
+    /// The tool awaiting permission while in [`AgentState::NeedsInput`].
+    pub(crate) fn requested_tool(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .and_then(|_| self.machine.requested_tool())
+    }
+
+    /// Wire label for `turnEnded` ("finished", "failed", "interrupted", or "exited").
+    pub(crate) fn turn_ended_label(&self) -> Option<&'static str> {
+        if self.last_turn_exited {
+            return Some("exited");
+        }
+        match &self.last_turn_end {
+            Some(TurnEnd::Finished) => Some("finished"),
+            Some(TurnEnd::Failed(_)) => Some("failed"),
+            Some(TurnEnd::Interrupted) => Some("interrupted"),
+            None => None,
+        }
     }
 }
 
@@ -308,13 +386,25 @@ impl TerminalView {
                 "no" => self.set_needs_attention(false, cx),
                 _ => {}
             },
-            TerminalEvent::CommandStart => self.agent.command_started = Some(Instant::now()),
-            TerminalEvent::CommandEnd(code) => self.long_command_finished(*code, cx),
+            TerminalEvent::CommandStart => {
+                self.agent.last_exit_code = None;
+                self.agent.command_started = Some(Instant::now());
+            }
+            TerminalEvent::CommandEnd(code) => {
+                self.agent.last_exit_code = Some(*code);
+                self.long_command_finished(*code, cx);
+            }
             TerminalEvent::CommandBlockStarted(_) => self.start_agent_probe(cx),
             TerminalEvent::CommandBlockEnded(_) => {
                 self.agent.probe = None;
+                crate::agent_messages::clear_task_starting(&self.cwd);
                 self.end_agent(cx);
                 self.agent.progress_shown = false;
+            }
+            TerminalEvent::ChildExited(code) => {
+                self.agent.last_exit_code = Some(*code);
+                crate::agent_messages::clear_task_starting(&self.cwd);
+                self.end_agent(cx);
             }
             _ => {}
         }
@@ -331,7 +421,11 @@ impl TerminalView {
     pub(crate) fn agent_key(&mut self, submit: bool, cx: &mut Context<Self>) {
         if self.agent.agent.is_some() {
             let event = if submit {
+                let had_draft = self.agent.draft.has_draft();
                 self.agent.draft.submitted();
+                if had_draft || self.agent.next_turn_origin.is_none() {
+                    self.agent.next_turn_origin = Some(TurnOrigin::UserInteractive);
+                }
                 let pane = self.agent.id.clone();
                 cx.defer(move |cx| crate::agent_messages::draft_sent(&pane, cx));
                 AgentEvent::Submit
@@ -546,11 +640,23 @@ impl TerminalView {
         }
         let before = self.agent.machine.state();
         let before_agent = self.agent.agent.as_ref().map(|a| a.display_name.clone());
+        let pane = self.agent.id.clone();
+        let cwd = self.cwd.clone();
+        let exit_code = self.agent.last_exit_code;
+        let last_message = self.agent.last_turn_message.clone();
+        let last_tool = self.agent.last_tool.clone();
+        let origin = self.agent.turn_origin.clone();
         self.agent
             .machine
             .handle(AgentEvent::Exited, Instant::now());
         self.record_turn_boundary(before, AgentState::Exited);
+        crate::agent_messages::clear_task_starting(&cwd);
         let tracker = &mut self.agent;
+        if matches!(before, AgentState::Working | AgentState::NeedsInput)
+            || tracker.last_turn_end.is_none()
+        {
+            tracker.last_turn_exited = true;
+        }
         tracker.agent = None;
         tracker.from_hooks = false;
         tracker.reports_by_hook = false;
@@ -565,15 +671,60 @@ impl TerminalView {
         tracker.agy_subagents.clear();
         tracker.tick = None;
         tracker.report_wait = None;
+        tracker.needs_input_timer = None;
+        tracker.needs_input_notified_panes.clear();
+        tracker.last_permission_detail = None;
+        tracker.next_turn_origin = None;
+        tracker.messaged_folders_this_turn.clear();
+        tracker.called_finish_this_turn = false;
+        tracker.completed_turns = 0;
         // Text queued for this agent isn't for whatever runs next.
         tracker.pending_text.clear();
         tracker.draft = DraftGuard::default();
-        if let Some(agent) = &before_agent {
-            crate::agent_messages::agent_gone(
-                &tracker.id,
-                &format!("{agent} quit before answering."),
+        if let Some(agent) = before_agent {
+            crate::agent_messages::agent_gone(&pane, &format!("{agent} quit before answering."));
+            let ended_label = if self.agent.last_turn_exited {
+                Some("exited".to_string())
+            } else {
+                self.agent.turn_ended_label().map(String::from)
+            };
+            crate::agent_messages::persist_last_turn_for_folder(
+                &cwd,
+                SavedLastTurn {
+                    last_message: last_message.clone(),
+                    turn_ended: ended_label,
+                    last_tool: last_tool.clone(),
+                    agent: Some(agent.clone()),
+                },
             );
+            let detail = match exit_code {
+                Some(code) => format!("{agent} exited (status {code})"),
+                None => format!("{agent} exited"),
+            };
+            crate::agent_messages::emit_folder_event(
+                AgentEventKind::AgentExited,
+                &cwd,
+                Some(&pane),
+                Some(&agent),
+                last_tool.as_deref(),
+                Some(detail),
+                Vec::new(),
+            );
+            cx.defer(move |cx| {
+                crate::agent_messages::notify_followers_exited(
+                    pane,
+                    cwd,
+                    agent,
+                    before,
+                    exit_code,
+                    last_message,
+                    last_tool,
+                    origin,
+                    cx,
+                );
+            });
         }
+        crate::agent_messages::notify_lifecycle_watchers();
         cx.emit(AgentSignal::Changed);
         cx.notify();
     }
@@ -652,6 +803,55 @@ impl TerminalView {
                     && subagents.running_count() == 0
                     && subagents.awaiting_reports(Instant::now()) == 0
                 {
+                    if view.agent.reports_by_hook {
+                        view.agent.completed_turns += 1;
+                        view.agent.last_turn_exited = false;
+                        view.agent.last_turn_end = Some(TurnEnd::Finished);
+                        let pane = view.agent.id.clone();
+                        let folder = view.cwd.clone();
+                        let agent_name = view
+                            .agent
+                            .agent
+                            .as_ref()
+                            .map(|a| a.display_name.clone())
+                            .unwrap_or_else(|| "Agent".into());
+                        let origin = view.agent.turn_origin.clone();
+                        let last_msg = view.agent.last_turn_message.clone();
+                        let last_tool = view.agent.last_tool.clone();
+                        let messaged = view.agent.messaged_folders_this_turn.clone();
+                        let called_finish = view.agent.called_finish_this_turn;
+                        crate::agent_messages::persist_last_turn_for_folder(
+                            &folder,
+                            SavedLastTurn {
+                                last_message: last_msg.clone(),
+                                turn_ended: Some("finished".into()),
+                                last_tool: last_tool.clone(),
+                                agent: Some(agent_name.clone()),
+                            },
+                        );
+                        crate::agent_messages::emit_folder_event(
+                            AgentEventKind::TurnFinished,
+                            &folder,
+                            Some(&pane),
+                            Some(&agent_name),
+                            last_tool.as_deref(),
+                            last_msg.clone(),
+                            Vec::new(),
+                        );
+                        cx.defer(move |cx| {
+                            crate::agent_messages::complete_synthetic_stop(
+                                pane,
+                                folder,
+                                agent_name,
+                                origin,
+                                last_msg,
+                                last_tool,
+                                messaged,
+                                called_finish,
+                                cx,
+                            );
+                        });
+                    }
                     view.agent_hook(AgentHook::Stopped, None, cx);
                 } else {
                     view.schedule_report_wait(cx);
@@ -715,21 +915,210 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let state = self.agent.machine.state();
+        let agent_name = self
+            .agent
+            .agent
+            .as_ref()
+            .map(|a| a.display_name.clone())
+            .unwrap_or_else(|| "Agent".into());
+        if matches!(
+            state,
+            AgentState::Working | AgentState::NeedsInput | AgentState::Done
+        ) || (state == AgentState::Idle
+            && !crate::agent_messages::folder_has_agent_brief(&self.cwd))
+        {
+            crate::agent_messages::clear_task_starting(&self.cwd);
+        }
         self.record_turn_boundary(before, state);
+
+        // Turn start: entering Working from Idle or Done.
+        if state == AgentState::Working && matches!(before, AgentState::Idle | AgentState::Done) {
+            let origin = self.agent.next_turn_origin.take().unwrap_or_else(|| {
+                if self.agent.completed_turns == 0
+                    && crate::agent_messages::folder_has_agent_brief(&self.cwd)
+                {
+                    TurnOrigin::InitialBrief
+                } else {
+                    TurnOrigin::UserInteractive
+                }
+            });
+            self.agent.turn_origin = origin;
+            self.agent.messaged_folders_this_turn.clear();
+            self.agent.called_finish_this_turn = false;
+            self.agent.last_turn_exited = false;
+            crate::agent_messages::emit_folder_event(
+                AgentEventKind::TurnStarted,
+                &self.cwd,
+                Some(&self.agent.id),
+                Some(&agent_name),
+                None,
+                None,
+                Vec::new(),
+            );
+        } else if state == AgentState::Working && before == AgentState::NeedsInput {
+            self.agent.needs_input_timer = None;
+            self.agent.needs_input_notified_panes.clear();
+            self.agent.last_permission_detail = None;
+            crate::agent_messages::withdraw_followers_queued_notes(&self.cwd);
+            crate::agent_messages::emit_folder_event(
+                AgentEventKind::InputResolved,
+                &self.cwd,
+                Some(&self.agent.id),
+                Some(&agent_name),
+                self.agent.last_tool.as_deref(),
+                None,
+                Vec::new(),
+            );
+        }
+
+        if state == AgentState::NeedsInput {
+            let tool = self.agent.requested_tool().map(String::from);
+            let detail = self
+                .agent
+                .last_permission_detail
+                .clone()
+                .or_else(|| self.agent.status_message.clone());
+            crate::agent_messages::emit_folder_event(
+                AgentEventKind::NeedsInput,
+                &self.cwd,
+                Some(&self.agent.id),
+                Some(&agent_name),
+                tool.as_deref(),
+                detail,
+                Vec::new(),
+            );
+            self.agent.needs_input_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NEEDS_INPUT_DEBOUNCE).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.agent.needs_input_timer = None;
+                    if view.agent.state() != Some(AgentState::NeedsInput) {
+                        return;
+                    }
+                    let pane = view.agent.id.clone();
+                    let folder = view.cwd.clone();
+                    let Some(agent) = view.agent.agent.as_ref().map(|a| a.display_name.clone())
+                    else {
+                        return;
+                    };
+                    let requested = view.agent.requested_tool().map(String::from);
+                    let detail = view
+                        .agent
+                        .last_permission_detail
+                        .clone()
+                        .or_else(|| view.agent.status_message.clone());
+                    let already_notified = view.agent.needs_input_notified_panes.clone();
+                    cx.defer(move |cx| {
+                        crate::agent_messages::notify_followers_needs_input(
+                            pane,
+                            folder,
+                            agent,
+                            requested,
+                            detail,
+                            already_notified,
+                            cx,
+                        );
+                    });
+                });
+            }));
+        } else {
+            self.agent.needs_input_timer = None;
+            self.agent.needs_input_notified_panes.clear();
+        }
+
         // Only at a real turn end: a timeout's Idle may be mid-run.
         let turn_ended =
             state == AgentState::Done || (state == AgentState::Idle && cause.is_some());
+        let mut non_hook_turn = None;
         if turn_ended {
             self.flush_pending_agent_text();
+            // Non-hook agents don't run `apply_hook`: record their turn end here.
+            if !self.agent.reports_by_hook
+                && matches!(before, AgentState::Working | AgentState::NeedsInput)
+            {
+                self.agent.completed_turns += 1;
+                self.agent.last_turn_exited = false;
+                let ended = if state == AgentState::Idle {
+                    TurnEnd::Interrupted
+                } else {
+                    TurnEnd::Finished
+                };
+                self.agent.last_turn_end = Some(ended.clone());
+                self.agent
+                    .pending_hook_notes
+                    .retain(|(conv, note)| conv.is_some() || !note.starts_with("Impulse ["));
+                crate::agent_messages::persist_last_turn_for_folder(
+                    &self.cwd,
+                    SavedLastTurn {
+                        last_message: self.agent.last_turn_message.clone(),
+                        turn_ended: self.agent.turn_ended_label().map(String::from),
+                        last_tool: self.agent.last_tool.clone(),
+                        agent: Some(agent_name.clone()),
+                    },
+                );
+                if matches!(ended, TurnEnd::Finished) {
+                    crate::agent_messages::emit_folder_event(
+                        AgentEventKind::TurnFinished,
+                        &self.cwd,
+                        Some(&self.agent.id),
+                        Some(&agent_name),
+                        self.agent.last_tool.as_deref(),
+                        self.agent.last_turn_message.clone(),
+                        Vec::new(),
+                    );
+                }
+                non_hook_turn = Some((
+                    self.cwd.clone(),
+                    agent_name.clone(),
+                    self.agent.turn_origin.clone(),
+                    ended,
+                    self.agent.last_turn_message.clone(),
+                    self.agent.last_tool.clone(),
+                    self.agent.messaged_folders_this_turn.clone(),
+                    self.agent.called_finish_this_turn,
+                ));
+            }
         }
-        // Other agents' messages: answered, and the next one let in.
+        // Other agents' messages: answered first (giving `answered_senders`),
+        // then follower turn-end notification and next message pump.
         {
             let pane = self.agent.id.clone();
             let reports_by_hook = self.agent.reports_by_hook;
             cx.defer(move |cx| {
-                crate::agent_messages::state_changed(&pane, before, turn_ended, reports_by_hook, cx)
+                let answered_senders = crate::agent_messages::state_changed(
+                    &pane,
+                    before,
+                    turn_ended,
+                    reports_by_hook,
+                    cx,
+                );
+                if let Some((
+                    folder,
+                    name_for_note,
+                    origin,
+                    ended,
+                    last_msg,
+                    last_tool,
+                    messaged,
+                    called_finish,
+                )) = non_hook_turn
+                {
+                    crate::agent_messages::on_turn_completed(
+                        pane,
+                        folder,
+                        name_for_note,
+                        origin,
+                        ended,
+                        last_msg,
+                        last_tool,
+                        messaged,
+                        called_finish,
+                        answered_senders,
+                        cx,
+                    );
+                }
             });
         }
+        crate::agent_messages::notify_lifecycle_watchers();
         // Opt-in: the agent the user is looking at asks for input.
         if state == AgentState::NeedsInput
             && self.agent.watched

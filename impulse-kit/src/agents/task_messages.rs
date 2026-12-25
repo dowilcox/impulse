@@ -177,6 +177,27 @@ pub struct Message {
     pub sent: SystemTime,
 }
 
+impl Message {
+    /// Whether this entry is a one-way system note from Impulse
+    /// ([`Mailbox::add_note`]).
+    pub fn is_note(&self) -> bool {
+        self.note_about.is_some()
+    }
+
+    /// Whether this entry is still in flight or awaiting a reply. System
+    /// notes expect no reply, so they are finished once delivered.
+    pub fn is_pending(&self) -> bool {
+        if self.is_note() {
+            matches!(
+                self.state,
+                State::AwaitingApproval | State::Queued | State::HandedOut
+            )
+        } else {
+            self.state.is_pending()
+        }
+    }
+}
+
 /// A message about to be sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewMessage {
@@ -384,17 +405,10 @@ impl Mailbox {
             Some(message) => {
                 message.state = State::Delivered;
                 message.waiting_for = None;
+                true
             }
-            None => return false,
+            None => false,
         }
-        self.drop_delivered_note(id);
-        true
-    }
-
-    /// A note is done with once it's delivered.
-    fn drop_delivered_note(&mut self, id: &str) {
-        self.messages
-            .retain(|m| m.id != id || m.note_about.is_none() || m.state != State::Delivered);
     }
 
     /// Messages handed out to `pane` and never acknowledged (the extension
@@ -421,15 +435,15 @@ impl Mailbox {
             message.state = State::Delivered;
             message.waiting_for = None;
         }
-        self.drop_delivered_note(id);
     }
 
-    /// A turn of `pane`'s agent ended: every message delivered to it
-    /// before now is answered with `reply`. Returns their ids.
+    /// A turn of `pane`'s agent ended: every inter-agent message delivered
+    /// to it before now is answered with `reply` (one-way system notes stay
+    /// [`State::Delivered`]). Returns the answered message ids.
     pub fn turn_ended(&mut self, pane: &str, reply: &Reply) -> Vec<String> {
         let mut answered = Vec::new();
         for message in &mut self.messages {
-            if message.target == pane && message.state == State::Delivered {
+            if message.target == pane && message.state == State::Delivered && !message.is_note() {
                 message.state = State::Answered(reply.clone());
                 answered.push(message.id.clone());
             }
@@ -437,12 +451,12 @@ impl Mailbox {
         answered
     }
 
-    /// Whether a message delivered to `pane` is still being answered: the
-    /// turn under way there was started by another agent.
+    /// Whether an inter-agent message delivered to `pane` is still being
+    /// answered: the turn under way there was started by another agent.
     pub fn answering(&self, pane: &str) -> bool {
         self.messages
             .iter()
-            .any(|m| m.target == pane && m.state == State::Delivered)
+            .any(|m| m.target == pane && m.state == State::Delivered && !m.is_note())
     }
 
     /// Message `id` won't go after all (`why`), unless it's already gone
@@ -460,11 +474,11 @@ impl Mailbox {
     }
 
     /// `pane`'s agent quit (or the terminal closed): what it hadn't
-    /// answered never will be.
+    /// answered (or, for notes, hadn't received yet) never will be.
     pub fn agent_gone(&mut self, pane: &str, why: &str) -> Vec<String> {
         let mut failed = Vec::new();
         for message in &mut self.messages {
-            if message.target == pane && message.state.is_pending() {
+            if message.target == pane && message.is_pending() {
                 message.state = State::Failed(why.to_string());
                 failed.push(message.id.clone());
             }
@@ -477,7 +491,7 @@ impl Mailbox {
     pub fn pending_for_folder(&self, folder: &str) -> bool {
         self.messages
             .iter()
-            .any(|m| m.target_folder == folder && m.state.is_pending())
+            .any(|m| m.target_folder == folder && m.is_pending())
     }
 
     /// The last message `sender` sent the workspace at `folder`.
@@ -488,19 +502,16 @@ impl Mailbox {
             .find(|m| m.sender == sender && m.target_folder == folder)
     }
 
-    /// Drop the oldest finished messages past [`KEEP_FINISHED`].
+    /// Drop the oldest finished messages (including delivered notes) past
+    /// [`KEEP_FINISHED`].
     fn prune(&mut self) {
-        let finished = self
-            .messages
-            .iter()
-            .filter(|m| !m.state.is_pending())
-            .count();
+        let finished = self.messages.iter().filter(|m| !m.is_pending()).count();
         let mut extra = finished.saturating_sub(KEEP_FINISHED);
         if extra == 0 {
             return;
         }
         self.messages.retain(|m| {
-            if extra > 0 && !m.state.is_pending() {
+            if extra > 0 && !m.is_pending() {
                 extra -= 1;
                 false
             } else {
@@ -895,17 +906,28 @@ mod tests {
         mailbox.take_back("p");
         mailbox.hand_out("p").unwrap();
         assert!(mailbox.acknowledge("p", &id));
-        assert!(mailbox.get(&id).is_none());
+        // Delivered notes remain in Mailbox history with State::Delivered without
+        // expecting replies, blocking `answering`/`pending_for_folder`, or failing
+        // on later `agent_gone`.
+        assert_eq!(mailbox.get(&id).unwrap().state, State::Delivered);
+        assert!(!mailbox.get(&id).unwrap().is_pending());
         assert!(!mailbox.answering("p"));
-        // Typed in: gone too, with nothing left to answer.
-        let id = mailbox.add_note("p", "Pi", "/w/fix", "fix", "Archived.", now);
-        mailbox.delivered(&id);
+        assert!(!mailbox.pending_for_folder("/w/fix"));
+        // Typed in: preserved as Delivered too, with nothing left to answer.
+        let id2 = mailbox.add_note("p", "Pi", "/w/fix", "fix", "Archived.", now);
+        mailbox.delivered(&id2);
+        assert_eq!(mailbox.get(&id2).unwrap().state, State::Delivered);
         assert!(mailbox.turn_ended("p", &finished("ok")).is_empty());
-        // Taken back before it went; another task's note stays.
+        assert_eq!(mailbox.get(&id2).unwrap().state, State::Delivered);
+        assert!(mailbox.agent_gone("p", "Pi quit").is_empty());
+        assert_eq!(mailbox.get(&id2).unwrap().state, State::Delivered);
+        // Taken back before it went; another task's note stays (and previously
+        // delivered notes are NOT withdrawn from history).
         mailbox.add_note("p", "Pi", "/w/fix", "fix", "Archived.", now);
         mailbox.add_note("p", "Pi", "/w/other", "other", "Archived.", now);
         assert!(mailbox.withdraw_notes("p", "/w/fix"));
         assert!(!mailbox.withdraw_notes("p", "/w/fix"));
+        assert!(mailbox.get(&id2).is_some());
         assert_eq!(mailbox.queued_for("p").len(), 1);
     }
 

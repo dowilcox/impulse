@@ -16,9 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Window};
+use impulse_kit::agents::event_log::{
+    read_last_turn, truncate_cleanly, AgentEventKind, SavedLastTurn,
+};
 use impulse_kit::agents::hook_events::{self, Reply};
 use impulse_kit::agents::hook_installer;
 use impulse_kit::agents::state_machine::{AgentHook, AgentState};
+use impulse_kit::agents::task_messages::TurnEnd;
 use impulse_kit::git::task_overlap::Changes;
 use impulse_kit::git::task_registry::{self, TaskRecord};
 use impulse_kit::project::dependency_changes::{self, Move};
@@ -192,6 +196,7 @@ pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
         let name = name_of(&task.path);
         let brief = impulse_kit::agents::task_requests::read_brief(&name, &common)
             .and_then(|b| impulse_kit::agents::task_requests::brief_summary(&b, 120));
+        let saved_turn = read_last_turn(&common, &name);
         workspaces.push(Workspace {
             name,
             path: path.clone(),
@@ -209,6 +214,12 @@ pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
             created_by: task.created_by.clone(),
             requested_by: task.requested_by.clone(),
             brief,
+            last_message: saved_turn
+                .as_ref()
+                .and_then(|s| s.last_message.as_deref())
+                .map(|m| truncate_cleanly(m, 500)),
+            turn_ended: saved_turn.as_ref().and_then(|s| s.turn_ended.clone()),
+            last_tool: saved_turn.as_ref().and_then(|s| s.last_tool.clone()),
             ..Default::default()
         });
     }
@@ -220,14 +231,64 @@ pub fn build_listing_of(place: &str, caller: &str) -> Option<TaskListing> {
 
 /// The listing's agents, from the windows' terminals.
 pub fn fill_agents(listing: &mut TaskListing, cx: &App) {
+    struct LiveAgentTelemetry {
+        name: String,
+        state: AgentState,
+        requested_tool: Option<String>,
+        last_tool: Option<String>,
+        turn_ended: Option<String>,
+        last_message: Option<String>,
+    }
+
     for workspace in &mut listing.workspaces {
-        let agents = agents_in_folder(&workspace.path, cx);
-        let agent = agents
+        let folder = task_registry::canonical(&workspace.path);
+        let mut live: Vec<LiveAgentTelemetry> = Vec::new();
+        for (workbench, _) in crate::session::workbenches(cx) {
+            let workbench = workbench.read(cx);
+            for ws in &workbench.workspaces {
+                if ws.kind != Kind::Folder
+                    || task_registry::canonical(&ws.root.to_string_lossy()) != folder
+                {
+                    continue;
+                }
+                for terminal in ws.all_surfaces().filter_map(Surface::terminal) {
+                    let tracker = &terminal.read(cx).agent;
+                    if let (Some(agent), Some(state)) = (&tracker.agent, tracker.state()) {
+                        live.push(LiveAgentTelemetry {
+                            name: agent.display_name.clone(),
+                            state,
+                            requested_tool: tracker.requested_tool().map(String::from),
+                            last_tool: tracker.last_tool.clone(),
+                            turn_ended: tracker.turn_ended_label().map(String::from),
+                            last_message: tracker
+                                .last_turn_message
+                                .as_deref()
+                                .map(|m| truncate_cleanly(m, 500)),
+                        });
+                    }
+                }
+            }
+        }
+        let chosen = live
             .iter()
-            .find(|(_, state)| busy(*state))
-            .or(agents.first());
-        workspace.agent = agent.map(|(name, _)| name.clone());
-        workspace.agent_state = agent.map(|(_, state)| describe(*state).to_string());
+            .find(|a| a.state == AgentState::NeedsInput)
+            .or_else(|| live.iter().find(|a| busy(a.state)))
+            .or_else(|| live.first());
+        workspace.agent = chosen.map(|a| a.name.clone());
+        workspace.agent_state = chosen.map(|a| describe(a.state).to_string());
+        if let Some(chosen) = chosen {
+            workspace.needs_input = chosen.state == AgentState::NeedsInput;
+            workspace.requested_tool = chosen.requested_tool.clone();
+            if chosen.last_tool.is_some() {
+                workspace.last_tool = chosen.last_tool.clone();
+            }
+            if chosen.turn_ended.is_some() {
+                workspace.turn_ended = chosen.turn_ended.clone();
+            }
+            if chosen.last_message.is_some() {
+                workspace.last_message = chosen.last_message.clone();
+            }
+        }
     }
 }
 
@@ -518,7 +579,15 @@ impl Workbench {
                 let reply = if agy && subagent {
                     agy_subagent_reply(event, tool, args.contains_key("agyNewSubagent"))
                 } else {
-                    hook_events::reply(agent, event, tool)
+                    hook_events::reply(agent, event, tool).or_else(|| {
+                        // Flush any queued mid-turn lifecycle heads-up notes on
+                        // PostToolUse for Claude Code, Pi, Oh My Pi, or opencode.
+                        (!agy
+                            && !subagent
+                            && matches!(event, "PostToolUse" | "tool.execute.after")
+                            && !terminal.read(cx).agent.pending_hook_notes.is_empty())
+                        .then_some(Reply::FlushPendingNotes)
+                    })
                 };
                 let Some(reply) = reply else {
                     answer(nothing());
@@ -768,7 +837,13 @@ impl Workbench {
         match reply {
             Reply::FlushPendingNotes => {
                 let notes = pending.take(cx);
-                reply_with(notes.map(|n| hook_reply::agy_inject_system(&n)));
+                reply_with(notes.map(|n| {
+                    if agy {
+                        hook_reply::agy_inject_system(&n)
+                    } else {
+                        context(&n)
+                    }
+                }));
             }
             Reply::SessionSummary if settings.agent_hook_task_summary => {
                 let task = cx.background_spawn(async move { build_listing(&cwd) });
@@ -858,7 +933,12 @@ impl Workbench {
                     pending.add(clash, cx);
                     return reply_with(None);
                 }
-                reply_with(clash.map(|n| context(&n)));
+                let extra = pending.take(cx);
+                let combined = match (clash, extra) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                    (a, b) => a.or(b),
+                };
+                reply_with(combined.map(|n| context(&n)))
             }
             Reply::EditedFile => {
                 let clash = clash.filter(|_| settings.agent_hook_subagents);
@@ -867,7 +947,12 @@ impl Workbench {
                         pending.add(clash, cx);
                         return reply_with(None);
                     }
-                    return reply_with(clash.map(|n| context(&n)));
+                    let extra = pending.take(cx);
+                    let combined = match (clash, extra) {
+                        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                        (a, b) => a.or(b),
+                    };
+                    return reply_with(combined.map(|n| context(&n)));
                 };
                 let pane = terminal.read(cx).cwd.clone();
                 let task = cx.background_spawn(async move {
@@ -896,14 +981,30 @@ impl Workbench {
                             agents_in_folder(path, cx)
                         })?;
                         // Once per file per terminal.
-                        terminal
-                            .update(cx, |t, _| t.agent.shared_file_notes.insert(relative))
-                            .then_some(note)
+                        let inserted = terminal.update(cx, |t, _| {
+                            let fresh = t.agent.shared_file_notes.insert(relative.clone());
+                            if fresh {
+                                let agent_name =
+                                    t.agent.agent.as_ref().map(|a| a.display_name.clone());
+                                crate::agent_messages::emit_folder_event(
+                                    AgentEventKind::FileOverlap,
+                                    &me,
+                                    Some(&t.agent.id),
+                                    agent_name.as_deref(),
+                                    None,
+                                    Some(note.clone()),
+                                    vec![relative],
+                                );
+                            }
+                            fresh
+                        });
+                        inserted.then_some(note)
                     });
-                    let text = match (clash, text) {
-                        (Some(clash), Some(text)) => Some(format!("{clash}\n{text}")),
-                        (clash, text) => clash.or(text),
-                    };
+                    let extra = (!agy).then(|| cx.update(|cx| pending.take(cx))).flatten();
+                    let text = [clash, text, extra]
+                        .into_iter()
+                        .flatten()
+                        .reduce(|a, b| format!("{a}\n\n{b}"));
                     // Kept for Antigravity before it hears back, so its
                     // next call to the model has it.
                     if agy {
@@ -914,12 +1015,17 @@ impl Workbench {
                 })
                 .detach();
             }
-            Reply::RanShell if settings.agent_hook_dependencies => {
+            Reply::RanShell if !settings.agent_hook_dependencies => {
+                let extra = (!agy).then(|| pending.take(cx)).flatten();
+                reply_with(extra.map(|t| context(&t)))
+            }
+            Reply::RanShell => {
                 let moves = args
                     .get("toolCommand")
                     .is_some_and(|c| impulse_kit::git::command_inspector::moves_head(c));
                 if !moves {
-                    return reply_with(None);
+                    let extra = (!agy).then(|| pending.take(cx)).flatten();
+                    return reply_with(extra.map(|t| context(&t)));
                 }
                 let task = cx.background_spawn(async move {
                     let (root, changed) = dependency_change(&cwd)?;
@@ -936,7 +1042,12 @@ impl Workbench {
                         cx.update(|cx| pending.add(note, cx));
                         return reply_with(None);
                     }
-                    reply_with(note.map(|t| context(&t)))
+                    let extra = cx.update(|cx| pending.take(cx));
+                    let combined = match (note, extra) {
+                        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+                        (a, b) => a.or(b),
+                    };
+                    reply_with(combined.map(|t| context(&t)))
                 })
                 .detach();
             }
@@ -1321,7 +1432,10 @@ fn apply_hook(
         args.get("message").map(String::as_str),
         hook_events::Details {
             invocation,
-            termination: args.get("termination").map(String::as_str),
+            termination: args
+                .get("termination")
+                .or_else(|| args.get("reason"))
+                .map(String::as_str),
         },
     );
     let session = args.get("session").filter(|s| !s.is_empty()).cloned();
@@ -1349,17 +1463,42 @@ fn apply_hook(
                         &t.cwd,
                         &mut t.agent.subagents,
                     );
+                    let agent_name = t.agent.agent.as_ref().map(|a| a.display_name.clone());
+                    crate::agent_messages::emit_folder_event(
+                        AgentEventKind::SubagentStarted,
+                        &t.cwd,
+                        Some(&t.agent.id),
+                        agent_name.as_deref(),
+                        None,
+                        args.get("subagentDescription")
+                            .or_else(|| args.get("subagentType"))
+                            .cloned(),
+                        Vec::new(),
+                    );
                 }
-                let clash = agy_subagent_event(event, invocation, true).and_then(|event| {
-                    follow_subagents(
+                let clash = agy_subagent_event(event, invocation, true).and_then(|sub_ev| {
+                    let res = follow_subagents(
                         args,
                         agent.as_deref(),
-                        event,
+                        sub_ev,
                         tool,
                         None,
                         &t.cwd,
                         &mut t.agent.subagents,
-                    )
+                    );
+                    if sub_ev == "SubagentStop" {
+                        let agent_name = t.agent.agent.as_ref().map(|a| a.display_name.clone());
+                        crate::agent_messages::emit_folder_event(
+                            AgentEventKind::SubagentStopped,
+                            &t.cwd,
+                            Some(&t.agent.id),
+                            agent_name.as_deref(),
+                            None,
+                            args.get("message").map(|m| truncate_cleanly(m, 300)),
+                            Vec::new(),
+                        );
+                    }
+                    res
                 });
                 if event == "Stop" {
                     drop_pending_notes(&mut t.agent.pending_hook_notes, id);
@@ -1427,6 +1566,60 @@ fn apply_hook(
         if subagents_changed {
             crate::agent_messages::bump_subagent_activity();
         }
+        if let Some(sub_ev) = subagent_event {
+            let mapped = hook_events::subagent_event(agent.as_deref(), sub_ev);
+            if mapped == "SubagentStart" {
+                let agent_name = t.agent.agent.as_ref().map(|a| a.display_name.clone());
+                crate::agent_messages::emit_folder_event(
+                    AgentEventKind::SubagentStarted,
+                    &t.cwd,
+                    Some(&t.agent.id),
+                    agent_name.as_deref(),
+                    None,
+                    args.get("subagentDescription")
+                        .or_else(|| args.get("subagentType"))
+                        .cloned(),
+                    Vec::new(),
+                );
+            } else if mapped == "SubagentStop" {
+                let agent_name = t.agent.agent.as_ref().map(|a| a.display_name.clone());
+                crate::agent_messages::emit_folder_event(
+                    AgentEventKind::SubagentStopped,
+                    &t.cwd,
+                    Some(&t.agent.id),
+                    agent_name.as_deref(),
+                    None,
+                    args.get("message").map(|m| truncate_cleanly(m, 300)),
+                    Vec::new(),
+                );
+            }
+        }
+        if !args.contains_key("subagent") {
+            if let Some(tool_name) = tool.filter(|t| !t.trim().is_empty()) {
+                t.agent.last_tool = Some(tool_name.to_string());
+            }
+            if matches!(
+                event,
+                "PermissionRequest" | "permission.asked" | "prompt.start" | "Notification"
+            ) {
+                let preserve_existing = event == "Notification"
+                    && t.agent.state() == Some(AgentState::NeedsInput)
+                    && t.agent.last_permission_detail.is_some();
+                if !preserve_existing {
+                    let detail = args
+                        .get("toolCommand")
+                        .or_else(|| args.get("toolFile"))
+                        .or_else(|| args.get("toolDescription"))
+                        .or_else(|| args.get("toolInput"))
+                        .or_else(|| args.get("message"))
+                        .map(|d| truncate_cleanly(d, 400))
+                        .filter(|d| !d.is_empty());
+                    if detail.is_some() {
+                        t.agent.last_permission_detail = detail;
+                    }
+                }
+            }
+        }
         if agent.as_deref() == Some("agy") && event == "SessionStart" {
             // A new session: its subagents and notes aren't this one's.
             t.agent.agy_subagents.clear();
@@ -1445,19 +1638,173 @@ fn apply_hook(
             }
             hook => hook,
         });
+        let raw_hook_before_continue = hook.clone();
         let pane = t.agent.id.clone();
         crate::agent_messages::remember(&pane, &cx.entity());
         crate::agent_messages::drop_revoked(&pane, cx);
-        let delivered = crate::agent_messages::hook_event(
+        let crate::agent_messages::HookMailboxOutcome {
+            delivered,
+            next_origin,
+            async_replies,
+            answered_senders,
+            ignored_duplicate,
+        } = crate::agent_messages::hook_event_full(
             &pane,
             agent.as_deref(),
             event,
             hook.as_ref(),
             args.get("message").map(String::as_str),
         );
+        if ignored_duplicate {
+            return (clash, None, subagents_changed);
+        }
+        if !async_replies.is_empty() {
+            cx.defer(move |cx| {
+                crate::agent_messages::deliver_async_reply_notices(async_replies, cx);
+            });
+        }
+        // Record turn telemetry, persistence, event log, and follower lifecycle
+        // triggers whenever a hook reports a real turn end.
+        if let Some(ended_hook) = &raw_hook_before_continue {
+            let turn_end = match ended_hook {
+                AgentHook::Stopped
+                    if matches!(event, "Interrupted" | "session.execution.interrupted") =>
+                {
+                    Some(TurnEnd::Interrupted)
+                }
+                AgentHook::Stopped => Some(TurnEnd::Finished),
+                AgentHook::Interrupted => Some(TurnEnd::Interrupted),
+                AgentHook::Failed(err) => Some(TurnEnd::Failed(err.clone())),
+                _ => None,
+            };
+            if let Some(ended) = turn_end {
+                t.agent.reports_by_hook = true;
+                t.agent.completed_turns += 1;
+                t.agent.last_turn_exited = false;
+                t.agent
+                    .pending_hook_notes
+                    .retain(|(conv, note)| conv.is_some() || !note.starts_with("Impulse ["));
+                if let Some(msg) = args
+                    .get("message")
+                    .map(|m| m.trim())
+                    .filter(|m| !m.is_empty())
+                {
+                    t.agent.last_turn_message = Some(msg.to_string());
+                } else if let TurnEnd::Failed(err) = &ended {
+                    if !err.trim().is_empty() {
+                        t.agent.last_turn_message = Some(err.trim().to_string());
+                    }
+                }
+                t.agent.last_turn_end = Some(ended.clone());
+                let agent_display = t
+                    .agent
+                    .agent
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .or_else(|| {
+                        agent
+                            .as_deref()
+                            .and_then(impulse_kit::agents::known_agents::built_in_kind)
+                            .map(|k| k.display_name.clone())
+                    })
+                    .unwrap_or_else(|| "Agent".into());
+                crate::agent_messages::persist_last_turn_for_folder(
+                    &t.cwd,
+                    SavedLastTurn {
+                        last_message: t.agent.last_turn_message.clone(),
+                        turn_ended: t.agent.turn_ended_label().map(String::from),
+                        last_tool: t.agent.last_tool.clone(),
+                        agent: Some(agent_display.clone()),
+                    },
+                );
+                match &ended {
+                    TurnEnd::Finished => {
+                        crate::agent_messages::emit_folder_event(
+                            AgentEventKind::TurnFinished,
+                            &t.cwd,
+                            Some(&pane),
+                            Some(&agent_display),
+                            t.agent.last_tool.as_deref(),
+                            t.agent
+                                .last_turn_message
+                                .as_deref()
+                                .map(|m| truncate_cleanly(m, 400)),
+                            Vec::new(),
+                        );
+                    }
+                    TurnEnd::Failed(err) => {
+                        crate::agent_messages::emit_folder_event(
+                            AgentEventKind::TurnFailed,
+                            &t.cwd,
+                            Some(&pane),
+                            Some(&agent_display),
+                            t.agent.last_tool.as_deref(),
+                            (!err.is_empty()).then(|| truncate_cleanly(err, 400)),
+                            Vec::new(),
+                        );
+                    }
+                    TurnEnd::Interrupted => {}
+                }
+                let finished_origin = t.agent.turn_origin.clone();
+                let last_msg = t.agent.last_turn_message.clone();
+                let last_tool = t.agent.last_tool.clone();
+                let messaged = t.agent.messaged_folders_this_turn.clone();
+                let called_finish = t.agent.called_finish_this_turn;
+                let folder = t.cwd.clone();
+                let pane_for_note = pane.clone();
+                let name_for_note = agent_display.clone();
+                let answered_for_note = answered_senders.clone();
+                cx.defer(move |cx| {
+                    crate::agent_messages::on_turn_completed(
+                        pane_for_note,
+                        folder,
+                        name_for_note,
+                        finished_origin,
+                        ended,
+                        last_msg,
+                        last_tool,
+                        messaged,
+                        called_finish,
+                        answered_for_note,
+                        cx,
+                    );
+                });
+            }
+        }
         if delivered.is_some() {
-            // It carries on with the message.
+            // It carries on with the message(s) delivered by the Stop hook.
             hook = Some(AgentHook::PromptSubmitted);
+            let origin = next_origin.unwrap_or(crate::agent_tracker::TurnOrigin::SystemNote);
+            t.agent
+                .pending_hook_notes
+                .retain(|(conv, _)| conv.is_some());
+            if t.agent.machine.state() == AgentState::Working {
+                t.agent.turn_origin = origin;
+                t.agent.messaged_folders_this_turn.clear();
+                t.agent.called_finish_this_turn = false;
+                let agent_display = t
+                    .agent
+                    .agent
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| "Agent".into());
+                crate::agent_messages::emit_folder_event(
+                    AgentEventKind::TurnStarted,
+                    &t.cwd,
+                    Some(&pane),
+                    Some(&agent_display),
+                    None,
+                    None,
+                    Vec::new(),
+                );
+            } else {
+                t.agent.next_turn_origin = Some(origin);
+            }
+        }
+        if matches!(hook, Some(AgentHook::SessionEnded)) {
+            t.agent.reports_by_hook = true;
+            t.end_agent(cx);
+            return (clash, None, subagents_changed);
         }
         if let Some(hook) = hook {
             t.agent_hook(hook, agent.as_deref(), cx);

@@ -41,7 +41,12 @@ pub enum AgentHook {
     /// `SessionStart`): activates hooks and clears `Done -> Idle` (or
     /// confirms `Idle`) without interrupting `Working`.
     ConversationStarted,
+    /// The session ended (`SessionEnd` without `clear`): the agent exited.
+    SessionEnded,
     PromptSubmitted,
+    /// A permission/input prompt opened immediately (`PermissionRequest`),
+    /// naming the requested tool when known.
+    PermissionRequested(Option<String>),
     /// A tool finished (named, when the hook says). The answer to a pending
     /// approval, even one given without Return; otherwise no change.
     UsedTool(Option<String>),
@@ -204,6 +209,14 @@ impl AgentStateMachine {
         self.state == AgentState::Working && self.awaiting_subagents
     }
 
+    /// The tool the current permission prompt is asking to run, while the
+    /// agent is in [`AgentState::NeedsInput`].
+    pub fn requested_tool(&self) -> Option<&str> {
+        (self.state == AgentState::NeedsInput)
+            .then_some(self.requested_tool.as_deref())
+            .flatten()
+    }
+
     /// Note that a hook arrived (for example from a subagent whose events
     /// don't change the parent's state) so `silence_with_hooks` counts from
     /// `now` without changing `state` or clearing `awaiting_subagents`.
@@ -257,7 +270,12 @@ impl AgentStateMachine {
                 self.hooks_active = true;
                 self.last_hook = Some(now);
                 self.reported_by_status = false;
-                if !matches!(hook, AgentHook::UsedTool(_) | AgentHook::Notification(_)) {
+                if !matches!(
+                    hook,
+                    AgentHook::UsedTool(_)
+                        | AgentHook::Notification(_)
+                        | AgentHook::PermissionRequested(_)
+                ) {
                     self.awaiting_subagents = false;
                 }
                 match hook {
@@ -265,12 +283,20 @@ impl AgentStateMachine {
                     AgentHook::ConversationStarted => {
                         self.state == AgentState::Done && self.transition(AgentState::Idle, now)
                     }
+                    AgentHook::SessionEnded => self.transition(AgentState::Exited, now),
                     AgentHook::AwaitingSubagents => {
                         let changed = self.transition(AgentState::Working, now);
                         self.awaiting_subagents = true;
                         changed
                     }
                     AgentHook::PromptSubmitted => self.transition(AgentState::Working, now),
+                    AgentHook::PermissionRequested(tool) => {
+                        let cleaned = tool.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+                        if self.state != AgentState::NeedsInput || cleaned.is_some() {
+                            self.requested_tool = cleaned;
+                        }
+                        self.transition(AgentState::NeedsInput, now)
+                    }
                     AgentHook::Stopped | AgentHook::Failed(_) => {
                         self.transition(AgentState::Done, now)
                     }
@@ -488,7 +514,10 @@ impl AgentStateMachine {
     }
 
     fn ask(&mut self, text: &str, now: Instant) -> bool {
-        self.requested_tool = requested_tool(text);
+        let parsed = requested_tool(text);
+        if self.state != AgentState::NeedsInput || parsed.is_some() {
+            self.requested_tool = parsed;
+        }
         self.transition(AgentState::NeedsInput, now)
     }
 
@@ -502,6 +531,9 @@ impl AgentStateMachine {
         self.awaiting_subagents = false;
         if next != AgentState::Working {
             self.streak_start = None;
+        }
+        if next != AgentState::NeedsInput {
+            self.requested_tool = None;
         }
         true
     }
@@ -1429,5 +1461,52 @@ mod tests {
         assert_eq!(machine.state(), AgentState::Exited);
         assert!(AgentState::Done.wants_user() && AgentState::NeedsInput.wants_user());
         assert!(!AgentState::Working.wants_user());
+    }
+
+    #[test]
+    fn permission_request_and_session_end_hooks_transition_immediately() {
+        let c = clock();
+        let mut machine = AgentStateMachine::new(c.at(0.0));
+        hook(&mut machine, AgentHook::PromptSubmitted, c.at(1.0));
+        assert_eq!(machine.requested_tool(), None);
+
+        // Immediate PermissionRequest enters NeedsInput with requested_tool.
+        assert!(hook(
+            &mut machine,
+            AgentHook::PermissionRequested(Some("Bash".into())),
+            c.at(2.0)
+        ));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+        assert_eq!(machine.requested_tool(), Some("Bash"));
+
+        // A delayed generic Notification 6 s later doesn't erase requested_tool
+        // or re-fire a transition.
+        assert!(!hook(
+            &mut machine,
+            notification("Claude needs your input"),
+            c.at(8.0)
+        ));
+        assert_eq!(machine.requested_tool(), Some("Bash"));
+
+        // Another tool finishing (e.g. background subagent) doesn't clear Bash.
+        assert!(!hook(
+            &mut machine,
+            AgentHook::UsedTool(Some("Edit".into())),
+            c.at(9.0)
+        ));
+        assert_eq!(machine.state(), AgentState::NeedsInput);
+
+        // Matching tool clears NeedsInput -> Working and clears requested_tool.
+        assert!(hook(
+            &mut machine,
+            AgentHook::UsedTool(Some("Bash".into())),
+            c.at(10.0)
+        ));
+        assert_eq!(machine.state(), AgentState::Working);
+        assert_eq!(machine.requested_tool(), None);
+
+        // SessionEnded transitions straight to Exited.
+        assert!(hook(&mut machine, AgentHook::SessionEnded, c.at(12.0)));
+        assert_eq!(machine.state(), AgentState::Exited);
     }
 }

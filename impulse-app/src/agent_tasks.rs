@@ -17,14 +17,17 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, EntityId, Window};
+use impulse_kit::agents::event_log::{read_last_turn, AgentEventKind};
 use impulse_kit::agents::known_agents::{self, AgentKind};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::task_requests::{self, Decision, Request, Setting};
 use impulse_kit::git::ended_tasks::EndedTask;
 use impulse_kit::git::task_registry::{self, TaskRecord, TaskRegistry};
 use impulse_protocol::agent_tools::{
-    AgentPane, Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, Workspace,
+    Commit, Detected, ProjectScripts, ProjectSummary, TaskDetail, TaskListing, WaitAnswer,
+    WaitedTask, Workspace,
 };
 use impulse_protocol::command::{Command, Target, Tasks};
 use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
@@ -32,8 +35,8 @@ use serde::Serialize;
 
 use crate::agent_hooks::{build_listing_of, fill_agents};
 use crate::agent_messages::{
-    agent_panes, agents_at, folder_busy, follow_task, resolve_anywhere, start_waiting,
-    stop_waiting, Answering, Resolved,
+    agent_panes, agents_at, folder_busy, follow_task, follow_task_for_finish, resolve_anywhere,
+    start_waiting, stop_waiting, Answering, Resolved,
 };
 use crate::settings_store::SettingsStore;
 use crate::task_finish::{Status, TaskFinishView};
@@ -224,6 +227,17 @@ pub fn task_detail(workspace: Workspace, cwd: &str, trusted: bool) -> TaskDetail
     }
     if let Some(common) = impulse_git::branches::common_git_directory(&main) {
         detail.brief = task_requests::read_brief(&detail.workspace.name, &common);
+        if let Some(saved) = read_last_turn(&common, &detail.workspace.name) {
+            if detail.last_message.is_none() {
+                detail.last_message = saved.last_message;
+            }
+            if detail.turn_ended.is_none() {
+                detail.turn_ended = saved.turn_ended;
+            }
+            if detail.last_tool.is_none() {
+                detail.last_tool = saved.last_tool;
+            }
+        }
     }
     detail
 }
@@ -357,6 +371,7 @@ pub(crate) fn type_brief_when_agent_starts(
                 .await;
             let _ = terminal.update(cx, |t, cx| {
                 if t.agent.agent.is_some() {
+                    t.agent.next_turn_origin = Some(crate::agent_tracker::TurnOrigin::InitialBrief);
                     let submit = t.agent.ready_reported();
                     t.paste_into_program(&brief, submit, cx);
                 }
@@ -367,11 +382,57 @@ pub(crate) fn type_brief_when_agent_starts(
     .detach();
 }
 
-/// The agent in `terminal` hears when the task it just got is archived.
-fn follow_created(heard: &Option<Outcome>, terminal: Option<&Entity<TerminalView>>, cx: &App) {
-    if let (Some(Outcome::Created { path, .. }), Some(terminal)) = (heard, terminal) {
+/// Wire parent follower tracking, startup grace window, initial brief origin,
+/// and `TaskCreated` event log entry when an agent-requested task is created.
+fn follow_created(
+    heard: &Option<Outcome>,
+    launched_agent: bool,
+    has_brief: bool,
+    terminal: Option<&Entity<TerminalView>>,
+    workbench: &mut Workbench,
+    cx: &mut App,
+) {
+    let Some(Outcome::Created { path, branch }) = heard else {
+        return;
+    };
+    if let Some(terminal) = terminal {
         follow_task(path, terminal, cx);
     }
+    let canonical = task_registry::canonical(path);
+    if launched_agent && has_brief {
+        crate::agent_messages::mark_task_briefed(&canonical);
+    }
+    let mut started_agent_terminal = false;
+    if launched_agent {
+        if let Some(ws) = workbench.workspaces.iter().find(|w| {
+            w.kind == Kind::Folder
+                && task_registry::canonical(&w.root.to_string_lossy()) == canonical
+        }) {
+            for task_term in ws.all_surfaces().filter_map(Surface::terminal) {
+                started_agent_terminal = true;
+                if has_brief {
+                    task_term.update(cx, |t, _| {
+                        t.agent.next_turn_origin =
+                            Some(crate::agent_tracker::TurnOrigin::InitialBrief);
+                        t.agent.turn_origin = crate::agent_tracker::TurnOrigin::InitialBrief;
+                    });
+                }
+            }
+        }
+    }
+    if started_agent_terminal {
+        crate::agent_messages::mark_task_starting(&canonical);
+    }
+    let creator_pane = terminal.map(|t| t.read(cx).agent.id.clone());
+    crate::agent_messages::emit_folder_event(
+        AgentEventKind::TaskCreated,
+        &canonical,
+        creator_pane.as_deref(),
+        None,
+        None,
+        Some(format!("Created task {branch}")),
+        Vec::new(),
+    );
 }
 
 /// An archived task, as get_task answers about it.
@@ -442,7 +503,21 @@ impl Workbench {
                 return failure(&reply, "usage: impulse tasks wait <task>|--main");
             }
             let caller = terminal.as_ref().map(|t| t.read(cx).agent.id.clone());
-            return self.wait_for_task(tasks, caller, place, timeout, reply, cx);
+            return self.wait_for_task(
+                tasks,
+                caller,
+                place,
+                timeout,
+                args.contains_key("json"),
+                reply,
+                cx,
+            );
+        }
+        if args.contains_key("subscribe") {
+            return self.subscribe_task_control(request, place, terminal, reply, window, cx);
+        }
+        if args.contains_key("events") {
+            return self.poll_agent_events_control(request, place, reply, cx);
         }
         if args.contains_key("send") {
             return self.send_task_message(request, place, terminal, reply, window, cx);
@@ -577,13 +652,44 @@ impl Workbench {
                 };
                 // Git reads in a folder that isn't trusted run no hooks or filters.
                 let trusted = workbench.trust.is_trusted(&workspace.path);
-                let agents = agent_panes(&agents_at(
-                    &workspace.path,
-                    Some((cx.entity_id(), &*workbench)),
-                    cx,
-                ));
+                let live_agents =
+                    agents_at(&workspace.path, Some((cx.entity_id(), &*workbench)), cx);
+                let chosen_live = live_agents
+                    .iter()
+                    .find(|a| a.state == AgentState::NeedsInput)
+                    .or_else(|| {
+                        live_agents.iter().find(|a| {
+                            matches!(a.state, AgentState::Working | AgentState::NeedsInput)
+                        })
+                    })
+                    .or_else(|| live_agents.first())
+                    .cloned();
+                let agents = agent_panes(&live_agents);
                 cx.background_spawn(async move {
                     let mut detail = task_detail(workspace, &repository, trusted);
+                    if let Some(live) = chosen_live {
+                        detail.needs_input = live.state == AgentState::NeedsInput;
+                        detail.requested_tool = live.requested_tool.clone();
+                        if live.last_tool.is_some() {
+                            detail.last_tool = live.last_tool;
+                        }
+                        if live.turn_ended.is_some() {
+                            detail.turn_ended = live.turn_ended;
+                        }
+                        if live.last_message.is_some() {
+                            detail.last_message = live.last_message;
+                        }
+                    } else {
+                        if detail.last_message.is_none() {
+                            detail.last_message = detail.workspace.last_message.clone();
+                        }
+                        if detail.turn_ended.is_none() {
+                            detail.turn_ended = detail.workspace.turn_ended.clone();
+                        }
+                        if detail.last_tool.is_none() {
+                            detail.last_tool = detail.workspace.last_tool.clone();
+                        }
+                    }
                     detail.agents = agents;
                     send(
                         &reply,
@@ -596,37 +702,20 @@ impl Workbench {
     }
 
     /// Answer once the agents of one of `tasks` stop working and every
-    /// message sent to it is answered (checked every 2 seconds), or after
-    /// `timeout` seconds (wait_for_task), or stop checking when the caller
-    /// gives up. A task in another repository is named by its folder's
-    /// path. It doesn't wait on an agent that's waiting on the caller.
+    /// message sent to it is answered (event-driven wakeup <50 ms), break
+    /// early if a waited task pauses on `NeedsInput`, or stop after `timeout`
+    /// seconds (`wait_for_task`).
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_task(
         &mut self,
         tasks: Vec<Target>,
         caller: Option<String>,
         cwd: String,
         timeout: Option<f64>,
+        json: bool,
         reply: Reply,
         cx: &mut Context<Self>,
     ) {
-        /// One of the workspaces waited on.
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Waited {
-            task: String,
-            path: String,
-            stopped: bool,
-            agents: Vec<AgentPane>,
-        }
-        #[derive(Serialize)]
-        struct WaitAnswer {
-            /// The first that stopped, or the first named.
-            task: String,
-            /// False when it gave up waiting (its timeout), or wouldn't
-            /// wait.
-            stopped: bool,
-            tasks: Vec<Waited>,
-        }
         let lookup = cx.background_spawn(async move {
             let mut found: Vec<Resolved> = Vec::new();
             for task in &tasks {
@@ -642,8 +731,6 @@ impl Workbench {
                 Ok(found) => found,
                 Err(message) => return failure(&reply, message),
             };
-            // Named as the caller named them, with their repository when
-            // they're in more than one.
             let one_repository = found.iter().all(|f| f.main == found[0].main);
             let labels: Vec<String> = found
                 .iter()
@@ -654,31 +741,88 @@ impl Workbench {
                 })
                 .collect();
             let folders: Vec<String> = found.iter().map(|f| f.folder.clone()).collect();
-            let busy = |cx: &mut AsyncApp| {
-                cx.update(|cx| folders.iter().map(|f| folder_busy(f, cx)).collect::<Vec<bool>>())
-            };
-            // Each one's agents and their states, as the answer gives them.
-            let answer = |stopped: bool, lead: String, busy: &[bool], cx: &mut AsyncApp| {
-                let waited: Vec<Waited> = cx.update(|cx| {
-                    found
+            let inspect = |cx: &mut AsyncApp| {
+                cx.update(|cx| {
+                    folders
                         .iter()
-                        .zip(&labels)
-                        .zip(busy)
-                        .map(|((f, label), busy)| Waited {
+                        .map(|f| {
+                            let is_busy = folder_busy(f, cx);
+                            let live = agents_at(f, None, cx);
+                            let input_agent = live
+                                .iter()
+                                .find(|a| a.state == AgentState::NeedsInput)
+                                .cloned();
+                            let has_working = live.iter().any(|a| a.state == AgentState::Working);
+                            let paused_on_input = input_agent.is_some() && !has_working;
+                            (is_busy, paused_on_input, live)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            };
+            let answer = |stopped: bool,
+                          focus_idx: Option<usize>,
+                          lead: String,
+                          snapshot: &[(bool, bool, Vec<crate::agent_messages::AgentTerminal>)],
+                          _cx: &mut AsyncApp| {
+                let mut waited: Vec<WaitedTask> = found
+                    .iter()
+                    .zip(&labels)
+                    .zip(snapshot)
+                    .map(|((f, label), (is_busy, _, live))| {
+                        let primary = live
+                            .iter()
+                            .find(|a| a.state == AgentState::NeedsInput)
+                            .or_else(|| {
+                                live.iter().find(|a| {
+                                    matches!(
+                                        a.state,
+                                        AgentState::Working | AgentState::NeedsInput
+                                    )
+                                })
+                            })
+                            .or_else(|| live.first());
+                        let saved = (!f.is_main)
+                            .then(|| {
+                                impulse_git::branches::common_git_directory(&f.main)
+                                    .and_then(|common| read_last_turn(&common, &f.name))
+                            })
+                            .flatten();
+                        WaitedTask {
                             task: label.clone(),
                             path: f.folder.clone(),
-                            stopped: !busy,
-                            agents: agent_panes(&agents_at(&f.folder, None, cx)),
-                        })
-                        .collect()
-                });
-                let describe = |w: &Waited| {
+                            stopped: !*is_busy,
+                            needs_input: primary
+                                .is_some_and(|a| a.state == AgentState::NeedsInput),
+                            requested_tool: primary.and_then(|a| a.requested_tool.clone()),
+                            last_tool: primary
+                                .and_then(|a| a.last_tool.clone())
+                                .or_else(|| saved.as_ref().and_then(|s| s.last_tool.clone())),
+                            turn_ended: primary
+                                .and_then(|a| a.turn_ended.clone())
+                                .or_else(|| saved.as_ref().and_then(|s| s.turn_ended.clone())),
+                            last_message: primary
+                                .and_then(|a| a.last_message.clone())
+                                .or_else(|| saved.and_then(|s| s.last_message)),
+                            agents: agent_panes(live),
+                        }
+                    })
+                    .collect();
+                let describe = |w: &WaitedTask| {
                     if w.agents.is_empty() {
-                        "no agent running".to_string()
+                        if !stopped && w.turn_ended.is_none() {
+                            "starting agent".to_string()
+                        } else {
+                            "no agent running".to_string()
+                        }
                     } else {
                         w.agents
                             .iter()
-                            .map(|a| format!("{} {}", a.agent, a.state))
+                            .map(|a| match (a.needs_input, a.requested_tool.as_deref()) {
+                                (true, Some(tool)) => {
+                                    format!("{} {} [tool: {tool}]", a.agent, a.state)
+                                }
+                                _ => format!("{} {}", a.agent, a.state),
+                            })
                             .collect::<Vec<_>>()
                             .join(", ")
                     }
@@ -686,44 +830,100 @@ impl Workbench {
                 let mut text = lead;
                 if waited.len() > 1 {
                     for w in &waited {
-                        text += &format!(
-                            "\n  {}: {} ({})",
-                            w.task,
-                            if w.stopped { "stopped" } else { "working" },
-                            describe(w)
-                        );
+                        let status = if w.stopped {
+                            "stopped"
+                        } else if w.needs_input {
+                            "needs input"
+                        } else {
+                            "working"
+                        };
+                        text += &format!("\n  {}: {} ({})", w.task, status, describe(w));
                     }
                 } else if let Some(w) = waited.first() {
                     text += &format!(" ({}.)", describe(w));
                 }
+                let mut chosen = focus_idx
+                    .and_then(|i| waited.get(i))
+                    .or_else(|| waited.iter().find(|w| w.stopped))
+                    .or_else(|| waited.iter().find(|w| w.needs_input))
+                    .or_else(|| waited.first())
+                    .cloned()
+                    .unwrap_or_default();
                 let value = WaitAnswer {
-                    task: waited
-                        .iter()
-                        .find(|w| w.stopped)
-                        .or(waited.first())
-                        .map(|w| w.task.clone())
-                        .unwrap_or_default(),
+                    task: chosen.task,
                     stopped,
-                    tasks: waited,
+                    needs_input: chosen.needs_input,
+                    requested_tool: chosen.requested_tool,
+                    last_tool: chosen.last_tool,
+                    turn_ended: chosen.turn_ended,
+                    last_message: chosen.last_message.take(),
+                    tasks: std::mem::take(&mut waited),
                 };
-                send(&reply, with_data(true, text, &value));
+                send(&reply, ControlResponse::answer(&value, text, json));
             };
-            let stopped_lead = |busy: &[bool], at_start: bool| {
-                let first = busy.iter().position(|b| !b).unwrap_or(0);
-                if !Path::new(&folders[first]).exists() {
-                    format!(
-                        "{}: the task was archived; `impulse tasks show` (get_task) says what became of it.",
-                        labels[first]
-                    )
-                } else if at_start {
-                    format!("{}: no agent is working.", labels[first])
-                } else {
-                    format!("{}: its agent stopped working.", labels[first])
-                }
-            };
-            let now = busy(cx);
-            if now.iter().any(|b| !b) {
-                return answer(true, stopped_lead(&now, true), &now, cx);
+            let stopped_lead =
+                |snapshot: &[(bool, bool, Vec<crate::agent_messages::AgentTerminal>)],
+                 at_start: bool| {
+                    let first = snapshot.iter().position(|(b, _, _)| !*b).unwrap_or(0);
+                    let lead = if !Path::new(&folders[first]).exists() {
+                        format!(
+                            "{}: the task was archived; `impulse tasks show` (get_task) says what became of it.",
+                            labels[first]
+                        )
+                    } else if at_start {
+                        format!("{}: no agent is working.", labels[first])
+                    } else {
+                        format!("{}: its agent stopped working.", labels[first])
+                    };
+                    (first, lead)
+                };
+            let needs_input_lead =
+                |idx: usize, live: &[crate::agent_messages::AgentTerminal]| -> String {
+                    let agent = live.iter().find(|a| a.state == AgentState::NeedsInput);
+                    match (
+                        agent.map(|a| a.agent.as_str()),
+                        agent.and_then(|a| a.requested_tool.as_deref()),
+                    ) {
+                        (Some(name), Some(tool)) => format!(
+                            "{}: {name} is waiting for user permission to use {tool}, so progress is paused.",
+                            labels[idx]
+                        ),
+                        (Some(name), None) => format!(
+                            "{}: {name} is waiting for user input, so progress is paused.",
+                            labels[idx]
+                        ),
+                        _ => format!(
+                            "{}: waiting for user input, so progress is paused.",
+                            labels[idx]
+                        ),
+                    }
+                };
+
+            let record_needs_input_seen =
+                |live: &[crate::agent_messages::AgentTerminal], cx: &mut AsyncApp| {
+                    if let Some(caller_pane) = caller.as_ref() {
+                        cx.update(|cx| {
+                            for agent in live.iter().filter(|a| a.state == AgentState::NeedsInput) {
+                                agent.terminal.update(cx, |t, _| {
+                                    t.agent
+                                        .needs_input_notified_panes
+                                        .insert(caller_pane.clone());
+                                });
+                            }
+                        });
+                    }
+                };
+
+            let rx = crate::agent_messages::subscribe_lifecycle();
+            let now = inspect(cx);
+            if now.iter().any(|(b, _, _)| !*b) {
+                let (idx, lead) = stopped_lead(&now, true);
+                return answer(true, Some(idx), lead, &now, cx);
+            }
+            if let Some(idx) = now.iter().position(|(_, paused, _)| *paused) {
+                record_needs_input_seen(&now[idx].2, cx);
+                let lead = needs_input_lead(idx, &now[idx].2);
+                return answer(false, Some(idx), lead, &now, cx);
             }
             let mut edges = Vec::new();
             if let Some(caller) = &caller {
@@ -732,7 +932,7 @@ impl Workbench {
                         Ok(edge) => edges.push(edge),
                         Err(why) => {
                             edges.into_iter().for_each(stop_waiting);
-                            return answer(false, format!("{label}: {why}"), &now, cx);
+                            return answer(false, None, format!("{label}: {why}"), &now, cx);
                         }
                     }
                 }
@@ -740,14 +940,31 @@ impl Workbench {
             let stop_all = |edges: Vec<Option<u64>>| edges.into_iter().for_each(stop_waiting);
             let started = Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let wait_slice = match timeout {
+                    Some(limit) => {
+                        Duration::from_secs_f64((limit - started.elapsed().as_secs_f64()).max(0.01))
+                            .min(Duration::from_millis(250))
+                    }
+                    None => Duration::from_millis(250),
+                };
+                futures::select_biased! {
+                    _ = rx.recv().fuse() => {}
+                    _ = cx.background_executor().timer(wait_slice).fuse() => {}
+                }
                 if reply.is_closed() {
                     return stop_all(edges);
                 }
-                let now = busy(cx);
-                if now.iter().any(|b| !b) {
+                let now = inspect(cx);
+                if now.iter().any(|(b, _, _)| !*b) {
                     stop_all(edges);
-                    return answer(true, stopped_lead(&now, false), &now, cx);
+                    let (idx, lead) = stopped_lead(&now, false);
+                    return answer(true, Some(idx), lead, &now, cx);
+                }
+                if let Some(idx) = now.iter().position(|(_, paused, _)| *paused) {
+                    stop_all(edges);
+                    record_needs_input_seen(&now[idx].2, cx);
+                    let lead = needs_input_lead(idx, &now[idx].2);
+                    return answer(false, Some(idx), lead, &now, cx);
                 }
                 if let Some(timeout) = timeout {
                     if started.elapsed().as_secs_f64() >= timeout {
@@ -764,7 +981,7 @@ impl Workbench {
                                 timeout as i64
                             )
                         };
-                        return answer(false, lead, &now, cx);
+                        return answer(false, None, lead, &now, cx);
                     }
                 }
             }
@@ -979,7 +1196,8 @@ impl Workbench {
                                         );
                                     };
                                     let (outcome, heard) = async_channel::bounded::<Outcome>(1);
-                                    workbench.present_agent_task(
+                                    let has_brief = !brief.trim().is_empty();
+                                    let sheet = workbench.present_agent_task(
                                         index,
                                         &title,
                                         &command,
@@ -994,7 +1212,17 @@ impl Workbench {
                                     cx.spawn_in(window, async move |workbench, cx| {
                                         let heard = heard.recv().await.ok();
                                         let answered = workbench.update_in(cx, |w, window, cx| {
-                                            follow_created(&heard, terminal.as_ref(), cx);
+                                            let launched_agent = sheet.as_ref().is_some_and(|s| {
+                                                !s.read(cx).command.trim().is_empty()
+                                            });
+                                            follow_created(
+                                                &heard,
+                                                launched_agent,
+                                                has_brief,
+                                                terminal.as_ref(),
+                                                w,
+                                                cx,
+                                            );
                                             w.reply_with_outcome(
                                                 heard,
                                                 true,
@@ -1032,6 +1260,8 @@ impl Workbench {
                                     Box::new(move |workbench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>| {
                                         creating(&repository, 1);
                                         let (outcome, heard) = async_channel::bounded::<Outcome>(1);
+                                        let has_brief = !brief.trim().is_empty();
+                                        let launched_agent = !command.trim().is_empty();
                                         workbench.create_task_without_asking(
                                             &main,
                                             &title,
@@ -1047,7 +1277,14 @@ impl Workbench {
                                             let heard = heard.recv().await.ok();
                                             Creations::finished(&repository);
                                             let answered = workbench.update_in(cx, |w, window, cx| {
-                                                follow_created(&heard, terminal.as_ref(), cx);
+                                                follow_created(
+                                                    &heard,
+                                                    launched_agent,
+                                                    has_brief,
+                                                    terminal.as_ref(),
+                                                    w,
+                                                    cx,
+                                                );
                                                 w.reply_with_outcome(
                                                     heard,
                                                     false,
@@ -1096,7 +1333,8 @@ impl Workbench {
                         if let Some(terminal) = &terminal {
                             terminal.update(cx, |t, cx| t.request_attention(cx));
                         }
-                        workbench.present_agent_task(
+                        let has_brief = !brief.trim().is_empty();
+                        let sheet = workbench.present_agent_task(
                             index, &title, &command, base.as_deref(), moving, requester, &brief, outcome,
                             window, cx,
                         );
@@ -1104,7 +1342,10 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             ASKING.with(|a| a.borrow_mut().remove(&me));
                             let answered = workbench.update_in(cx, |w, window, cx| {
-                                follow_created(&heard, terminal.as_ref(), cx);
+                                let launched_agent = sheet
+                                    .as_ref()
+                                    .is_some_and(|s| !s.read(cx).command.trim().is_empty());
+                                follow_created(&heard, launched_agent, has_brief, terminal.as_ref(), w, cx);
                                 w.reply_with_outcome(heard, true, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
@@ -1115,6 +1356,8 @@ impl Workbench {
                     }
                     Decision::Create => {
                         creating(&repository, 1);
+                        let has_brief = !brief.trim().is_empty();
+                        let launched_agent = !command.trim().is_empty();
                         workbench.create_task_without_asking(
                             &main, &title, &command, base.as_deref(), requester, &brief, outcome, window,
                             cx,
@@ -1123,7 +1366,7 @@ impl Workbench {
                             let heard = heard.recv().await.ok();
                             Creations::finished(&repository);
                             let answered = workbench.update_in(cx, |w, window, cx| {
-                                follow_created(&heard, terminal.as_ref(), cx);
+                                follow_created(&heard, launched_agent, has_brief, terminal.as_ref(), w, cx);
                                 w.reply_with_outcome(heard, false, outcome_place, caller_cwd, reply.clone(), window, cx)
                             });
                             if answered.is_err() {
@@ -1196,13 +1439,13 @@ impl Workbench {
         outcome: async_channel::Sender<Outcome>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<Entity<TaskSheet>> {
         let Some(root) = self.task_repository(Some(index)) else {
             // The user was never asked.
             let _ = outcome.try_send(Outcome::Failed(
                 "the workspace is no longer a repository's".into(),
             ));
-            return;
+            return None;
         };
         let blocker = self.move_blocker(&root, cx);
         let (palette, workbench, trusted) = (
@@ -1220,7 +1463,8 @@ impl Workbench {
             sheet.prefill(title, base, brief, window, cx);
             sheet
         });
-        self.show_task_sheet(sheet, window, cx);
+        self.show_task_sheet(sheet.clone(), window, cx);
+        Some(sheet)
     }
 
     /// `agent_task_creation = trusted_projects`: what New Task would make,
@@ -1488,6 +1732,11 @@ impl Workbench {
                     .map(|a| a.display_name.clone())
             })
             .unwrap_or_else(|| "An agent".into());
+        if let Some(caller_term) = &terminal {
+            caller_term.update(cx, |t, _| {
+                t.agent.called_finish_this_turn = true;
+            });
+        }
         let requester_terminal = terminal.as_ref().map(|t| t.entity_id());
         self.agent_task_workspace(
             name.clone(),
@@ -1532,7 +1781,7 @@ impl Workbench {
                         .all_surfaces()
                         .filter_map(Surface::terminal)
                         .any(|t| t.entity_id() == terminal.entity_id());
-                    !inside && follow_task(&root, terminal, cx)
+                    !inside && follow_task_for_finish(&root, terminal, cx)
                 });
                 workbench.answer_when_finish_stops(view, name, told, reply, window, cx);
             },
@@ -1593,6 +1842,9 @@ impl Workbench {
                     })
                 });
                 if problem.is_some() {
+                    if needs_choice {
+                        workbench.announce_finish_outcome(&entity, window, cx);
+                    }
                     entity.update(cx, |v, cx| {
                         if !v.is_running {
                             v.stops_before_landing = None;
@@ -1603,9 +1855,6 @@ impl Workbench {
                             cx.notify();
                         }
                     });
-                    if needs_choice {
-                        workbench.announce_finish_outcome(&entity, window, cx);
-                    }
                 } else if !running {
                     workbench.start_finish(entity.clone(), window, cx);
                 }

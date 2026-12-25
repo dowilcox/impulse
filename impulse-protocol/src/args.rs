@@ -39,6 +39,11 @@ pub const USAGE: &str = "impulse — talk to the Impulse window this terminal is
                                         you first unless you allowed it
   impulse tasks reply <task>|--main [--wait [--timeout <s>]] [--json]
                                         that agent's reply to the last message you sent it
+  impulse tasks subscribe <task>|--main [--events <list>] [--unsubscribe] [--json]
+                                        subscribe this pane's agent to task lifecycle notes
+  impulse tasks events [--cursor <n>] [--task <task>…] [--main] [--events <list>]
+                       [--wait | --follow] [--timeout <s>] [--json]
+                                        read or long-poll structured agent lifecycle events
   impulse turns [--limit <n>] [--json]  this pane's latest agent turns (10) and their checkpoints
   impulse comments [<file>] [--json]    the repository's review comments
   impulse comments resolve <id> <note…> mark a comment addressed, for you to accept
@@ -259,7 +264,7 @@ pub fn request(
                     Some("--repo") => {
                         let Some(path) = words.get(1).filter(|p| !p.starts_with('-')) else {
                             return Err(UsageError::new(
-                                "usage: impulse tasks --repo <path> [wait|show|new|finish|archive|send|reply …]",
+                                "usage: impulse tasks --repo <path> [wait|show|new|finish|archive|send|reply|subscribe|events …]",
                             ));
                         };
                         arguments.insert("repository".into(), absolute(path, cwd));
@@ -307,6 +312,18 @@ pub fn request(
                     arguments.extend(values);
                     // Until you create the task or cancel.
                     request.wait = true;
+                }
+                Some("subscribe") => {
+                    let values = subscribe_task_args(&words[1..])?;
+                    arguments.extend(values);
+                    request.wait = false;
+                }
+                Some("events") => {
+                    let values = poll_events_args(&words[1..])?;
+                    request.wait = values
+                        .iter()
+                        .any(|(k, _)| k == "waitEvents" || k == "followEvents");
+                    arguments.extend(values);
                 }
                 Some(word) => {
                     return Err(UsageError::new(format!(
@@ -578,6 +595,9 @@ pub fn request(
                 if let Some(session) = text("session_id").or_else(|| text("thread-id")) {
                     arguments.insert("session".into(), session);
                 }
+                if let Some(reason) = text("reason") {
+                    arguments.insert("reason".into(), reason);
+                }
                 // Tool events: which tool, on what (a shell command, a file).
                 if let Some(tool) = text("tool_name") {
                     arguments.insert("tool".into(), tool);
@@ -588,6 +608,7 @@ pub fn request(
                     text("tool_name").as_deref(),
                     Some("Agent" | "Task" | "subagent")
                 );
+                let is_permission_request = event.as_deref() == Some("PermissionRequest");
                 if let Some(serde_json::Value::Object(input)) = object.get("tool_input") {
                     let field =
                         |key: &str| input.get(key).and_then(|v| v.as_str()).map(String::from);
@@ -596,6 +617,20 @@ pub fn request(
                     }
                     if let Some(file) = field("file_path").or_else(|| field("notebook_path")) {
                         arguments.insert("toolFile".into(), file);
+                    }
+                    if is_permission_request {
+                        if let Some(description) = field("description")
+                            .or_else(|| field("url"))
+                            .or_else(|| field("prompt"))
+                        {
+                            arguments.insert("toolDescription".into(), description);
+                        }
+                        if !input.is_empty() {
+                            if let Ok(serialized) = serde_json::to_string(input) {
+                                let clipped: String = serialized.chars().take(2048).collect();
+                                arguments.insert("toolInput".into(), clipped);
+                            }
+                        }
                     }
                     // An Agent call: what it asks for, the subagent's type,
                     // and whether it works in a folder of its own (its own
@@ -914,6 +949,120 @@ fn wait_for(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
     Ok(values)
 }
 
+/// `impulse tasks subscribe (<task>|<path>|--main) [--events <list>] [--unsubscribe] [--json]`
+fn subscribe_task_args(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
+    let usage =
+        "usage: impulse tasks subscribe (<task>|<path>|--main) [--events <e1,e2,...>] [--unsubscribe] [--json]";
+    let mut values: std::collections::BTreeMap<String, String> = Default::default();
+    let mut task_name: Option<String> = None;
+    let mut main = false;
+    let mut events: Vec<String> = Vec::new();
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
+        match word.as_str() {
+            "-h" | "--help" => return Err(UsageError::help()),
+            "--main" => main = true,
+            "--unsubscribe" => {
+                values.insert("unsubscribe".into(), "1".into());
+            }
+            "--json" => {
+                values.insert("json".into(), "1".into());
+            }
+            "--events" => {
+                let Some(raw) = iter.next().filter(|s| !s.starts_with('-')) else {
+                    return Err(UsageError::new(usage));
+                };
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    events.push(part.to_string());
+                }
+            }
+            _ if word.starts_with('-') || word.trim().is_empty() || word.contains('\n') => {
+                return Err(UsageError::new(usage));
+            }
+            _ => {
+                if task_name.is_some() {
+                    return Err(UsageError::new(usage));
+                }
+                task_name = Some(word.clone());
+            }
+        }
+    }
+    values.extend(target(task_name.as_ref(), main, usage)?);
+    values.insert("subscribe".into(), task_name.unwrap_or_default());
+    if !events.is_empty() {
+        values.insert("events".into(), events.join(","));
+    }
+    Ok(values.into_iter().collect())
+}
+
+/// `impulse tasks events [--cursor <n>] [--task <task>...] [--main] [--events <list>] [--wait|--follow] [--timeout <s>] [--json]`
+fn poll_events_args(words: &[String]) -> Result<Vec<(String, String)>, UsageError> {
+    let usage = "usage: impulse tasks events [--cursor <n>] [--task <task>…] [--main] [--events <e1,e2,...>] [--wait | --follow] [--timeout <seconds>] [--json]";
+    let mut values: std::collections::BTreeMap<String, String> = Default::default();
+    let mut tasks: Vec<String> = Vec::new();
+    let mut kinds: Vec<String> = Vec::new();
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
+        match word.as_str() {
+            "-h" | "--help" => return Err(UsageError::help()),
+            "--json" => {
+                values.insert("json".into(), "1".into());
+            }
+            "--main" => {
+                values.insert("main".into(), "1".into());
+            }
+            "--wait" => {
+                values.insert("waitEvents".into(), "1".into());
+            }
+            "--follow" => {
+                values.insert("waitEvents".into(), "1".into());
+                values.insert("followEvents".into(), "1".into());
+            }
+            "--timeout" => {
+                values.insert("timeout".into(), timeout_value(iter.next(), usage)?);
+            }
+            "--cursor" | "--since" => {
+                let Some(raw) = iter.next() else {
+                    return Err(UsageError::new(usage));
+                };
+                let Ok(cursor) = raw.parse::<u64>() else {
+                    return Err(UsageError::new(usage));
+                };
+                values.insert("cursor".into(), cursor.to_string());
+            }
+            "--task" => {
+                let Some(task) = iter
+                    .next()
+                    .filter(|t| !t.starts_with('-') && !t.trim().is_empty() && !t.contains('\n'))
+                else {
+                    return Err(UsageError::new(usage));
+                };
+                tasks.push(task.clone());
+            }
+            "--events" => {
+                let Some(raw) = iter.next().filter(|s| !s.starts_with('-')) else {
+                    return Err(UsageError::new(usage));
+                };
+                for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    kinds.push(part.to_string());
+                }
+            }
+            _ if word.starts_with('-') || word.trim().is_empty() || word.contains('\n') => {
+                return Err(UsageError::new(usage));
+            }
+            _ => tasks.push(word.clone()),
+        }
+    }
+    values.insert("events".into(), "1".into());
+    if !tasks.is_empty() {
+        values.insert("eventTasks".into(), tasks.join("\n"));
+    }
+    if !kinds.is_empty() {
+        values.insert("eventKinds".into(), kinds.join(","));
+    }
+    Ok(values.into_iter().collect())
+}
+
 /// `impulse tasks send`'s words: the task (unless `--main`), the options
 /// anywhere before `--`, and the message: the rest of the words, `-` for
 /// standard input, or `--file` (read by the command-line tool,
@@ -1205,4 +1354,117 @@ fn standardize(path: &str) -> String {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod lifecycle_args_tests {
+    use super::*;
+    use crate::command::{Command, Target, Tasks};
+
+    #[test]
+    fn parses_permission_request_and_session_end_hooks() {
+        let env = HashMap::new();
+        let mut stdin = || {
+            Some(
+                br#"{"session_id":"s1","cwd":"/repo","hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf tmp","description":"clean temp dir"}}"#
+                    .to_vec(),
+            )
+        };
+        let req = request(&["hook".into(), "claude".into()], &env, "/repo", &mut stdin).unwrap();
+        assert_eq!(req.argument("event"), Some("PermissionRequest"));
+        assert_eq!(req.argument("tool"), Some("Bash"));
+        assert_eq!(req.argument("toolCommand"), Some("rm -rf tmp"));
+        assert_eq!(req.argument("toolDescription"), Some("clean temp dir"));
+        assert!(req
+            .argument("toolInput")
+            .unwrap()
+            .contains("\"command\":\"rm -rf tmp\""));
+        let Command::Hook(hook) = req.parsed() else {
+            panic!("expected Hook command");
+        };
+        assert_eq!(hook.event, "PermissionRequest");
+        assert_eq!(hook.tool.as_deref(), Some("Bash"));
+        assert!(hook.tool_input.is_some());
+
+        let mut end_stdin = || {
+            Some(
+                br#"{"session_id":"s1","cwd":"/repo","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}"#
+                    .to_vec(),
+            )
+        };
+        let end_req = request(
+            &["hook".into(), "claude".into()],
+            &env,
+            "/repo",
+            &mut end_stdin,
+        )
+        .unwrap();
+        let Command::Hook(end_hook) = end_req.parsed() else {
+            panic!("expected Hook command");
+        };
+        assert_eq!(end_hook.event, "SessionEnd");
+        assert_eq!(end_hook.reason.as_deref(), Some("prompt_input_exit"));
+    }
+
+    #[test]
+    fn parses_tasks_subscribe_and_events_subcommands() {
+        let env = HashMap::new();
+        let mut no_stdin = || None;
+        let sub = request(
+            &[
+                "tasks".into(),
+                "subscribe".into(),
+                "fix-login".into(),
+                "--events".into(),
+                "turn_end,needs_input".into(),
+                "--json".into(),
+            ],
+            &env,
+            "/repo",
+            &mut no_stdin,
+        )
+        .unwrap();
+        assert!(!sub.wait);
+        assert_eq!(sub.argument("json"), Some("1"));
+        assert_eq!(
+            sub.parsed(),
+            Command::Tasks(Tasks::Subscribe {
+                task: Target::Named("fix-login".into()),
+                events: vec!["turn_end".into(), "needs_input".into()],
+                unsubscribe: false,
+            })
+        );
+
+        let ev = request(
+            &[
+                "tasks".into(),
+                "events".into(),
+                "--cursor".into(),
+                "15".into(),
+                "--task".into(),
+                "fix-login".into(),
+                "--main".into(),
+                "--events".into(),
+                "turn_finished,needs_input".into(),
+                "--wait".into(),
+                "--timeout".into(),
+                "25".into(),
+            ],
+            &env,
+            "/repo",
+            &mut no_stdin,
+        )
+        .unwrap();
+        assert!(ev.wait);
+        assert_eq!(
+            ev.parsed(),
+            Command::Tasks(Tasks::Events {
+                cursor: 15,
+                tasks: vec![Target::Named("fix-login".into()), Target::MainCheckout],
+                kinds: vec!["turn_finished".into(), "needs_input".into()],
+                wait: true,
+                timeout: Some(25.0),
+            })
+        );
+    }
 }
