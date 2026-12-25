@@ -17,8 +17,8 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IndexPath, Sizable as _};
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, App, BoxShadow, Context, ElementId, Entity, FocusHandle,
-    Focusable as _, FontStyle, FontWeight, SharedString, StyledText, Subscription, TextRun, Window,
+    div, prelude::*, px, AnyElement, App, Context, ElementId, Entity, FocusHandle, Focusable as _,
+    FontStyle, FontWeight, SharedString, StyledText, Subscription, TextRun, Window,
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 use impulse_kit::settings::{
@@ -1623,6 +1623,7 @@ impl SettingsView {
                 };
                 div()
                     .id(id)
+                    .relative()
                     .role(gpui_kit::Role::Button)
                     .aria_label(aria)
                     .aria_selected(selected)
@@ -1639,13 +1640,7 @@ impl SettingsView {
                     .when(selected, |d| {
                         d.border_color(hsla(p.accent))
                             .bg(hsla(p.selection))
-                            .shadow(vec![BoxShadow {
-                                color: hsla(p.accent.opacity(0.18)),
-                                offset: gpui_kit::point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(2.),
-                                inset: false,
-                            }])
+                            .child(selection_ring(Some(10.), p.accent.opacity(0.18)))
                     })
                     .when(!selected, |d| {
                         d.border_color(hsla(p.hairline_strong))
@@ -1829,6 +1824,7 @@ impl SettingsView {
                 };
                 let pill = div()
                     .id(pill_id)
+                    .relative()
                     .role(gpui_kit::Role::Button)
                     .aria_label(aria)
                     .aria_selected(active)
@@ -1844,13 +1840,7 @@ impl SettingsView {
                     .when(active, |d| {
                         d.border_color(hsla(p.accent))
                             .bg(hsla(p.selection))
-                            .shadow(vec![BoxShadow {
-                                color: hsla(p.accent.opacity(0.20)),
-                                offset: gpui_kit::point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(2.5),
-                                inset: false,
-                            }])
+                            .child(selection_ring(None, p.accent.opacity(0.20)))
                     })
                     .when(!active, |d| {
                         d.border_color(hsla(p.hairline_strong))
@@ -1990,10 +1980,10 @@ impl SettingsView {
 
         let ansi_group = |start: usize, end: usize| {
             let mut row = div().flex().items_center().gap(px(3.));
-            for index in start..end {
+            for (index, name) in ANSI_NAMES.iter().enumerate().take(end).skip(start) {
                 let hex = theme.terminal_palette[index].clone();
                 let color = Rgba::from_hex(&hex);
-                let label = format!("ANSI {index} \u{00b7} {} ({hex})", ANSI_NAMES[index]);
+                let label = format!("ANSI {index} \u{00b7} {name} ({hex})");
                 row = row.child(
                     div()
                         .id(("ansi-swatch", index))
@@ -2009,6 +1999,10 @@ impl SettingsView {
             row
         };
 
+        // GPUI's `overflow_hidden()` clips to a plain rectangle rather than a
+        // rounded one, so the top and bottom strips round their own outer
+        // corners to `outer_radius - border_width` (12 - 1 = 11px) to sit flush
+        // inside the card's 1px border without square corners bleeding over it.
         div()
             .flex()
             .flex_col()
@@ -2025,9 +2019,8 @@ impl SettingsView {
                     .gap(px(8.))
                     .px(px(16.))
                     .py(px(10.))
+                    .rounded_t(px(11.))
                     .bg(hsla(surface))
-                    .border_b_1()
-                    .border_color(hsla(fg.opacity(0.10)))
                     .child(
                         div()
                             .text_size(px(13.))
@@ -2082,6 +2075,7 @@ impl SettingsView {
                         }),
                     )),
             )
+            .child(div().h(px(1.)).bg(hsla(fg.opacity(0.10))))
             // Syntax-highlighted Rust code snippet body.
             .child(
                 div()
@@ -2094,6 +2088,7 @@ impl SettingsView {
                     .text_color(hsla(fg))
                     .child(StyledText::new(code).with_runs(runs)),
             )
+            .child(div().h(px(1.)).bg(hsla(fg.opacity(0.10))))
             // Compact terminal prompt + diff stat + 16 ANSI color swatches strip.
             .child(
                 div()
@@ -2104,9 +2099,8 @@ impl SettingsView {
                     .gap(px(10.))
                     .px(px(16.))
                     .py(px(9.))
+                    .rounded_b(px(11.))
                     .bg(hsla(term_bg))
-                    .border_t_1()
-                    .border_color(hsla(fg.opacity(0.10)))
                     .child(
                         div()
                             .flex()
@@ -2703,6 +2697,31 @@ impl RenderOnce for TextField {
 }
 
 // MARK: Theme Studio Helpers
+
+/// A 2px concentric outer selection halo around a `border_1()` element.
+///
+/// GPUI's `paint_drop_shadows` dilates `bounds` by `spread_radius` without
+/// expanding `corner_radii` (and omits an anti-aliasing margin when
+/// `blur_radius == 0`), which produces bulging, non-concentric corners on
+/// rounded cards and squared-off ends on `.rounded_full()` pills while also
+/// filling behind semi-transparent backgrounds. An absolutely-positioned
+/// `border_2()` quad inset by `-3px` from the parent's padding box sits flush
+/// against the outer edge of the parent's `1px` border with true concentric
+/// radii and quad anti-aliasing.
+fn selection_ring(outer_radius: Option<f32>, color: Rgba) -> impl IntoElement {
+    let ring = div()
+        .absolute()
+        .top(px(-3.))
+        .bottom(px(-3.))
+        .left(px(-3.))
+        .right(px(-3.))
+        .border_2()
+        .border_color(hsla(color));
+    match outer_radius {
+        Some(r) => ring.rounded(px(r)),
+        None => ring.rounded_full(),
+    }
+}
 
 /// Miniature rounded swatch chip filled with `theme.bg` holding 3 dots
 /// (`accent`, `magenta`, `green`).
