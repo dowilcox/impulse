@@ -98,11 +98,10 @@ REELS = [
             "action-gap=0.2",
             f"record=start:{FPS}",
             "sleep=0.9",
-            # Open the Agents Inbox popover from the titlebar Agents pill.
-            "click=878:20",
+            # Open the titlebar's Agents menu.
+            "agents-menu",
             "sleep=2.1",
-            # Close the popover, then jump into the live Agent Activity tab.
-            "click=878:20",
+            # Expand it into Agent Activity (which closes the menu).
             "command=agent_activity",
             "sleep=1.7",
             # Switch to fix-elevation to show the completed turn toolbelt + composer.

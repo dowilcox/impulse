@@ -44,6 +44,9 @@ pub enum AgentSignal {
     RestoreTurn(usize),
     /// The toolbelt's Compose: the window opens the composer.
     Compose,
+    /// A composed message is in the prompt of this agent without Return, as
+    /// the agent waits for an answer (`TerminalView::paste_into_program`).
+    ReturnHeld(String),
     /// The toolbelt's Open Worktree for a subagent: the window shows the
     /// folder as a workspace.
     OpenFolder(String),

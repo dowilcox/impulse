@@ -177,7 +177,7 @@ Reports an agent state for this pane, for agents that Impulse doesn't recognize 
 
 If no agent was recognized in the pane, Impulse starts tracking one called "Agent". `waiting` and `done` flag the pane and notify you like any agent; see [Agents](agents.md#agent-states). Once a pane has reported a status, Impulse stops guessing that agent's state from its output, and the state stays until the next report, however long the program is quiet.
 
-A message may follow the state, for example `impulse status working running migrations`. It's shown after the state in the [agent list](agents.md#the-agent-list) and on the [toolbelt](agents.md#the-toolbelt). Each `impulse status` replaces the message; one without a message clears it.
+A message may follow the state, for example `impulse status working running migrations`. It's shown after the state in the [Agents menu](agents.md#the-agents-menu) and on the [toolbelt](agents.md#the-toolbelt). Each `impulse status` replaces the message; one without a message clears it.
 
 Call it from the program running in the pane (a wrapper script around your agent, for example). Impulse stops tracking an agent when the pane's current command ends, so running `impulse status` by itself at the prompt has no lasting effect; when you do, it prints a note saying so.
 

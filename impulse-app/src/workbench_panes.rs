@@ -258,6 +258,16 @@ pub struct DividerDrag {
 impl Workbench {
     /// The active tab's panes.
     pub(crate) fn content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Agent Activity over the tab, which keeps its panes, sizes and
+        // focus for when it's closed.
+        if let Some(Surface::AgentActivity(view)) = self.activity_surface() {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(view.clone())
+                .into_any_element();
+        }
         let Some(tab) = self.workspace().active_tab() else {
             return div().flex_1().into_any_element();
         };
@@ -488,8 +498,8 @@ impl Workbench {
             Surface::TaskFinish(f) => fill(f, window),
             Surface::Problems(p) => fill(p, window),
             Surface::ProjectSetup(s) => fill(s, window),
-            // AgentActivityView caches its own content view so its sibling
-            // spinner ring overlay can animate without invalidating the list.
+            // It keeps its parts as drawn itself, with the working rings
+            // and the scrollbar beside them.
             Surface::AgentActivity(a) => a.clone().into_any_element(),
         };
         let drop_overlay = self
@@ -1566,6 +1576,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_agent_activity(cx);
         let pane = self.next_id();
         let Some(tab) = self.workspace_mut().active_tab_mut() else {
             return;
@@ -1585,6 +1596,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_agent_activity(cx);
         let dir = self
             .workspace()
             .tabs

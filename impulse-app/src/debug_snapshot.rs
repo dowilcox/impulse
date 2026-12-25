@@ -1589,6 +1589,26 @@ fn perform_now(action: &str, cx: &mut App) {
                 }
             }
             ("finish-run", landing) => workbench.debug_finish(landing, window, cx),
+            ("agents-menu", None) => workbench.toggle_agents_menu(window, cx),
+            ("activity-pin", Some(to)) => {
+                let pin = match to {
+                    "tab" => crate::agent_activity::Pin::Tab,
+                    _ => crate::agent_activity::Pin::Split,
+                };
+                workbench.pin_agent_activity(pin, window, cx);
+            }
+            ("activity-unpin", None) => workbench.unpin_agent_activity(window, cx),
+            // The first row that says this, in the menu while it's open.
+            ("activity-select", Some(text)) => {
+                let (view, text) = (workbench.debug_activity(), text.to_string());
+                window.defer(cx, move |_, cx| {
+                    let found =
+                        view.is_some_and(|v| v.update(cx, |v, cx| v.debug_select(&text, cx)));
+                    if !found {
+                        fail(format!("activity-select: no row says “{text}”"));
+                    }
+                });
+            }
             ("request-review", filter) => {
                 let items = workbench.pending_inbox_items(cx);
                 let found = items.into_iter().find(|item| match (filter, item) {
@@ -1947,8 +1967,13 @@ fn holds(condition: &str, cx: &mut App) -> bool {
             "no-file" => !debug_path(argument, workbench).exists(),
             "sheet" => window.has_active_dialog(cx),
             "no-sheet" => !window.has_active_dialog(cx),
-            "pending-request" | "pending-requests" => workbench.pending_request_count(cx) >= count,
-            "no-pending-requests" => workbench.pending_request_count(cx) == 0,
+            "pending-request" | "pending-requests" => {
+                workbench.pending_inbox_items(cx).len() >= count
+            }
+            "no-pending-requests" => workbench.pending_inbox_items(cx).len() == 0,
+            "activity" => workbench
+                .debug_activity()
+                .is_some_and(|v| argument.is_empty() || v.read(cx).debug_says(argument, cx)),
             "agent" => {
                 terminal.is_some_and(|t| t.read(cx).agent.state().map(state_name) == Some(argument))
             }
@@ -2123,6 +2148,8 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
     let state = json!({
         "workspaces": workspaces,
         "trustEnabled": workbench.trust.is_enabled(),
+        "agentActivity": workbench.debug_activity().map(|v| v.read(cx).debug_state(window, cx)),
+        "agentCounts": workbench.agent_counts(cx).summary(),
         "repository": workbench.git.active.as_ref().map(|r| r.read(cx).root.clone()),
         "tabs": tabs,
         "activeTabInView": active_tab_in_view(workbench),

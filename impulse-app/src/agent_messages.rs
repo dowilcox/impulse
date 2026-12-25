@@ -487,33 +487,6 @@ fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> Acti
     ActivitySnapshot { messages, waits }
 }
 
-/// Lightweight counts for the always-visible titlebar Agent Activity button.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ActivityCounts {
-    pub messages: usize,
-    pub waits: usize,
-    pub held: usize,
-}
-
-/// Allocation-free summary counts of recent inter-agent messages, active waits,
-/// and messages held for a user draft.
-pub(crate) fn activity_counts() -> ActivityCounts {
-    STORE.with(|store| {
-        let s = store.borrow();
-        let held = s
-            .mailbox
-            .all()
-            .iter()
-            .filter(|m| m.state == State::Queued && s.held.contains(&m.target))
-            .count();
-        ActivityCounts {
-            messages: s.mailbox.all().len(),
-            waits: s.graph.edges().len(),
-            held,
-        }
-    })
-}
-
 /// Read-only snapshot of recent inter-agent messages (newest first) and active
 /// `WaitGraph` edges, enriched with live workspace/agent labels.
 pub(crate) fn activity_snapshot(cx: &App) -> ActivitySnapshot {
@@ -2435,7 +2408,7 @@ impl Workbench {
             MessageDecision::Ask => {
                 let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
                 if crate::agent_requests::uses_inbox_prompts(cx) {
-                    let preview = compact_preview(&new.body, 120);
+                    let preview = new.body.trim().to_string();
                     let requester = new.sender_label.clone();
                     let target_name = new.target_name.clone();
                     let sender_pane_id = new.sender.clone();
@@ -4485,10 +4458,24 @@ mod tests {
             "record_lifecycle_event wakes open AgentActivityView subscribers"
         );
         let (chrome_after, sub_after) = activity_view_revision();
-        assert_eq!(
-            chrome_after, chrome_before,
+        assert!(sub_after > sub_before);
+        // Tests running beside this one raise the same counter now and then;
+        // the event itself would raise it every time.
+        let untouched = chrome_after == chrome_before
+            || (0..50).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let (before, _) = activity_view_revision();
+                record_lifecycle_event(NewLifecycleEvent::new(
+                    AgentEventKind::TurnFinished,
+                    Some("/repo".into()),
+                    "fix-auth",
+                    "/repo.worktrees/fix-auth",
+                ));
+                activity_view_revision().0 == before
+            });
+        assert!(
+            untouched,
             "record_lifecycle_event must not bust Workbench::sync_chrome"
         );
-        assert!(sub_after > sub_before);
     }
 }

@@ -185,34 +185,11 @@ impl Workbench {
         let key = tasks::group_key(&self.workspaces[first]);
         let holds_active = collapsed && group.contains(&self.active);
         let attention: usize = if collapsed {
-            let terminal_attention = group
-                .iter()
-                .flat_map(|&i| self.workspaces[i].tabs.iter())
-                .filter(|tab| Self::tab_needs_attention(tab, cx))
-                .count();
-            let finish_attention = group
-                .iter()
-                .flat_map(|&i| self.workspaces[i].all_surfaces())
-                .filter(|s| {
-                    matches!(
-                        s,
-                        crate::workspace::Surface::TaskFinish(view)
-                            if view.read(cx).pending_info().is_some()
-                    )
-                })
-                .count();
-            let repo_canonical = group
+            let main = group
                 .iter()
                 .find(|&&i| self.workspaces[i].kind == Kind::Folder)
-                .map(|&i| {
-                    task_registry::canonical(&tasks::main_checkout_root(
-                        &self.workspaces[i].root.to_string_lossy(),
-                    ))
-                });
-            let request_attention = repo_canonical
-                .as_deref()
-                .map_or(0, |r| self.agent_requests.count_for_repository(r));
-            terminal_attention + finish_attention + request_attention
+                .map(|&i| tasks::main_checkout_root(&self.workspaces[i].root.to_string_lossy()));
+            self.attention_in(group, main.as_deref(), cx)
         } else {
             0
         };

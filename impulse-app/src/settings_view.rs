@@ -3255,6 +3255,8 @@ impl Workbench {
             .iter()
             .enumerate()
             .find_map(|(i, tab)| tab.pane_of(&is_tool).map(|pane| (i, pane)))?;
+        self.leave_agent_activity(cx);
+        let workspace = self.workspace_mut();
         workspace.active = index;
         workspace.tabs[index].focused = pane;
         let surface = workspace.tabs[index].panes[&pane].clone();

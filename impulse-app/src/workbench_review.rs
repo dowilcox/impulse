@@ -55,6 +55,7 @@ impl Workbench {
                 })
             });
         if let Some((t, pane, review)) = existing {
+            self.leave_agent_activity(cx);
             self.workspace_mut().active = t;
             self.workspace_mut().tabs[t].focused = pane;
             if let Some(scope) = scope {

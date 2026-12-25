@@ -2,6 +2,31 @@
 
 All notable changes to Impulse are documented in this file.
 
+## Unreleased
+
+Agent Activity and the titlebar's Agents menu are one thing now.
+
+### Improvements
+
+- **One Agents button**: the titlebar has one button instead of a pill and a fork icon. It's always there and says what matters most: "2 need you", "1 finished" or "3 working". It opens a menu that is a short form of Agent Activity, with the same rows, counts and keys.
+- **Agent Activity over the whole window**: ⇧⌘A (Ctrl+Alt+A on Linux) shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
+- **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks or does and have one main action; the rest is in a detail pane with the agent's latest output, the files its last turn changed and its messages.
+- **Answer an agent in place**: a blocked agent's question shows in the detail pane. Press A and your keys go to its terminal, which isn't resized.
+- **Clear messages**: hides finished messages, also after a restart, without deleting replies agents may still read. Replies saved for archived tasks are hidden by themselves; Z shows everything.
+
+### Changes
+
+- The section filters on 0–5 are gone, as the sections they named are. Collapse sections, or press S to list one repository. M opens the composer; C no longer does.
+
+### Fixes
+
+- "Needs you" means the same everywhere: blocked agents, requests, tasks ready to finish and messages held behind a draft. Agents that finished are counted apart.
+- A blocked agent's row says what it asks permission for, and the titlebar counts it.
+- The text of a request no longer runs under its buttons in a narrow window, and a message or a new task's brief shows on lines of its own beside its Send or Approve button.
+- A message sent from a composer to an agent that's asking something no longer presses Return, which could accept its highlighted choice.
+- A request's toast isn't shown while you're looking at the request, and toasts no longer cover Agent Activity's buttons.
+- Reviewing a turn still running no longer lists files that were untracked before it began as deleted.
+
 ## 1.9.0
 
 Non-interruptive multi-project agent workflows, top-right toast notifications, an always-visible titlebar Agent Activity button, and an opt-in setting to allow all inter-agent messages.

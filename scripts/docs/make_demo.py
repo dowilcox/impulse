@@ -40,9 +40,11 @@ usage: make_demo.py [conflict]
 
 from __future__ import annotations
 
+import hashlib
 import os
 import math
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -54,6 +56,9 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 DEMO = (REPO / "target" / "docs-demo").resolve()
 HOME = DEMO / "home"
+# The demo's XDG_RUNTIME_DIR, one per demo folder. Outside it, as a socket's
+# path may have about 100 characters and a worktree's folder can be deep.
+RUNTIME = Path("/tmp") / f"impulse-demo-{os.getuid()}-{hashlib.sha256(str(DEMO).encode()).hexdigest()[:8]}"
 PROJECT = HOME / "Code" / "trailhead"
 WORKTREES = HOME / "Code" / "trailhead.worktrees"
 REMOTE = DEMO / "remotes" / "trailhead.git"
@@ -989,9 +994,24 @@ def session(workspaces: list, active: int = 0, sidebar: bool = True, sidebar_wid
     }
 
 
+def runtime_dir() -> Path:
+    """RUNTIME, made if it isn't there. /tmp is everyone's, so one that
+    isn't a folder of this user's own, closed to others, is refused."""
+    try:
+        RUNTIME.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = RUNTIME.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise SystemExit(f"{RUNTIME} isn't a private folder of yours. Move it away and try again.")
+    return RUNTIME
+
+
 def main(variant: str | None = None) -> None:
     if DEMO.exists():
         shutil.rmtree(DEMO)
+    # What the last run left there.
+    shutil.rmtree(runtime_dir())
     build_home()
     build_repo()
     if variant == "conflict":

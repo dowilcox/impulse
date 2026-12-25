@@ -156,9 +156,9 @@ struct Seen {
     workspaces: u64,
     /// Queued non-modal agent requests and Finish-ready count.
     pending_requests: (u64, usize),
-    /// Titlebar Agent Activity button state (message/wait revision, running
-    /// subagent count, whether the Agent Activity tab is focused).
-    activity: (u64, usize, bool),
+    /// The Agents button: the messages' revision (one may be held behind a
+    /// draft), whether its menu is open and Agent Activity on screen.
+    activity: (u64, (bool, bool)),
 }
 
 impl ChromeParts {
@@ -292,13 +292,10 @@ impl Workbench {
         self.parts.rings.clone().into_any_element()
     }
 
-    /// Draw the working rings a step further: the layer over the chrome,
-    /// and the titlebar too while its agents inbox is open.
+    /// Draw the working rings of the chrome a step further, in the layer
+    /// over it.
     pub(crate) fn turn_rings(&self, cx: &mut Context<Self>) {
         self.parts.rings.update(cx, |_, cx| cx.notify());
-        if self.inbox_shown.get() {
-            self.refresh_part(Part::Titlebar, cx);
-        }
     }
 
     fn draw_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -374,7 +371,7 @@ impl Workbench {
                 .as_ref()
                 .is_none_or(|p| p.workspace_key != now.workspace_key);
             let cwd_changed = prev.as_ref().is_none_or(|p| p.cwd_hash != now.cwd_hash);
-            if in_active_ws || agent_changed || workbench.inbox_shown.get() {
+            if in_active_ws || agent_changed {
                 workbench.refresh_part(Part::Titlebar, cx);
             }
             if ws_row_changed
@@ -458,11 +455,7 @@ impl Workbench {
             ),
             activity: (
                 crate::agent_messages::activity_revision(),
-                self.running_subagent_count(cx),
-                matches!(
-                    self.focused_surface(),
-                    Some(crate::workspace::Surface::AgentActivity(_))
-                ),
+                self.activity_shown(),
             ),
         };
         if self.parts.seen.as_ref() != Some(&seen) {

@@ -21,6 +21,7 @@ use gpui_kit::{
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 
+use crate::agent_activity::RowKey;
 use crate::settings_store::SettingsStore;
 use crate::tasks::Run;
 use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
@@ -63,6 +64,8 @@ pub(crate) struct Toast {
     title: Option<SharedString>,
     actions: Vec<(SharedString, Run)>,
     lifetime: Option<Option<Duration>>,
+    /// The row of Agent Activity that says the same.
+    about: Option<RowKey>,
 }
 
 impl Toast {
@@ -73,6 +76,7 @@ impl Toast {
             title: None,
             actions: Vec::new(),
             lifetime: None,
+            about: None,
         }
     }
 
@@ -103,6 +107,11 @@ impl Toast {
     /// How long it stays (`None`: until it's closed).
     pub(crate) fn lifetime(mut self, lifetime: Option<Duration>) -> Self {
         self.lifetime = Some(lifetime);
+        self
+    }
+
+    pub(crate) fn about(mut self, row: RowKey) -> Self {
+        self.about = Some(row);
         self
     }
 
@@ -231,6 +240,20 @@ fn set_hover(id: u64, hovered: bool, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Take down the toasts about `row`: it's listed in front of the user now,
+/// or settled.
+pub(crate) fn dismiss_about(row: &RowKey, window: &mut Window, cx: &mut App) {
+    let window_id = window.window_handle().window_id();
+    let Some(list) = cx.default_global::<Toasts>().windows.get_mut(&window_id) else {
+        return;
+    };
+    let before = list.len();
+    list.retain(|s| s.toast.about.as_ref() != Some(row));
+    if list.len() != before {
+        window.refresh();
+    }
+}
+
 fn dismiss(id: u64, window: &mut Window, cx: &mut App) {
     let window_id = window.window_handle().window_id();
     if let Some(list) = cx.default_global::<Toasts>().windows.get_mut(&window_id) {
@@ -244,6 +267,7 @@ fn dismiss(id: u64, window: &mut Window, cx: &mut App) {
 pub(crate) fn layer(
     p: &ChromePalette,
     banner_shown: bool,
+    controls_bottom: Option<f32>,
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -260,6 +284,8 @@ pub(crate) fn layer(
         } else {
             0.
         };
+    // Below the buttons of Agent Activity, which mustn't be covered.
+    let top_y = controls_bottom.map_or(top_y, |bottom| top_y.max(bottom + 10.));
     let bottom_y = metrics::STATUS_BAR_HEIGHT + 14.;
     let top_stack = matches!(position, "top_right" | "top_center");
     let items: Vec<AnyElement> = if top_stack {

@@ -1367,22 +1367,12 @@ impl Workbench {
             .into_any_element();
         // The window-level actions 4 apart; gaps fall through to the drag layer.
         let mut trailing = div().flex().flex_none().items_center().h_full();
-        let inbox = self.agent_inbox_button(cx).map(|el| {
-            div()
-                .flex_none()
-                .block_mouse_except_scroll()
-                .child(el)
-                .into_any_element()
-        });
-        let activity = div()
+        let agents = div()
             .flex_none()
             .block_mouse_except_scroll()
-            .child(self.agent_activity_button(cx))
+            .child(self.agents_button(cx))
             .into_any_element();
-        let actions = inbox
-            .into_iter()
-            .chain([activity, palette_button])
-            .chain(diff_pill);
+        let actions = [agents, palette_button].into_iter().chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
                 trailing = trailing.child(space(4.));

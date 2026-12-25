@@ -21,7 +21,7 @@ Some of Impulse's controls have labels a screen reader reads:
 - **The changes pill** in the titlebar reads, for example, "Review changes: 3 files, 12 added, 4 removed lines".
 - The command palette's field is labeled "Palette query".
 
-The editor, the input bar, Review, History, the Changes panel's rows and the agent inbox don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
+The editor, the input bar, Review, History, and the Changes panel's rows don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. The Agents button, its menu and Agent Activity do: each row is read as one sentence, with its actions as buttons. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
 
 ## Reduce Motion
 
@@ -77,10 +77,10 @@ Impulse has 15 dark and 4 light built-in themes. The Harbor theme's text colors 
 Impulse pairs colors with text or shapes in most places:
 
 - Files in the Changes panel show a status letter (such as M, A, D or U) next to the colored name, and deleted files are struck through.
-- The agent inbox spells out each agent's state in words.
+- The Agents menu and Agent Activity spell out what each agent is doing in words.
 - A command that the shell can't run gets a dashed underline in the input bar.
 
-The badge on an agent's icon differs in shape as well as color: a dot in the theme's orange when the agent needs you, a check mark in its green when the agent has finished. Open the inbox to see the state in words. A screen reader reads "needs attention" with the tab of an agent that needs you.
+The badge on an agent's icon differs in shape as well as color: a dot in the theme's orange when the agent needs you, a check mark in its green when the agent has finished. Open the Agents menu to see the state in words. A screen reader reads "needs attention" with the tab of an agent that needs you.
 
 ### Cursors and motion in the editor and terminal
 

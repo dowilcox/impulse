@@ -463,7 +463,7 @@ pub struct Palette {
     workbench: WeakEntity<Workbench>,
     colors: ChromePalette,
     input: Entity<InputState>,
-    visible: bool,
+    pub(crate) visible: bool,
     host: Host,
     query: String,
     mode: Mode,

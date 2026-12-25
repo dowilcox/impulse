@@ -92,13 +92,11 @@ def compose_image(spec_file: Path) -> None:
 def environment(shell: str = "/bin/zsh") -> dict:
     """The stand-in home's environment, for a binary run directly."""
     home = make_demo.HOME
-    runtime = make_demo.DEMO / "runtime"
-    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = {
         "HOME": str(home), "USER": "impulse-docs", "SHELL": shell,
         "XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_CACHE_HOME": str(home / ".cache"), "XDG_STATE_HOME": str(home / ".local" / "state"),
-        "XDG_RUNTIME_DIR": str(runtime),
+        "XDG_RUNTIME_DIR": str(make_demo.runtime_dir()),
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin" + ("" if MAC else ":/usr/local/bin"),
         "RUST_LOG": os.environ.get("RUST_LOG", "warn"),
     }

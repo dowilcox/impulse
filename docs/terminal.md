@@ -598,7 +598,7 @@ All of these are in Settings ▸ Terminal, and in `settings.json` under the keys
 | Ask before an agent merges a branch still being worked on | `agent_hook_merge_guard`             | On                        |
 | Tell agents when dependency files changed                 | `agent_hook_dependencies`            | On                        |
 | Pi trusts the folders Impulse trusts                      | `agent_hook_project_trust`           | On                        |
-| Agent approval prompts                                    | `agent_request_prompts`              | Queue in Agents inbox     |
+| Agent approval prompts                                    | `agent_request_prompts`              | Queue in the Agents menu  |
 | When an agent asks to start a task                        | `agent_task_creation`                | Ask me                    |
 | Open tasks agents may start                               | `agent_task_limit`                   | 4                         |
 | When an agent sends another agent a message               | `agent_task_messages`                | Ask me                    |

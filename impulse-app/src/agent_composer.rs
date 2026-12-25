@@ -559,7 +559,13 @@ impl TerminalView {
             &composer,
             |view, _, event: &ComposerEvent, cx| match event {
                 ComposerEvent::Send { text, submit } => {
-                    view.paste_into_program(text, *submit, cx);
+                    let sent = view.paste_into_program(text, *submit, cx);
+                    if !sent {
+                        let agent = view.agent.agent.as_ref().map(|a| a.display_name.clone());
+                        cx.emit(crate::agent_tracker::AgentSignal::ReturnHeld(
+                            agent.unwrap_or_default(),
+                        ));
+                    }
                     if *submit {
                         view.close_composer(cx);
                     }

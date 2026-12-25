@@ -1,6 +1,6 @@
 //! Dialogs open through `open_dialog` here rather than GPUI Kit's directly,
 //! so debug builds can tell the headless snapshots where a dialog is on
-//! screen (`probe`, also in the palette and the agents inbox; the docs
+//! screen (`probe`, also in the palette and the Agents menu; the docs
 //! shots crop to it).
 
 use gpui_kit::component::dialog::Dialog;

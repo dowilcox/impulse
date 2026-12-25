@@ -5,6 +5,9 @@
 # the way the real agents' hooks do. It never talks to any model.
 #
 #   claude waiting   asks to approve an edit (the agent needs you)
+#   claude asks      asks to run a command and reads one key as the answer,
+#                    which goes to ~/mcp/answer.txt with the terminal's
+#                    size before and after; then goes on and ends its turn
 #   claude working   keeps working on a prompt
 #   claude turn      makes one edit (a checkpointed turn), then waits
 #   claude done      finishes a turn without editing anything
@@ -86,6 +89,24 @@ case "$mode" in
     printf '    2. Yes, and allow edits for the rest of this session\n'
     printf '    3. No, and say what to do instead\n'
     hook Notification '{"message":"Needs your permission to edit src/trails.ts","session_id":"demo-session"}'
+    ;;
+  asks)
+    mkdir -p "$HOME/mcp"
+    s='"session_id":"demo-session"'
+    hook UserPromptSubmit "{$s}"
+    prompt_line "Check the elevation fallback with the tests."
+    step "Read" "test/trails.test.ts"
+    echo
+    printf '%sRun npm test -- trails?%s\n' "$yellow" "$reset"
+    printf '  %s❯ 1. Yes%s\n' "$bold" "$reset"
+    printf '    2. No, and say what to do instead\n'
+    before=$(stty size)
+    hook PermissionRequest "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
+    IFS= read -rsn1 key
+    printf 'key=%s\nbefore=%s\nafter=%s\n' "$key" "$before" "$(stty size)" > "$HOME/mcp/answer.txt"
+    hook PostToolUse "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
+    echo; step "Bash" "npm test -- trails (12 passed)"
+    hook Stop "{$s,\"last_assistant_message\":\"All 12 trail tests pass.\"}"
     ;;
   finish)
     hook UserPromptSubmit '{"session_id":"demo-session"}'

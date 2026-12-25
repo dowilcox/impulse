@@ -1158,7 +1158,8 @@ impl Workbench {
                         }
                         if crate::agent_requests::uses_inbox_prompts(cx) {
                             let can_approve = !moving;
-                            let summary = task_requests::brief_summary(&brief, 120);
+                            let summary =
+                                Some(brief.trim().to_string()).filter(|b| !b.is_empty());
                             let cancel_reply = reply.clone();
                             let decline_reply = reply.clone();
                             let close_reply = reply.clone();

@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::{setup, RemoveOnDrop, TempRepo};
 use impulse_git::operations;
 use impulse_git::safety::{self, CHECKPOINT_PREFIX, DEFAULT_MAX_AGE, OPLOG_PREFIX};
+use impulse_git::scoped_diff::changed_files_in_scope;
+use impulse_git::{ChangeStatus, DiffScope};
 
 #[test]
 fn restoring_an_untracked_file_succeeds() {
@@ -41,6 +43,49 @@ fn snapshots_leave_the_real_index_unlocked() {
         snapshot.index_tree,
         Some(staged),
         "the index was still recorded"
+    );
+}
+
+/// What was changed before the snapshot, staged or not or new to git, isn't
+/// a change since.
+#[test]
+fn a_snapshot_against_the_files_lists_only_what_changed_since() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(&[("a.txt", "one\n"), ("b.txt", "one\n")], "commit");
+    repo.write("a.txt", "one\ntwo\n");
+    repo.write("staged.txt", "s\n");
+    repo.git(&["add", "staged.txt"]).unwrap();
+    repo.write("new.txt", "draft\n");
+    let snapshot = safety::create("turn start", &repo.root, OPLOG_PREFIX).unwrap();
+    let changed = || {
+        let scope = DiffScope::Snapshot {
+            from: snapshot.ref_name.clone(),
+            to: None,
+        };
+        let mut files: Vec<_> = changed_files_in_scope(&repo.root, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.path, f.status, f.added, f.removed))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    };
+    assert_eq!(changed(), vec![]);
+
+    repo.write("b.txt", "one\nmore\n");
+    repo.write("later.txt", "l\n");
+    repo.write("new.txt", "draft\nmore\n");
+    repo.remove("staged.txt");
+    let path = |p: &str| p.to_string();
+    assert_eq!(
+        changed(),
+        vec![
+            (path("b.txt"), ChangeStatus::Modified, Some(1), Some(0)),
+            (path("later.txt"), ChangeStatus::Untracked, Some(1), Some(0)),
+            (path("new.txt"), ChangeStatus::Modified, Some(1), Some(0)),
+            (path("staged.txt"), ChangeStatus::Deleted, Some(0), Some(1)),
+        ]
     );
 }
 

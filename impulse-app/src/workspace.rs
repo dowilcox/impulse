@@ -40,7 +40,7 @@ pub enum Surface {
     Problems(Entity<ProblemsView>),
     /// Project Setup (`project_setup`), one per workspace.
     ProjectSetup(Entity<crate::project_setup::ProjectSetupView>),
-    /// Live Inter-Agent Activity (`agent_activity`), one per workspace.
+    /// Agent Activity pinned here (`agent_activity`), one per window.
     AgentActivity(Entity<crate::agent_activity::AgentActivityView>),
 }
 
