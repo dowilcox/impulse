@@ -505,6 +505,15 @@ fn parse_duration_days(s: &str) -> Result<Option<f64>, MermaidError> {
         return Ok(None);
     }
     let num = &s[..last_idx];
+    // Only treat tokens starting with a numeric character as durations so task
+    // IDs like `nand` or `infd` aren't parsed as `f64::NAN` / `f64::INFINITY`.
+    if !num
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || b == b'.' || b == b'+')
+    {
+        return Ok(None);
+    }
     let Ok(val) = num.parse::<f64>() else {
         return Ok(None);
     };

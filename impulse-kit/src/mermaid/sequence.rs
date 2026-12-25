@@ -968,7 +968,7 @@ fn parse_message(line: &str) -> Option<(&str, ArrowStyle, bool, bool, &str, Stri
     // Prefer candidates whose target contains no arrow operator, then prefer
     // whitespace-delimited operators, then longest operator, then earliest pos.
     struct Candidate<'a> {
-        rank: (bool, bool, usize, std::cmp::Reverse<usize>),
+        rank: (bool, bool, bool, usize, std::cmp::Reverse<usize>),
         from: &'a str,
         style: ArrowStyle,
         activate: bool,
@@ -999,12 +999,24 @@ fn parse_message(line: &str) -> Option<(&str, ArrowStyle, bool, bool, &str, Stri
                 continue;
             }
 
-            let target_clean = !ARROWS.iter().any(|&(other, _)| to.contains(other))
+            let from_clean =
+                !ARROWS.iter().any(|&(other, _)| from.contains(other)) && !from.ends_with('-');
+            let to_clean = !ARROWS.iter().any(|&(other, _)| to.contains(other))
                 && !to.starts_with('>')
                 && !to.starts_with('-');
+            let both_clean = from_clean && to_clean;
             let spaced = raw_from.ends_with(char::is_whitespace)
                 && (raw_to.starts_with(char::is_whitespace) || activate || deactivate);
-            let rank = (target_clean, spaced, op.len(), std::cmp::Reverse(pos));
+            let glued = matches!(op, "-x" | "-)")
+                && raw_from
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_alphanumeric)
+                && raw_to
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '-');
+            let rank = (both_clean, spaced, !glued, op.len(), std::cmp::Reverse(pos));
 
             if best.as_ref().is_none_or(|b| rank > b.rank) {
                 best = Some(Candidate {

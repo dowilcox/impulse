@@ -27,11 +27,16 @@ fn assert_valid_svg(rendered: &RenderedDiagram) {
     assert_eq!(sanitize_svg(&rendered.svg), rendered.svg);
     assert!(!rendered.svg.contains("<script"));
     assert!(!rendered.svg.contains("<foreignObject"));
-    assert!(
-        !rendered.svg.contains("NaN") && !rendered.svg.contains("inf"),
-        "SVG contains non-finite coordinate: {}",
-        rendered.svg
-    );
+    // Check every double-quoted attribute value for non-finite numeric tokens
+    // without false-failing on prose labels like "Next info".
+    for attr_val in rendered.svg.split('"').skip(1).step_by(2) {
+        for tok in attr_val.split(|c: char| c.is_whitespace() || c == ',') {
+            assert!(
+                !matches!(tok, "NaN" | "inf" | "-inf"),
+                "SVG attribute contains non-finite coordinate {tok:?} in {attr_val:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -578,6 +583,16 @@ fn gantt_handles_huge_durations_overflow_milestones_and_multiyear_spans() {
     // Milestone renders as a diamond polygon.
     assert!(ms.svg.contains("<polygon"));
     assert!(ms.svg.contains("Launch Release"));
+
+    // Task IDs like `nand` and `infd` remain valid IDs rather than failing as NaN/Inf durations.
+    let ids = render(
+        "gantt\nsection S\nInfo task : nand, 2026-01-01, 2d\nNext info : infd, after nand, 3d\nDone : after infd, 1d",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&ids);
+    assert!(ids.svg.contains("Info task"));
+    assert!(ids.svg.contains("Next info"));
 }
 
 #[test]
@@ -608,17 +623,32 @@ fn parser_and_svg_edge_cases_regression() {
     assert!(fc.svg.contains(">Para<"));
     assert!(!fc.svg.contains("Trap\\] --> B[/Para"));
 
-    // Sequence diagram with hyphenated `-x` participant and `box ... end` around participants.
+    // Sequence diagram with hyphenated `-x` participants on either side and `box ... end`.
     let seq = render(
-        "sequenceDiagram\nbox Backend\nparticipant service-x\nparticipant db\nend\nalt ok\nservice-x -> db: query\nend",
+        "sequenceDiagram\nbox Backend\nparticipant service-x\nparticipant db\nend\nalt ok\nservice-x -> db: query\nClient ->> service-xml: GET\nAlice->>service-x-ray: ping\nservice-x->>db: query\nend",
         &theme,
     )
     .unwrap();
     assert_valid_svg(&seq);
-    assert!(seq.svg.contains("service-x"));
-    assert!(seq.svg.contains("db"));
-    assert!(seq.svg.contains("query"));
-    assert!(seq.svg.contains("alt"));
+    for expected in [
+        "service-x",
+        "db",
+        "Client",
+        "service-xml",
+        "Alice",
+        "service-x-ray",
+        "GET",
+        "ping",
+        "query",
+        "alt",
+    ] {
+        assert!(
+            seq.svg.contains(&format!(">{expected}<")),
+            "expected sequence SVG to contain exact label {expected:?}"
+        );
+    }
+    assert!(!seq.svg.contains(">Client -&gt;&gt; service<"));
+    assert!(!seq.svg.contains(">ml<"));
 
     // `readable_on` handles 3-digit hex (`#fff`) and `rgb(...)` fills properly.
     assert_eq!(theme.readable_on("#fff"), "#14141a");
