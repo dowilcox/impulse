@@ -786,9 +786,7 @@ impl Workbench {
     /// Impulse draws the window's frame.
     #[cfg(debug_assertions)]
     pub(crate) fn debug_agents_menu(&self, window: &Window) -> Option<serde_json::Value> {
-        let rect = |b: Bounds<Pixels>| {
-            [b.left(), b.top(), b.right(), b.bottom()].map(|side| f32::from(side))
-        };
+        let rect = |b: Bounds<Pixels>| [b.left(), b.top(), b.right(), b.bottom()].map(f32::from);
         let menu = crate::debug_snapshot::overlay_bounds(window);
         self.activity.menu_open.then(|| {
             serde_json::json!({

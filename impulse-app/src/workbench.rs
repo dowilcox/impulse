@@ -721,7 +721,7 @@ impl Workbench {
         if let Some(size) = self.content_size.get() {
             return size;
         }
-        let window = window.viewport_size();
+        let window = crate::window_frame::visible(window).size;
         let sidebar = if self.sidebar_shown {
             px(self.sidebar_width(cx))
         } else {

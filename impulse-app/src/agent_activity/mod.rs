@@ -56,8 +56,7 @@ use crate::workbench_chrome::parts::kept;
 use crate::workbench_chrome::{hsla, icon, icon_button, paint_ring_in};
 use crate::workspace::Surface;
 
-pub(crate) use self::place::ACTIVITY_ICON;
-pub(crate) use self::place::{ActivityPlace, Pin};
+pub(crate) use self::place::{ActivityPlace, Pin, ACTIVITY_ICON};
 pub(crate) use self::rows::{shown_text, RowKey};
 
 /// Short coalescing window so bursts of parallel subagent hook events collapse

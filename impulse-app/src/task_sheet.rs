@@ -1030,7 +1030,8 @@ impl Render for TaskSheet {
         } else {
             "Ctrl+↩"
         };
-        let body_max_h = (f32::from(window.viewport_size().height) - 210.).clamp(220., 520.);
+        let shown = crate::window_frame::visible(window).size.height;
+        let body_max_h = (f32::from(shown) - 210.).clamp(220., 520.);
         let body = div()
             .id("task-sheet-body")
             .flex()

@@ -3240,7 +3240,7 @@ impl Workbench {
 impl Workbench {
     /// The sidebar's height under the titlebar and over the status bar.
     fn dock_height(window: &Window) -> f32 {
-        f32::from(window.viewport_size().height)
+        f32::from(crate::window_frame::visible(window).size.height)
             - metrics::TITLEBAR_HEIGHT
             - metrics::STATUS_BAR_HEIGHT
     }

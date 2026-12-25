@@ -409,7 +409,10 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           decorations, the titlebar's empty stretch moving
                           and zooming the window, minimize, maximize and
                           close at its right end, its edges and corners
-                          resizing it: window_frame::resize_edges),
+                          resizing it: window_frame::resize_edges; what the
+                          window shows without the frame's shadow:
+                          window_frame::visible, for sizes and places instead
+                          of viewport_size),
                           alert.rs (alert sheets in AppKit's NSAlert
                           layout: 260 wide, stacked pill buttons, an accessory, fields
                           and checkboxes; trust prompts, confirmations,
