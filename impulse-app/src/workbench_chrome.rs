@@ -308,24 +308,6 @@ pub(crate) fn paint_ring_in(
     }
 }
 
-/// `progress_ring` painted in `bounds` without `App` access.
-pub(crate) fn paint_ring(
-    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-    progress: Option<f32>,
-    color: KitRgba,
-    line_width: f32,
-    turn: f32,
-    window: &mut Window,
-) {
-    let layout = ring_device_layout(bounds, line_width, window.scale_factor());
-    paint_ring_circle_quad(&layout, hsla(color.opacity(0.25)), window);
-    if progress.is_some_and(|p| p >= 0.999) {
-        paint_ring_circle_quad(&layout, hsla(color), window);
-    } else {
-        paint_ring_arc(bounds, progress, color, line_width, turn, window);
-    }
-}
-
 /// Chrome tab label for `surface`, stripping animated spinner glyphs from
 /// recognized agent terminal titles so tabs match `TerminalView::chrome_key`.
 pub(crate) fn surface_tab_title(surface: &Surface, cx: &gpui_kit::App) -> String {

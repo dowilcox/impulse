@@ -331,6 +331,8 @@ impl Workbench {
     ) {
         match signal {
             AgentSignal::Changed => {
+                // Wake open `AgentActivityView` tabs without busting cached chrome parts.
+                crate::agent_messages::bump_subagent_activity();
                 // After this update: it reads every window's workbench.
                 gpui_kit::App::defer(cx, crate::badge::update);
                 cx.notify()

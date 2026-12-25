@@ -30,6 +30,7 @@ The defaults are the Mac's with ⌘ as Ctrl, and ⌥ is Alt. Keys this page give
 | Grow Pane Left, Right, Up and Down      | ⌃⌘ arrow | Unbound                                             |
 | Even Out Panes                          | ⌃⌘=      | Ctrl+Alt+=                                          |
 | Compose Message to Agent                | ⌘I       | Ctrl+Alt+I                                          |
+| Agent Activity                          | ⇧⌘A      | Ctrl+Alt+A                                          |
 | Next Agent Needing You                  | ⇧⌘U      | Ctrl+Alt+U (Ctrl+Shift+U is the input method's)     |
 | Switch Workspace…                       | ⌃⌘O      | Ctrl+Alt+O                                          |
 | Scratch Workspace                       | ⌃⌘N      | Ctrl+Alt+Shift+N (Ctrl+Alt+N is New Task)           |
@@ -345,6 +346,7 @@ See [History](history.md).
 | Shortcut | Command                  | Menu | ID                  |
 | -------- | ------------------------ | ---- | ------------------- |
 | ⌘I       | Compose Message to Agent | File | `agent_composer`    |
+| ⇧⌘A      | Agent Activity           | View | `agent_activity`    |
 | ⇧⌘U      | Next Agent Needing You   | File | `next_agent`        |
 | ⇧⌘I      | Review Last Agent Turn   | File | `review_agent_turn` |
 

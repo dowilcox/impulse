@@ -906,7 +906,11 @@ impl ActivityContent {
         let trusted = entry.trusted;
         let has_turns = entry.turn_count > 0;
         let summary = entry.status_message.clone().unwrap_or_else(|| {
-            "Agent is blocked on a prompt or confirmation in its terminal.".into()
+            if let Some(tool) = &entry.requested_tool {
+                format!("Waiting for permission or input to use {tool} in its terminal.")
+            } else {
+                "Agent is blocked on a prompt or confirmation in its terminal.".into()
+            }
         });
 
         let row = div()
@@ -949,6 +953,19 @@ impl ActivityContent {
                             )
                             .child(badge(&entry.agent_name, p.text_secondary, p.raised))
                             .child(badge("Needs input", p.attention, p.attention.opacity(0.14)))
+                            .when_some(entry.requested_tool.as_ref(), |d, tool| {
+                                d.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(hsla(p.attention.opacity(0.12)))
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(10.))
+                                        .text_color(hsla(p.attention))
+                                        .child(tool.clone()),
+                                )
+                            })
                             .child(div().flex_1())
                             .child(
                                 div()
@@ -1217,23 +1234,47 @@ impl ActivityContent {
             crate::agent_views::agent_glyph(entry.state, 12., p)
         };
 
+        let turn_failed = entry.state == AgentState::Done && entry.turn_ended == Some("failed");
         let state_color = match entry.state {
             AgentState::Working => p.working,
             AgentState::NeedsInput => p.attention,
+            AgentState::Done if turn_failed => p.danger,
             AgentState::Done => p.success,
             AgentState::Idle | AgentState::Exited => p.text_tertiary,
         };
-        let state_text = format!(
-            "{} · {}",
-            crate::agent_views::state_label(entry.state),
-            state_age
-        );
+        let state_text = match entry.state {
+            AgentState::Working => match &entry.last_tool {
+                Some(tool) => format!("Working · {tool} · {state_age}"),
+                None => format!("Working · {state_age}"),
+            },
+            AgentState::NeedsInput => match &entry.requested_tool {
+                Some(tool) => format!("Needs your input · {tool} · {state_age}"),
+                None => format!("Needs your input · {state_age}"),
+            },
+            AgentState::Done if turn_failed => format!("Failed · {state_age}"),
+            _ => format!(
+                "{} · {}",
+                crate::agent_views::state_label(entry.state),
+                state_age
+            ),
+        };
 
-        let status_line: Option<String> = match (&entry.status_message, entry.running_subagents) {
-            (Some(msg), n) if n > 0 => Some(format!("{msg} · {n} subagent{} running", plural(n))),
-            (Some(msg), _) => Some(msg.clone()),
-            (None, n) if n > 0 => Some(format!("{n} subagent{} running", plural(n))),
-            (None, _) => None,
+        let status_line: Option<String> = match (
+            &entry.status_message,
+            entry.running_subagents,
+            &entry.last_turn_message,
+        ) {
+            (Some(msg), n, _) if n > 0 => {
+                Some(format!("{msg} · {n} subagent{} running", plural(n)))
+            }
+            (Some(msg), _, _) => Some(msg.clone()),
+            (None, n, _) if n > 0 => Some(format!("{n} subagent{} running", plural(n))),
+            (None, 0, Some(last_msg))
+                if matches!(entry.state, AgentState::Done | AgentState::Idle) =>
+            {
+                Some(last_msg.clone())
+            }
+            _ => None,
         };
 
         let indent_px = 12.0 + (entry.depth.min(4) as f32) * 18.0;

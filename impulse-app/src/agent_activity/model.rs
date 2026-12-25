@@ -189,6 +189,7 @@ pub(crate) struct NeedsInputEntry {
     pub trusted: bool,
     pub workspace_name: String,
     pub agent_name: String,
+    pub requested_tool: Option<String>,
     pub status_message: Option<String>,
     pub turn_count: usize,
     pub since: Instant,
@@ -202,6 +203,7 @@ impl PartialEq for NeedsInputEntry {
             && self.trusted == other.trusted
             && self.workspace_name == other.workspace_name
             && self.agent_name == other.agent_name
+            && self.requested_tool == other.requested_tool
             && self.status_message == other.status_message
             && self.turn_count == other.turn_count
             && self.since == other.since
@@ -252,6 +254,10 @@ pub(crate) struct FleetAgentEntry {
     pub state: AgentState,
     pub since: Instant,
     pub status_message: Option<String>,
+    pub last_tool: Option<String>,
+    pub requested_tool: Option<String>,
+    pub last_turn_message: Option<String>,
+    pub turn_ended: Option<&'static str>,
     pub running_subagents: usize,
     pub total_subagents: usize,
     pub turn_count: usize,
@@ -281,6 +287,10 @@ impl PartialEq for FleetAgentEntry {
             && self.state == other.state
             && self.since == other.since
             && self.status_message == other.status_message
+            && self.last_tool == other.last_tool
+            && self.requested_tool == other.requested_tool
+            && self.last_turn_message == other.last_turn_message
+            && self.turn_ended == other.turn_ended
             && self.running_subagents == other.running_subagents
             && self.total_subagents == other.total_subagents
             && self.turn_count == other.turn_count
@@ -733,9 +743,9 @@ pub(crate) fn hydrate_messages(
             target_label: m.target_label.clone(),
             target_agent: m.target_agent.clone(),
             body_preview: m.body_preview.clone(),
-            full_body: m.body_preview.clone(),
+            full_body: m.body.clone(),
             reply_preview: m.reply_preview.clone(),
-            full_reply: m.reply_preview.clone(),
+            full_reply: m.reply.clone(),
             status: m.status.clone(),
             waiting_for: m.waiting_for.clone(),
             is_note: m.is_note,
@@ -1537,7 +1547,9 @@ mod tests {
             target_pane: "pane-task".into(),
             target_label: "task-1 (Claude Code)".into(),
             target_agent: "Claude Code".into(),
+            body: "Current session\nprompt".into(),
             body_preview: "Current session prompt".into(),
+            reply: Some("Current preview\nwith full multiline details".into()),
             reply_preview: Some("Current preview".into()),
             status: MessageDeliveryStatus::Replied,
             waiting_for: None,

@@ -379,6 +379,10 @@ pub(crate) fn build_snapshot_state(
         state: AgentState,
         since: Instant,
         status_message: Option<String>,
+        last_tool: Option<String>,
+        requested_tool: Option<String>,
+        last_turn_message: Option<String>,
+        turn_ended: Option<&'static str>,
         running_subs: usize,
         total_subs: usize,
         turn_count: usize,
@@ -471,6 +475,14 @@ pub(crate) fn build_snapshot_state(
                     let since = tracker.machine.since();
                     let turn_count = crate::agent_checkpoints::turns(&pane_id).len();
                     let status_msg = tracker.status_message.clone();
+                    let requested_tool = tracker.requested_tool().map(str::to_owned);
+                    let last_tool = tracker.last_tool.clone();
+                    let last_turn_message = tracker
+                        .last_turn_message
+                        .as_deref()
+                        .map(|m| super::model::compact_preview(m, 160))
+                        .filter(|s| !s.is_empty());
+                    let turn_ended = tracker.turn_ended_label();
 
                     if state == AgentState::NeedsInput {
                         needs_input_items.push(NeedsInputEntry {
@@ -481,6 +493,7 @@ pub(crate) fn build_snapshot_state(
                             trusted: ws.trusted,
                             workspace_name: ws.name.clone(),
                             agent_name: agent_display.clone(),
+                            requested_tool: requested_tool.clone(),
                             status_message: status_msg.clone(),
                             turn_count,
                             since,
@@ -493,6 +506,10 @@ pub(crate) fn build_snapshot_state(
                         state,
                         since,
                         status_message: status_msg,
+                        last_tool,
+                        requested_tool,
+                        last_turn_message,
+                        turn_ended,
                         running_subs: running_sub_count,
                         total_subs: total_sub_count,
                         turn_count,
@@ -650,6 +667,10 @@ pub(crate) fn build_snapshot_state(
                     state: info.state,
                     since: info.since,
                     status_message: info.status_message.clone(),
+                    last_tool: info.last_tool.clone(),
+                    requested_tool: info.requested_tool.clone(),
+                    last_turn_message: info.last_turn_message.clone(),
+                    turn_ended: info.turn_ended,
                     running_subagents: info.running_subs,
                     total_subagents: info.total_subs,
                     turn_count: info.turn_count,

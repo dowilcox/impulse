@@ -324,7 +324,9 @@ pub(crate) struct ActivityMessage {
     pub target_pane: String,
     pub target_label: String,
     pub target_agent: String,
+    pub body: String,
     pub body_preview: String,
+    pub reply: Option<String>,
     pub reply_preview: Option<String>,
     pub status: MessageDeliveryStatus,
     pub waiting_for: Option<String>,
@@ -430,13 +432,15 @@ fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> Acti
                 State::Declined => MessageDeliveryStatus::Declined,
                 State::Failed(why) => MessageDeliveryStatus::Failed(why.clone()),
             };
-            let reply_preview = match &m.state {
+            let (reply, reply_preview) = match &m.state {
                 State::Answered(reply) => {
                     let described = reply.describe(&m.agent);
                     let trimmed = compact_preview(&described, 180);
-                    (!trimmed.is_empty()).then_some(trimmed)
+                    let full = (!described.trim().is_empty()).then_some(described);
+                    let prev = (!trimmed.is_empty()).then_some(trimmed);
+                    (full, prev)
                 }
-                _ => None,
+                _ => (None, None),
             };
             let target_fallback = if m.target_name.is_empty() {
                 m.agent.clone()
@@ -455,7 +459,9 @@ fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> Acti
                 target_pane: m.target.clone(),
                 target_label: label_for(&m.target, &target_fallback),
                 target_agent: m.agent.clone(),
+                body: m.body.clone(),
                 body_preview: compact_preview(&m.body, 180),
+                reply,
                 reply_preview,
                 status,
                 waiting_for: m.waiting_for.clone(),

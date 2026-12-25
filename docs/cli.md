@@ -280,6 +280,17 @@ Done: lengths go through toKilometers() too, with a test.
 
 See [Messages between agents](agents.md#messages-between-agents) for how each agent gets a message, the reply, and agents waiting on each other.
 
+### `impulse tasks subscribe` and `events`
+
+```
+impulse tasks subscribe <task> [--events <list>] [--off] [--json]
+impulse tasks events [--after <cursor>] [--task <name>...] [--events <list>] [--wait [--timeout <seconds>] | --follow] [--json]
+```
+
+`subscribe` subscribes this pane's agent to automatic hook-driven lifecycle notes from `<task>` (`turn_end`, `failed`, `needs_input`, `finish_ready`, `exited`, `archived`; all by default, or a comma-separated subset with `--events`). `--off` unsubscribes. Subscriptions that would form a wait/follow cycle are refused.
+
+`events` prints structured agent and task lifecycle events from Impulse's 500-event ring buffer after `--after <cursor>` (0 by default), optionally filtered to specific tasks or event kinds. `--wait` waits up to `--timeout` seconds for the next matching event if none are buffered yet, and `--follow` streams matching events continuously until interrupted.
+
 ### `impulse turns`
 
 ```

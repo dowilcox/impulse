@@ -52,7 +52,7 @@ use crate::tasks;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::parts::kept;
-use crate::workbench_chrome::{chrome_button, hsla, icon, paint_ring, ButtonKind};
+use crate::workbench_chrome::{chrome_button, hsla, icon, paint_ring_in, ButtonKind};
 use crate::workspace::Surface;
 
 /// Short coalescing window so bursts of parallel subagent hook events collapse
@@ -81,11 +81,19 @@ impl Render for ActivityRings {
         let rings = self.rings.clone();
         gpui_kit::canvas(
             |_, _, _| {},
-            move |_, _, window, _| {
+            move |_, _, window, cx| {
                 let turn = crate::agent_views::ring_turn();
                 for ring in rings.borrow().iter() {
                     window.with_content_mask(Some(ring.mask), |window| {
-                        paint_ring(ring.bounds, None, ring.color, ring.line_width, turn, window)
+                        paint_ring_in(
+                            ring.bounds,
+                            None,
+                            ring.color,
+                            ring.line_width,
+                            turn,
+                            window,
+                            cx,
+                        )
                     });
                 }
             },
@@ -950,7 +958,7 @@ impl AgentActivityView {
         }
         self.spinner = Some(cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
-                .timer(crate::agent_views::SPINNER_STEP)
+                .timer(crate::agent_views::next_spinner_step_delay())
                 .await;
             let keep = this.update_in(cx, |view, window, cx| {
                 let spinning = view.should_spin(window) && view.is_visible(cx);
