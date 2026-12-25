@@ -171,6 +171,52 @@ pub fn parse_message(source: &str) -> Vec<Block> {
     blocks
 }
 
+/// How much of a message [`message_text`] reads: enough for a preview of a
+/// couple of hundred characters in any script, however long the message.
+const PREVIEWED: usize = 1024;
+
+/// What the start of a message says without its Markdown's marks, a line to
+/// each block: headings, emphasis, bullets, quotes, fences and where links
+/// lead are gone, and the words, code and HTML as typed are there. Read as
+/// [`parse_message`] does; and whether the message goes on past it.
+pub fn message_text(source: &str) -> (String, bool) {
+    let source = source.trim_start_matches(['\r', '\n']).trim_end();
+    let start = &source[..source.floor_char_boundary(PREVIEWED)];
+    let mut text = String::with_capacity(start.len());
+    push_text(&mut text, &parse_message(start));
+    (text, start.len() < source.len())
+}
+
+fn push_text(out: &mut String, blocks: &[Block]) {
+    fn push_line(out: &mut String, inlines: &Inlines) {
+        for span in inlines {
+            out.push_str(&span.text);
+        }
+        out.push('\n');
+    }
+    for block in blocks {
+        match block {
+            Block::Heading { text, .. } | Block::Paragraph(text) => push_line(out, text),
+            Block::Code { text, .. } | Block::Image { alt: text, .. } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Block::Quote(blocks) => push_text(out, blocks),
+            Block::List { items, .. } => {
+                for item in items {
+                    push_text(out, &item.blocks);
+                }
+            }
+            Block::Table { header, rows, .. } => {
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    push_line(out, cell);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
+}
+
 fn document<'a>(arena: &'a comrak::Arena<'a>, source: &str) -> &'a AstNode<'a> {
     let mut options = comrak::Options::default();
     options.extension.table = true;
@@ -579,6 +625,43 @@ mod tests {
         let hidden = "[//]: # (a note)";
         assert_eq!(texts(&parse_message(hidden)), [hidden]);
         assert_eq!(parse_message(" \n"), []);
+    }
+
+    #[test]
+    fn a_messages_text_has_its_words_without_the_marks() {
+        let text = |source: &str| message_text(source).0.trim_end().to_string();
+        assert_eq!(
+            text("## How the cache works\n\nEach forecast is kept for **ten** *minutes* by `id`."),
+            "How the cache works\nEach forecast is kept for ten minutes by id."
+        );
+        assert_eq!(
+            text("- one\n- [ ] two\n  1. three\n\n> four"),
+            "one\ntwo\nthree\nfour"
+        );
+        assert_eq!(
+            text("```rust\nlet v: Vec<u8>;\n```\n---\nend"),
+            "let v: Vec<u8>;\nend"
+        );
+        assert_eq!(
+            text("See [the docs](https://a.example/x) ![a chart](c.png)"),
+            "See the docs a chart"
+        );
+        assert_eq!(text("| a | b |\n|--|--|\n| 1 | 2 |"), "a\nb\n1\n2");
+        // Nothing here is Markdown.
+        for plain in [
+            "Renamed last_turn_message to my_name_2 in src/*.rs",
+            "Vec<String> <!-- note --> 2 * 3 * 4 ~/x #12",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_message_is_read() {
+        let long = "é **word** ".repeat(100_000);
+        let (text, more) = message_text(&long);
+        assert!(more && text.len() <= PREVIEWED && text.starts_with("é word é word"));
+        assert_eq!(message_text("short\n\n"), ("short\n".into(), false));
     }
 
     #[test]

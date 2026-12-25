@@ -478,7 +478,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           from markdown_blocks::parse_message, parsed when
                           it changes; HTML as the text that was typed,
                           hidden characters written out, pictures as their
-                          descriptions, links by links::open),
+                          descriptions, links by links::open; rows' previews
+                          of the same text by agent_messages::markdown_preview,
+                          from the start of it: markdown_blocks::message_text),
                           overlaps.rs (files other workspaces change too);
                           agent_hooks.rs: hook,
                           status, notify, turns, blocks and review requests

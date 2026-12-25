@@ -349,7 +349,8 @@ pub(crate) struct ActivitySnapshot {
     pub waits: Vec<ActivityWait>,
 }
 
-fn compact_preview(text: &str, max_chars: usize) -> String {
+/// `text` on one line, cut at `max_chars`.
+pub(crate) fn compact_preview(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         let has_any = text.lines().any(|l| !l.trim().is_empty());
         return if has_any { "…".into() } else { String::new() };
@@ -378,6 +379,36 @@ fn compact_preview(text: &str, max_chars: usize) -> String {
     }
     out
 }
+
+/// [`compact_preview`] of Markdown an agent wrote, without its marks.
+pub(crate) fn markdown_preview(text: &str, max_chars: usize) -> String {
+    let (start, more) = impulse_kit::markdown_blocks::message_text(text);
+    let mut preview = compact_preview(&start, max_chars);
+    if preview.is_empty() {
+        // Marks alone: a rule, an empty heading.
+        return compact_preview(text, max_chars);
+    }
+    if more && !preview.ends_with('…') {
+        preview.push('…');
+    }
+    preview
+}
+
+/// The preview of `reply`, `described`: an agent's text without its marks,
+/// or what happened instead as it is.
+pub(crate) fn reply_preview(reply: &Reply, described: &str) -> Option<String> {
+    let said = reply.ended == TurnEnd::Finished
+        && reply.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let preview = if said {
+        markdown_preview(described, PREVIEW)
+    } else {
+        compact_preview(described, PREVIEW)
+    };
+    (!preview.is_empty()).then_some(preview)
+}
+
+/// How much of a message or its reply a row has.
+pub(crate) const PREVIEW: usize = 180;
 
 /// Concise human label for a pane id from open workspaces when available.
 fn pane_labels_from_app(cx: &App) -> HashMap<String, String> {
@@ -435,9 +466,8 @@ fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> Acti
             let (reply, reply_preview) = match &m.state {
                 State::Answered(reply) => {
                     let described = reply.describe(&m.agent);
-                    let trimmed = compact_preview(&described, 180);
+                    let prev = reply_preview(reply, &described);
                     let full = (!described.trim().is_empty()).then_some(described);
-                    let prev = (!trimmed.is_empty()).then_some(trimmed);
                     (full, prev)
                 }
                 _ => (None, None),
@@ -460,7 +490,12 @@ fn snapshot_with_labels(store: &Store, labels: &HashMap<String, String>) -> Acti
                 target_label: label_for(&m.target, &target_fallback),
                 target_agent: m.agent.clone(),
                 body: m.body.clone(),
-                body_preview: compact_preview(&m.body, 180),
+                body_preview: if m.note_about.is_some() {
+                    // Impulse's own words.
+                    compact_preview(&m.body, PREVIEW)
+                } else {
+                    markdown_preview(&m.body, PREVIEW)
+                },
                 reply,
                 reply_preview,
                 status,
@@ -4138,6 +4173,30 @@ mod tests {
             None,
             "Ask keeps messages explicitly approved by the user"
         );
+    }
+
+    #[test]
+    fn a_preview_has_no_markdown_marks_and_is_cut_where_it_was() {
+        assert_eq!(
+            markdown_preview("## How it works\n\nKept for **ten minutes**.", 200),
+            "How it works Kept for ten minutes."
+        );
+        assert_eq!(markdown_preview("**abc** def", 5), "abc d…");
+        assert_eq!(markdown_preview("---", 5), "---");
+        assert_eq!(markdown_preview("", 5), "");
+        // Mostly a link's target: there's more than what was read.
+        let far = format!("[a](https://x.example/{}) b", "y".repeat(9000));
+        assert!(markdown_preview(&far, 5).ends_with('…'));
+
+        let reply = |ended, text: &str| Reply {
+            ended,
+            text: Some(text.into()),
+        };
+        let preview = |r: &Reply| reply_preview(r, &r.describe("Codex")).unwrap();
+        assert_eq!(preview(&reply(TurnEnd::Finished, "- `ok`")), "ok");
+        // What happened instead of a reply isn't Markdown.
+        let failed = TurnEnd::Failed("no **/*.rs in __x__".into());
+        assert!(preview(&reply(failed, "")).contains("(no **/*.rs in __x__)"));
     }
 
     #[test]

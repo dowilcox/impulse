@@ -2780,6 +2780,9 @@ def check_agent_answer(run) -> None:
     run.expect(shown["formatted"] == [["heading", "paragraph", "list", "code", "table", "quote", "list",
                                        "paragraph", "paragraph", "picture", "rule", "paragraph"]],
                "a reply's Markdown is formatted, its HTML as text", shown["formatted"])
+    rows = says(view("formatted"))
+    run.expect(any("Finished: How the cache works Each forecast is kept for ten minutes, by trailId, in src/forecast.ts." in r
+                   for r in rows), "its row has the words without the Markdown", rows)
     ends = [view(name)["shown"]["scrolled"] for name in ("scrolled", "top")]
     run.expect(ends[0] > 0 and ends[1] == 0, "End and Home scroll it", ends)
     said = view("next-turn")["shown"].get("says") or ""
