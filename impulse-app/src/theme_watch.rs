@@ -27,6 +27,13 @@ pub fn generation(cx: &App) -> u64 {
     cx.try_global::<ThemeGeneration>().map_or(0, |g| g.0)
 }
 
+/// Increment [`ThemeGeneration`], prompting every window, `SettingsView`, and
+/// `QuickTerminalView` to re-read themes from disk immediately.
+pub fn bump(cx: &mut App) {
+    let next = generation(cx).wrapping_add(1);
+    cx.set_global(ThemeGeneration(next));
+}
+
 /// Snapshot of one `.toml` file in the user themes directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ThemeFileStamp {
@@ -74,9 +81,7 @@ pub(crate) fn themes_dir_fingerprint(dir: &Path) -> Vec<ThemeFileStamp> {
 }
 
 fn has_toml_extension(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+    path.extension().and_then(|e| e.to_str()) == Some("toml")
 }
 
 fn metadata_inode(meta: &std::fs::Metadata) -> u64 {
@@ -150,10 +155,7 @@ pub fn init(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while rx.recv().await.is_ok() {
-            cx.update(|cx| {
-                let next = generation(cx).wrapping_add(1);
-                cx.set_global(ThemeGeneration(next));
-            });
+            cx.update(bump);
         }
     })
     .detach();
@@ -404,17 +406,18 @@ mod tests {
     }
 
     #[test]
-    fn case_insensitive_toml_extension_and_deterministic_sort() {
+    fn lowercase_toml_extension_matches_theme_discovery_and_sorts() {
         let root = TempDir::new("case-sort");
-        std::fs::write(root.path().join("zeta.TOML"), "a = 1\n").unwrap();
+        std::fs::write(root.path().join("zeta.toml"), "a = 1\n").unwrap();
         std::fs::write(root.path().join("alpha.toml"), "b = 2\n").unwrap();
-        std::fs::write(root.path().join("mid.Toml"), "c = 3\n").unwrap();
+        std::fs::write(root.path().join("upper.TOML"), "c = 3\n").unwrap();
+        std::fs::write(root.path().join("mixed.Toml"), "d = 4\n").unwrap();
 
         let names: Vec<String> = themes_dir_fingerprint(root.path())
             .into_iter()
             .map(|s| s.file_name)
             .collect();
-        assert_eq!(names, vec!["alpha.toml", "mid.Toml", "zeta.TOML"]);
+        assert_eq!(names, vec!["alpha.toml", "zeta.toml"]);
     }
 
     #[test]

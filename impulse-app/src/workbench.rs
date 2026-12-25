@@ -188,6 +188,9 @@ pub struct Workbench {
     theme_id: String,
     /// Last custom-theme watcher generation applied to this window.
     theme_generation: u64,
+    /// Last broken-theme toast shown (`(theme_id, message)`), so unrelated
+    /// edits in the user themes folder don't re-stack identical warnings.
+    last_theme_problem: Option<(String, String)>,
     /// The Increase Contrast the palette was made with.
     contrast: bool,
     /// The settings the tabs were last styled with (`apply_settings`).
@@ -257,7 +260,7 @@ impl Workbench {
         cx.defer_in(window, |workbench, window, cx| {
             workbench.request_trust(workbench.active, window, cx);
             let theme = workbench.theme_id.clone();
-            workbench.report_theme_problem(&theme, window, cx);
+            workbench.report_theme_problem(&theme, false, window, cx);
         });
         workbench.start_task_monitor(window, cx);
         workbench.start_port_scan(window, cx);
@@ -381,6 +384,7 @@ impl Workbench {
             theme_preview: None,
             theme_id,
             theme_generation,
+            last_theme_problem: None,
             contrast,
             styled: settings.clone(),
             command_palette: {
@@ -510,12 +514,22 @@ impl Workbench {
     fn report_theme_problem(
         &mut self,
         theme_id: &str,
+        same_theme_reload: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((path, message)) = impulse_kit::theme::load_problem(theme_id) else {
+            self.last_theme_problem = None;
             return;
         };
+        if !should_report_theme_problem(
+            &mut self.last_theme_problem,
+            theme_id,
+            &message,
+            same_theme_reload,
+        ) {
+            return;
+        }
         let file = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -569,11 +583,16 @@ impl Workbench {
             return;
         }
         if theme_id != self.theme_id || contrast != self.contrast || generation_changed {
+            let theme_changed = theme_id != self.theme_id;
+            if theme_changed {
+                self.last_theme_problem = None;
+            }
             if self.theme_preview.is_none()
-                && (theme_id != self.theme_id || generation_changed)
+                && (theme_changed || generation_changed)
                 && window.is_window_active()
             {
-                self.report_theme_problem(&theme_id, window, cx);
+                let same_theme_reload = !theme_changed && generation_changed;
+                self.report_theme_problem(&theme_id, same_theme_reload, window, cx);
             }
             self.theme_id = theme_id.clone();
             self.theme_generation = theme_generation;
@@ -673,8 +692,9 @@ impl Workbench {
         let system_is_light = crate::display_options::system_is_light(cx);
         self.theme_preview = None;
         self.theme_override = None;
+        self.last_theme_problem = None;
         if already_showing && window.is_window_active() {
-            self.report_theme_problem(&theme_id, window, cx);
+            self.report_theme_problem(&theme_id, false, window, cx);
         }
         SettingsStore::update(cx, |s| {
             apply_theme_selection(s, theme_id, chosen_is_light, system_is_light);
@@ -2197,10 +2217,52 @@ pub(crate) fn apply_toggle_light_dark(
     settings.color_scheme = target;
 }
 
+/// Deduplicate identical broken-theme warning toasts across same-theme
+/// hot-reload bumps while still reporting new errors or theme switches.
+fn should_report_theme_problem(
+    last: &mut Option<(String, String)>,
+    theme_id: &str,
+    message: &str,
+    same_theme_reload: bool,
+) -> bool {
+    let key = (theme_id.to_string(), message.to_string());
+    if same_theme_reload && last.as_ref() == Some(&key) {
+        return false;
+    }
+    *last = Some(key);
+    true
+}
+
 #[cfg(test)]
 mod theme_tests {
     use super::*;
     use impulse_kit::settings::Settings;
+
+    #[test]
+    fn duplicate_theme_problem_suppressed_only_on_same_theme_reload() {
+        let mut last = None;
+        assert!(should_report_theme_problem(
+            &mut last, "custom", "bad toml", false
+        ));
+        // Unrelated reload with identical error for the same theme does not re-toast.
+        assert!(!should_report_theme_problem(
+            &mut last, "custom", "bad toml", true
+        ));
+        // A different error message on the same theme does re-toast.
+        assert!(should_report_theme_problem(
+            &mut last,
+            "custom",
+            "missing accent",
+            true
+        ));
+        // Switching/re-committing (`same_theme_reload == false`) always reports.
+        assert!(should_report_theme_problem(
+            &mut last,
+            "custom",
+            "missing accent",
+            false
+        ));
+    }
 
     #[test]
     fn toggle_light_dark_flips_polarity_and_exits_system_mode() {

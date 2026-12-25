@@ -499,7 +499,7 @@ You can also edit `appearance_mode`, `color_scheme`, `dark_color_scheme`, or `li
 | Flexoki Light        | `flexoki-light`        | light   |
 | Modus Operandi       | `modus-operandi`       | light   |
 
-The menu lists them in this order. A theme's variant also sets the window's light or dark appearance.
+The Appearance studio and `theme:` palette list them in this order. A theme's variant also sets the window's light or dark appearance.
 
 The 13 light themes switch the whole window, chrome included, to a light appearance. Here is Harbor:
 

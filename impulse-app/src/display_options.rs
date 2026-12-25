@@ -262,19 +262,19 @@ fn follow(seen: Options, changed: async_channel::Sender<Options>) {
             let Ok(mut child) = command.spawn() else {
                 return;
             };
-            let Some(stdout) = child.stdout.take() else {
-                return;
-            };
-            // "high-contrast: true"
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                let on = line.rsplit(':').next().map(str::trim) == Some("true");
-                if !update_bit(&shared, bit, on != inverted, &changed) {
-                    break;
+            if let Some(stdout) = child.stdout.take() {
+                // "high-contrast: true"
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let on = line.rsplit(':').next().map(str::trim) == Some("true");
+                    if !update_bit(&shared, bit, on != inverted, &changed) {
+                        break;
+                    }
                 }
             }
+            let _ = child.kill();
             let _ = child.wait();
         });
     }
@@ -289,21 +289,21 @@ fn follow(seen: Options, changed: async_channel::Sender<Options>) {
             let Ok(mut child) = command.spawn() else {
                 return;
             };
-            let Some(stdout) = child.stdout.take() else {
-                return;
-            };
-            // "color-scheme: 'prefer-dark'"
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                let Some(is_light) = parse_gsettings_color_scheme(&line) else {
-                    continue;
-                };
-                if !update_bit(&shared, BIT_SYSTEM_IS_LIGHT, is_light, &changed) {
-                    break;
+            if let Some(stdout) = child.stdout.take() {
+                // "color-scheme: 'prefer-dark'"
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Some(is_light) = parse_gsettings_color_scheme(&line) else {
+                        continue;
+                    };
+                    if !update_bit(&shared, BIT_SYSTEM_IS_LIGHT, is_light, &changed) {
+                        break;
+                    }
                 }
             }
+            let _ = child.kill();
             let _ = child.wait();
         });
     }
@@ -325,29 +325,30 @@ fn follow(seen: Options, changed: async_channel::Sender<Options>) {
             let Ok(mut child) = command.spawn() else {
                 return;
             };
-            let Some(stdout) = child.stdout.take() else {
-                return;
-            };
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                let Some(setting) = parse_portal_setting_changed(&line) else {
-                    continue;
-                };
-                let keep_going = match setting {
-                    PortalSetting::ColorScheme(scheme) => {
-                        let is_light = scheme.or_else(read_gsettings_color_scheme).unwrap_or(false);
-                        update_bit(&shared, BIT_SYSTEM_IS_LIGHT, is_light, &changed)
+            if let Some(stdout) = child.stdout.take() {
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Some(setting) = parse_portal_setting_changed(&line) else {
+                        continue;
+                    };
+                    let keep_going = match setting {
+                        PortalSetting::ColorScheme(scheme) => {
+                            let is_light =
+                                scheme.or_else(read_gsettings_color_scheme).unwrap_or(false);
+                            update_bit(&shared, BIT_SYSTEM_IS_LIGHT, is_light, &changed)
+                        }
+                        PortalSetting::Contrast(high) => {
+                            update_bit(&shared, BIT_INCREASE_CONTRAST, high, &changed)
+                        }
+                    };
+                    if !keep_going {
+                        break;
                     }
-                    PortalSetting::Contrast(high) => {
-                        update_bit(&shared, BIT_INCREASE_CONTRAST, high, &changed)
-                    }
-                };
-                if !keep_going {
-                    break;
                 }
             }
+            let _ = child.kill();
             let _ = child.wait();
         });
     }
@@ -540,6 +541,8 @@ fn read_portal_raw(key: &str) -> Option<String> {
         .args([
             "call",
             "--session",
+            "--timeout",
+            "1",
             "--dest",
             "org.freedesktop.portal.Desktop",
             "--object-path",
@@ -598,7 +601,9 @@ fn read() -> Option<Options> {
         None
     };
 
-    let portal_contrast = if gsettings_contrast.is_none() {
+    // If the first portal query failed or timed out, skip the second so startup
+    // pays at most one 1s D-Bus timeout.
+    let portal_contrast = if gsettings_contrast.is_none() && portal_scheme_raw.is_some() {
         read_portal_raw("contrast")
             .as_deref()
             .and_then(parse_portal_contrast)

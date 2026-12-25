@@ -1071,7 +1071,7 @@ pub fn theme_from_json(json: &str) -> Result<ResolvedTheme, String> {
 // ---------------------------------------------------------------------------
 
 /// Normalize theme name variants (underscore, no-separator) to canonical kebab-case ID.
-fn normalize_theme_id(name: &str) -> String {
+pub fn normalize_theme_id(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     // Handle common alternative formats: underscores, no separators
     match lower.as_str() {

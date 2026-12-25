@@ -479,6 +479,21 @@ impl SettingsView {
         }
     }
 
+    /// Look up a cached theme entry by id or alias without touching disk.
+    fn cached_theme(&self, id: &str) -> Option<&ThemeEntry> {
+        let normalized = impulse_kit::theme::normalize_theme_id(id);
+        self.themes.iter().find(|t| t.id == normalized)
+    }
+
+    /// Resolve a theme from the in-memory cache (`self.themes`), falling back
+    /// to cached Nord or `self.active_theme` with zero disk I/O during render.
+    fn resolve_cached(&self, id: &str) -> &ResolvedTheme {
+        self.cached_theme(id)
+            .or_else(|| self.cached_theme("nord"))
+            .map(|e| &e.resolved)
+            .unwrap_or(&self.active_theme)
+    }
+
     /// Reload built-in and user themes from disk, refreshing the cached list,
     /// active theme snapshot, and every theme dropdown's choices.
     fn reload_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1326,7 +1341,13 @@ impl SettingsView {
                     .get(key)
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default();
-                let title = choice_title(item, &current);
+                let title = if matches!(control, Control::Theme) {
+                    self.cached_theme(&current)
+                        .map(|e| e.resolved.name.clone())
+                        .unwrap_or_else(|| current.clone())
+                } else {
+                    choice_title(item, &current)
+                };
                 let run = gpui_kit::TextRun {
                     len: title.len(),
                     font: gpui_kit::font(crate::workbench::UI_FONT),
@@ -1340,12 +1361,12 @@ impl SettingsView {
                     .shape_line(title.into(), px(13.), &[run], None)
                     .width;
                 if matches!(control, Control::Theme) {
-                    let resolved = impulse_kit::theme::get_theme(&current);
+                    let resolved = self.resolve_cached(&current);
                     return div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(swatch_chip(&resolved))
+                        .child(swatch_chip(resolved))
                         .child(
                             popup_frame(p).w(width + px(40.)).max_w(px(180.)).child(
                                 popup(state)
@@ -1417,10 +1438,10 @@ impl SettingsView {
         } else {
             settings.color_scheme.as_str()
         };
-        let target_resolved = impulse_kit::theme::get_theme(target_setting);
+        let target_entry = self.cached_theme(target_setting);
+        let target_resolved = self.resolve_cached(target_setting);
         let target_id = target_resolved.id.as_str();
 
-        let target_entry = self.themes.iter().find(|t| t.id == target_id);
         let hovered_entry = self
             .hovered_theme
             .as_deref()
@@ -1429,7 +1450,7 @@ impl SettingsView {
 
         let (specimen_theme, specimen_custom) = match hovered_entry.or(target_entry) {
             Some(entry) => (&entry.resolved, entry.is_custom),
-            None => (&target_resolved, false),
+            None => (target_resolved, false),
         };
 
         let has_custom = self.themes.iter().any(|t| t.is_custom);
@@ -1514,9 +1535,9 @@ impl SettingsView {
                                 false,
                                 p,
                             )
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.reload_themes(window, cx)),
-                            ),
+                            .on_click(|_, _, cx| {
+                                crate::theme_watch::bump(cx);
+                            }),
                         ),
                 ),
         );
@@ -1587,8 +1608,8 @@ impl SettingsView {
         );
 
         if is_system_mode {
-            let dark_theme = impulse_kit::theme::get_theme(&settings.dark_color_scheme);
-            let light_theme = impulse_kit::theme::get_theme(&settings.light_color_scheme);
+            let dark_theme = self.resolve_cached(&settings.dark_color_scheme);
+            let light_theme = self.resolve_cached(&settings.light_color_scheme);
             let slot_card = |id: &'static str,
                              label: &'static str,
                              slot: AppearanceSlot,
@@ -1693,14 +1714,14 @@ impl SettingsView {
                         "appearance-slot-dark",
                         "Dark Theme",
                         AppearanceSlot::Dark,
-                        &dark_theme,
+                        dark_theme,
                         !system_is_light,
                     ))
                     .child(slot_card(
                         "appearance-slot-light",
                         "Light Theme",
                         AppearanceSlot::Light,
-                        &light_theme,
+                        light_theme,
                         system_is_light,
                     )),
             );

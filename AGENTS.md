@@ -158,8 +158,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           Workbench::settings_banner while it doesn't
                           load), Increase Contrast, Reduce Motion and OS
                           light/dark appearance (display_options.rs:
-                          IncreaseContrast, ReduceMotion and SystemAppearance
-                          from macOS NSWorkspace/NSUserDefaults or Linux XDG
+                          IncreaseContrast, SystemAppearance and
+                          reduce_motion() from macOS
+                          NSWorkspace/NSUserDefaults or Linux XDG
                           Desktop Portal org.freedesktop.appearance
                           color-scheme & contrast with GNOME gsettings fallback,
                           followed while running; sync_window_appearance aligns
