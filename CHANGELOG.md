@@ -4,15 +4,20 @@ All notable changes to Impulse are documented in this file.
 
 ## Unreleased
 
-Agent Activity and the titlebar's Agents menu are one thing now.
+A major upgrade to themes and appearance, unified Agent Activity and Agents menu, hook-driven agent lifecycle tooling, and GPU rendering performance.
 
 ### Improvements
 
-- **An Agents button that says what matters**: it's always in the titlebar, with "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
+- **39 built-in themes and Appearance Studio**: expanded from 19 to 39 built-in dark and light themes (all checked against WCAG AA in perceptual OKLCH space) and replaced the Settings theme dropdown with an **Appearance** studio featuring **Manual** and **Follow System** modes, **Dark Theme** / **Light Theme** slot cards, a live syntax and ANSI specimen preview, a filterable swatch pill grid (`All` / `Dark` / `Light` / `Custom`), and **Open Themes Folder** / **Reload Themes** buttons.
+- **Live theme preview, automatic OS appearance, and hot-reload**: added `theme:` (**Select Theme…**) in the command palette with live window-wide preview on arrow navigation, a **Toggle Light / Dark** command, live OS light/dark appearance following (`appearance_mode = "system"` on macOS and Linux via XDG Desktop Portal / GNOME gsettings), and automatic hot-reload of custom `.toml` themes in your user themes folder.
+- **Terminal Mode 2031 (`CSI ? 997`) color-scheme reporting**: terminals now answer `CSI ? 996 n` / `DECRQM` `CSI ? 2031 $ p` and emit live `CSI ? 997 ; 1 n` (dark) / `CSI ? 997 ; 2 n` (light) notifications when Impulse changes polarity, so TUI tools like Neovim, Helix, and Claude Code switch themes in lockstep.
+- **An Agents button that says what matters**: always in the titlebar, with "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
 - **Agent Activity over the whole window**: the button beside it, or ⇧⌘A (Ctrl+Alt+A on Linux), shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
-- **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks, does or said (without its Markdown marks) and have one main action; the rest is in a detail pane with what the agent asks or its last message in full ("Previous message" while it works on the next turn), its Markdown formatted and any HTML in it shown as typed, the files its last turn changed and its messages.
+- **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks, does or said (without its Markdown marks) and have one main action; the rest is in a detail pane with what the agent asks or its last message in full ("Previous message" while it works on the next turn), its Markdown formatted (with hover URL tooltips and a vertical scrollbar) and any HTML in it shown as typed, the files its last turn changed, and its messages.
 - **Answer goes to the question**: a blocked agent says what it asks in its row, and **Answer** (A) takes you to its terminal with the keyboard there, from the menu as well.
 - **Clear messages**: hides finished messages, also after a restart, without deleting replies agents may still read. Replies saved for archived tasks are hidden by themselves; Z shows everything.
+- **Hook-driven lifecycle notifications and MCP event tools**: parent agents now receive automatic lifecycle notes (`agent_task_notifications`) when child tasks finish silently, fail, ask for permission, reach Ready to finish, or exit, backed by a 500-event ring buffer, `last-turn.json` persistence, Claude Code `PermissionRequest` / `SessionEnd` hooks, symmetric `followers ∪ WaitGraph` cycle detection, and the new `subscribe_task` / `poll_agent_events` MCP tools (`impulse tasks subscribe` and `impulse tasks events`).
+- **GPU rendering and power optimizations**: replaced per-frame path tessellation for progress rings and terminal rounded box-drawing corners with device-pixel-snapped quads and rotated SVG atlas sprites, scoped terminal chrome invalidation to only affected parts, gated Linux AccessKit de-caching on screen-reader status (failing open when probes are unavailable), and unified spinner ticks onto a shared clock that pauses in background windows, when Reduce Motion is on, or when no working ring is visible.
 
 ### Changes
 
@@ -23,11 +28,11 @@ Agent Activity and the titlebar's Agents menu are one thing now.
 - "Needs you" means the same everywhere: blocked agents, requests, tasks ready to finish and messages held behind a draft. Agents that finished are counted apart.
 - A blocked agent's row says what it asks permission for, and the titlebar counts it.
 - The text of a request no longer runs under its buttons in a narrow window, and a message or a new task's brief shows on lines of its own beside its Send or Approve button.
-- A message sent from a composer to an agent that's asking something no longer presses Return, which could accept its highlighted choice.
+- A message sent from a composer to an agent that's asking something no longer pastes or presses Return over its highlighted choice, and keystrokes during a startup prompt no longer permanently block inter-agent messages once a turn begins.
 - A request's toast isn't shown while you're looking at the request, and toasts no longer cover Agent Activity's buttons.
 - In a narrow window the titlebar's search field is only its icon, so it no longer pushes the window's own buttons out on Linux.
 - On Linux, where Impulse draws the window's frame, a signature's popup at the window's right edge is no longer cut off, and a tall Workspaces section or New Task sheet keeps to the window's height.
-- Reviewing a turn still running no longer lists files that were untracked before it began as deleted.
+- Reviewing a turn still running no longer lists files that were untracked before it began as deleted, while preserving rename detection, staged `Added` status, and force-added ignored files.
 
 ## 1.9.0
 

@@ -22,7 +22,7 @@ The palette opens near the top of the window, already in the mode you asked for:
 | ⌃R in the input bar, the input bar's history button, or **Command History…** in a terminal's context menu               | Command history (`h:`)              |
 | **File ▸ New Task from Branch…**                                                                                        | Branches to open as tasks (`task:`) |
 
-Some palette commands also just open the palette in another mode: **Go to File…** (files), **Switch Tab…** (`t:`), **Search Text in Project…** (`%`), **Command History…** (`h:`), **Find a Setting…** (`set:`), **Go to Symbol in File…** (`@`), **Go to Symbol in Project…** (`#`) and **Run Project Action…** (`a:`).
+Some palette commands also just open the palette in another mode: **Go to File…** (files), **Switch Tab…** (`t:`), **Search Text in Project…** (`%`), **Command History…** (`h:`), **Select Theme…** (`theme:`), **Find a Setting…** (`set:`), **Go to Symbol in File…** (`@`), **Go to Symbol in Project…** (`#`) and **Run Project Action…** (`a:`).
 
 Whichever way you open it, you can change modes by editing the prefix: delete the `>` to search files, or type `b:` in its place to switch branches.
 
@@ -56,8 +56,9 @@ Matched letters in result titles are highlighted in the accent color.
 | `b:`    | [Branches](#branches-b)                            | Switches to the branch, or creates it    |
 | `h:`    | [Command history](#command-history-h)              | Puts the command in the input bar        |
 | `task:` | [Branches as tasks](#branches-as-tasks-task)       | Opens the branch as a new task           |
-| `a:`    | [Project actions](#project-actions-a)              | Runs the action                          |
-| `set:`  | [Settings](#settings-set)                          | Opens Settings at that setting           |
+| `a:`     | [Project actions](#project-actions-a)              | Runs the action                          |
+| `theme:` | [Themes](#themes-theme)                            | Applies the theme (live preview as you browse) |
+| `set:`   | [Settings](#settings-set)                          | Opens Settings at that setting           |
 | `?`     | [Help](#help-)                                     | Switches to the chosen mode              |
 
 ## Files (no prefix)
@@ -199,6 +200,16 @@ When every branch is already checked out somewhere, the list says "No branches t
 - The last row, **Edit project actions…** (or **Add project actions…** when there are none), opens [Project Setup](project-config.md#project-setup) at its Actions.
 
 See [Project configuration](project-config.md) for the file format.
+
+## Themes (`theme:`)
+
+`theme:` lists every built-in and custom theme with a live preview across the whole window as you move through the list with ↑ and ↓.
+
+- Each row shows the theme's color swatch, name, dark or light variant, and `custom` when it comes from your user themes folder.
+- ↩ applies the highlighted theme (in **Follow System** mode, picking a theme with the current OS polarity updates that slot; picking the opposite polarity switches to **Manual** mode).
+- Esc closes the palette and puts back the theme you started with.
+
+See [Settings and themes](settings-and-themes.md#themes) for the Appearance studio, automatic OS appearance following and custom `.toml` themes.
 
 ## Settings (`set:`)
 

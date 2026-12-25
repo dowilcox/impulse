@@ -36,10 +36,10 @@ The app is written in Rust on [GPUI](https://www.gpui.rs/), drawn on the GPU (Me
 - Workspaces in the sidebar: one per folder, each with its own tabs, with worktrees of the same repository grouped together, plus a Scratch workspace for terminals that don't belong to a project
 - Tabs in the titlebar (or listed in the sidebar) and split panes of any surface; a file tree with git status
 - Session restore of every window's workspaces, layouts and terminal output
-- Fuzzy command palette with modes: files, `>` commands, `:` line, `%` text, `@`/`#` symbols, `t:` tabs, `w:` workspaces, `b:` branches, `h:` history, `task:` branches as tasks, `a:` project actions, `set:` settings (`?` lists them all)
+- Fuzzy command palette with modes: files, `>` commands, `:` line, `%` text, `@`/`#` symbols, `t:` tabs, `w:` workspaces, `b:` branches, `h:` history, `task:` branches as tasks, `a:` project actions, `theme:` themes with live preview, `set:` settings (`?` lists them all)
 - Project actions and worktree setup from `.impulse/project.toml`; the `impulse` command-line tool, which also lets Impulse be your `$EDITOR`
 - An optional quick terminal on a global shortcut; ⇧⌘T reopens a closed tab (or ⌘Z right after closing it)
-- 19 built-in themes plus user themes; Settings and Keyboard Shortcuts as searchable tabs
+- 39 built-in themes plus hot-reloading user themes, automatic OS light/dark appearance following, and terminal Mode 2031 color-scheme reporting; Settings and Keyboard Shortcuts as searchable tabs
 - Workspace trust: language servers, formatters on save and background fetch only run in folders you trust
 
 **Terminal**
@@ -51,7 +51,7 @@ The app is written in Rust on [GPUI](https://www.gpui.rs/), drawn on the GPU (Me
 
 **Coding agents**
 
-- Recognizes Claude Code, Codex, Gemini CLI, Aider, opencode, Pi, Oh My Pi, Antigravity, Amp, Copilot CLI, Cursor Agent, Goose, Qwen Code and Crush in its terminals, and shows when each is working or waiting for you (⇧⌘U jumps to the next one that needs you)
+- Recognizes Claude Code, Codex, Gemini CLI, Aider, opencode, Pi, Oh My Pi, Antigravity, Amp, Copilot CLI, Cursor Agent, Goose, Qwen Code and Crush in its terminals, with a titlebar Agents menu and window-wide Agent Activity view (⇧⌘A) showing what each agent asks or last said, its changes and its messages (⇧⌘U jumps to the next one that needs you)
 - Checkpoints every agent turn so you can review it, restore files from before it, or send review comments back
 - A composer (⌘I), a toolbelt, and "send to agent" for code, files and command output
 - Task worktrees for parallel work; hooks and resume after a restart for Claude Code, Codex, opencode, Pi, Oh My Pi and Antigravity

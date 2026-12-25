@@ -1,6 +1,6 @@
 // Impulse homepage: interactive signal grid canvas, Option B real-app micro-reel
 // showcase with chapter bar & 3D tilt, pointer-tracking spotlight bento cards,
-// before/after theme scrubber, 19-theme explorer, lightbox zoom, and OS install tabs.
+// before/after theme scrubber, theme explorer, lightbox zoom, and OS install tabs.
 (() => {
   "use strict";
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -416,7 +416,7 @@
     syncSplit();
   }
 
-  // ── Live 19-Theme Palette Explorer ───────────────────────────────────
+  // ── Live Theme Palette Explorer ──────────────────────────────────────
   const themes = Array.isArray(window.IMPULSE_THEMES) ? window.IMPULSE_THEMES : [];
   const swatchesEl = document.querySelector("[data-theme-swatches]");
   const specimen = document.querySelector("[data-theme-specimen]");
