@@ -614,7 +614,12 @@ pub fn truncate_cleanly(text: &str, max_chars: usize) -> String {
     };
     let head = &trimmed[..byte_limit];
     // Prefer breaking at a nearby newline or space in the last ~15% of the slice.
-    let min_break = byte_limit.saturating_sub(byte_limit / 6);
+    // Snap `min_break` forward to a UTF-8 character boundary so multi-byte
+    // codepoints never panic on `head[min_break..]`.
+    let mut min_break = byte_limit.saturating_sub(byte_limit / 6);
+    while min_break < byte_limit && !head.is_char_boundary(min_break) {
+        min_break += 1;
+    }
     let cut = head[min_break..]
         .rfind('\n')
         .or_else(|| head[min_break..].rfind(' '))
@@ -906,9 +911,34 @@ mod tests {
     #[test]
     fn truncate_cleanly_preserves_utf8_and_word_boundaries() {
         assert_eq!(truncate_cleanly("short message", 100), "short message");
+        assert_eq!(truncate_cleanly("", 0), "");
+        assert_eq!(truncate_cleanly("non-empty", 0), "…");
         let long = format!("{} {}", "alpha".repeat(10), "beta".repeat(10));
         let cut = truncate_cleanly(&long, 55);
         assert!(cut.ends_with('…'));
         assert!(cut.chars().count() <= 56);
+
+        // Multi-byte 4-byte emoji and 3-byte punctuation (`—`, `…`, `→`) never
+        // slice mid-codepoint regardless of `max_chars`.
+        assert_eq!(
+            truncate_cleanly(&"😀".repeat(6), 5),
+            format!("{}…", "😀".repeat(5))
+        );
+        let emojis = "😀".repeat(20);
+        for limit in 0..=25 {
+            let out = truncate_cleanly(&emojis, limit);
+            if limit < 20 {
+                assert!(out.ends_with('…'));
+                assert!(out.chars().count() <= limit + 1);
+            } else {
+                assert_eq!(out, emojis);
+            }
+        }
+        let mixed = "a—b…c→d ".repeat(50);
+        for limit in 0..=60 {
+            let out = truncate_cleanly(&mixed, limit);
+            assert!(out.ends_with('…'));
+            assert!(out.chars().count() <= limit + 1);
+        }
     }
 }

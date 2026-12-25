@@ -1778,7 +1778,10 @@ fn apply_hook(
             t.agent
                 .pending_hook_notes
                 .retain(|(conv, _)| conv.is_some());
-            if t.agent.machine.state() == AgentState::Working {
+            if matches!(
+                t.agent.machine.state(),
+                AgentState::Working | AgentState::NeedsInput
+            ) {
                 t.agent.turn_origin = origin;
                 t.agent.messaged_folders_this_turn.clear();
                 t.agent.called_finish_this_turn = false;

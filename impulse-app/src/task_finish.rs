@@ -1076,8 +1076,15 @@ impl Workbench {
             return;
         };
         crate::agent_messages::bump_activity();
-        crate::agent_messages::notify_followers_finish_outcome(&info, requester_terminal, cx);
-        gpui_kit::App::defer(cx, crate::badge::update);
+        let info_for_followers = info.clone();
+        gpui_kit::App::defer(cx, move |cx| {
+            crate::agent_messages::notify_followers_finish_outcome(
+                &info_for_followers,
+                requester_terminal,
+                cx,
+            );
+            crate::badge::update(cx);
+        });
         cx.notify();
         let review_workbench = cx.entity().downgrade();
         let review_view = view.clone();

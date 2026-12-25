@@ -390,13 +390,13 @@ fn follow_created(
     has_brief: bool,
     terminal: Option<&Entity<TerminalView>>,
     workbench: &mut Workbench,
-    cx: &mut App,
+    cx: &mut Context<Workbench>,
 ) {
     let Some(Outcome::Created { path, branch }) = heard else {
         return;
     };
     if let Some(terminal) = terminal {
-        follow_task(path, terminal, cx);
+        follow_task(path, terminal, Some((cx.entity_id(), workbench)), cx);
     }
     let canonical = task_registry::canonical(path);
     if launched_agent && has_brief {
@@ -1781,7 +1781,13 @@ impl Workbench {
                         .all_surfaces()
                         .filter_map(Surface::terminal)
                         .any(|t| t.entity_id() == terminal.entity_id());
-                    !inside && follow_task_for_finish(&root, terminal, cx)
+                    !inside
+                        && follow_task_for_finish(
+                            &root,
+                            terminal,
+                            Some((cx.entity_id(), workbench)),
+                            cx,
+                        )
                 });
                 workbench.answer_when_finish_stops(view, name, told, reply, window, cx);
             },
@@ -1866,9 +1872,6 @@ impl Workbench {
                 Ok(None) => {}
             }
             loop {
-                if reply.is_closed() {
-                    return;
-                }
                 let stopped = view.read_with(cx, |v, _| {
                     (!v.is_running).then(|| {
                         finish_answer(&v.task_name(), v.is_already_merged(), v.resumes(), told, v.step_report())
@@ -1877,8 +1880,12 @@ impl Workbench {
                 match stopped {
                     Err(_) => return send(&reply, closed()),
                     Ok(Some((ok, text, answer))) => {
+                        let caller_gone = reply.is_closed();
                         if let Some(entity) = view.upgrade() {
                             let _ = workbench.update_in(cx, |workbench, window, cx| {
+                                if caller_gone {
+                                    entity.update(cx, |v, _| v.requester_terminal = None);
+                                }
                                 workbench.announce_finish_outcome(&entity, window, cx);
                             });
                         }

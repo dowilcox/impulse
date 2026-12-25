@@ -1069,16 +1069,18 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
                     TurnOrigin::AgentMessage(handed.sender.clone())
                 };
                 let handed_mode = handed.mode;
+                let pi_like = matches!(agent_id.as_str(), "pi" | "omp");
                 terminal.update(cx, |t, _| {
-                    if !busy || handed_mode == Mode::FollowUp {
-                        // Either idle or queued by the extension for the *next* turn;
+                    if !busy || (handed_mode == Mode::FollowUp && !pi_like) {
+                        // Either idle or queued by an extension that starts a distinct next turn;
                         // never overwrite a currently running turn's origin.
                         t.agent.next_turn_origin = Some(merge_turn_origin(
                             t.agent.next_turn_origin.take(),
                             incoming_origin,
                         ));
                     } else {
-                        // Mode::Steer folds into the currently running turn.
+                        // Mode::Steer (or Pi / Oh My Pi absorbing FollowUp while busy into the
+                        // current run before emitting a single Stop) folds into the running turn.
                         t.agent.turn_origin =
                             merge_turn_origin(Some(t.agent.turn_origin.clone()), incoming_origin);
                     }
@@ -1693,8 +1695,13 @@ pub(crate) fn inbox(
 /// `folder` (all events enabled by default). False when no agent runs there or
 /// when `terminal` is in `folder` itself (children never follow themselves or
 /// create cycles).
-pub(crate) fn follow_task(folder: &str, terminal: &Entity<TerminalView>, cx: &App) -> bool {
-    follow_task_with_mask(folder, terminal, FollowerEventMask::all(), cx).is_ok()
+pub(crate) fn follow_task(
+    folder: &str,
+    terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> bool {
+    follow_task_with_mask(folder, terminal, FollowerEventMask::all(), current, cx).is_ok()
 }
 
 /// Subscribe `terminal` for `finish_task` without clobbering an existing
@@ -1703,6 +1710,7 @@ pub(crate) fn follow_task(folder: &str, terminal: &Entity<TerminalView>, cx: &Ap
 pub(crate) fn follow_task_for_finish(
     folder: &str,
     terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
     cx: &App,
 ) -> bool {
     let pane = terminal.read(cx).agent.id.clone();
@@ -1719,7 +1727,7 @@ pub(crate) fn follow_task_for_finish(
         Some(prev) => prev.union(finish_mask),
         None => FollowerEventMask::all(),
     };
-    follow_task_with_mask(&target, terminal, wanted, cx).is_ok()
+    follow_task_with_mask(&target, terminal, wanted, current, cx).is_ok()
 }
 
 /// Normalize a folder (which may be a subdirectory `cwd` inside a worktree or
@@ -1730,10 +1738,17 @@ fn normalize_workspace_folder(folder: &str) -> String {
         .unwrap_or_else(|| task_registry::canonical(folder))
 }
 
-fn terminal_workspace_folder(terminal: &Entity<TerminalView>, cx: &App) -> String {
+fn terminal_workspace_folder(
+    terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> String {
     let wanted = terminal.entity_id();
     for (workbench, _) in crate::session::workbenches(cx) {
-        let workbench = workbench.read(cx);
+        let workbench = match current {
+            Some((id, current)) if id == workbench.entity_id() => current,
+            _ => workbench.read(cx),
+        };
         for workspace in &workbench.workspaces {
             if workspace.kind == Kind::Folder
                 && workspace
@@ -1751,10 +1766,13 @@ fn terminal_workspace_folder(terminal: &Entity<TerminalView>, cx: &App) -> Strin
         .unwrap_or_else(|| task_registry::canonical(&cwd))
 }
 
-fn all_pane_folders(cx: &App) -> HashMap<String, String> {
+fn all_pane_folders(current: Option<(EntityId, &Workbench)>, cx: &App) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for (workbench, _) in crate::session::workbenches(cx) {
-        let workbench = workbench.read(cx);
+        let workbench = match current {
+            Some((id, current)) if id == workbench.entity_id() => current,
+            _ => workbench.read(cx),
+        };
         for workspace in &workbench.workspaces {
             if workspace.kind != Kind::Folder {
                 continue;
@@ -1772,6 +1790,7 @@ pub(crate) fn follow_task_with_mask(
     folder: &str,
     terminal: &Entity<TerminalView>,
     mask: FollowerEventMask,
+    current: Option<(EntityId, &Workbench)>,
     cx: &App,
 ) -> Result<FollowerEventMask, String> {
     let tracker = &terminal.read(cx).agent;
@@ -1779,13 +1798,13 @@ pub(crate) fn follow_task_with_mask(
         return Err("No coding agent is running in this terminal.".into());
     }
     let pane = tracker.id.clone();
-    let follower_folder = terminal_workspace_folder(terminal, cx);
+    let follower_folder = terminal_workspace_folder(terminal, current, cx);
     let target_folder = task_registry::canonical(folder);
-    let target_panes: Vec<String> = agents_at(&target_folder, None, cx)
+    let target_panes: Vec<String> = agents_at(&target_folder, current, cx)
         .into_iter()
         .map(|a| a.pane)
         .collect();
-    let pane_folders = all_pane_folders(cx);
+    let pane_folders = all_pane_folders(current, cx);
 
     let cycle = with(|s| {
         let existing: Vec<FollowerEdge> = s
@@ -2837,7 +2856,7 @@ impl Workbench {
                         "No coding agent is running in this terminal to receive lifecycle notes.",
                     );
                 }
-                let follower_folder = terminal_workspace_folder(&terminal, cx);
+                let follower_folder = terminal_workspace_folder(&terminal, None, cx);
                 if unsubscribe {
                     let remaining = with(|s| {
                         let mut kept_mask = FollowerEventMask::none();
@@ -2872,7 +2891,7 @@ impl Workbench {
                     return send(&reply, ControlResponse::answer(&answer, answer.text(), json));
                 }
 
-                match follow_task_with_mask(&resolved.folder, &terminal, mask, cx) {
+                match follow_task_with_mask(&resolved.folder, &terminal, mask, None, cx) {
                     Ok(effective) => {
                         let note = (!notifications_enabled(cx)).then(|| {
                             "Note: agent_task_notifications is currently \"off\" in Settings, so automatic lifecycle notes are muted until re-enabled.".to_string()
@@ -3028,9 +3047,11 @@ fn notifications_enabled(cx: &App) -> bool {
 }
 
 /// Append a structured lifecycle event to `Store::event_log` and wake any
-/// waiting `poll_agent_events` / `wait_for_task` callers.
+/// waiting `poll_agent_events` / `wait_for_task` callers and open
+/// `AgentActivityView` tabs (without busting `Workbench::sync_chrome`).
 pub(crate) fn record_lifecycle_event(event: NewLifecycleEvent) -> u64 {
     let cursor = with(|s| s.event_log.push(event));
+    bump_subagent_activity();
     notify_lifecycle_watchers();
     cursor
 }
@@ -3173,8 +3194,14 @@ fn resolve_live_followers(child_folder: &str, cx: &App) -> Vec<(FollowerEntry, S
     }
     let agents = agents_at(&parent_folder, None, cx);
     if let [only] = agents.as_slice() {
-        if follow_task_with_mask(&child_folder, &only.terminal, FollowerEventMask::all(), cx)
-            .is_ok()
+        if follow_task_with_mask(
+            &child_folder,
+            &only.terminal,
+            FollowerEventMask::all(),
+            None,
+            cx,
+        )
+        .is_ok()
         {
             live.push((
                 FollowerEntry {
@@ -3335,7 +3362,7 @@ pub(crate) fn deliver_async_reply_notices(notices: Vec<AsyncReplyNotice>, cx: &m
         };
         let raw_reply = notice.reply.describe(&notice.target_agent);
         let clipped = truncate_cleanly(&raw_reply, LIFECYCLE_NOTE_MESSAGE_LIMIT);
-        let truncated_hint = if clipped.len() < raw_reply.trim().len() {
+        let truncated_hint = if raw_reply.trim().chars().count() > LIFECYCLE_NOTE_MESSAGE_LIMIT {
             "\n\n(Truncated; call get_task_reply for the full reply.)"
         } else {
             ""
@@ -4434,6 +4461,8 @@ mod tests {
             "clear_task_starting wakes lifecycle watchers"
         );
 
+        let activity_rx = subscribe_activity();
+        let (chrome_before, sub_before) = activity_view_revision();
         let cursor = record_lifecycle_event(NewLifecycleEvent::new(
             AgentEventKind::TurnFinished,
             Some("/repo".into()),
@@ -4445,5 +4474,15 @@ mod tests {
             rx.try_recv().is_ok(),
             "record_lifecycle_event wakes lifecycle watchers"
         );
+        assert!(
+            activity_rx.try_recv().is_ok(),
+            "record_lifecycle_event wakes open AgentActivityView subscribers"
+        );
+        let (chrome_after, sub_after) = activity_view_revision();
+        assert_eq!(
+            chrome_after, chrome_before,
+            "record_lifecycle_event must not bust Workbench::sync_chrome"
+        );
+        assert!(sub_after > sub_before);
     }
 }
