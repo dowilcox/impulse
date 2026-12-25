@@ -569,13 +569,19 @@ fn subagent_kind(subagent: &SubagentEntry) -> String {
     }
 }
 
-/// What an agent waits to have answered, else what it last said, whole.
+/// What an agent waits to have answered, else what it last said, whole:
+/// while it works, that's from the turn before.
 fn says(agent: &AgentEntry) -> Option<(&'static str, SharedString)> {
     if agent.need() == Some(AgentNeed::Blocked) {
         return Some(("Question", agent.question()?.into()));
     }
     let said = agent.last_message.clone()?;
-    (!said.trim().is_empty()).then_some(("Last message", said))
+    let title = if agent.state == AgentState::Working {
+        "Previous message"
+    } else {
+        "Last message"
+    };
+    (!said.trim().is_empty()).then_some((title, said))
 }
 
 fn body() -> Div {
@@ -649,7 +655,12 @@ mod tests {
         assert_eq!(says(&a), None);
         let long = format!("Fixed it.\n\n{}", "word ".repeat(400));
         a.last_message = Some(long.clone().into());
-        assert_eq!(says(&a), Some(("Last message", long.into())));
+        assert_eq!(says(&a), Some(("Last message", long.clone().into())));
+        a.state = AgentState::Idle;
+        assert_eq!(says(&a), Some(("Last message", long.clone().into())));
+        // At work on the next turn, it's the one before's.
+        a.state = AgentState::Working;
+        assert_eq!(says(&a), Some(("Previous message", long.into())));
 
         a.state = AgentState::NeedsInput;
         // Nothing said what it asks: no section, and not an old message.
