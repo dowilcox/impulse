@@ -1232,28 +1232,20 @@ impl TerminalView {
         }
     }
 
-    /// The shell waits at its prompt in the foreground, so a command typed
-    /// into it reaches the shell and not a running program (Swift's
-    /// `isAtPrompt`). Without shell integration commands aren't marked;
-    /// then the terminal's foreground process group tells.
-    /// What the workbench's chrome shows of this terminal (tab title and
-    /// glyphs, progress, status, folder, agent state), as one number: the
-    /// workbench redraws for a terminal it isn't showing only when this
-    /// changes, not for every line of output.
+    /// What the workbench's tab chrome shows of this terminal (tab title and
+    /// glyphs, progress, status, agent state, attention), as one number: the
+    /// workbench redraws tab chrome only when this changes, not for every line
+    /// of output, prompt/cwd change, or status message update.
     pub(crate) fn chrome_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.chrome_title().hash(&mut hasher);
-        self.cwd.hash(&mut hasher);
         self.takes_grid().hash(&mut hasher);
-        self.command_running.hash(&mut hasher);
-        self.at_prompt().hash(&mut hasher);
         hash_progress(&self.progress, &mut hasher);
         self.session_status.hash(&mut hasher);
         self.agent.agent.hash(&mut hasher);
         self.agent.machine.state().hash(&mut hasher);
         self.agent.needs_attention.hash(&mut hasher);
-        self.agent.status_message.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1394,7 +1386,9 @@ impl TerminalView {
                     };
                     changed |= shown_changed;
                     self.title = title;
-                    cx.emit(TerminalViewEvent::TitleChanged);
+                    if shown_changed {
+                        cx.emit(TerminalViewEvent::TitleChanged);
+                    }
                 }
                 TerminalEvent::ResetTitle => {
                     self.title.clear();

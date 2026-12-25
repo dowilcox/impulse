@@ -33,13 +33,19 @@ pub(crate) fn is_ours(window: &Window) -> bool {
 /// The part of the window that shows its content: without the shadow drawn
 /// around the frame when that's ours.
 pub(crate) fn visible(window: &Window) -> Bounds<Pixels> {
-    let (size, shadow) = (
+    visible_bounds(
         window.viewport_size(),
         gpui_kit::component::window_paddings(window),
-    );
+    )
+}
+
+fn visible_bounds(size: gpui_kit::Size<Pixels>, shadow: gpui_kit::Edges<Pixels>) -> Bounds<Pixels> {
     Bounds::from_corners(
         point(shadow.left, shadow.top),
-        point(size.width - shadow.right, size.height - shadow.bottom),
+        point(
+            (size.width - shadow.right).max(shadow.left),
+            (size.height - shadow.bottom).max(shadow.top),
+        ),
     )
 }
 
@@ -293,4 +299,34 @@ pub(crate) fn resize_edges(window: &Window) -> Option<AnyElement> {
         );
     }
     Some(layer.into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_bounds;
+    use gpui_kit::{point, px, size, Edges};
+
+    #[test]
+    fn visible_bounds_subtracts_shadow_and_never_inverts() {
+        let shadow = Edges::all(px(12.));
+
+        let normal = visible_bounds(size(px(800.), px(600.)), shadow);
+        assert_eq!(normal.origin, point(px(12.), px(12.)));
+        assert_eq!(normal.size, size(px(776.), px(576.)));
+
+        // Transient 0x0 viewport during window creation/minimize clamps to 0x0.
+        let collapsed = visible_bounds(size(px(0.), px(0.)), shadow);
+        assert_eq!(collapsed.origin, point(px(12.), px(12.)));
+        assert_eq!(collapsed.size, size(px(0.), px(0.)));
+
+        // Viewport narrower than horizontal shadows clamps width only.
+        let narrow = visible_bounds(size(px(10.), px(100.)), shadow);
+        assert_eq!(narrow.origin, point(px(12.), px(12.)));
+        assert_eq!(narrow.size, size(px(0.), px(76.)));
+
+        // Zero shadow passes through unchanged.
+        let unpadded = visible_bounds(size(px(0.), px(0.)), Edges::all(px(0.)));
+        assert_eq!(unpadded.origin, point(px(0.), px(0.)));
+        assert_eq!(unpadded.size, size(px(0.), px(0.)));
+    }
 }

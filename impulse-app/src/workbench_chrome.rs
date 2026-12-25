@@ -233,20 +233,20 @@ fn paint_ring_circle_quad(layout: &RingDeviceLayout, color: Hsla, window: &mut W
     ));
 }
 
-/// Stroke the foreground progress arc in `bounds` (used for determinate
-/// partial progress, or when `App` is unavailable).
+/// Stroke the foreground progress arc matching `layout`'s device-pixel-snapped
+/// center, centerline radius, and stroke width (used for determinate partial
+/// progress, or as fallback when the SVG sprite fails to paint).
 fn paint_ring_arc(
-    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    layout: &RingDeviceLayout,
     progress: Option<f32>,
     color: KitRgba,
-    line_width: f32,
     turn: f32,
     window: &mut Window,
 ) {
     use std::f32::consts::PI;
-    let width = px(line_width);
-    let radius = bounds.size.width / 2.;
-    let center = bounds.center();
+    let width = layout.stroke_width;
+    let radius = (layout.quad_radius - width * 0.5).max(px(0.));
+    let center = layout.quad_bounds.center();
     let start = -PI / 2. + turn * 2. * PI;
     let sweep = progress.unwrap_or(0.28).clamp(0.02, 1.) * 2. * PI;
     let mut path = gpui_kit::PathBuilder::stroke(width);
@@ -301,14 +301,14 @@ pub(crate) fn paint_ring_in(
                 )
                 .is_err()
             {
-                paint_ring_arc(bounds, None, color, line_width, turn, window);
+                paint_ring_arc(&layout, None, color, turn, window);
             }
         }
         Some(p) if p >= 0.999 => {
             paint_ring_circle_quad(&layout, hsla(color), window);
         }
         Some(p) => {
-            paint_ring_arc(bounds, Some(p), color, line_width, turn, window);
+            paint_ring_arc(&layout, Some(p), color, turn, window);
         }
     }
 }
@@ -446,17 +446,66 @@ pub(crate) fn native_segmented(
     track
 }
 
+/// Device-pixel-snapped bounds and rotation pivot for `spinner()`, matching
+/// `paint_ring_in` so rotated spoke frames have zero wobble at fractional DPI.
+#[derive(Clone, Copy, Debug)]
+struct SpinnerDeviceLayout {
+    svg_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    cx_dev: f32,
+    cy_dev: f32,
+    #[cfg(test)]
+    n_svg: i32,
+}
+
+fn spinner_device_layout(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    scale: f32,
+) -> SpinnerDeviceLayout {
+    let n_svg = (f32::from(bounds.size.width) * scale).round().max(2.0) as i32;
+    let center = bounds.center();
+    let left_svg = (f32::from(center.x) * scale - n_svg as f32 * 0.5).round();
+    let top_svg = (f32::from(center.y) * scale - n_svg as f32 * 0.5).round();
+    let cx_dev = left_svg + n_svg as f32 * 0.5;
+    let cy_dev = top_svg + n_svg as f32 * 0.5;
+    let svg_side = n_svg as f32 / scale;
+    SpinnerDeviceLayout {
+        svg_bounds: gpui_kit::Bounds::new(
+            gpui_kit::point(px(left_svg / scale), px(top_svg / scale)),
+            gpui_kit::size(px(svg_side), px(svg_side)),
+        ),
+        cx_dev,
+        cy_dev,
+        #[cfg(test)]
+        n_svg,
+    }
+}
+
 /// The macOS spinner (a small `ProgressView` at 0.8): eight rounded spokes
 /// turning clockwise a spoke per `step`, the newest brightest. `color` is
 /// the label color it's drawn in at low strength.
 pub(crate) fn spinner(color: KitRgba, size: f32, step: usize) -> impl IntoElement {
-    let angle = (step % 8) as f32 * std::f32::consts::FRAC_PI_4;
-    svg()
-        .path("icons/spinner-spokes.svg")
-        .size(px(size))
-        .flex_none()
-        .text_color(hsla(color))
-        .with_transformation(gpui_kit::Transformation::rotate(gpui_kit::radians(angle)))
+    let angle = gpui_kit::radians((step % 8) as f32 * std::f32::consts::FRAC_PI_4);
+    gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let layout = spinner_device_layout(bounds, window.scale_factor());
+            let pivot_px = gpui_kit::point(px(layout.cx_dev), px(layout.cy_dev));
+            let matrix = gpui_kit::TransformationMatrix::unit()
+                .translate(pivot_px.scale(1.0))
+                .rotate(angle)
+                .translate(pivot_px.scale(-1.0));
+            let _ = window.paint_svg(
+                layout.svg_bounds,
+                "icons/spinner-spokes.svg".into(),
+                crate::resources::own_icon("spinner-spokes.svg"),
+                matrix,
+                hsla(color),
+                cx,
+            );
+        },
+    )
+    .size(px(size))
+    .flex_none()
 }
 
 /// Text set with Swift's `.tracking(0.6)` (its uppercase section headers):
@@ -3663,7 +3712,7 @@ fn keep_in_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_in_view, ring_device_layout, truncate_middle};
+    use super::{keep_in_view, ring_device_layout, spinner_device_layout, truncate_middle};
     use gpui_kit::{point, px, size, Bounds};
 
     fn round_half_toward_zero(x: f32) -> f32 {
@@ -3711,6 +3760,32 @@ mod tests {
                     let (sl, st, sw, sh) = gpui_snap_bounds_dev(layout.svg_bounds, scale);
                     assert_eq!((sw, sh), (layout.n_svg as f32, layout.n_svg as f32));
                     // Simulate GPUI Window::paint_svg final_bounds centering (2x smooth tile).
+                    let tile_half = (sw * 2.0).ceil() / 4.0;
+                    let final_ox = round_half_toward_zero((sl + sw * 0.5) - tile_half);
+                    let final_oy = round_half_toward_zero((st + sh * 0.5) - tile_half);
+                    let final_w = (tile_half * 2.0).ceil();
+                    assert_eq!(
+                        (final_ox + final_w * 0.5, final_oy + final_w * 0.5),
+                        (layout.cx_dev, layout.cy_dev),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spinner_device_layout_centers_smooth_tile_on_pivot_across_dpi_scales() {
+        let sizes = [11.0_f32, 12.0, 13.0, 14.0, 16.0];
+        let origins = [(0.0_f32, 0.0_f32), (17.3, 9.7), (241.6, 18.4)];
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25];
+
+        for &scale in &scales {
+            for &(ox, oy) in &origins {
+                for &s in &sizes {
+                    let bounds = Bounds::new(point(px(ox), px(oy)), size(px(s), px(s)));
+                    let layout = spinner_device_layout(bounds, scale);
+                    let (sl, st, sw, sh) = gpui_snap_bounds_dev(layout.svg_bounds, scale);
+                    assert_eq!((sw, sh), (layout.n_svg as f32, layout.n_svg as f32));
                     let tile_half = (sw * 2.0).ceil() / 4.0;
                     let final_ox = round_half_toward_zero((sl + sw * 0.5) - tile_half);
                     let final_oy = round_half_toward_zero((st + sh * 0.5) - tile_half);
