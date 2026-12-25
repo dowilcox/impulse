@@ -665,7 +665,11 @@ fn scope_diff<'r>(
                     let to_tree = peel_commit(repo, to)?.tree()?;
                     repo.diff_tree_to_tree(Some(&from_tree), Some(&to_tree), options)
                 }
-                None => repo.diff_tree_to_workdir_with_index(Some(&from_tree), options),
+                // Straight to the files: by way of the index, what the
+                // snapshot holds but the index doesn't (an untracked file)
+                // would count as deleted, and what differs from the index
+                // only as it did then as changed.
+                None => repo.diff_tree_to_workdir(Some(&from_tree), options),
             }
         }
     };
