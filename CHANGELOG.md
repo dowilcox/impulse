@@ -8,8 +8,8 @@ Agent Activity and the titlebar's Agents menu are one thing now.
 
 ### Improvements
 
-- **One Agents button**: the titlebar has one button instead of a pill and a fork icon. It's always there and says what matters most: "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
-- **Agent Activity over the whole window**: ⇧⌘A (Ctrl+Alt+A on Linux) shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
+- **One Agents button**: the titlebar's Agents button is always there and says what matters most: "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
+- **Agent Activity over the whole window**: the button beside it, or ⇧⌘A (Ctrl+Alt+A on Linux), shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
 - **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks or does and have one main action; the rest is in a detail pane with what the agent asks or its last message in full, the files its last turn changed and its messages.
 - **Answer goes to the question**: a blocked agent says what it asks in its row, and **Answer** (A) takes you to its terminal with the keyboard there, from the menu as well.
 - **Clear messages**: hides finished messages, also after a restart, without deleting replies agents may still read. Replies saved for archived tasks are hidden by themselves; Z shows everything.
@@ -25,6 +25,7 @@ Agent Activity and the titlebar's Agents menu are one thing now.
 - The text of a request no longer runs under its buttons in a narrow window, and a message or a new task's brief shows on lines of its own beside its Send or Approve button.
 - A message sent from a composer to an agent that's asking something no longer presses Return, which could accept its highlighted choice.
 - A request's toast isn't shown while you're looking at the request, and toasts no longer cover Agent Activity's buttons.
+- In a narrow window the titlebar's search field is only its icon, so it no longer pushes the window's own buttons out on Linux.
 - Reviewing a turn still running no longer lists files that were untracked before it began as deleted.
 
 ## 1.9.0

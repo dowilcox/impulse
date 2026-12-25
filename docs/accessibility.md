@@ -21,7 +21,7 @@ Some of Impulse's controls have labels a screen reader reads:
 - **The changes pill** in the titlebar reads, for example, "Review changes: 3 files, 12 added, 4 removed lines".
 - The command palette's field is labeled "Palette query".
 
-The editor, the input bar, Review, History, and the Changes panel's rows don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. The Agents button, its menu and Agent Activity do: each row is read as one sentence, with its actions as buttons. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
+The editor, the input bar, Review, History, and the Changes panel's rows don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. The Agents button, its menu and Agent Activity do: each row is read as one sentence, with its actions as buttons. The titlebar's Agent Activity button says whether the view is on screen. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
 
 ## Reduce Motion
 

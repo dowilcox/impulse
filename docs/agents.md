@@ -91,7 +91,7 @@ A turn you interrupt (Esc in Claude Code) sends no `Stop`, and neither does a qu
 
 - **The tab.** A terminal tab running an agent shows the agent's glyph instead of the terminal icon. Hover it for the agent's name and state.
 - **The workspace row.** In the sidebar, a workspace shows a spinner while any of its agents work, and a bot icon with a count in the attention color when agents need your input, and a check mark with a count when agents have finished. Rows also show a badge with the number of tabs that need attention.
-- **The Agents button.** The titlebar always has one. It says what matters most: "2 need you" in your theme's attention color, else "1 finished", else a spinner with "3 working", else just a bot. Click it to open [the Agents menu](#the-agents-menu).
+- **The Agents button.** The titlebar always has one. It says what matters most: "2 need you" in your theme's attention color, else "1 finished", else a spinner with "3 working", else just a bot. Click it to open [the Agents menu](#the-agents-menu). The button after it opens [Agent Activity](#agent-activity).
 - **The toolbelt.** A bar under the focused agent's terminal shows its state and how long it has been in it. See [The toolbelt](#the-toolbelt).
 - **Desktop notifications.** When Impulse is in the background and an agent needs input or finishes, you get a notification: "Claude Code needs your input" or "Claude Code finished", naming the workspace and tab. Clicking one brings the window forward and focuses that terminal, and they're removed once you look at the terminal. macOS asks for permission the first time. On Linux they're sent with `notify-send`; clicking one and removing it work where your `notify-send` supports that (libnotify 0.7.10 or later).
 - **The Dock.** The Dock icon bounces once when an agent wants you while Impulse is in the background, and its badge counts the terminals needing attention plus pending agent requests and Finish-ready tasks across all windows. On Linux the window is marked urgent instead, and docks and task managers that read Unity's launcher count (KDE's, Dash to Dock, Plank) show the badge.
@@ -106,15 +106,15 @@ Spinners turn only in the window in front; in a window behind it they stand stil
 
 ![The Agents menu: Codex, which asks to edit a file, under Needs You with an Answer button, then the trailhead repository's other agents, one finished in fix-elevation and one working](images/agents-inbox.png)
 
-Click the Agents button to see what needs you and every agent in the window. It's a short form of Agent Activity, with the same rows, counts and keys. **Open Agent Activity** at the bottom opens the full view, and **Agent hooks…** the [hooks sheet](#agent-hooks). Esc, or a click anywhere else, closes the menu.
+Click the Agents button to see what needs you and every agent in the window. It's a short form of Agent Activity, with the same rows, counts and keys. **Open Agent Activity** at the bottom opens the full view, and **Agent hooks…** the [hooks sheet](#agent-hooks). Esc, or a click on the button or anywhere else, closes the menu.
 
 ### Agent Activity
 
 ![Agent Activity over a window: the list of agents on the left, with a blocked Codex selected, and on the right what it asks, with the files its turn changed and its workspace below](images/agents-activity.png)
 
-Press ⇧⌘A (Ctrl+Alt+A on Linux), or choose **Agent Activity** in the View menu or the command palette. It covers the window's content, whichever workspace is showing, and the same keys (or Esc) put back exactly what was there. There's one per window, and it keeps its selection and what you've collapsed when you close it or switch workspaces.
+Click the button beside the Agents button in the titlebar, press ⇧⌘A (Ctrl+Alt+A on Linux), or choose **Agent Activity** in the View menu or the command palette. It covers the window's content, whichever workspace is showing, and the same button or keys (or Esc) put back exactly what was there. There's one per window, and it keeps its selection and what you've collapsed when you close it or switch workspaces.
 
-To keep it on screen, pin it with the buttons at its top right: beside the current tab in a split, or in a tab of its own. While it's pinned, ⇧⌘A goes to it from any workspace, and the pin button puts it back over the window.
+To keep it on screen, pin it with the buttons at its top right: beside the current tab in a split, or in a tab of its own. While it's pinned, the button and ⇧⌘A go to it from any workspace, and the pin button puts it back over the window.
 
 The list has:
 

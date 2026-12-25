@@ -1010,8 +1010,10 @@ fn perform_now(action: &str, cx: &mut App) {
     // handlers update the workbench themselves).
     if let ("click", Some(at)) = (name, argument) {
         let point = match at {
-            // The titlebar's button, wherever it is in the window.
-            "agents-button" => with_workbench(cx, |w, _, _| w.debug_agents_button()),
+            // The titlebar's buttons, wherever they are in the window.
+            "agents-button" | "activity-button" => with_workbench(cx, |w, _, _| {
+                w.debug_titlebar_button(at == "activity-button")
+            }),
             _ => at
                 .split_once(':')
                 .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))),

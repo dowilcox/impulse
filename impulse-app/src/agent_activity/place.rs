@@ -1,6 +1,6 @@
 //! Where Agent Activity is in the window: one view, over the content of
 //! whichever tab shows, or pinned in a split or a tab; and the titlebar's
-//! Agents menu with its button.
+//! Agents menu with its button, beside the view's own.
 //!
 //! Over the content it's no tab: opening and closing it changes nothing
 //! underneath, and whatever goes to a tab, a file or a workspace
@@ -26,8 +26,11 @@ use crate::agent_messages;
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::parts::Part;
-use crate::workbench_chrome::{hsla, icon, tooltip};
+use crate::workbench_chrome::{hsla, icon, icon_button, tooltip, with_shortcut};
 use crate::workspace::{PaneId, Surface, Workspace};
+
+/// Agent Activity's icon: its tree of agents.
+pub(crate) const ACTIVITY_ICON: &str = "list-tree";
 
 const MENU_WIDTH: f32 = 460.;
 const MENU_MAX_HEIGHT: f32 = 560.;
@@ -653,8 +656,31 @@ impl Workbench {
         Some(deferred(panel).with_priority(3).into_any_element())
     }
 
-    /// The titlebar's one way to the agents: how many need the user, else
-    /// how many finished, else how many work; an icon while nothing runs.
+    /// The titlebar's button for Agent Activity itself, without the menu in
+    /// between: what its command does.
+    pub(crate) fn activity_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let shown = self.visible_activity().is_some();
+        icon_button(
+            "activity-button",
+            ACTIVITY_ICON,
+            with_shortcut("Agent Activity", "agent_activity", cx),
+            24.,
+            13.,
+            shown,
+            &self.palette,
+        )
+        .aria_label("Agent Activity")
+        .aria_toggled(shown.into())
+        // The keyboard stays where it is until the view takes it, and comes
+        // back there.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(cx.listener(|w, _, window, cx| w.run_command("agent_activity", window, cx)))
+        .into_any_element()
+    }
+
+    /// The titlebar's button for the Agents menu: how many need the user,
+    /// else how many finished, else how many work; an icon while nothing
+    /// runs.
     pub(crate) fn agents_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         let counts = self.agent_counts(cx);
@@ -688,14 +714,10 @@ impl Workbench {
             Some(summary) => format!("Agents, {summary}"),
             None => "Agents".to_string(),
         };
-        let mut tip = match summary {
+        let tip = match summary {
             Some(summary) => format!("Show agents: {summary}"),
             None => "Show agents".to_string(),
         };
-        let shortcut = activity_shortcut(cx);
-        if !shortcut.is_empty() {
-            tip.push_str(&format!("\nAgent Activity opens with {shortcut}"));
-        }
         let open = self.activity.menu_open;
         let place = self.activity.button.clone();
         div()
@@ -748,11 +770,16 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The middle of the Agents button, in the window.
+    /// The middle of the Agents button, or of Agent Activity's after it, in
+    /// the window.
     #[cfg(debug_assertions)]
-    pub(crate) fn debug_agents_button(&self) -> (f32, f32) {
-        let middle = self.activity.button.get().center();
-        (f32::from(middle.x), f32::from(middle.y))
+    pub(crate) fn debug_titlebar_button(&self, activity: bool) -> (f32, f32) {
+        let button = self.activity.button.get();
+        let middle = f32::from(button.center().x);
+        // 4 between them, and half of its 24.
+        let after = f32::from(button.right()) + 4. + 12.;
+        let x = if activity { after } else { middle };
+        (x, f32::from(button.center().y))
     }
 
     /// Where the open menu and its button are in the window, and whether

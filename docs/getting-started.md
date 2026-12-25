@@ -68,8 +68,9 @@ From top to bottom, left to right:
 - **Sidebar button** shows and hides the sidebar (⌘B).
 - **Workspace name and branch.** The name of the active workspace (`trailhead`) is followed by its git branch (`feature/forecast-cache`) and, when your branch is ahead of or behind its upstream, counts such as `↑2 ↓1`. Click the name to switch workspaces (⌃⌘O) and the branch to switch branches (⌃⌘B); both open the [command palette](command-palette.md).
 - **Tabs.** The active workspace's tabs, with a **+** button for a new terminal tab (⌘T). To list them in the sidebar instead, turn on **List tabs in the sidebar** (`sidebar_tabs`) in Settings ▸ General ▸ Sidebar. See [Tabs](workspaces-and-tabs.md#tabs).
-- **Agents button.** Appears while a coding agent runs in one of the window's terminals. It shows how many agents are working and how many are waiting for you; click it for the list. See [Agents](agents.md).
-- **Search or run a command.** Opens the [command palette](command-palette.md) (⇧⌘P).
+- **Agents button.** Says how many coding agents need you, have finished or are working in the window; click it for [the list](agents.md#the-agents-menu).
+- **Agent Activity button.** Opens [Agent Activity](agents.md#agent-activity) (⇧⌘A), the full view of your agents, and closes it again.
+- **Search or run a command.** Opens the [command palette](command-palette.md) (⇧⌘P). In a narrow window it's only its icon.
 - **Changes pill.** When the repository has uncommitted changes, it shows the number of changed files and the lines added and removed. Click it to open [Review](review.md) (⇧⌘G).
 
 Double-clicking empty space in the titlebar zooms or minimizes the window, following your macOS setting; on Linux it maximizes the window or restores it.

@@ -451,7 +451,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           whichever workspace is on show, or pinned as
                           Surface::AgentActivity in a split or tab; what it
                           puts back when it closes; the Agents button and
-                          its menu, placed under it by menu_place),
+                          its menu, placed under it by menu_place, and
+                          the button after it, activity_button, which runs
+                          agent_activity),
                           snapshot.rs (reads the workbench into Facts, outside
                           render, with ActivityCache), rows.rs (pure: list()
                           makes the Rows, Needs You first and listed once,

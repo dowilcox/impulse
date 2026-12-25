@@ -94,7 +94,7 @@ impl Surface {
             Surface::TaskFinish(_) => "flag-checkered",
             Surface::Problems(_) => "triangle-alert",
             Surface::ProjectSetup(_) => "sliders-horizontal",
-            Surface::AgentActivity(_) => "git-fork",
+            Surface::AgentActivity(_) => crate::agent_activity::ACTIVITY_ICON,
         }
     }
 

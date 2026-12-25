@@ -2594,7 +2594,9 @@ def setup_agent_activity() -> None:
 
 
 ACTIVITY_ACTIONS = [
-    "until=prompt", "command=agent_activity", "sleep=1", "dump=idle", "command=agent_activity", "sleep=1",
+    # The titlebar's button opens it, and closes it again.
+    "until=prompt", "sleep=1", "click=activity-button", "sleep=1", "dump=idle", "click=activity-button", "sleep=1",
+    "dump=clicked-away",
     # A subagent tree here, a blocked agent and a finished one beside it.
     "run=claude subagents", "until=30:file:~/mcp/subagents-ready",
     "select-workspace=add-trail-photos", "until=prompt", "run=claude done",
@@ -2667,8 +2669,13 @@ def check_agent_activity(run) -> None:
     idle = run.dump("idle")
     run.expect(idle.get("agentCounts") in ("", None), "nothing is counted while nothing runs", idle.get("agentCounts"))
 
+    run.expect(view("idle")["placement"] == "full", "the titlebar's button opens the view", view("idle")["placement"])
+    away = run.dump("clicked-away")
+    run.expect(away["agentActivity"] is None and away["terminalFocused"],
+               "another click closes it, with the keyboard back in the terminal", (away["agentActivity"], away["terminalFocused"]))
+
     before, menu, full = run.dump("before"), view("menu"), view("full")
-    run.expect(before["agentActivity"] is None, "toggling twice closes the view")
+    run.expect(before["agentActivity"] is None, "opening the view leaves nothing behind once it's closed")
     run.expect(menu["placement"] == "menu" and full["placement"] == "full", "the menu and the view open",
                (menu["placement"], full["placement"]))
     run.expect(menu["counts"] == full["counts"] == before["agentCounts"] == "1 needs you · 1 finished · 1 working",
