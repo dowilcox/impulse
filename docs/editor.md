@@ -374,6 +374,11 @@ The preview renders GitHub-flavored Markdown, including tables, strikethrough an
 
 Raw HTML in the Markdown isn't rendered: it's left out of the preview, and unsafe link targets are removed. This is deliberate, so a repository's README can't run anything in Impulse. Files over 1 MB aren't previewed.
 
+**Mermaid diagrams.** Fenced `mermaid` code blocks (` ```mermaid `) render natively offline to SVG in your active theme's colors, updating live when you switch themes or edit side by side. Supported diagram types are flowcharts (`flowchart` / `graph` in `TD`, `TB`, `BT`, `LR` and `RL`, with subgraphs, node shapes, edge labels and styles), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram` / `stateDiagram-v2`), class diagrams (`classDiagram`), entity-relationship diagrams (`erDiagram`), pie charts (`pie`) and Gantt charts (`gantt`).
+
+- Click **Source** in the top-right corner of a rendered diagram to inspect or select its Mermaid source (and **Diagram** to switch back). Selecting across the page with ⌘A or dragging still copies the underlying Mermaid source.
+- Unsupported diagram types, syntax errors, or diagrams exceeding size and complexity limits fall back cleanly to the fenced source block with a brief note.
+
 **Run buttons.** Code blocks marked as shell (`bash`, `sh`, `shell`, `zsh`, `fish`, `console`, `shell-session` or `terminal`) get a **▶ Run** button. Clicking it sends the block to a terminal:
 
 - If the block has lines starting with `$ `, only those lines are sent, without the `$ `. Otherwise every line is.

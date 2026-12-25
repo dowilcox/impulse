@@ -39,6 +39,7 @@ pub mod markdown_page;
 pub mod markdown_preview;
 pub mod markdown_theme;
 pub mod menus;
+pub mod mermaid;
 pub mod minimap;
 pub mod monaco_theme;
 pub mod occurrences;
