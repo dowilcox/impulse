@@ -183,6 +183,8 @@ pub struct Workbench {
     )>,
     /// `--theme`, which wins over `color_scheme` for this run.
     theme_override: Option<String>,
+    /// Live preview theme while the palette's theme switcher is open.
+    theme_preview: Option<String>,
     theme_id: String,
     /// The Increase Contrast the palette was made with.
     contrast: bool,
@@ -359,6 +361,7 @@ impl Workbench {
             content_size: Default::default(),
             pending_edits: Vec::new(),
             theme_override: args.theme.clone(),
+            theme_preview: None,
             theme_id,
             contrast,
             styled: settings.clone(),
@@ -526,8 +529,9 @@ impl Workbench {
         }
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
         let theme_id = self
-            .theme_override
+            .theme_preview
             .clone()
+            .or_else(|| self.theme_override.clone())
             .unwrap_or_else(|| settings.color_scheme.clone());
         let contrast = crate::display_options::increase_contrast(cx);
         // Restyling every tab costs several milliseconds: not when only
@@ -541,7 +545,10 @@ impl Workbench {
             return;
         }
         if theme_id != self.theme_id || contrast != self.contrast {
-            if theme_id != self.theme_id && window.is_window_active() {
+            if self.theme_preview.is_none()
+                && theme_id != self.theme_id
+                && window.is_window_active()
+            {
                 self.report_theme_problem(&theme_id, window, cx);
             }
             self.theme_id = theme_id.clone();
@@ -551,6 +558,9 @@ impl Workbench {
             let palette = self.palette.clone();
             self.search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
+            let palette = self.palette.clone();
+            self.command_palette
+                .update(cx, |p, cx| p.set_colors(palette, cx));
         }
         crate::kit_theme::apply(&self.theme, &self.palette, &settings, cx);
         let surfaces: Vec<Surface> = self
@@ -608,6 +618,38 @@ impl Workbench {
             }
         }
         cx.notify();
+    }
+
+    /// Preview `theme_id` across the app without writing `settings.json`
+    /// (`None` reverts to the saved theme).
+    pub(crate) fn preview_theme(
+        &mut self,
+        theme_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_preview == theme_id {
+            return;
+        }
+        self.theme_preview = theme_id;
+        self.apply_settings(window, cx);
+    }
+
+    /// Persist a theme selected from the palette and exit preview mode.
+    pub(crate) fn commit_theme_preview(
+        &mut self,
+        theme_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_showing = self.theme_id == theme_id;
+        self.theme_preview = None;
+        self.theme_override = None;
+        if already_showing && window.is_window_active() {
+            self.report_theme_problem(&theme_id, window, cx);
+        }
+        SettingsStore::update(cx, |s| s.color_scheme = theme_id);
+        self.apply_settings(window, cx);
     }
 
     // MARK: Surfaces and tabs

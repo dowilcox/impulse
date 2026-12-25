@@ -4,8 +4,9 @@
 //! prefix picks the mode:
 //!   (none) files · `>` commands · `:` go to line · `%` text in files ·
 //!   `b:` branches · `t:` tabs · `w:` workspaces · `h:` history ·
-//!   `task:` branches as tasks · `set:` settings · `@` symbols in the file ·
-//!   `#` symbols in the project · `a:` project actions · `?` help.
+//!   `task:` branches as tasks · `set:` settings · `theme:` color themes ·
+//!   `@` symbols in the file · `#` symbols in the project ·
+//!   `a:` project actions · `?` help.
 //!
 //! What the window offers the palette (the Swift `PaletteHost`) is taken as
 //! a `Host` snapshot when it opens; a chosen row runs against the
@@ -28,7 +29,7 @@ use gpui_kit::{
     UniformListScrollHandle, WeakEntity, Window,
 };
 use impulse_git::search::SearchResult;
-use impulse_kit::chrome::{metrics, ChromePalette};
+use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 use impulse_kit::command_palette::{CommandPaletteItem, RecentCommandStore};
 use impulse_kit::document_symbols::OutlineSymbol;
 use impulse_kit::fuzzy::{self, Match};
@@ -83,6 +84,7 @@ pub fn prefix_for(id: &str) -> Option<&'static str> {
         "switch_tab" => "t:",
         "switch_workspace" => "w:",
         "find_setting" => "set:",
+        "select_theme" => "theme:",
         "go_to_symbol" => "@",
         "go_to_project_symbol" => "#",
         "command_history" => "h:",
@@ -103,6 +105,7 @@ enum Mode {
     History,
     TaskBranches,
     Settings,
+    Themes,
     Symbols,
     WorkspaceSymbols,
     Actions,
@@ -122,6 +125,7 @@ impl Mode {
             Mode::History => "Search history…  @here @repo @failed @today",
             Mode::TaskBranches => "Open a branch as a new task…",
             Mode::Settings => "Find a setting…",
+            Mode::Themes => "Select a color theme…",
             Mode::Symbols => "Go to symbol in this file…",
             Mode::WorkspaceSymbols => "Go to symbol in the project…",
             Mode::Actions => "Run a project action…",
@@ -141,6 +145,7 @@ impl Mode {
             Mode::History => "history",
             Mode::TaskBranches => "git-branch-plus",
             Mode::Settings => "settings",
+            Mode::Themes => "palette",
             Mode::Symbols | Mode::WorkspaceSymbols => "code",
             Mode::Actions => "play",
             Mode::Help => "info",
@@ -153,6 +158,7 @@ impl Mode {
             Mode::Commands => "run",
             Mode::History => "insert",
             Mode::Branches => "switch",
+            Mode::Themes => "apply",
             _ => "open",
         }
     }
@@ -160,11 +166,12 @@ impl Mode {
 
 /// The mode a query picks, and the rest of it.
 fn parse(query: &str) -> (Mode, &str) {
-    const PREFIXES: [(&str, Mode); 13] = [
+    const PREFIXES: [(&str, Mode); 14] = [
         (">", Mode::Commands),
         (":", Mode::GoToLine),
         ("%", Mode::Text),
         ("b:", Mode::Branches),
+        ("theme:", Mode::Themes),
         ("t:", Mode::Tabs),
         ("w:", Mode::Workspaces),
         ("h:", Mode::History),
@@ -244,6 +251,88 @@ fn trim(term: &str) -> &str {
 
 type RowAction = Rc<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>;
 
+/// Miniature 3-dot swatch chip shown in `Mode::Themes` rows.
+#[derive(Clone, Copy)]
+struct ThemeSwatch {
+    bg: Rgba,
+    border: Rgba,
+    dots: [Rgba; 3],
+}
+
+/// One theme entry cached while the palette is open.
+#[derive(Clone)]
+struct ThemeRowInfo {
+    id: String,
+    name: String,
+    is_light: bool,
+    is_custom: bool,
+    swatch: ThemeSwatch,
+    /// Searchable string starting with `name` so match positions < `name.len()`
+    /// highlight directly on the display name.
+    search: String,
+}
+
+/// Pure state machine tracking live theme preview in `Mode::Themes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ThemePreviewState {
+    saved_theme: String,
+    active_preview: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreviewAction {
+    Noop,
+    Preview(String),
+    Revert,
+}
+
+impl ThemePreviewState {
+    fn new(saved_theme: String) -> Self {
+        Self {
+            saved_theme,
+            active_preview: None,
+        }
+    }
+
+    fn select(&mut self, theme_id: Option<&str>) -> PreviewAction {
+        match theme_id {
+            Some(id) if id == self.saved_theme => {
+                if self.active_preview.take().is_some() {
+                    PreviewAction::Revert
+                } else {
+                    PreviewAction::Noop
+                }
+            }
+            Some(id) => {
+                if self.active_preview.as_deref() == Some(id) {
+                    PreviewAction::Noop
+                } else {
+                    self.active_preview = Some(id.to_string());
+                    PreviewAction::Preview(id.to_string())
+                }
+            }
+            None => {
+                if self.active_preview.take().is_some() {
+                    PreviewAction::Revert
+                } else {
+                    PreviewAction::Noop
+                }
+            }
+        }
+    }
+
+    fn dismiss(&mut self, commit: bool) -> PreviewAction {
+        if commit {
+            self.active_preview = None;
+            PreviewAction::Noop
+        } else if self.active_preview.take().is_some() {
+            PreviewAction::Revert
+        } else {
+            PreviewAction::Noop
+        }
+    }
+}
+
 /// One result row.
 struct Row {
     id: String,
@@ -251,6 +340,12 @@ struct Row {
     icon: Option<&'static str>,
     /// A file's own (material) icon, in place of `icon`.
     image: Option<String>,
+    /// A 3-dot color swatch chip for theme rows, in place of `icon`.
+    swatch: Option<ThemeSwatch>,
+    /// Canonical theme id when this row represents a theme (for live preview).
+    theme_id: Option<String>,
+    /// Whether this row represents the currently saved theme (draws a check).
+    active_mark: bool,
     title: String,
     /// Byte offsets in `title` to emphasize (fuzzy match positions).
     highlights: Vec<usize>,
@@ -270,12 +365,22 @@ impl Row {
             id: id.into(),
             icon,
             image: None,
+            swatch: None,
+            theme_id: None,
+            active_mark: false,
             title: title.into(),
             highlights: Vec::new(),
             subtitle: None,
             trailing: None,
             run: Rc::new(run),
         }
+    }
+
+    fn swatch(mut self, swatch: ThemeSwatch, theme_id: String, active: bool) -> Self {
+        self.swatch = Some(swatch);
+        self.theme_id = Some(theme_id);
+        self.active_mark = active;
+        self
     }
 
     fn highlights(mut self, positions: Vec<usize>) -> Self {
@@ -347,6 +452,8 @@ pub(crate) struct Host {
     editor: Option<Entity<EditorTab>>,
     commands: Vec<AppCommand>,
     settings: Settings,
+    /// Canonical id of the active theme when the palette opened.
+    current_theme: String,
     /// The project's actions, or why its settings can't be read.
     project_actions: Vec<impulse_kit::project::config::Action>,
     project_error: Option<String>,
@@ -380,6 +487,8 @@ pub struct Palette {
     /// Branches New Task from Branch can open: (name, remote).
     task_branches: Option<Vec<(String, bool)>>,
     symbols: Option<Vec<OutlineSymbol>>,
+    themes: Option<Vec<ThemeRowInfo>>,
+    theme_preview: ThemePreviewState,
     generation: usize,
     /// The newest refresh's generation, readable from the background: a
     /// file ranking still running for an older one stops early.
@@ -442,12 +551,20 @@ impl Palette {
             branches: None,
             task_branches: None,
             symbols: None,
+            themes: None,
+            theme_preview: ThemePreviewState::default(),
             generation: 0,
             latest: Arc::default(),
             work: None,
             index_task: None,
             _subscriptions: vec![changed, blurred],
         }
+    }
+
+    /// Update palette chrome colors (e.g. during live theme preview).
+    pub(crate) fn set_colors(&mut self, colors: ChromePalette, cx: &mut Context<Self>) {
+        self.colors = colors;
+        cx.notify();
     }
 
     /// Open with `prefix` as the query (or refresh it if it's open).
@@ -459,6 +576,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.theme_preview = ThemePreviewState::new(host.current_theme.clone());
         self.host = host;
         self.colors = colors;
         self.visible = true;
@@ -474,6 +592,7 @@ impl Palette {
         self.branches = None;
         self.task_branches = None;
         self.symbols = None;
+        self.themes = None;
         let root = self.host.root.clone();
         let stale = self
             .file_index_date
@@ -503,9 +622,21 @@ impl Palette {
 
     /// Close; Escape and a chosen row give the window its focus back.
     fn dismiss(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_with(restore_focus, false, window, cx);
+    }
+
+    fn dismiss_with(
+        &mut self,
+        restore_focus: bool,
+        commit_theme: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.visible {
             return;
         }
+        let preview_action = self.theme_preview.dismiss(commit_theme);
+        self.dispatch_preview_action(preview_action, window, cx);
         self.visible = false;
         self.work = None;
         // Don't keep the window's editor alive while closed.
@@ -519,9 +650,40 @@ impl Palette {
         }
     }
 
+    fn sync_theme_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_theme = (self.mode == Mode::Themes)
+            .then(|| {
+                self.rows
+                    .get(self.selected)
+                    .and_then(|row| row.theme_id.as_deref())
+            })
+            .flatten();
+        let action = self.theme_preview.select(selected_theme);
+        self.dispatch_preview_action(action, window, cx);
+    }
+
+    fn dispatch_preview_action(
+        &self,
+        action: PreviewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match action {
+            PreviewAction::Noop => return,
+            PreviewAction::Preview(id) => Some(id),
+            PreviewAction::Revert => None,
+        };
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.preview_theme(target, window, cx)
+            });
+        });
+    }
+
     // MARK: Selection
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.rows.is_empty() {
             return;
         }
@@ -529,15 +691,16 @@ impl Palette {
         self.selected = ((self.selected as isize + delta + count) % count) as usize;
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        self.sync_theme_preview(window, cx);
         cx.notify();
     }
 
-    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(1, cx);
+    fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(1, window, cx);
     }
 
-    fn select_previous(&mut self, _: &SelectPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_selection(-1, cx);
+    fn select_previous(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_selection(-1, window, cx);
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,7 +737,8 @@ impl Palette {
 
     /// Close, let focus return to the window, then act.
     fn run(&mut self, action: RowAction, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(true, window, cx);
+        let commit_theme = self.mode == Mode::Themes;
+        self.dismiss_with(true, commit_theme, window, cx);
         let workbench = self.workbench.clone();
         window.defer(cx, move |window, cx| {
             let _ = workbench.update(cx, |workbench, cx| action(workbench, window, cx));
@@ -611,11 +775,13 @@ impl Palette {
             Mode::History => self.refresh_history(&term, window, cx),
             Mode::TaskBranches => self.refresh_task_branches(&term, window, cx),
             Mode::Settings => self.refresh_settings(&term),
+            Mode::Themes => self.refresh_themes(&term),
             Mode::Symbols => self.refresh_symbols(&term, window, cx),
             Mode::WorkspaceSymbols => self.refresh_workspace_symbols(term, window, cx),
             Mode::Actions => self.refresh_actions(&term),
             Mode::Help => self.refresh_help(),
         }
+        self.sync_theme_preview(window, cx);
         cx.notify();
     }
 
@@ -1308,6 +1474,87 @@ impl Palette {
         self.empty_message = "No matching settings".into();
     }
 
+    // MARK: Themes
+
+    fn refresh_themes(&mut self, term: &str) {
+        let themes = self.themes.get_or_insert_with(|| {
+            crate::settings_view::load_all_themes()
+                .into_iter()
+                .map(|(id, resolved, is_custom)| {
+                    let variant = if resolved.is_light { "light" } else { "dark" };
+                    let bg = Rgba::from_hex(&resolved.bg);
+                    let fg = Rgba::from_hex(&resolved.fg);
+                    let swatch = ThemeSwatch {
+                        bg,
+                        border: fg.opacity(0.22),
+                        dots: [
+                            Rgba::from_hex(&resolved.accent),
+                            Rgba::from_hex(&resolved.magenta),
+                            Rgba::from_hex(&resolved.green),
+                        ],
+                    };
+                    let search = if is_custom {
+                        format!("{} {} {} custom", resolved.name, id, variant)
+                    } else {
+                        format!("{} {} {}", resolved.name, id, variant)
+                    };
+                    ThemeRowInfo {
+                        id,
+                        name: resolved.name,
+                        is_light: resolved.is_light,
+                        is_custom,
+                        swatch,
+                        search,
+                    }
+                })
+                .collect()
+        });
+        let saved = self.theme_preview.saved_theme.as_str();
+        let ranked: Vec<(&ThemeRowInfo, Vec<usize>)> = if term.is_empty() {
+            themes.iter().map(|t| (t, Vec::new())).collect()
+        } else {
+            fuzzy::rank(themes, term, usize::MAX, false, |t| &t.search)
+                .into_iter()
+                .map(|(t, m)| {
+                    let highlights = m
+                        .positions
+                        .into_iter()
+                        .filter(|p| *p < t.name.len())
+                        .collect();
+                    (t, highlights)
+                })
+                .collect()
+        };
+        let active_index = if term.is_empty() {
+            ranked.iter().position(|(t, _)| t.id == saved)
+        } else {
+            None
+        };
+        self.rows = ranked
+            .into_iter()
+            .map(|(entry, highlights)| {
+                let id = entry.id.clone();
+                let active = entry.id == saved;
+                let variant = if entry.is_light { "light" } else { "dark" };
+                Row::new(
+                    format!("theme:{id}"),
+                    None,
+                    entry.name.clone(),
+                    move |w, window, cx| w.commit_theme_preview(id.clone(), window, cx),
+                )
+                .swatch(entry.swatch, entry.id.clone(), active)
+                .highlights(highlights)
+                .subtitle(entry.is_custom.then(|| "custom".to_string()))
+                .trailing(Some(variant.to_string()))
+            })
+            .collect();
+        if let Some(index) = active_index {
+            self.selected = index;
+            self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        }
+        self.empty_message = "No matching themes".into();
+    }
+
     // MARK: Project actions
 
     fn refresh_actions(&mut self, term: &str) {
@@ -1500,7 +1747,7 @@ impl Palette {
     // MARK: Help
 
     fn refresh_help(&mut self) {
-        const MODES: [(&str, &str, &str); 13] = [
+        const MODES: [(&str, &str, &str); 14] = [
             ("", "Go to file", "file"),
             (">", "Run a command", "command"),
             (":", "Go to line in the current file", "corner-down-left"),
@@ -1511,6 +1758,7 @@ impl Palette {
             ("h:", "Search command history", "history"),
             ("task:", "Open a branch as a new task", "git-branch-plus"),
             ("set:", "Find a setting", "settings"),
+            ("theme:", "Select color theme", "palette"),
             ("@", "Go to a symbol in this file", "code"),
             ("#", "Go to a symbol in the project", "code"),
             ("a:", "Run a project action", "play"),
@@ -1627,8 +1875,26 @@ impl Palette {
                     .when(!selected, |d| {
                         d.group_hover("palette-row", |s| s.bg(hsla(p.hover)))
                     })
-                    .child(
-                        div()
+                    .child(match row.swatch {
+                        Some(swatch) => div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(2.))
+                            .px(px(4.))
+                            .py(px(3.))
+                            .rounded_full()
+                            .bg(hsla(swatch.bg))
+                            .border_1()
+                            .border_color(hsla(swatch.border))
+                            .children(
+                                swatch
+                                    .dots
+                                    .into_iter()
+                                    .map(|c| div().size(px(5.5)).rounded_full().bg(hsla(c))),
+                            )
+                            .into_any_element(),
+                        None => div()
                             .flex()
                             .flex_none()
                             .items_center()
@@ -1639,8 +1905,9 @@ impl Palette {
                                 None => d.children(
                                     row.icon.map(|name| icon(name, 15., p.text_secondary)),
                                 ),
-                            }),
-                    )
+                            })
+                            .into_any_element(),
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -1665,6 +1932,7 @@ impl Palette {
                             .child(subtitle)
                     }))
                     .child(div().flex_1().min_w(px(8.)))
+                    .when(row.active_mark, |d| d.child(icon("check", 12., p.accent)))
                     .children(row.trailing.clone().map(|t| key_hint(t, p))),
             )
     }
@@ -1950,6 +2218,8 @@ impl Workbench {
         if prefix == ":" && self.active_editor().is_none() {
             return;
         }
+        // Revert any active live theme preview before snapshotting host/colors.
+        self.preview_theme(None, window, cx);
         let host = self.palette_host(cx);
         let colors = self.palette.clone();
         let prefix = prefix.to_string();
@@ -1972,6 +2242,7 @@ impl Workbench {
             recents: self.recent_folders(),
             commands: crate::commands::catalog(SettingsStore::get(cx)),
             settings: SettingsStore::get(cx).clone(),
+            current_theme: self.theme.id.clone(),
             ..Default::default()
         };
         match self.palette_project_actions(cx) {
@@ -2126,5 +2397,70 @@ impl Workbench {
     /// A setting picked in `set:`: the Settings tab, searched for it.
     fn palette_open_setting(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(Some(key), window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_theme_prefix_without_colliding_with_tabs() {
+        assert_eq!(prefix_for("select_theme"), Some("theme:"));
+        assert_eq!(parse("theme:"), (Mode::Themes, ""));
+        assert_eq!(parse("theme: nord"), (Mode::Themes, " nord"));
+        assert_eq!(parse("t:main.rs"), (Mode::Tabs, "main.rs"));
+        assert_eq!(parse("task:feat"), (Mode::TaskBranches, "feat"));
+    }
+
+    #[test]
+    fn theme_preview_state_handles_select_commit_and_revert() {
+        let mut state = ThemePreviewState::new("nord".into());
+
+        // Initially highlighting the saved theme does not trigger a preview.
+        assert_eq!(state.select(Some("nord")), PreviewAction::Noop);
+        assert_eq!(state.dismiss(false), PreviewAction::Noop);
+
+        // Moving to a different theme starts live preview.
+        assert_eq!(
+            state.select(Some("dracula")),
+            PreviewAction::Preview("dracula".into())
+        );
+        // Re-selecting the same previewed theme is a no-op.
+        assert_eq!(state.select(Some("dracula")), PreviewAction::Noop);
+        // Moving to another theme updates preview.
+        assert_eq!(
+            state.select(Some("harbor")),
+            PreviewAction::Preview("harbor".into())
+        );
+        // Moving back to the originally saved theme reverts cleanly.
+        assert_eq!(state.select(Some("nord")), PreviewAction::Revert);
+        assert_eq!(state.active_preview, None);
+
+        // Previewing then filtering to empty / switching mode reverts.
+        assert_eq!(
+            state.select(Some("tokyo-night")),
+            PreviewAction::Preview("tokyo-night".into())
+        );
+        assert_eq!(state.select(None), PreviewAction::Revert);
+        assert_eq!(state.select(None), PreviewAction::Noop);
+
+        // Escape / blur while previewing reverts.
+        assert_eq!(
+            state.select(Some("gruvbox")),
+            PreviewAction::Preview("gruvbox".into())
+        );
+        assert_eq!(state.dismiss(false), PreviewAction::Revert);
+        assert_eq!(state.dismiss(false), PreviewAction::Noop);
+
+        // Committing clears preview without reverting first, so the commit action
+        // persists cleanly with no flash.
+        assert_eq!(
+            state.select(Some("rose-pine")),
+            PreviewAction::Preview("rose-pine".into())
+        );
+        assert_eq!(state.dismiss(true), PreviewAction::Noop);
+        assert_eq!(state.active_preview, None);
+        assert_eq!(state.dismiss(false), PreviewAction::Noop);
     }
 }

@@ -470,6 +470,21 @@ const WORKBENCH: &[(&str, &str, &str, &[&str], &str)] = &[
         "settings",
     ),
     (
+        "select_theme",
+        "Select Theme…",
+        "Appearance",
+        &[
+            "theme",
+            "color",
+            "color theme",
+            "scheme",
+            "dark",
+            "light",
+            "appearance",
+        ],
+        "palette",
+    ),
+    (
         "terminal_hints",
         "Show Hints",
         "Terminal",
@@ -997,4 +1012,25 @@ fn command_bindings(settings: &Settings, others: &[KeyBinding]) -> Vec<KeyBindin
             .map(|b| b.with_meta(COMMAND_KEYS)),
     );
     keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_includes_select_theme_command() {
+        let items = catalog(&Settings::default());
+        let cmd = items
+            .iter()
+            .find(|c| c.id == "select_theme")
+            .expect("select_theme command must be in catalog");
+        assert_eq!(cmd.category, "Appearance");
+        for kw in ["theme", "color", "scheme", "dark", "light", "appearance"] {
+            assert!(
+                cmd.keywords.iter().any(|k| k == kw),
+                "select_theme missing keyword '{kw}'"
+            );
+        }
+    }
 }
