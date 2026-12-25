@@ -954,6 +954,14 @@ impl TerminalView {
 
         // Turn start: entering Working from Idle or Done.
         if state == AgentState::Working && matches!(before, AgentState::Idle | AgentState::Done) {
+            // Any keystrokes from before the turn started (e.g. a startup
+            // folder-trust prompt before `--prompt-interactive` began) are no
+            // longer an unsent draft in the prompt.
+            if self.agent.draft.has_draft() {
+                self.agent.draft.submitted();
+                let pane = self.agent.id.clone();
+                cx.defer(move |cx| crate::agent_messages::draft_sent(&pane, cx));
+            }
             let origin = self.agent.next_turn_origin.take().unwrap_or_else(|| {
                 if self.agent.completed_turns == 0
                     && crate::agent_messages::folder_has_agent_brief(&self.cwd)

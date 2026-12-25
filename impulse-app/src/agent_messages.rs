@@ -877,6 +877,7 @@ fn answer_when_replied(
     timeout: Option<f64>,
     json: bool,
     reply: ReplyTo,
+    current: Option<(EntityId, &Workbench)>,
     cx: &mut App,
 ) {
     let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
@@ -889,6 +890,7 @@ fn answer_when_replied(
         Some(caller) => match start_wait_edge(
             &caller,
             std::slice::from_ref(&message.target),
+            current,
             cx,
         ) {
             Ok(edge) => {
@@ -1386,6 +1388,16 @@ pub(crate) fn held_for_draft(pane: &str) -> Option<String> {
 /// The toolbelt's Insert: type the held messages into the prompt after the
 /// user's draft, without pressing Return; the user sends them.
 pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Context<TerminalView>) {
+    if terminal.asks_something() {
+        let agent = terminal
+            .agent
+            .agent
+            .as_ref()
+            .map(|a| a.display_name.clone())
+            .unwrap_or_default();
+        cx.emit(crate::agent_tracker::AgentSignal::ReturnHeld(agent));
+        return;
+    }
     let queued: Vec<Message> = with(|s| s.mailbox.queued_for(pane).into_iter().cloned().collect());
     if queued.is_empty() {
         return;
@@ -1395,6 +1407,9 @@ pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Cont
         .map(|m| m.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n---\n\n");
+    if !terminal.paste_into_program(&format!("\n\n{text}"), false, cx) {
+        return;
+    }
     let was_held = with(|s| {
         for message in &queued {
             s.mailbox.delivered(&message.id);
@@ -1404,7 +1419,6 @@ pub(crate) fn insert_held(pane: &str, terminal: &mut TerminalView, cx: &mut Cont
     if was_held {
         gpui_kit::App::defer(cx, crate::badge::update);
     }
-    terminal.paste_into_program(&format!("\n\n{text}"), false, cx);
     cx.notify();
 }
 
@@ -1846,8 +1860,13 @@ fn live_follower_edges(s: &Store, cx: &App) -> Vec<FollowerEdge> {
         .collect()
 }
 
-fn start_wait_edge(caller: &str, targets: &[String], cx: &App) -> Result<u64, ()> {
-    let pane_folders = all_pane_folders(None, cx);
+fn start_wait_edge(
+    caller: &str,
+    targets: &[String],
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> Result<u64, ()> {
+    let pane_folders = all_pane_folders(current, cx);
     with(|s| {
         let existing_followers = live_follower_edges(s, cx);
         let wait_edges: Vec<(String, String)> = s
@@ -2223,7 +2242,7 @@ pub(crate) fn start_waiting(caller: &str, folder: &str, cx: &App) -> Result<Opti
     if targets.is_empty() {
         return Ok(None);
     }
-    start_wait_edge(caller, &targets, cx)
+    start_wait_edge(caller, &targets, None, cx)
         .map(|edge| {
             bump_activity();
             Some(edge)
@@ -2492,7 +2511,7 @@ impl Workbench {
         let sender_terminal = sender.terminal.clone();
         let folder = resolved.folder.clone();
         let reply_for_deliver = reply.clone();
-        let deliver = move |id: String, cx: &mut App| {
+        let deliver = move |id: String, current: Option<(EntityId, &Workbench)>, cx: &mut App| {
             let reply = reply_for_deliver;
             with(|s| s.allowances.count(&sender_pane, &folder));
             sender_terminal.update(cx, |t, _| {
@@ -2500,9 +2519,15 @@ impl Workbench {
             });
             pump(&target.pane, cx);
             match wait {
-                Some(timeout) => {
-                    answer_when_replied(id, Some(sender_pane.clone()), timeout, json, reply, cx)
-                }
+                Some(timeout) => answer_when_replied(
+                    id,
+                    Some(sender_pane.clone()),
+                    timeout,
+                    json,
+                    reply,
+                    current,
+                    cx,
+                ),
                 None => answer_sent(id, extra, json, reply, cx),
             }
         };
@@ -2517,7 +2542,7 @@ impl Workbench {
                     id
                 });
                 bump_activity();
-                deliver(id, cx);
+                deliver(id, Some((cx.entity_id(), self)), cx);
             }
             MessageDecision::Ask => {
                 let at_cap = sent >= task_messages::MESSAGES_PER_TURN;
@@ -2532,7 +2557,8 @@ impl Workbench {
                     if !crate::agent_notify::app_in_front(cx) {
                         window.request_attention();
                     }
-                    type DeliverFn = Box<dyn FnOnce(String, &mut App)>;
+                    type DeliverFn =
+                        Box<dyn for<'a> FnOnce(String, Option<(EntityId, &'a Workbench)>, &mut App)>;
                     let deliver_cell: Rc<RefCell<Option<DeliverFn>>> =
                         Rc::new(RefCell::new(Some(Box::new(deliver))));
                     let cancel_reply = reply.clone();
@@ -2561,7 +2587,7 @@ impl Workbench {
                             sender_pane_id,
                             target_folder,
                         );
-                        Box::new(move |_, _, cx| {
+                        Box::new(move |workbench, _, cx| {
                             with(|s| {
                                 s.mailbox.decide(&id, true);
                                 if at_cap {
@@ -2570,7 +2596,7 @@ impl Workbench {
                             });
                             bump_activity();
                             if let Some(deliver) = deliver_cell.borrow_mut().take() {
-                                deliver(id, cx);
+                                deliver(id, Some((cx.entity_id(), workbench)), cx);
                             }
                         })
                     };
@@ -2650,7 +2676,7 @@ impl Workbench {
         at_cap: bool,
         from_modal_queue: bool,
         json: bool,
-        deliver: impl FnOnce(String, &mut App) + 'static,
+        deliver: impl for<'a> FnOnce(String, Option<(EntityId, &'a Workbench)>, &mut App) + 'static,
         reply: ReplyTo,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2717,7 +2743,7 @@ impl Workbench {
                 });
                 bump_activity();
                 if let Some(deliver) = deliver.borrow_mut().take() {
-                    deliver(id.clone(), cx);
+                    deliver(id.clone(), None, cx);
                 }
                 if !from_modal_queue && allow.get() {
                     let sent_now = with(|s| s.allowances.sent(&sender_pane, &folder));
@@ -2886,7 +2912,15 @@ impl Workbench {
             match wait {
                 Some(timeout) if message.is_pending() => {
                     cx.update(|_, cx| {
-                        answer_when_replied(message.id, Some(caller), timeout, json, reply, cx)
+                        answer_when_replied(
+                            message.id,
+                            Some(caller),
+                            timeout,
+                            json,
+                            reply,
+                            None,
+                            cx,
+                        )
                     })
                     .ok();
                 }
@@ -4864,13 +4898,12 @@ mod tests {
     }
 
     #[test]
-    fn markdown_preview_reveals_hidden_characters_in_empty_markdown_fallback() {
-        // A thematic break plus a link reference definition yields only a
-        // `Block::Rule`, so `message_text` is empty and hits the fallback path
-        // which must still reveal bidi/invisible characters via `revealed_prose`.
+    fn markdown_preview_reveals_hidden_characters_in_marks_only_message() {
+        // A thematic break plus a link reference definition has no prose
+        // blocks; `markdown_preview` (via `parse_message` and its empty-preview
+        // fallback) must reveal bidi/invisible characters rather than leaking
+        // them raw.
         let hidden = "---\n[x]: https://example.com \"\u{202E}\"";
-        let (start, _) = impulse_kit::markdown_blocks::message_text(hidden);
-        assert!(start.trim().is_empty());
         let preview = markdown_preview(hidden, 120);
         assert!(
             !preview.contains('\u{202E}'),
