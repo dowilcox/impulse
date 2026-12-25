@@ -38,9 +38,16 @@ fn rounded_corner_quad(
     if x_right <= x_left || y_bot <= y_top {
         return None;
     }
+    // Inset by 1e-3 device px so GPUI's `cover_bounds` (`floor(left * scale)`,
+    // `ceil(right * scale)`) never widens the clip mask by 1 device pixel due
+    // to 1-ULP float rounding at fractional DPI scales (1.25x, 1.5x, 1.75x).
+    let clip_eps = 1e-3 / scale;
     let clip_bounds = Bounds::new(
-        point(px(x_left), px(y_top)),
-        size(px(x_right - x_left), px(y_bot - y_top)),
+        point(px(x_left + clip_eps), px(y_top + clip_eps)),
+        size(
+            px((x_right - x_left - 2.0 * clip_eps).max(0.0)),
+            px((y_bot - y_top - 2.0 * clip_eps).max(0.0)),
+        ),
     );
     let (mid_x, mid_y) = (snap(x + w / 2.), snap(y + h / 2.));
     let thin = 1.0_f32;
@@ -392,8 +399,16 @@ mod tests {
             (18.0, 8.0),
             (8.4, 18.8),
         ];
-        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25];
         let eps = 1e-4_f32;
+        let cover_dev = |clip: Bounds<Pixels>, s: f32| {
+            (
+                (f32::from(clip.left()) * s).floor(),
+                (f32::from(clip.top()) * s).floor(),
+                (f32::from(clip.right()) * s).ceil(),
+                (f32::from(clip.bottom()) * s).ceil(),
+            )
+        };
 
         for &scale in &scales {
             let snap = |v: f32| (v * scale).round() / scale;
@@ -408,11 +423,16 @@ mod tests {
                 let (y_arm0, y_arm1) = (snap(mid_y - 0.5), snap(mid_y + 0.5));
                 let (x_left, x_right) = (snap(ox), snap(ox + w));
                 let (y_top, y_bot) = (snap(oy), snap(oy + h));
+                let expected_cover = (
+                    (ox * scale).round(),
+                    (oy * scale).round(),
+                    ((ox + w) * scale).round(),
+                    ((oy + h) * scale).round(),
+                );
 
                 // ╭ (0x256D): meets right `─` at x_right and bottom `│` at y_bot.
                 let (clip, q) = rounded_corner_quad(0x256D, cell, scale, test_color()).unwrap();
-                assert!((f32::from(clip.right()) - snap(ox + w)).abs() <= eps);
-                assert!((f32::from(clip.bottom()) - snap(oy + h)).abs() <= eps);
+                assert_eq!(cover_dev(clip, scale), expected_cover);
                 assert!((f32::from(q.bounds.top()) - y_arm0).abs() <= eps);
                 assert!((f32::from(q.bounds.top() + q.border_widths.top) - y_arm1).abs() <= eps);
                 assert!((f32::from(q.bounds.left()) - x_arm0).abs() <= eps);
@@ -424,8 +444,7 @@ mod tests {
 
                 // ╮ (0x256E): meets left `─` at x_left and bottom `│` at y_bot.
                 let (clip, q) = rounded_corner_quad(0x256E, cell, scale, test_color()).unwrap();
-                assert!((f32::from(clip.left()) - x_left).abs() <= eps);
-                assert!((f32::from(clip.bottom()) - y_bot).abs() <= eps);
+                assert_eq!(cover_dev(clip, scale), expected_cover);
                 assert!((f32::from(q.bounds.top()) - y_arm0).abs() <= eps);
                 assert!((f32::from(q.bounds.top() + q.border_widths.top) - y_arm1).abs() <= eps);
                 assert!(
@@ -439,8 +458,7 @@ mod tests {
 
                 // ╯ (0x256F): meets left `─` at x_left and top `│` at y_top.
                 let (clip, q) = rounded_corner_quad(0x256F, cell, scale, test_color()).unwrap();
-                assert!((f32::from(clip.left()) - x_left).abs() <= eps);
-                assert!((f32::from(clip.top()) - y_top).abs() <= eps);
+                assert_eq!(cover_dev(clip, scale), expected_cover);
                 assert!(
                     (f32::from(q.bounds.bottom() - q.border_widths.bottom) - y_arm0).abs() <= eps
                 );
@@ -456,8 +474,7 @@ mod tests {
 
                 // ╰ (0x2570): meets right `─` at x_right and top `│` at y_top.
                 let (clip, q) = rounded_corner_quad(0x2570, cell, scale, test_color()).unwrap();
-                assert!((f32::from(clip.right()) - x_right).abs() <= eps);
-                assert!((f32::from(clip.top()) - y_top).abs() <= eps);
+                assert_eq!(cover_dev(clip, scale), expected_cover);
                 assert!(
                     (f32::from(q.bounds.bottom() - q.border_widths.bottom) - y_arm0).abs() <= eps
                 );

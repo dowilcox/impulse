@@ -199,16 +199,26 @@ pub(crate) const AGES_STEP: std::time::Duration = std::time::Duration::from_secs
 /// than every frame).
 pub(crate) const SPINNER_STEP: std::time::Duration = std::time::Duration::from_millis(75);
 
+fn spinner_start() -> std::time::Instant {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// Delay until the next discrete 75 ms (`SPINNER_STEP`) boundary of
+/// `spinner_turn()`, plus a 1 ms guard so timer wakeups always land inside the
+/// next step without polling.
+pub(crate) fn next_spinner_step_delay() -> std::time::Duration {
+    let step_ns = SPINNER_STEP.as_nanos();
+    let rem_ns = spinner_start().elapsed().as_nanos() % step_ns;
+    std::time::Duration::from_nanos((step_ns - rem_ns) as u64 + 1_000_000)
+}
+
 fn spinner_turn() -> f32 {
     #[cfg(debug_assertions)]
     if crate::debug_snapshot::checks_kept() {
         return 0.;
     }
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let elapsed = START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis();
+    let elapsed = spinner_start().elapsed().as_millis();
     ((elapsed % 900) * 12 / 900) as f32 / 12.
 }
 
@@ -2247,43 +2257,10 @@ impl crate::workbench::Workbench {
         if self.spinner.is_some() || !self.rings_turn(window, cx) {
             return;
         }
-        static EPOCH: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
-            std::sync::OnceLock::new();
-        let mut last_turn = ring_turn();
-        let mut catch_up = false;
         self.spinner = Some(cx.spawn_in(window, async move |workbench, cx| loop {
-            let step_ns = SPINNER_STEP.as_nanos();
-            let anchored = EPOCH
-                .get_or_init(|| std::sync::Mutex::new(None))
-                .lock()
-                .ok()
-                .and_then(|g| *g);
-            let delay = if catch_up {
-                std::time::Duration::from_millis(2)
-            } else if let Some(epoch) = anchored {
-                let rem_ns = epoch.elapsed().as_nanos() % step_ns;
-                std::time::Duration::from_nanos((step_ns - rem_ns) as u64 + 500_000)
-            } else {
-                std::time::Duration::from_millis(15)
-            };
-            cx.background_executor().timer(delay).await;
-            let turn = ring_turn();
-            #[cfg(debug_assertions)]
-            let fixed_turn =
-                crate::display_options::reduce_motion() || crate::debug_snapshot::checks_kept();
-            #[cfg(not(debug_assertions))]
-            let fixed_turn = crate::display_options::reduce_motion();
-            if !fixed_turn && turn == last_turn {
-                catch_up = anchored.is_some();
-                continue;
-            }
-            if !fixed_turn && (anchored.is_none() || catch_up) {
-                if let Ok(mut g) = EPOCH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
-                    *g = Some(std::time::Instant::now());
-                }
-            }
-            catch_up = false;
-            last_turn = turn;
+            cx.background_executor()
+                .timer(next_spinner_step_delay())
+                .await;
             let turning = workbench.update_in(cx, |workbench, window, cx| {
                 let turning = workbench.rings_turn(window, cx);
                 if turning {

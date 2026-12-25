@@ -153,24 +153,76 @@ pub(crate) fn progress_ring(
     .flex_none()
 }
 
-/// Paint the track ring (and optionally a full 100% foreground ring) as a
-/// zero-tessellation `PaintQuad` circle border centered on `bounds`'s edge.
-fn paint_ring_circle_quad(
+/// Device-pixel-snapped ring geometry shared by the `PaintQuad` circle track
+/// and the rotated `progress-arc.svg` sprite so both have identical odd/even
+/// device-pixel parity and an exact integer-device-pixel origin, making
+/// GPUI's `snap_bounds` an identity op with zero rotation wobble at any DPI.
+#[derive(Clone, Copy, Debug)]
+struct RingDeviceLayout {
+    quad_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    quad_radius: gpui_kit::Pixels,
+    stroke_width: gpui_kit::Pixels,
+    svg_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    cx_dev: f32,
+    cy_dev: f32,
+    #[cfg(test)]
+    n_quad: i32,
+    #[cfg(test)]
+    n_svg: i32,
+}
+
+fn ring_device_layout(
     bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
-    color: Hsla,
     line_width: f32,
-    window: &mut Window,
-) {
-    let scale = window.scale_factor();
-    let snapped_w = (line_width * scale).round().max(1.0) / scale;
-    let half_w = px(snapped_w / 2.);
-    let outer_bounds = bounds.dilate(half_w);
-    let outer_radius = outer_bounds.size.width / 2.;
+    scale: f32,
+) -> RingDeviceLayout {
+    let w_dev = (line_width * scale).round().max(1.0);
+    let n_quad = (f32::from(bounds.size.width) * scale + w_dev)
+        .round()
+        .max(2.0) as i32;
+    let center = bounds.center();
+    let left_quad = (f32::from(center.x) * scale - n_quad as f32 * 0.5).round();
+    let top_quad = (f32::from(center.y) * scale - n_quad as f32 * 0.5).round();
+    let cx_dev = left_quad + n_quad as f32 * 0.5;
+    let cy_dev = top_quad + n_quad as f32 * 0.5;
+
+    let parity = n_quad.rem_euclid(2);
+    let target_svg = f32::from(bounds.size.width) * (24.0 / 21.0) * scale;
+    let k = ((target_svg - parity as f32) * 0.5).round() as i32;
+    let n_svg = (2 * k + parity).max(if parity == 0 { 2 } else { 3 });
+    let left_svg = cx_dev - n_svg as f32 * 0.5;
+    let top_svg = cy_dev - n_svg as f32 * 0.5;
+
+    let quad_side = n_quad as f32 / scale;
+    let svg_side = n_svg as f32 / scale;
+    RingDeviceLayout {
+        quad_bounds: gpui_kit::Bounds::new(
+            gpui_kit::point(px(left_quad / scale), px(top_quad / scale)),
+            gpui_kit::size(px(quad_side), px(quad_side)),
+        ),
+        quad_radius: px(quad_side * 0.5),
+        stroke_width: px(w_dev / scale),
+        svg_bounds: gpui_kit::Bounds::new(
+            gpui_kit::point(px(left_svg / scale), px(top_svg / scale)),
+            gpui_kit::size(px(svg_side), px(svg_side)),
+        ),
+        cx_dev,
+        cy_dev,
+        #[cfg(test)]
+        n_quad,
+        #[cfg(test)]
+        n_svg,
+    }
+}
+
+/// Paint the track ring (and optionally a full 100% foreground ring) as a
+/// zero-tessellation `PaintQuad` circle border centered on `layout`'s center.
+fn paint_ring_circle_quad(layout: &RingDeviceLayout, color: Hsla, window: &mut Window) {
     window.paint_quad(gpui_kit::quad(
-        outer_bounds,
-        gpui_kit::Corners::all(outer_radius),
+        layout.quad_bounds,
+        gpui_kit::Corners::all(layout.quad_radius),
         gpui_kit::transparent_black(),
-        gpui_kit::Edges::all(px(snapped_w)),
+        gpui_kit::Edges::all(layout.stroke_width),
         color,
         gpui_kit::BorderStyle::Solid,
     ));
@@ -222,24 +274,20 @@ pub(crate) fn paint_ring_in(
     window: &mut Window,
     cx: &gpui_kit::App,
 ) {
-    paint_ring_circle_quad(bounds, hsla(color.opacity(0.25)), line_width, window);
+    let scale = window.scale_factor();
+    let layout = ring_device_layout(bounds, line_width, scale);
+    paint_ring_circle_quad(&layout, hsla(color.opacity(0.25)), window);
     match progress {
         None => {
-            let scale = window.scale_factor();
-            let svg_side = bounds.size.width * (24.0 / 21.0);
-            let svg_bounds = gpui_kit::Bounds::new(
-                bounds.center() - gpui_kit::point(svg_side / 2., svg_side / 2.),
-                gpui_kit::size(svg_side, svg_side),
-            );
             let angle = gpui_kit::radians(turn * std::f32::consts::TAU);
-            let center = svg_bounds.center();
+            let pivot_px = gpui_kit::point(px(layout.cx_dev), px(layout.cy_dev));
             let matrix = gpui_kit::TransformationMatrix::unit()
-                .translate(center.scale(scale))
+                .translate(pivot_px.scale(1.0))
                 .rotate(angle)
-                .translate(center.scale(-scale));
+                .translate(pivot_px.scale(-1.0));
             if window
                 .paint_svg(
-                    svg_bounds,
+                    layout.svg_bounds,
                     "icons/progress-arc.svg".into(),
                     crate::resources::own_icon("progress-arc.svg"),
                     matrix,
@@ -252,7 +300,7 @@ pub(crate) fn paint_ring_in(
             }
         }
         Some(p) if p >= 0.999 => {
-            paint_ring_circle_quad(bounds, hsla(color), line_width, window);
+            paint_ring_circle_quad(&layout, hsla(color), window);
         }
         Some(p) => {
             paint_ring_arc(bounds, Some(p), color, line_width, turn, window);
@@ -269,9 +317,10 @@ pub(crate) fn paint_ring(
     turn: f32,
     window: &mut Window,
 ) {
-    paint_ring_circle_quad(bounds, hsla(color.opacity(0.25)), line_width, window);
+    let layout = ring_device_layout(bounds, line_width, window.scale_factor());
+    paint_ring_circle_quad(&layout, hsla(color.opacity(0.25)), window);
     if progress.is_some_and(|p| p >= 0.999) {
-        paint_ring_circle_quad(bounds, hsla(color), line_width, window);
+        paint_ring_circle_quad(&layout, hsla(color), window);
     } else {
         paint_ring_arc(bounds, progress, color, line_width, turn, window);
     }
@@ -3625,7 +3674,66 @@ fn keep_in_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_in_view, truncate_middle};
+    use super::{keep_in_view, ring_device_layout, truncate_middle};
+    use gpui_kit::{point, px, size, Bounds};
+
+    fn round_half_toward_zero(x: f32) -> f32 {
+        let floor = x.floor();
+        let diff = x - floor;
+        if diff < 0.5 {
+            floor
+        } else if diff > 0.5 {
+            x.ceil()
+        } else if x >= 0.0 {
+            floor
+        } else {
+            x.ceil()
+        }
+    }
+
+    fn gpui_snap_bounds_dev(b: Bounds<gpui_kit::Pixels>, scale: f32) -> (f32, f32, f32, f32) {
+        let l = round_half_toward_zero(f32::from(b.left()) * scale);
+        let t = round_half_toward_zero(f32::from(b.top()) * scale);
+        let r = round_half_toward_zero(f32::from(b.right()) * scale);
+        let bot = round_half_toward_zero(f32::from(b.bottom()) * scale);
+        (l, t, r - l, bot - t)
+    }
+
+    #[test]
+    fn ring_device_layout_shares_exact_center_and_parity_across_dpi_scales() {
+        let rings = [(10.0_f32, 1.4_f32), (11.0, 1.6), (13.0, 1.6), (15.0, 1.6)];
+        let origins = [(0.0_f32, 0.0_f32), (17.3, 9.7), (241.6, 18.4)];
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25];
+
+        for &scale in &scales {
+            for &(ox, oy) in &origins {
+                for &(s, lw) in &rings {
+                    let bounds = Bounds::new(point(px(ox), px(oy)), size(px(s), px(s)));
+                    let layout = ring_device_layout(bounds, lw, scale);
+                    assert_eq!((layout.n_svg - layout.n_quad).rem_euclid(2), 0);
+
+                    let (ql, qt, qw, qh) = gpui_snap_bounds_dev(layout.quad_bounds, scale);
+                    assert_eq!((qw, qh), (layout.n_quad as f32, layout.n_quad as f32));
+                    assert_eq!(
+                        (ql + qw * 0.5, qt + qh * 0.5),
+                        (layout.cx_dev, layout.cy_dev)
+                    );
+
+                    let (sl, st, sw, sh) = gpui_snap_bounds_dev(layout.svg_bounds, scale);
+                    assert_eq!((sw, sh), (layout.n_svg as f32, layout.n_svg as f32));
+                    // Simulate GPUI Window::paint_svg final_bounds centering (2x smooth tile).
+                    let tile_half = (sw * 2.0).ceil() / 4.0;
+                    let final_ox = round_half_toward_zero((sl + sw * 0.5) - tile_half);
+                    let final_oy = round_half_toward_zero((st + sh * 0.5) - tile_half);
+                    let final_w = (tile_half * 2.0).ceil();
+                    assert_eq!(
+                        (final_ox + final_w * 0.5, final_oy + final_w * 0.5),
+                        (layout.cx_dev, layout.cy_dev),
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_active_tab_stays_in_view_as_it_grows() {
