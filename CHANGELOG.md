@@ -8,7 +8,7 @@ Agent Activity and the titlebar's Agents menu are one thing now.
 
 ### Improvements
 
-- **One Agents button**: the titlebar has one button instead of a pill and a fork icon. It's always there and says what matters most: "2 need you", "1 finished" or "3 working". It opens a menu that is a short form of Agent Activity, with the same rows, counts and keys.
+- **One Agents button**: the titlebar has one button instead of a pill and a fork icon. It's always there and says what matters most: "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
 - **Agent Activity over the whole window**: ⇧⌘A (Ctrl+Alt+A on Linux) shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
 - **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks or does and have one main action; the rest is in a detail pane with what the agent asks or its last message in full, the files its last turn changed and its messages.
 - **Answer goes to the question**: a blocked agent says what it asks in its row, and **Answer** (A) takes you to its terminal with the keyboard there, from the menu as well.

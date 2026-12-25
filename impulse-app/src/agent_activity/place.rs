@@ -10,8 +10,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
-    deferred, div, prelude::*, px, AnyElement, App, Bounds, Context, Entity, EntityId, FocusHandle,
-    FontWeight, MouseButton, MouseDownEvent, Pixels, Role, Window,
+    deferred, div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, EntityId,
+    FocusHandle, FontWeight, MouseButton, MouseDownEvent, Pixels, Role, Window,
 };
 use impulse_kit::agents::counts::{agent_need, needs_you_label, AgentCounts};
 use impulse_kit::agents::state_machine::AgentState;
@@ -32,6 +32,8 @@ use crate::workspace::{PaneId, Surface, Workspace};
 const MENU_WIDTH: f32 = 460.;
 const MENU_MAX_HEIGHT: f32 = 560.;
 const MENU_MARGIN: f32 = 8.;
+/// Between the button and the menu under it.
+const MENU_GAP: f32 = 4.;
 
 /// Controls ending below this are a pane's further down, not at the top
 /// where the toasts are.
@@ -64,8 +66,30 @@ pub(crate) struct ActivityPlace {
     menu: Option<Entity<AgentActivityView>>,
     menu_open: bool,
     menu_back: Option<FocusHandle>,
-    /// Where the titlebar's button was painted.
+    /// Where the titlebar's button and the workbench were painted, in the
+    /// window. The workbench isn't at the window's corner where Impulse
+    /// draws the window's frame, with a shadow around it.
     button: Rc<Cell<Bounds<Pixels>>>,
+    area: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// Where the menu goes in the workbench (`area`), measured from its top
+/// left: under `button`, their right edges in line, whole in what the window
+/// shows. `button` and `area` are in the window; `rows` is the height of
+/// what the menu lists.
+fn menu_place(area: Bounds<Pixels>, button: Bounds<Pixels>, rows: f32) -> Bounds<Pixels> {
+    let (across, down) = (f32::from(area.size.width), f32::from(area.size.height));
+    let width = MENU_WIDTH.min(across - 2. * MENU_MARGIN).max(0.);
+    let left = (f32::from(button.right() - area.left()) - width)
+        .min(across - width - MENU_MARGIN)
+        .max(MENU_MARGIN);
+    let top = f32::from(button.bottom() - area.top()) + MENU_GAP;
+    // Its border is outside what the rows need.
+    let height = (rows + 2.)
+        .min(MENU_MAX_HEIGHT)
+        .min(down - top - MENU_MARGIN)
+        .max(0.);
+    Bounds::new(point(px(left), px(top)), size(px(width), px(height)))
 }
 
 /// What the command does, by where the view is.
@@ -458,10 +482,22 @@ impl Workbench {
         }
     }
 
-    /// The bottom of the view's controls, while they're where the toasts
-    /// come up.
+    /// Tells where the workbench is in the window (`ActivityPlace::area`).
+    pub(crate) fn measure_area(&self) -> AnyElement {
+        let area = self.activity.area.clone();
+        gpui_kit::canvas(move |bounds, _, _| area.set(bounds), |_, _, _, _| {})
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element()
+    }
+
+    /// The bottom of the view's controls in the workbench, while they're
+    /// where the toasts come up.
     pub(crate) fn activity_controls_bottom(&self, cx: &App) -> Option<f32> {
-        let bottom = self.visible_activity()?.read(cx).controls_bottom(cx);
+        let bottom = self.visible_activity()?.read(cx).controls_bottom(cx)
+            - f32::from(self.activity.area.get().top());
         (bottom < TOP_CONTROLS).then_some(bottom)
     }
 
@@ -565,38 +601,39 @@ impl Workbench {
     }
 
     /// The open menu, under its button.
-    pub(crate) fn agents_menu(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(crate) fn agents_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self
             .activity
             .menu
             .as_ref()
             .filter(|_| self.activity.menu_open)?;
         let p = &self.palette;
-        let (button, size) = (self.activity.button.get(), window.viewport_size());
-        let (width, height) = (f32::from(size.width), f32::from(size.height));
-        let wide = MENU_WIDTH.min(width - 2. * MENU_MARGIN);
-        let left = (f32::from(button.right()) - wide)
-            .min(width - wide - MENU_MARGIN)
-            .max(MENU_MARGIN);
-        let top = f32::from(button.bottom()) + 6.;
-        let tall = menu
-            .read(cx)
-            .menu_height(cx)
-            .min(MENU_MAX_HEIGHT)
-            .min(height - top - MENU_MARGIN);
-        let over_button = self.activity.button.clone();
+        let (area, button) = (self.activity.area.clone(), self.activity.button.clone());
+        let at = (area.get(), button.get());
+        let place = menu_place(at.0, at.1, menu.read(cx).menu_height(cx));
+        let over_button = button.clone();
+        // Both were measured in the frame before: when this one moved them
+        // (the window's size, the button's label), the menu follows.
+        let workbench = cx.weak_entity();
+        let follow = gpui_kit::canvas(
+            move |_, window, cx| {
+                if (area.get(), button.get()) != at {
+                    window.defer(cx, move |_, cx| {
+                        let _ = workbench.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         let panel = div()
             .id("agents-menu")
             .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(wide))
-            // Its border is outside what the rows need.
-            .h(px(tall + 2.))
+            .left(place.left())
+            .top(place.top())
+            .w(place.size.width)
+            .h(place.size.height)
             .occlude()
             .rounded(px(metrics::RADIUS + 2.))
             .border_1()
@@ -611,6 +648,7 @@ impl Workbench {
                 }
             }))
             .child(menu.clone())
+            .child(follow)
             .child(crate::overlays::probe());
         Some(deferred(panel).with_priority(3).into_any_element())
     }
@@ -669,12 +707,16 @@ impl Workbench {
             .justify_center()
             .gap(px(5.))
             .h(px(24.))
-            .min_w(px(24.))
-            .when(label.is_some(), |d| d.px(px(8.)))
+            .px(px(7.))
             .rounded(px(metrics::RADIUS))
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
             .cursor_pointer()
-            .when(open, |d| d.bg(hsla(p.hover)))
-            .hover(|s| s.bg(hsla(p.hover)))
+            // Held down while its menu is open.
+            .when(open, |d| {
+                d.bg(hsla(p.pressed)).border_color(hsla(p.hairline_strong))
+            })
+            .when(!open, |d| d.hover(|s| s.bg(hsla(p.hover))))
             .role(Role::Button)
             .aria_label(spoken)
             .aria_expanded(open)
@@ -698,7 +740,37 @@ impl Workbench {
                     .text_color(hsla(color))
                     .child(label)
             }))
+            .child(icon(
+                "chevron-down",
+                9.,
+                if open { p.text } else { p.text_tertiary },
+            ))
             .into_any_element()
+    }
+
+    /// The middle of the Agents button, in the window.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_agents_button(&self) -> (f32, f32) {
+        let middle = self.activity.button.get().center();
+        (f32::from(middle.x), f32::from(middle.y))
+    }
+
+    /// Where the open menu and its button are in the window, and whether
+    /// Impulse draws the window's frame.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_agents_menu(&self, window: &Window) -> Option<serde_json::Value> {
+        let rect = |b: Bounds<Pixels>| {
+            [b.left(), b.top(), b.right(), b.bottom()].map(|side| f32::from(side))
+        };
+        let menu = crate::debug_snapshot::overlay_bounds(window);
+        self.activity.menu_open.then(|| {
+            serde_json::json!({
+                "button": rect(self.activity.button.get()),
+                "menu": menu.map(rect),
+                "area": rect(self.activity.area.get()),
+                "ownFrame": crate::window_frame::is_ours(window),
+            })
+        })
     }
 }
 
@@ -711,5 +783,70 @@ impl AgentActivityView {
         self.content.update(cx, |content, _| {
             content.list.scroll_to(gpui_kit::ListOffset::default())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(left), px(top)), size(px(width), px(height)))
+    }
+
+    /// The menu in the window, for a workbench at `area` whose button ends
+    /// `right` before its right edge and 32 under its top.
+    fn in_window(area: Bounds<Pixels>, right: f32, rows: f32) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let button = rect(
+            f32::from(area.right()) - right - 60.,
+            f32::from(area.top()) + 8.,
+            60.,
+            24.,
+        );
+        let menu = menu_place(area, button, rows);
+        (button, Bounds::new(area.origin + menu.origin, menu.size))
+    }
+
+    #[test]
+    fn the_menu_hangs_from_its_button_wherever_the_workbench_is() {
+        for area in [
+            // The whole window: macOS, a window manager's frame, maximized.
+            rect(0., 0., 1200., 800.),
+            // A shadow and a border around it.
+            rect(21., 21., 1158., 758.),
+            // Tiled to the left and the top, then to the right and bottom.
+            rect(0., 0., 579., 779.),
+            rect(21., 21., 1179., 779.),
+        ] {
+            let (button, menu) = in_window(area, 90., 300.);
+            assert_eq!(menu.right(), button.right(), "{area:?}");
+            assert_eq!(menu.top(), button.bottom() + px(MENU_GAP), "{area:?}");
+            assert_eq!(menu.size, size(px(MENU_WIDTH), px(302.)), "{area:?}");
+        }
+    }
+
+    #[test]
+    fn the_menu_stays_in_what_the_window_shows() {
+        let inset = rect(21., 21., 360., 400.);
+        let (_, menu) = in_window(inset, 90., 900.);
+        assert_eq!(menu.left(), inset.left() + px(MENU_MARGIN));
+        assert_eq!(menu.right(), inset.right() - px(MENU_MARGIN));
+        assert_eq!(menu.bottom(), inset.bottom() - px(MENU_MARGIN));
+
+        // Wide enough for the menu, but not to the left of the button.
+        let area = rect(21., 21., 520., 800.);
+        let (_, menu) = in_window(area, 200., 900.);
+        assert_eq!(menu.left(), area.left() + px(MENU_MARGIN));
+        assert_eq!(menu.size, size(px(MENU_WIDTH), px(MENU_MAX_HEIGHT)));
+
+        // A button at the very edge.
+        let (_, menu) = in_window(area, 0., 100.);
+        assert_eq!(menu.right(), area.right() - px(MENU_MARGIN));
+    }
+
+    #[test]
+    fn a_window_without_room_gives_no_negative_size() {
+        let menu = menu_place(rect(0., 0., 10., 20.), rect(0., 0., 5., 18.), 100.);
+        assert_eq!(menu.size, size(px(0.), px(0.)));
     }
 }

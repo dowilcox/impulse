@@ -27,6 +27,9 @@ shells are found on PATH when they aren't where a Mac has them.
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import ctypes.util
 import json
 import os
 import shutil
@@ -104,6 +107,56 @@ def stop_leftovers() -> None:
             pass
 
 
+@contextlib.contextmanager
+def own_frame(wanted: bool):
+    """On a bare X server (Xvfb), what tells the app that a window manager
+    and compositor are there which let it draw the window's frame itself,
+    with a shadow around it: the workbench then isn't at the window's corner.
+    Never where a real window manager runs, nor on the Mac."""
+    library = ctypes.util.find_library("X11") if wanted and not capture.MAC else None
+    if not library:
+        yield
+        return
+    x11 = ctypes.CDLL(library)
+    handle, number = ctypes.c_void_p, ctypes.c_ulong
+    x11.XOpenDisplay.restype = handle
+    x11.XDefaultRootWindow.argtypes, x11.XDefaultRootWindow.restype = [handle], number
+    x11.XInternAtom.argtypes, x11.XInternAtom.restype = [handle, ctypes.c_char_p, ctypes.c_int], number
+    x11.XListProperties.argtypes = [handle, number, ctypes.POINTER(ctypes.c_int)]
+    x11.XListProperties.restype = ctypes.POINTER(number)
+    x11.XChangeProperty.argtypes = [handle, number, number, number, ctypes.c_int, ctypes.c_int,
+                                    ctypes.POINTER(number), ctypes.c_int]
+    x11.XDeleteProperty.argtypes = [handle, number, number]
+    x11.XSync.argtypes = [handle, ctypes.c_int]
+    x11.XCloseDisplay.argtypes = [handle]
+    display = x11.XOpenDisplay(None)
+    if not display:
+        yield
+        return
+    root = x11.XDefaultRootWindow(display)
+
+    def atom(name: str) -> int:
+        return x11.XInternAtom(display, name.encode(), 0)
+
+    count = ctypes.c_int()
+    listed = x11.XListProperties(display, root, ctypes.byref(count))
+    managed = atom("_NET_SUPPORTED") in [listed[n] for n in range(count.value)]
+    # XA_ATOM and XA_WINDOW, by their fixed numbers.
+    hints = [] if managed else [("_NET_SUPPORTED", 4, atom("_GTK_FRAME_EXTENTS")), ("_NET_WM_CM_OWNER", 33, root)]
+    for name, kind, value in hints:
+        x11.XChangeProperty(display, root, atom(name), kind, 32, 0, ctypes.byref(number(value)), 1)
+    x11.XSync(display, 0)
+    # The connection stays open: a server whose last client leaves forgets
+    # its properties.
+    try:
+        yield
+    finally:
+        for name, _, _ in hints:
+            x11.XDeleteProperty(display, root, atom(name))
+        x11.XSync(display, 0)
+        x11.XCloseDisplay(display)
+
+
 def launch(scenario: dict, out: Path, actions: list[str], session_file: Path) -> bool:
     """Runs the app until its actions are done. False if it had to be stopped."""
     out.mkdir(parents=True)
@@ -126,7 +179,8 @@ def launch(scenario: dict, out: Path, actions: list[str], session_file: Path) ->
         args.append("--impulse-snapshot-no-lsp")
     if scenario.get("persist"):
         args.append("--impulse-snapshot-persist")
-    return capture.run_app(args, env, scenario.get("timeout", 240))
+    with own_frame(scenario.get("own_frame", False)):
+        return capture.run_app(args, env, scenario.get("timeout", 240))
 
 
 def prepare(scenario: dict) -> None:

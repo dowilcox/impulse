@@ -2164,7 +2164,8 @@ impl Render for Workbench {
                 window,
                 cx,
             ))
-            .children(self.agents_menu(window, cx))
+            .child(self.measure_area())
+            .children(self.agents_menu(cx))
             .children(crate::window_frame::resize_edges(window))
     }
 }

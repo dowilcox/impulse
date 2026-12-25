@@ -2710,6 +2710,29 @@ def check_agent_activity(run) -> None:
                "unpinning puts it back over the content", (tools(run.dump("unpinned")), view("unpinned")["placement"]))
 
 
+MENU_ACTIONS = [
+    "until=prompt", "run=claude done", "until=20:agent:done", "sleep=1",
+    "click=agents-button", "sleep=1", "dump=open", "click=agents-button", "sleep=1", "dump=closed",
+    "click=agents-button", "sleep=1",
+]
+
+
+def check_agents_menu(run) -> None:
+    place = run.dump("open").get("agentsMenu") or {}
+    if not run.expect(bool(place.get("menu")), "a click on the Agents button opens its menu", place):
+        return
+    # Each as left, top, right, bottom in the window. The menu is measured
+    # inside its border.
+    button, menu, area = place["button"], place["menu"], place["area"]
+    run.expect(abs(menu[2] - button[2]) <= 1.5 and 0 < menu[1] - button[3] <= 6,
+               "the menu hangs from its button, their right edges in line", place)
+    run.expect(area[0] <= menu[0] and menu[2] <= area[2] and menu[3] <= area[3],
+               "whole in what the window shows", place)
+    if place["ownFrame"]:
+        run.expect(area[0] > 0 and area[1] > 0, "in a window with a shadow around its frame", place)
+    run.expect(run.dump("closed").get("agentsMenu") is None, "another click closes it", run.dump("closed").get("agentsMenu"))
+
+
 def check_agent_answer(run) -> None:
     view, listed = functools.partial(activity, run), activity_rows
 
@@ -2835,6 +2858,8 @@ SCENARIOS = [
                                         "window, pinning, approving a request without a toast over it",
      "session": THREE, "setup": setup_agent_activity, "actions": ACTIVITY_ACTIONS,
      "check": check_agent_activity, "timeout": 300},
+    {"name": "agents-menu", "about": "the Agents menu hangs from its button, also where Impulse draws the window's frame",
+     "session": ONE, "own_frame": True, "actions": MENU_ACTIONS, "check": check_agents_menu},
     {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, Answer goes to the "
                                                "agent's terminal, and Clear, which holds after a restart",
      "session": THREE, "persist": True, "setup": setup_agent_activity, "actions": ANSWER_ACTIONS,
