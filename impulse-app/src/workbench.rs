@@ -186,6 +186,8 @@ pub struct Workbench {
     /// Live preview theme while the palette's theme switcher is open.
     theme_preview: Option<String>,
     theme_id: String,
+    /// Last custom-theme watcher generation applied to this window.
+    theme_generation: u64,
     /// The Increase Contrast the palette was made with.
     contrast: bool,
     /// The settings the tabs were last styled with (`apply_settings`).
@@ -194,6 +196,8 @@ pub struct Workbench {
     pub(crate) command_palette: Entity<crate::palette::Palette>,
     _settings: gpui_kit::Subscription,
     _contrast: gpui_kit::Subscription,
+    _system_appearance: gpui_kit::Subscription,
+    _theme_generation: gpui_kit::Subscription,
     /// The window's bounds, for the session (`session::window_frame`).
     pub(crate) bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     _bounds: gpui_kit::Subscription,
@@ -268,11 +272,14 @@ impl Workbench {
     fn empty(args: &Args, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = SettingsStore::get(cx).clone();
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
+        let system_is_light = crate::display_options::system_is_light(cx);
         let theme_id = args
             .theme
             .clone()
-            .unwrap_or_else(|| settings.color_scheme.clone());
+            .unwrap_or_else(|| settings.effective_color_scheme(system_is_light).to_string());
         let theme = impulse_kit::theme::get_theme(&theme_id);
+        let theme_generation = crate::theme_watch::generation(cx);
+        crate::display_options::sync_window_appearance(window, theme.is_light);
         let contrast = crate::display_options::increase_contrast(cx);
         let palette = ChromePalette::new(&theme, contrast);
         crate::kit_theme::apply(&theme, &palette, &settings, cx);
@@ -285,6 +292,16 @@ impl Workbench {
         });
         let contrast_subscription = cx
             .observe_global_in::<crate::display_options::IncreaseContrast>(
+                window,
+                |workbench, window, cx| workbench.apply_settings(window, cx),
+            );
+        let system_appearance_subscription = cx
+            .observe_global_in::<crate::display_options::SystemAppearance>(
+                window,
+                |workbench, window, cx| workbench.apply_settings(window, cx),
+            );
+        let theme_generation_subscription = cx
+            .observe_global_in::<crate::theme_watch::ThemeGeneration>(
                 window,
                 |workbench, window, cx| workbench.apply_settings(window, cx),
             );
@@ -363,6 +380,7 @@ impl Workbench {
             theme_override: args.theme.clone(),
             theme_preview: None,
             theme_id,
+            theme_generation,
             contrast,
             styled: settings.clone(),
             command_palette: {
@@ -371,6 +389,8 @@ impl Workbench {
             },
             _settings: settings_subscription,
             _contrast: contrast_subscription,
+            _system_appearance: system_appearance_subscription,
+            _theme_generation: theme_generation_subscription,
             bounds: window.bounds(),
             _bounds: bounds_subscription,
             git: crate::changes_panel::GitPanel::new(window, cx),
@@ -528,32 +548,38 @@ impl Workbench {
             cx.notify();
         }
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
+        let system_is_light = crate::display_options::system_is_light(cx);
         let theme_id = self
             .theme_preview
             .clone()
             .or_else(|| self.theme_override.clone())
-            .unwrap_or_else(|| settings.color_scheme.clone());
+            .unwrap_or_else(|| settings.effective_color_scheme(system_is_light).to_string());
         let contrast = crate::display_options::increase_contrast(cx);
+        let theme_generation = crate::theme_watch::generation(cx);
+        let generation_changed = theme_generation != self.theme_generation;
         // Restyling every tab costs several milliseconds: not when only
         // state kept for new windows changed (the open files, this
         // window's size at quit).
         let same_look = self.styled.looks_like(&settings)
             && theme_id == self.theme_id
-            && contrast == self.contrast;
+            && contrast == self.contrast
+            && !generation_changed;
         self.styled = settings.clone();
         if same_look {
             return;
         }
-        if theme_id != self.theme_id || contrast != self.contrast {
+        if theme_id != self.theme_id || contrast != self.contrast || generation_changed {
             if self.theme_preview.is_none()
-                && theme_id != self.theme_id
+                && (theme_id != self.theme_id || generation_changed)
                 && window.is_window_active()
             {
                 self.report_theme_problem(&theme_id, window, cx);
             }
             self.theme_id = theme_id.clone();
+            self.theme_generation = theme_generation;
             self.contrast = contrast;
             self.theme = impulse_kit::theme::get_theme(&theme_id);
+            crate::display_options::sync_window_appearance(window, self.theme.is_light);
             self.palette = ChromePalette::new(&self.theme, contrast);
             let palette = self.palette.clone();
             self.search
@@ -643,12 +669,27 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let already_showing = self.theme_id == theme_id;
+        let chosen_is_light = impulse_kit::theme::get_theme(&theme_id).is_light;
+        let system_is_light = crate::display_options::system_is_light(cx);
         self.theme_preview = None;
         self.theme_override = None;
         if already_showing && window.is_window_active() {
             self.report_theme_problem(&theme_id, window, cx);
         }
-        SettingsStore::update(cx, |s| s.color_scheme = theme_id);
+        SettingsStore::update(cx, |s| {
+            apply_theme_selection(s, theme_id, chosen_is_light, system_is_light);
+        });
+        self.apply_settings(window, cx);
+    }
+
+    /// Flip between the user's preferred light and dark themes.
+    pub(crate) fn toggle_light_dark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let currently_is_light = self.theme.is_light;
+        self.theme_preview = None;
+        self.theme_override = None;
+        SettingsStore::update(cx, |s| {
+            apply_toggle_light_dark(s, currently_is_light);
+        });
         self.apply_settings(window, cx);
     }
 
@@ -1710,6 +1751,7 @@ impl Workbench {
                 self.open_file(&path, window, cx);
             }
             "open_settings" => self.open_settings(None, window, cx),
+            "toggle_light_dark" => self.toggle_light_dark(window, cx),
             "open_keybindings" => self.open_keybindings(window, cx),
             "show_problems" => self.show_problems(window, cx),
             "open_workspace" => self.choose_workspace_folder(window, cx),
@@ -2095,5 +2137,126 @@ impl Render for Workbench {
                 cx,
             ))
             .children(crate::window_frame::resize_edges(window))
+    }
+}
+
+/// Apply a theme picked from the Command Palette (`Select Theme…`):
+/// - In `system` mode, picking a theme matching the current OS polarity updates
+///   that polarity's slot (`light_color_scheme` / `dark_color_scheme`) and
+///   stays in `system` mode; picking the opposite polarity switches to `manual`
+///   mode, sets `color_scheme`, and remembers the theme for that polarity's
+///   slot so the user immediately sees the theme they pressed Enter on.
+/// - In `manual` mode, sets `color_scheme` and remembers the theme in the
+///   matching polarity slot for `Toggle Light/Dark Theme`.
+pub(crate) fn apply_theme_selection(
+    settings: &mut impulse_kit::settings::Settings,
+    theme_id: String,
+    chosen_is_light: bool,
+    system_is_light: bool,
+) {
+    if settings.appearance_mode == "system" {
+        if chosen_is_light == system_is_light {
+            if chosen_is_light {
+                settings.light_color_scheme = theme_id;
+            } else {
+                settings.dark_color_scheme = theme_id;
+            }
+        } else {
+            settings.appearance_mode = "manual".into();
+            settings.color_scheme = theme_id.clone();
+            if chosen_is_light {
+                settings.light_color_scheme = theme_id;
+            } else {
+                settings.dark_color_scheme = theme_id;
+            }
+        }
+    } else {
+        settings.color_scheme = theme_id.clone();
+        if chosen_is_light {
+            settings.light_color_scheme = theme_id;
+        } else {
+            settings.dark_color_scheme = theme_id;
+        }
+    }
+}
+
+/// Toggle between the remembered light and dark themes. If `appearance_mode`
+/// was `"system"`, switches to `"manual"` so the toggle takes effect.
+pub(crate) fn apply_toggle_light_dark(
+    settings: &mut impulse_kit::settings::Settings,
+    currently_is_light: bool,
+) {
+    let target = if currently_is_light {
+        settings.dark_color_scheme.clone()
+    } else {
+        settings.light_color_scheme.clone()
+    };
+    if settings.appearance_mode == "system" {
+        settings.appearance_mode = "manual".into();
+    }
+    settings.color_scheme = target;
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    use impulse_kit::settings::Settings;
+
+    #[test]
+    fn toggle_light_dark_flips_polarity_and_exits_system_mode() {
+        let mut s = Settings {
+            appearance_mode: "manual".into(),
+            color_scheme: "tokyo-night".into(),
+            dark_color_scheme: "tokyo-night".into(),
+            light_color_scheme: "github-light".into(),
+            ..Settings::default()
+        };
+        apply_toggle_light_dark(&mut s, false);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "github-light");
+
+        apply_toggle_light_dark(&mut s, true);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "tokyo-night");
+
+        // In system mode, toggling switches to manual so the flip is visible.
+        s.appearance_mode = "system".into();
+        apply_toggle_light_dark(&mut s, false);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "github-light");
+        assert_eq!(s.effective_color_scheme(false), "github-light");
+    }
+
+    #[test]
+    fn commit_theme_selection_handles_manual_and_system_polarity() {
+        // Manual mode updates color_scheme and remembers the matching polarity slot.
+        let mut s = Settings::default();
+        apply_theme_selection(&mut s, "dracula".into(), false, false);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "dracula");
+        assert_eq!(s.dark_color_scheme, "dracula");
+        assert_eq!(s.light_color_scheme, "harbor");
+
+        apply_theme_selection(&mut s, "github-light".into(), true, false);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "github-light");
+        assert_eq!(s.dark_color_scheme, "dracula");
+        assert_eq!(s.light_color_scheme, "github-light");
+
+        // System mode + same polarity as OS: stays in system mode, updates that slot.
+        s.appearance_mode = "system".into();
+        apply_theme_selection(&mut s, "tokyo-night".into(), false, false);
+        assert_eq!(s.appearance_mode, "system");
+        assert_eq!(s.dark_color_scheme, "tokyo-night");
+        assert_eq!(s.light_color_scheme, "github-light");
+        assert_eq!(s.effective_color_scheme(false), "tokyo-night");
+
+        // System mode + opposite polarity to OS: switches to manual so chosen theme shows.
+        apply_theme_selection(&mut s, "catppuccin-latte".into(), true, false);
+        assert_eq!(s.appearance_mode, "manual");
+        assert_eq!(s.color_scheme, "catppuccin-latte");
+        assert_eq!(s.light_color_scheme, "catppuccin-latte");
+        assert_eq!(s.dark_color_scheme, "tokyo-night");
+        assert_eq!(s.effective_color_scheme(false), "catppuccin-latte");
     }
 }

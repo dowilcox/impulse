@@ -1117,7 +1117,10 @@ fn normalize_theme_id(name: &str) -> String {
     }
 }
 
-fn user_themes_dir() -> Option<std::path::PathBuf> {
+/// The platform folder where user `.toml` themes live
+/// (`~/Library/Application Support/impulse/themes` on macOS,
+/// `$XDG_CONFIG_HOME/impulse/themes` or `~/.config/impulse/themes` on Linux).
+pub fn user_themes_dir() -> Option<std::path::PathBuf> {
     #[cfg(target_os = "macos")]
     {
         dirs::home_dir().map(|h| h.join("Library/Application Support/impulse/themes"))

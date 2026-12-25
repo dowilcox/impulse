@@ -280,6 +280,14 @@ settings! {
     sidebar_show_hidden: bool = "sidebar_show_hidden" => false,
     // -- Appearance --
     color_scheme: String = "color_scheme" => "nord".into(),
+    /// manual or system: follow the OS light/dark appearance or pick one theme.
+    appearance_mode: String = "appearance_mode" => "manual".into(),
+    /// Theme used when appearance_mode is "system" and the OS is dark, and the
+    /// dark side of Toggle Light/Dark Theme.
+    dark_color_scheme: String = "dark_color_scheme" => "nord".into(),
+    /// Theme used when appearance_mode is "system" and the OS is light, and the
+    /// light side of Toggle Light/Dark Theme.
+    light_color_scheme: String = "light_color_scheme" => "harbor".into(),
     // -- Custom commands --
     commands_on_save: Vec<CommandOnSave> = "commands_on_save" => Vec::new(),
     custom_keybindings: Vec<CustomKeybinding> = "custom_keybindings" => Vec::new(),
@@ -353,8 +361,28 @@ impl Settings {
         {
             self.toast_position = "top_right".into();
         }
+        let appearance_mode = self.appearance_mode.to_lowercase();
+        self.appearance_mode = match appearance_mode.as_str() {
+            "system" => "system".into(),
+            _ => "manual".into(),
+        };
         self.window_width = self.window_width.clamp(400, 10000);
         self.window_height = self.window_height.clamp(300, 10000);
+    }
+
+    /// The active color scheme id for the current OS appearance:
+    /// `light_color_scheme` / `dark_color_scheme` when `appearance_mode` is
+    /// `"system"`, otherwise `color_scheme`.
+    pub fn effective_color_scheme(&self, system_is_light: bool) -> &str {
+        if self.appearance_mode == "system" {
+            if system_is_light {
+                &self.light_color_scheme
+            } else {
+                &self.dark_color_scheme
+            }
+        } else {
+            &self.color_scheme
+        }
     }
 
     /// Whether `other` differs only in the state Impulse keeps in the file
@@ -1160,8 +1188,15 @@ pub fn catalog() -> Vec<SettingItem> {
             1..=86_400, 1, None, Some("Seconds.")),
         integer("terminal_scrollback", "Scrollback lines", Terminal, "Scrollback", 100..=1_000_000, 1000, None, none),
         // Appearance
+        choice("appearance_mode", "Appearance mode", Appearance, "Theme",
+            &[("manual", "Manual"), ("system", "Follow System")],
+            Some("Use a single theme, or switch automatically between your dark and light themes with the system.")),
         other("color_scheme", "Theme", Appearance, "Theme", Control::Theme,
             Some("Colors for the window, editor and terminal.")),
+        other("dark_color_scheme", "Dark theme", Appearance, "Theme", Control::Theme,
+            Some("Theme used when Appearance mode is Follow System and the OS is dark, and the dark side of Toggle Light/Dark Theme.")),
+        other("light_color_scheme", "Light theme", Appearance, "Theme", Control::Theme,
+            Some("Theme used when Appearance mode is Follow System and the OS is light, and the light side of Toggle Light/Dark Theme.")),
         // Git
         toggle("git_commit_and_push", "Commit and push", Git, "Commit",
             Some(mac_or("The commit button and ⌘↩ push right after committing; ⇧⌘↩ only commits.",
@@ -1510,6 +1545,93 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("nord")));
+        assert_eq!(
+            schema["properties"]["appearance_mode"]["default"],
+            json!("manual")
+        );
+        assert_eq!(
+            schema["properties"]["appearance_mode"]["enum"],
+            json!(["manual", "system"])
+        );
+        assert_eq!(
+            schema["properties"]["dark_color_scheme"]["default"],
+            json!("nord")
+        );
+        assert!(schema["properties"]["dark_color_scheme"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("nord")));
+        assert_eq!(
+            schema["properties"]["light_color_scheme"]["default"],
+            json!("harbor")
+        );
+        assert!(schema["properties"]["light_color_scheme"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("harbor")));
+    }
+
+    #[test]
+    fn appearance_mode_settings_validate_and_resolve() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.appearance_mode, "manual");
+        assert_eq!(defaults.dark_color_scheme, "nord");
+        assert_eq!(defaults.light_color_scheme, "harbor");
+        assert_eq!(defaults.effective_color_scheme(false), "nord");
+        assert_eq!(defaults.effective_color_scheme(true), "nord");
+
+        // Manual mode always uses color_scheme regardless of system_is_light.
+        let manual = Settings {
+            appearance_mode: "manual".into(),
+            color_scheme: "dracula".into(),
+            dark_color_scheme: "tokyo-night".into(),
+            light_color_scheme: "github-light".into(),
+            ..Settings::default()
+        };
+        assert_eq!(manual.effective_color_scheme(false), "dracula");
+        assert_eq!(manual.effective_color_scheme(true), "dracula");
+
+        // System mode selects dark_color_scheme or light_color_scheme.
+        let system = Settings {
+            appearance_mode: "system".into(),
+            ..manual.clone()
+        };
+        assert_eq!(system.effective_color_scheme(false), "tokyo-night");
+        assert_eq!(system.effective_color_scheme(true), "github-light");
+
+        // Validation normalizes appearance_mode.
+        let mut upper = Settings::from_json(&json!({ "appearance_mode": "SYSTEM" }));
+        upper.validate();
+        assert_eq!(upper.appearance_mode, "system");
+        let mut bogus = Settings::from_json(&json!({ "appearance_mode": "auto" }));
+        bogus.validate();
+        assert_eq!(bogus.appearance_mode, "manual");
+
+        // looks_like treats all three appearance keys as visible changes.
+        for changed in [
+            Settings {
+                appearance_mode: "system".into(),
+                ..defaults.clone()
+            },
+            Settings {
+                dark_color_scheme: "dracula".into(),
+                ..defaults.clone()
+            },
+            Settings {
+                light_color_scheme: "github-light".into(),
+                ..defaults.clone()
+            },
+        ] {
+            assert!(!defaults.looks_like(&changed));
+        }
+
+        // settings_schema accepts valid values and rejects invalid appearance_mode.
+        let ok = crate::settings_schema::problems(
+            r#"{"appearance_mode": "system", "dark_color_scheme": "nord", "light_color_scheme": "harbor"}"#,
+        );
+        assert!(ok.is_empty(), "unexpected diagnostics: {ok:?}");
+        let bad = crate::settings_schema::problems(r#"{"appearance_mode": "auto"}"#);
+        assert_eq!(bad.len(), 1);
     }
 
     #[test]

@@ -101,6 +101,7 @@ mod terminal_glyphs;
 mod terminal_images;
 mod terminal_input_bar;
 mod terminal_view;
+mod theme_watch;
 mod toasts;
 mod tree_watch;
 mod untitled;
@@ -380,6 +381,7 @@ fn main() {
         base_rules::register();
         settings_store::SettingsStore::init(cx);
         display_options::init(cx);
+        theme_watch::init(cx);
         workbench::bind_keys(cx);
         editor_keys::bind_keys(cx);
         editor_vim::bind_keys(cx);
