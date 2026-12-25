@@ -9,7 +9,7 @@
     "editorGutter.background": "#191928",
     "editorHoverWidget.background": "#131320",
     "editorLineNumber.activeForeground": "#cdd6f4",
-    "editorLineNumber.foreground": "#7d8196",
+    "editorLineNumber.foreground": "#9399b2",
     "editorSuggestWidget.background": "#131320",
     "editorSuggestWidget.selectedBackground": "#2e2e44",
     "editorWidget.background": "#131320",
@@ -17,20 +17,20 @@
     "impulse.diffDeletedColor": "#f38ba8",
     "impulse.diffModifiedColor": "#f9e2af",
     "minimap.background": "#131320",
-    "scrollbarSlider.activeBackground": "#7d8196A0",
-    "scrollbarSlider.background": "#7d819640",
-    "scrollbarSlider.hoverBackground": "#7d819680"
+    "scrollbarSlider.activeBackground": "#9399b2A0",
+    "scrollbarSlider.background": "#9399b240",
+    "scrollbarSlider.hoverBackground": "#9399b280"
   },
   "inherit": true,
   "rules": [
     {
       "font_style": "italic",
-      "foreground": "7d8196",
+      "foreground": "9399b2",
       "token": "comment"
     },
     {
       "font_style": "italic",
-      "foreground": "7d8196",
+      "foreground": "9399b2",
       "token": "comment.doc"
     },
     {

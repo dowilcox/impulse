@@ -80,7 +80,11 @@ fn fixtures_are_present_and_parse() {
         .iter()
         .filter(|p| p.starts_with("themes/") && p.ends_with(".monaco.json"))
         .count();
-    assert_eq!(monaco, 19, "expected 19 built-in themes");
+    assert_eq!(
+        monaco,
+        builtin_theme_names().len(),
+        "expected one Monaco fixture per built-in theme"
+    );
 }
 
 // Command palette
@@ -251,7 +255,7 @@ fn builtin_theme_names_match_display_names_fixture() {
     let display_names: HashMap<String, String> =
         serde_json::from_str(&fixture("themes/display_names.json")).unwrap();
     let names = builtin_theme_names();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 39);
     let mut sorted: Vec<&str> = names.clone();
     sorted.sort();
     let mut fixture_ids: Vec<&str> = display_names.keys().map(String::as_str).collect();
@@ -262,24 +266,44 @@ fn builtin_theme_names_match_display_names_fixture() {
         names,
         vec![
             "kanagawa",
+            "kanagawa-dragon",
             "rose-pine",
+            "rose-pine-moon",
             "nord",
             "gruvbox",
             "tokyo-night",
             "tokyo-night-storm",
+            "tokyo-night-moon",
             "catppuccin-mocha",
+            "catppuccin-macchiato",
+            "catppuccin-frappe",
             "dracula",
             "solarized-dark",
             "one-dark",
             "ayu-dark",
+            "ayu-mirage",
             "everforest-dark",
             "github-dark",
+            "github-dark-dimmed",
             "monokai-pro",
             "palenight",
-            "solarized-light",
-            "catppuccin-latte",
-            "github-light",
+            "harbor-dark",
+            "flexoki-dark",
+            "modus-vivendi",
+            "vesper",
             "harbor",
+            "kanagawa-lotus",
+            "rose-pine-dawn",
+            "gruvbox-light",
+            "tokyo-night-day",
+            "catppuccin-latte",
+            "solarized-light",
+            "one-light",
+            "ayu-light",
+            "everforest-light",
+            "github-light",
+            "flexoki-light",
+            "modus-operandi",
         ]
     );
     for (id, want) in &display_names {

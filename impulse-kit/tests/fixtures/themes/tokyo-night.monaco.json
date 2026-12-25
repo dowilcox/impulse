@@ -1,36 +1,36 @@
 {
   "base": "vs-dark",
   "colors": {
-    "editor.background": "#151620",
+    "editor.background": "#1a1b26",
     "editor.foreground": "#c0caf5",
-    "editor.lineHighlightBackground": "#282e42",
+    "editor.lineHighlightBackground": "#292e42",
     "editor.selectionBackground": "#7aa2f740",
-    "editorCursor.foreground": "#7dcfff",
-    "editorGutter.background": "#151620",
-    "editorHoverWidget.background": "#111119",
+    "editorCursor.foreground": "#7aa2f7",
+    "editorGutter.background": "#1a1b26",
+    "editorHoverWidget.background": "#16161e",
     "editorLineNumber.activeForeground": "#c0caf5",
-    "editorLineNumber.foreground": "#747ea8",
-    "editorSuggestWidget.background": "#111119",
-    "editorSuggestWidget.selectedBackground": "#282e42",
-    "editorWidget.background": "#111119",
+    "editorLineNumber.foreground": "#8d97c2",
+    "editorSuggestWidget.background": "#16161e",
+    "editorSuggestWidget.selectedBackground": "#292e42",
+    "editorWidget.background": "#16161e",
     "impulse.diffAddedColor": "#9ece6a",
     "impulse.diffDeletedColor": "#f7768e",
     "impulse.diffModifiedColor": "#e0af68",
-    "minimap.background": "#111119",
-    "scrollbarSlider.activeBackground": "#747ea8A0",
-    "scrollbarSlider.background": "#747ea840",
-    "scrollbarSlider.hoverBackground": "#747ea880"
+    "minimap.background": "#16161e",
+    "scrollbarSlider.activeBackground": "#8d97c2A0",
+    "scrollbarSlider.background": "#8d97c240",
+    "scrollbarSlider.hoverBackground": "#8d97c280"
   },
   "inherit": true,
   "rules": [
     {
       "font_style": "italic",
-      "foreground": "747ea8",
+      "foreground": "8d97c2",
       "token": "comment"
     },
     {
       "font_style": "italic",
-      "foreground": "747ea8",
+      "foreground": "8d97c2",
       "token": "comment.doc"
     },
     {

@@ -1,132 +1,132 @@
 {
   "base": "vs-dark",
   "colors": {
-    "editor.background": "#22262e",
-    "editor.foreground": "#abb2bf",
-    "editor.lineHighlightBackground": "#282d36",
+    "editor.background": "#21252b",
+    "editor.foreground": "#cdd3df",
+    "editor.lineHighlightBackground": "#2b3038",
     "editor.selectionBackground": "#61afef40",
-    "editorCursor.foreground": "#40C8D8",
-    "editorGutter.background": "#22262e",
-    "editorHoverWidget.background": "#1c1f25",
-    "editorLineNumber.activeForeground": "#abb2bf",
-    "editorLineNumber.foreground": "#858d9b",
-    "editorSuggestWidget.background": "#1c1f25",
-    "editorSuggestWidget.selectedBackground": "#282d36",
-    "editorWidget.background": "#1c1f25",
-    "impulse.diffAddedColor": "#80D058",
-    "impulse.diffDeletedColor": "#ea5c6a",
-    "impulse.diffModifiedColor": "#F0B858",
-    "minimap.background": "#1c1f25",
-    "scrollbarSlider.activeBackground": "#858d9bA0",
-    "scrollbarSlider.background": "#858d9b40",
-    "scrollbarSlider.hoverBackground": "#858d9b80"
+    "editorCursor.foreground": "#61afef",
+    "editorGutter.background": "#21252b",
+    "editorHoverWidget.background": "#1a1d22",
+    "editorLineNumber.activeForeground": "#cdd3df",
+    "editorLineNumber.foreground": "#9098a8",
+    "editorSuggestWidget.background": "#1a1d22",
+    "editorSuggestWidget.selectedBackground": "#2b3038",
+    "editorWidget.background": "#1a1d22",
+    "impulse.diffAddedColor": "#98c379",
+    "impulse.diffDeletedColor": "#e87982",
+    "impulse.diffModifiedColor": "#e5c07b",
+    "minimap.background": "#1a1d22",
+    "scrollbarSlider.activeBackground": "#9098a8A0",
+    "scrollbarSlider.background": "#9098a840",
+    "scrollbarSlider.hoverBackground": "#9098a880"
   },
   "inherit": true,
   "rules": [
     {
       "font_style": "italic",
-      "foreground": "858d9b",
+      "foreground": "9098a8",
       "token": "comment"
     },
     {
       "font_style": "italic",
-      "foreground": "858d9b",
+      "foreground": "9098a8",
       "token": "comment.doc"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.control"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.declaration"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.type"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.other"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.flow"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.block"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.try"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.catch"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.choice"
     },
     {
-      "foreground": "c678dd",
+      "foreground": "cb82e0",
       "token": "keyword.modifier"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "keyword.constant"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "number"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "number.hex"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "number.float"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "number.binary"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "number.octal"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "constant"
     },
     {
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "string.escape"
     },
     {
-      "foreground": "80D058",
+      "foreground": "98c379",
       "token": "string"
     },
     {
-      "foreground": "80D058",
+      "foreground": "98c379",
       "token": "string.heredoc"
     },
     {
-      "foreground": "80D058",
+      "foreground": "98c379",
       "token": "string.raw"
     },
     {
-      "foreground": "80D058",
+      "foreground": "98c379",
       "token": "attribute.value"
     },
     {
-      "foreground": "40C8D8",
+      "foreground": "56b6c2",
       "token": "string.key"
     },
     {
@@ -134,47 +134,47 @@
       "token": "string.link"
     },
     {
-      "foreground": "40C8D8",
+      "foreground": "56b6c2",
       "token": "operator"
     },
     {
-      "foreground": "40C8D8",
+      "foreground": "56b6c2",
       "token": "keyword.operator"
     },
     {
-      "foreground": "40C8D8",
+      "foreground": "56b6c2",
       "token": "variable.predefined"
     },
     {
-      "foreground": "40C8D8",
+      "foreground": "56b6c2",
       "token": "predefined"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "type"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "type.identifier"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "class"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "annotation"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "namespace"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "constructor"
     },
     {
-      "foreground": "F0B858",
+      "foreground": "e5c07b",
       "token": "attribute.name"
     },
     {
@@ -194,45 +194,45 @@
       "token": "predefined.function"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "string.escape.invalid"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "string.invalid"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "regexp"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "tag"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "metatag"
     },
     {
-      "foreground": "ea5c6a",
+      "foreground": "e87982",
       "token": "invalid"
     },
     {
-      "foreground": "abb2bf",
+      "foreground": "cdd3df",
       "token": "variable"
     },
     {
       "font_style": "italic",
-      "foreground": "abb2bf",
+      "foreground": "cdd3df",
       "token": "emphasis"
     },
     {
-      "foreground": "8c93a1",
+      "foreground": "aab1bf",
       "token": "delimiter"
     },
     {
       "font_style": "bold",
-      "foreground": "E88A50",
+      "foreground": "d19a66",
       "token": "strong"
     }
   ]

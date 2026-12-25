@@ -1,0 +1,17 @@
+{
+  "bg": "#1f2430",
+  "blockquote_fg": "#929bac",
+  "border": "#2b3142",
+  "code_bg": "#191e2a",
+  "code_font_family": "'JetBrains Mono', monospace",
+  "fg": "#d4d2ca",
+  "font_family": "Inter, system-ui, sans-serif",
+  "heading": "#95e6cb",
+  "hljs_comment": "#929bac",
+  "hljs_function": "#ffcc66",
+  "hljs_keyword": "#ffad66",
+  "hljs_number": "#dfbfff",
+  "hljs_string": "#bae67e",
+  "hljs_type": "#73d0ff",
+  "link": "#73d0ff"
+}

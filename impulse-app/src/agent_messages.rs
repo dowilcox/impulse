@@ -31,6 +31,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::WindowExt as _;
@@ -133,12 +134,67 @@ thread_local! {
 
 static ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
 
+/// Separate revision counter for subagent-only changes (tool updates, starts,
+/// stops, clears) so `AgentActivityView` refreshes immediately without busting
+/// `Workbench::sync_chrome`'s cached chrome parts on every subagent tool call.
+static SUBAGENT_ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Push-notification channels for open `AgentActivityView`s. Each channel is
+/// bounded to 1 so rapid bursts of activity bumps coalesce into a single
+/// wakeup without unbounded queueing.
+static ACTIVITY_WATCHERS: OnceLock<Mutex<Vec<async_channel::Sender<()>>>> = OnceLock::new();
+
 pub(crate) fn activity_revision() -> u64 {
     ACTIVITY_REV.load(Ordering::Relaxed)
 }
 
+/// Combined `(activity, subagent)` revision tracked by `AgentActivityView`.
+pub(crate) fn activity_view_revision() -> (u64, u64) {
+    (
+        ACTIVITY_REV.load(Ordering::Relaxed),
+        SUBAGENT_ACTIVITY_REV.load(Ordering::Relaxed),
+    )
+}
+
+/// Subscribe to coalesced push notifications whenever activity state changes.
+/// Dropping the returned receiver automatically unsubscribes on the next event.
+pub(crate) fn subscribe_activity() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    if let Ok(mut watchers) = ACTIVITY_WATCHERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        watchers.retain(|w| !w.is_closed());
+        watchers.push(tx);
+    }
+    rx
+}
+
+fn notify_activity_watchers() {
+    let Some(lock) = ACTIVITY_WATCHERS.get() else {
+        return;
+    };
+    if let Ok(mut watchers) = lock.lock() {
+        watchers.retain(|w| {
+            if w.is_closed() {
+                return false;
+            }
+            let _ = w.try_send(());
+            true
+        });
+    }
+}
+
 pub(crate) fn bump_activity() {
     ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
+    notify_activity_watchers();
+}
+
+/// Notify open `AgentActivityView`s of a subagent state change without bumping
+/// `ACTIVITY_REV` (which invalidates workbench chrome parts).
+pub(crate) fn bump_subagent_activity() {
+    SUBAGENT_ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
+    notify_activity_watchers();
 }
 
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
@@ -206,19 +262,33 @@ pub(crate) struct ActivitySnapshot {
 }
 
 fn compact_preview(text: &str, max_chars: usize) -> String {
-    let single = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut chars = single.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
+    if max_chars == 0 {
+        let has_any = text.lines().any(|l| !l.trim().is_empty());
+        return if has_any { "…".into() } else { String::new() };
     }
+    let mut out = String::with_capacity(max_chars.min(text.len()));
+    let mut count = 0usize;
+    let mut need_space = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if need_space {
+            if count == max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        need_space = true;
+        for ch in line.chars() {
+            if count == max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out
 }
 
 /// Concise human label for a pane id from open workspaces when available.
@@ -2580,6 +2650,57 @@ mod tests {
             revoke_reason(MessageSetting::Ask, None, |_| false),
             None,
             "Ask keeps messages explicitly approved by the user"
+        );
+    }
+
+    #[test]
+    fn compact_preview_collapses_lines_and_truncates_without_full_join() {
+        assert_eq!(compact_preview("", 10), "");
+        assert_eq!(compact_preview("   \n\t\n  ", 10), "");
+        assert_eq!(compact_preview("  hello \n\n  world  ", 20), "hello world");
+        assert_eq!(compact_preview("abc\ndef", 3), "abc…");
+        assert_eq!(compact_preview("abc\ndef", 4), "abc …");
+        assert_eq!(compact_preview("abc\n\n", 3), "abc");
+        assert_eq!(compact_preview("hello", 0), "…");
+        assert_eq!(compact_preview("   ", 0), "");
+    }
+
+    #[test]
+    fn activity_subscribers_coalesce_bursts_and_prune_when_dropped() {
+        let rx = subscribe_activity();
+        // Multiple rapid bumps coalesce into a single buffered notification.
+        for _ in 0..20 {
+            bump_activity();
+        }
+        assert_eq!(rx.len(), 1, "burst coalesces to one pending signal");
+        assert!(rx.try_recv().is_ok());
+        drop(rx);
+        // Dropping unsubscribes cleanly on the next bump.
+        bump_activity();
+    }
+
+    #[test]
+    fn subagent_activity_bumps_watchers_without_changing_chrome_revision() {
+        let rx = subscribe_activity();
+        let chrome_before = activity_revision();
+        let view_before = activity_view_revision();
+        for _ in 0..100 {
+            bump_subagent_activity();
+        }
+        let chrome_delta = activity_revision().saturating_sub(chrome_before);
+        let view_after = activity_view_revision();
+        assert!(
+            view_after.1.saturating_sub(view_before.1) >= 100,
+            "subagent revision increments on every bump"
+        );
+        assert!(
+            chrome_delta < 50,
+            "subagent updates must not increment chrome ACTIVITY_REV (delta={chrome_delta})"
+        );
+        assert_eq!(rx.len(), 1, "subagent bursts coalesce to one signal");
+        assert!(
+            rx.try_recv().is_ok(),
+            "subagent updates wake subscribed AgentActivityView"
         );
     }
 }

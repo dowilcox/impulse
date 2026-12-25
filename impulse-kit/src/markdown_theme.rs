@@ -41,11 +41,11 @@ impl MarkdownThemeColors {
             link: "#7aa2f7".into(),
             code_bg: "#16161e".into(),
             border: "#292e42".into(),
-            blockquote_fg: "#565f89".into(),
+            blockquote_fg: "#8d97c2".into(),
             hljs_keyword: "#bb9af7".into(),
             hljs_string: "#9ece6a".into(),
             hljs_number: "#ff9e64".into(),
-            hljs_comment: "#565f89".into(),
+            hljs_comment: "#8d97c2".into(),
             hljs_function: "#7aa2f7".into(),
             hljs_type: "#e0af68".into(),
             font_family: FONT_FAMILY.into(),
@@ -72,5 +72,19 @@ pub fn theme_to_markdown_colors(theme: &ResolvedTheme) -> MarkdownThemeColors {
         hljs_type: theme.syntax_type.clone(),
         font_family: FONT_FAMILY.into(),
         code_font_family: CODE_FONT_FAMILY.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_matches_tokyo_night() {
+        let tokyo_night = crate::theme::builtin_theme("tokyo-night").unwrap();
+        assert_eq!(
+            MarkdownThemeColors::fallback(),
+            theme_to_markdown_colors(&tokyo_night)
+        );
     }
 }

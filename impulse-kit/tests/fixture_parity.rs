@@ -67,7 +67,7 @@ fn shell_parser_matches_fixture() {
 #[test]
 fn resolved_themes_match_fixtures() {
     let names = impulse_kit::theme::builtin_theme_names();
-    assert_eq!(names.len(), 19);
+    assert_eq!(names.len(), 39);
     for id in names {
         let theme = impulse_kit::theme::builtin_theme(id).unwrap();
         let actual = serde_json::to_value(&theme).unwrap();
