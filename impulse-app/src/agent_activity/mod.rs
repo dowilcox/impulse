@@ -21,6 +21,7 @@ mod detail;
 mod model;
 mod overlaps;
 mod place;
+mod prose;
 mod render;
 mod rows;
 mod snapshot;
@@ -1151,8 +1152,8 @@ impl AgentActivityView {
             "k" | "up" => (0., -1.),
             "pagedown" => (1., 0.),
             "pageup" => (-1., 0.),
-            "home" => (-1000., 0.),
-            "end" => (1000., 0.),
+            "home" => (f32::NEG_INFINITY, 0.),
+            "end" => (f32::INFINITY, 0.),
             _ => (0., 0.),
         });
         if let Some((pages, lines)) = scroll.filter(|s| *s != (0., 0.)) {

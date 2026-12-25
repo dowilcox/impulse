@@ -5,6 +5,7 @@
 # the way the real agents' hooks do. It never talks to any model.
 #
 #   claude waiting   asks to approve an edit (the agent needs you)
+#   claude explains  replies at length in Markdown; a key starts its next turn
 #   claude asks      asks to run a command and reads one key as the answer,
 #                    which goes to ~/mcp/answer.txt; then goes on and ends
 #                    its turn
@@ -106,6 +107,25 @@ case "$mode" in
     hook PostToolUse "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
     echo; step "Bash" "npm test -- trails (12 passed)"
     hook Stop "{$s,\"last_assistant_message\":\"All 12 trail tests pass.\"}"
+    ;;
+  explains)
+    # A long reply in Markdown, with what Impulse leaves out of it; a key
+    # starts another turn, which goes on.
+    s='"session_id":"demo-session"'
+    hook UserPromptSubmit "{$s}"
+    prompt_line "How does the forecast cache work?"
+    step "Read" "src/forecast.ts"
+    reply='## How the cache works\n\nEach forecast is kept for **ten minutes**, by `trailId`, in [`src/forecast.ts`](src/forecast.ts). The [weather API](https://example.com/api) allows *60 calls* a minute.\n\n'
+    reply+='1. `forecastFor()` looks in the map first\n2. A miss asks the service:\n   - with the key, above 1500 m\n   - without it, below\n3. An error is ~~kept~~ never kept\n\n'
+    reply+='```ts\nconst cached = cache.get(trailId);\nif (cached && Date.now() - cached.at < TEN_MINUTES) return { ...cached.forecast, fromCache: true, age: Date.now() - cached.at };\n```\n\n'
+    reply+='| Case | Calls | Time |\n|:--|--:|--:|\n| Hit | 0 | 1 ms |\n| Miss | 1 | 240 ms |\n\n> A restart empties it.\n\n- [x] Tests pass\n- [ ] A size limit\n\n'
+    reply+='<script>alert(1)</script>\n\n![A chart of the hits](https://example.com/hits.png)\n\n---\n\nNothing else reads the map.'
+    hook Stop "{$s,\"last_assistant_message\":\"$reply\"}"
+    printf '%s>%s ' "$cyan" "$reset"
+    IFS= read -rsn1
+    hook UserPromptSubmit "{$s}"
+    prompt_line "Add the size limit."
+    while true; do sleep 1; done
     ;;
   finish)
     hook UserPromptSubmit '{"session_id":"demo-session"}'

@@ -107,12 +107,36 @@ pub fn parse(source: &str) -> Vec<Block> {
         }])];
     }
     let arena = comrak::Arena::new();
+    blocks(document(&arena, source), 0)
+}
+
+/// A message someone typed or an agent wrote, as blocks: as [`parse`] reads
+/// it, but a line's end stays one, as in the terminal it was written for.
+/// One too large to parse is a single paragraph of what it says.
+pub fn parse_message(source: &str) -> Vec<Block> {
+    if source.len() > crate::markdown_preview::MAX_MARKDOWN_SIZE {
+        return vec![Block::Paragraph(vec![Span {
+            text: source.to_string(),
+            ..Span::default()
+        }])];
+    }
+    let arena = comrak::Arena::new();
+    let root = document(&arena, source);
+    for node in root.descendants() {
+        let mut data = node.data_mut();
+        if matches!(data.value, NodeValue::SoftBreak) {
+            data.value = NodeValue::LineBreak;
+        }
+    }
+    blocks(root, 0)
+}
+
+fn document<'a>(arena: &'a comrak::Arena<'a>, source: &str) -> &'a AstNode<'a> {
     let mut options = comrak::Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
     options.extension.tasklist = true;
-    let root = comrak::parse_document(&arena, source, &options);
-    blocks(root, 0)
+    comrak::parse_document(arena, source, &options)
 }
 
 fn blocks<'a>(parent: &'a AstNode<'a>, depth: usize) -> Vec<Block> {
@@ -425,6 +449,17 @@ mod tests {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_message_keeps_its_lines_and_leaves_html_out() {
+        let text = |blocks: &[Block]| match blocks {
+            [Block::Paragraph(spans)] => spans.iter().map(|s| s.text.as_str()).collect::<String>(),
+            other => panic!("{other:?}"),
+        };
+        let source = "One <img src=x> line\nand **another**\n\n<div onclick=\"x\">hidden</div>";
+        assert_eq!(text(&parse_message(source)), "One  line\nand another");
+        assert_eq!(text(&parse(source)), "One  line and another");
     }
 
     #[test]

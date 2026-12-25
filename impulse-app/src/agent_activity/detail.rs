@@ -2,23 +2,26 @@
 //! asks or last said, its last turn's changes, its messages and what its row
 //! leaves out; or a request, a finish, a subagent or a message in full.
 //!
-//! Text only, as it was reported. An agent's terminal isn't shown here, so
+//! Text only, as it was reported, what agents wrote formatted as Markdown
+//! ([`Prose`]). An agent's terminal isn't shown here, so
 //! nothing here types into one either: Answer goes to the terminal.
 
 use std::rc::Rc;
 
 use gpui_kit::{
-    div, prelude::*, px, Context, Div, EntityId, FontWeight, Pixels, Point, Role, ScrollHandle,
-    SharedString, Task, WeakEntity, Window,
+    div, list, prelude::*, px, relative, AnyElement, Context, Div, EntityId, FontWeight,
+    ListAlignment, ListOffset, ListState, Role, SharedString, Task, WeakEntity, Window,
 };
 use impulse_git::types::FileChange;
 use impulse_kit::agents::counts::AgentNeed;
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
+use super::prose::{self, Prose};
 use super::render::{action_button, line, status_color};
 use super::rows::{Act, AgentEntry, Row, RowKey, SubagentEntry};
 use super::AgentActivityView;
+use crate::markdown_view::MarkdownColors;
 use crate::workbench_chrome::{diff_stat, hsla, icon_button};
 
 const FILES_SHOWN: usize = 8;
@@ -57,8 +60,68 @@ pub(crate) struct ActivityDetail {
     narrow: bool,
     /// The arrow keys scroll it.
     active: bool,
-    scroll: ScrollHandle,
+    /// Under the head, and the rows of its list.
+    pieces: Vec<Piece>,
+    list: ListState,
     changes: Changes,
+}
+
+/// A row of the detail's list.
+#[derive(Clone, PartialEq)]
+enum Piece {
+    /// Over a text an agent wrote.
+    Heading(&'static str),
+    /// A part of that text.
+    Prose(Rc<Prose>, usize),
+    /// Everything else, in one.
+    Rest,
+}
+
+/// Rows are measured this far past the edges, once: a page down has to know
+/// the heights it passes.
+const OVERDRAW: f32 = 2000.;
+/// Around the rows, and over a section.
+const MARGIN: f32 = 14.;
+const SECTION_GAP: f32 = 18.;
+const HEADING_GAP: f32 = 6.;
+
+/// What `data` shows, with the texts `old` has parsed already.
+fn pieces(data: &DetailData, old: &[Piece]) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let write = |pieces: &mut Vec<Piece>, title, text: &str| {
+        let parsed = old.iter().find_map(|piece| match piece {
+            Piece::Prose(prose, _) if prose.is_of(text) => Some(prose.clone()),
+            _ => None,
+        });
+        let prose = parsed.unwrap_or_else(|| Prose::new(text.to_string().into()));
+        pieces.push(Piece::Heading(title));
+        pieces.extend((0..prose.parts()).map(|part| Piece::Prose(prose.clone(), part)));
+    };
+    match (&data.row, &data.agent) {
+        (Some(Row::Subagent { subagent, .. }), _) => {
+            pieces.push(Piece::Rest);
+            if let Some(report) = subagent.result.as_ref().filter(|r| !r.trim().is_empty()) {
+                write(&mut pieces, "Report", report);
+            }
+        }
+        (Some(Row::Message { message, .. }), _) => {
+            if trouble(message).is_some() {
+                pieces.push(Piece::Rest);
+            }
+            write(&mut pieces, "Message", &message.full_body);
+            if let Some(reply) = &message.full_reply {
+                write(&mut pieces, "Reply", reply);
+            }
+        }
+        (Some(Row::Request { .. } | Row::Finish { .. }), _) | (_, None) => pieces.push(Piece::Rest),
+        (_, Some(agent)) => {
+            if let Some(said @ Says::Message { .. }) = says(agent) {
+                write(&mut pieces, said.title(), said.text());
+            }
+            pieces.push(Piece::Rest);
+        }
+    }
+    pieces
 }
 
 impl ActivityDetail {
@@ -74,7 +137,8 @@ impl ActivityDetail {
             data: DetailData::default(),
             narrow: false,
             active: false,
-            scroll: ScrollHandle::new(),
+            pieces: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             changes: Changes::default(),
         }
     }
@@ -90,13 +154,28 @@ impl ActivityDetail {
         let key = |d: &DetailData| d.row.as_ref().and_then(Row::key);
         let terminal = |d: &DetailData| d.agent.as_ref().map(|a| a.terminal);
         let changed = self.data != data;
-        if key(&self.data) != key(&data) {
-            self.scroll.set_offset(Point::default());
-        }
+        let another = key(&self.data) != key(&data);
         if terminal(&self.data) != terminal(&data) {
             self.changes = Changes::default();
         }
         self.data = data;
+        if changed {
+            let old = std::mem::take(&mut self.pieces);
+            self.pieces = pieces(&self.data, &old);
+            let (old, new) = (&old, &self.pieces);
+            if another {
+                self.list.reset(new.len());
+            } else {
+                // What's the same stays where it was scrolled.
+                let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+                let most = old.len().min(new.len()) - same;
+                let ends = old.iter().rev().zip(new.iter().rev()).take(most);
+                let end = ends.take_while(|(a, b)| a == b).count();
+                self.list
+                    .splice(same..old.len() - end, new.len() - end - same);
+            }
+            self.measure_rest();
+        }
         self.read_changes(cx);
         if changed {
             cx.notify();
@@ -131,27 +210,43 @@ impl ActivityDetail {
             let _ = this.update(cx, |detail, cx| {
                 detail.changes.files = Rc::new(files);
                 detail.changes.read = true;
+                detail.measure_rest();
                 cx.notify();
             });
         }));
     }
 
-    /// Scroll it by the keyboard.
+    /// The height of what isn't a text changes with what it says.
+    fn measure_rest(&self) {
+        if let Some(n) = self.pieces.iter().position(|p| *p == Piece::Rest) {
+            self.list.remeasure_items(n..n + 1);
+        }
+    }
+
+    /// Scroll it by the keyboard; infinitely many pages go to an end.
     pub(crate) fn scroll_by(&mut self, pages: f32, lines: f32, cx: &mut Context<Self>) {
-        let page = self.scroll.bounds().size.height * 0.85;
-        let mut offset = self.scroll.offset();
-        let furthest = -self.scroll.max_offset().y;
-        offset.y = (offset.y - page * pages - px(40.) * lines)
-            .max(furthest)
-            .min(Pixels::ZERO);
-        self.scroll.set_offset(offset);
+        let page = self.list.viewport_bounds().size.height * 0.85;
+        if pages == f32::NEG_INFINITY {
+            // By row: the heights far from what's on screen aren't known.
+            self.list.scroll_to(ListOffset::default());
+        } else if pages == f32::INFINITY {
+            self.list.scroll_to_end();
+        } else {
+            self.list.scroll_by(page * pages + px(40.) * lines);
+        }
         cx.notify();
     }
 
     #[cfg(debug_assertions)]
     pub(crate) fn debug_state(&self) -> serde_json::Value {
         serde_json::json!({
-            "says": self.data.agent.as_ref().and_then(says).map(|(title, text)| format!("{title}: {text}")),
+            "says": self.data.agent.as_ref().and_then(says)
+                .map(|said| format!("{}: {}", said.title(), said.text())),
+            "formatted": self.pieces.iter().filter_map(|piece| match piece {
+                Piece::Prose(prose, 0) => Some(prose.debug_parts()),
+                _ => None,
+            }).collect::<Vec<_>>(),
+            "scrolled": f32::from(-self.list.scroll_px_offset_for_scrollbar().y),
             "files": self.changes.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
             "messages": self.data.messages.len(),
         })
@@ -179,10 +274,39 @@ impl ActivityDetail {
     fn paragraph(&self, text: impl Into<SharedString>, color: KitRgba) -> Div {
         div()
             .min_w_0()
-            .text_size(px(12.))
-            .line_height(gpui_kit::relative(1.45))
+            .text_size(px(prose::TEXT))
+            .line_height(relative(prose::LINE))
             .text_color(hsla(color))
             .child(text.into())
+    }
+
+    /// Row `n` of the list.
+    fn piece(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(piece), Some(row)) = (self.pieces.get(n), &self.data.row) else {
+            return div().into_any_element();
+        };
+        let above = match piece {
+            _ if n == 0 => MARGIN,
+            Piece::Heading(_) | Piece::Rest => SECTION_GAP,
+            Piece::Prose(_, 0) => HEADING_GAP,
+            Piece::Prose(prose, part) => prose.gap(*part),
+        };
+        let inside = match piece {
+            Piece::Heading(title) => self.heading(title),
+            Piece::Prose(prose, part) => {
+                let colors = *cx.global::<MarkdownColors>();
+                prose.part(*part, hsla(self.palette.text), colors)
+            }
+            Piece::Rest => self.body(row),
+        };
+        div()
+            .id(("act-piece", n))
+            .w_full()
+            .px(px(16.))
+            .pt(px(above))
+            .when(n + 1 == self.pieces.len(), |d| d.pb(px(MARGIN)))
+            .child(inside)
+            .into_any_element()
     }
 
     /// What it's about and what can be done, over the scrolled part.
@@ -472,7 +596,11 @@ impl ActivityDetail {
         let p = &self.palette;
         body()
             .children(
-                says(agent).map(|(title, text)| self.block(title, self.paragraph(text, p.text))),
+                says(agent)
+                    .filter(|said| matches!(said, Says::Question(_)))
+                    .map(|said| {
+                        self.block(said.title(), self.paragraph(said.text().clone(), p.text))
+                    }),
             )
             .children(self.changes(agent))
             .children(self.messages())
@@ -486,6 +614,7 @@ impl ActivityDetail {
             .child(self.facts(agent))
     }
 
+    /// [`Piece::Rest`].
     fn body(&self, row: &Row) -> Div {
         let p = &self.palette;
         match row {
@@ -506,19 +635,7 @@ impl ActivityDetail {
             }
             Row::Subagent { subagent, .. } => self.subagent_body(subagent),
             Row::Message { message, .. } => {
-                let failed = match &message.status {
-                    crate::agent_messages::MessageDeliveryStatus::Failed(why) => Some(why.clone()),
-                    _ => message.waiting_for.clone(),
-                };
-                body()
-                    .children(failed.map(|why| self.paragraph(why, p.attention)))
-                    .child(self.block("Message", self.paragraph(message.full_body.clone(), p.text)))
-                    .children(
-                        message
-                            .full_reply
-                            .clone()
-                            .map(|r| self.block("Reply", self.paragraph(r, p.text))),
-                    )
+                body().children(trouble(message).map(|why| self.paragraph(why, p.attention)))
             }
             _ => match &self.data.agent {
                 Some(agent) => self.agent_body(agent),
@@ -551,13 +668,6 @@ impl ActivityDetail {
                     self.paragraph(crate::workbench_chrome::abbreviate_home(&w), p.text),
                 )
             }))
-            .children(
-                subagent
-                    .result
-                    .clone()
-                    .filter(|r| !r.trim().is_empty())
-                    .map(|r| self.block("Report", self.paragraph(r, p.text))),
-            )
     }
 }
 
@@ -569,23 +679,50 @@ fn subagent_kind(subagent: &SubagentEntry) -> String {
     }
 }
 
-/// What an agent waits to have answered, else what it last said, whole:
-/// while it works, that's from the turn before.
-fn says(agent: &AgentEntry) -> Option<(&'static str, SharedString)> {
-    if agent.need() == Some(AgentNeed::Blocked) {
-        return Some(("Question", agent.question()?.into()));
+#[derive(Debug, PartialEq)]
+enum Says {
+    /// As it was asked.
+    Question(SharedString),
+    /// `previous`: from the turn before the one under way.
+    Message { text: SharedString, previous: bool },
+}
+
+impl Says {
+    fn title(&self) -> &'static str {
+        match self {
+            Says::Question(_) => "Question",
+            Says::Message { previous: true, .. } => "Previous message",
+            Says::Message { .. } => "Last message",
+        }
     }
-    let said = agent.last_message.clone()?;
-    let title = if agent.state == AgentState::Working {
-        "Previous message"
-    } else {
-        "Last message"
-    };
-    (!said.trim().is_empty()).then_some((title, said))
+
+    fn text(&self) -> &SharedString {
+        match self {
+            Says::Question(text) | Says::Message { text, .. } => text,
+        }
+    }
+}
+
+/// What an agent waits to have answered, else what it last said, whole.
+fn says(agent: &AgentEntry) -> Option<Says> {
+    if agent.need() == Some(AgentNeed::Blocked) {
+        return Some(Says::Question(agent.question()?.into()));
+    }
+    let text = agent.last_message.clone()?;
+    let previous = agent.state == AgentState::Working;
+    (!text.trim().is_empty()).then_some(Says::Message { text, previous })
+}
+
+/// Why a message didn't arrive, or what it waits for.
+fn trouble(message: &super::model::MessageEntry) -> Option<String> {
+    match &message.status {
+        crate::agent_messages::MessageDeliveryStatus::Failed(why) => Some(why.clone()),
+        _ => message.waiting_for.clone(),
+    }
 }
 
 fn body() -> Div {
-    div().flex().flex_col().gap(px(18.)).px(px(16.)).py(px(14.))
+    div().flex().flex_col().gap(px(SECTION_GAP))
 }
 
 impl Render for ActivityDetail {
@@ -618,15 +755,12 @@ impl Render for ActivityDetail {
             );
         };
         let head = self.head(&row, cx);
-        let body = self.body(&row);
         base.child(head).child(
             div()
                 .id("agent-activity-detail-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(body),
+                .child(list(self.list.clone(), cx.processor(Self::piece)).size_full()),
         )
     }
 }
@@ -648,25 +782,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_what_an_agent_wrote_is_formatted_and_parsed_once() {
+        let mut a = agent(1, AgentState::Done, workspace(1, "main", "repo", false));
+        a.last_message = Some("One\n\n- two\n- three".into());
+        let mut data = DetailData {
+            agent: Some(a),
+            ..DetailData::default()
+        };
+        let first = pieces(&data, &[]);
+        assert!(matches!(
+            first[..],
+            [
+                Piece::Heading("Last message"),
+                Piece::Prose(_, 0),
+                Piece::Prose(_, 1),
+                Piece::Prose(_, 2),
+                Piece::Rest
+            ]
+        ));
+        assert!(pieces(&data, &first) == first);
+
+        let agent = data.agent.as_mut().unwrap();
+        agent.state = AgentState::NeedsInput;
+        agent.asks = Some("Run **this**?".into());
+        assert!(pieces(&data, &first) == [Piece::Rest]);
+    }
+
+    #[test]
     fn an_agent_shows_its_question_or_else_its_last_message_whole() {
+        let shown = |a: &AgentEntry| match says(a) {
+            Some(said @ Says::Message { .. }) => {
+                let title = said.title();
+                let Says::Message { text, .. } = said else {
+                    unreachable!()
+                };
+                Some((title, text.to_string()))
+            }
+            _ => None,
+        };
         let mut a = agent(1, AgentState::Done, workspace(1, "main", "repo", false));
         assert_eq!(says(&a), None);
         a.last_message = Some("  ".into());
         assert_eq!(says(&a), None);
         let long = format!("Fixed it.\n\n{}", "word ".repeat(400));
         a.last_message = Some(long.clone().into());
-        assert_eq!(says(&a), Some(("Last message", long.clone().into())));
+        assert_eq!(shown(&a), Some(("Last message", long.clone())));
         a.state = AgentState::Idle;
-        assert_eq!(says(&a), Some(("Last message", long.clone().into())));
+        assert_eq!(shown(&a), Some(("Last message", long.clone())));
         // At work on the next turn, it's the one before's.
         a.state = AgentState::Working;
-        assert_eq!(says(&a), Some(("Previous message", long.into())));
+        assert_eq!(shown(&a), Some(("Previous message", long)));
 
         a.state = AgentState::NeedsInput;
         // Nothing said what it asks: no section, and not an old message.
         assert_eq!(says(&a), None);
         a.requested_tool = Some("Bash".into());
         a.asks = Some("cargo test".into());
-        assert_eq!(says(&a), Some(("Question", "Bash: cargo test".into())));
+        assert_eq!(says(&a), Some(Says::Question("Bash: cargo test".into())));
     }
 }

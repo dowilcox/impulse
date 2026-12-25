@@ -2643,6 +2643,11 @@ ANSWER_ACTIONS = [
     "command=agent_activity", "sleep=1",
     "run=impulse tasks reply add-trail-photos > ~/mcp/reply.txt 2>&1; touch ~/mcp/replied",
     "until=20:file:~/mcp/replied",
+    # A reply in Markdown, then its agent at work on the next turn.
+    "run=claude explains", "until=30:agent:done", "command=agent_activity", "until=10:activity:How the cache works",
+    "activity-select=How the cache works", "sleep=1", "dump=formatted",
+    "key=right", "key=end", "sleep=1", "dump=scrolled", "key=home", "sleep=1", "dump=top", "key=left", "command=agent_activity", "sleep=1", "key=1",
+    "until=20:agent:working", "command=agent_activity", "sleep=1", "activity-select=Working", "sleep=1", "dump=next-turn",
 ]
 
 
@@ -2771,6 +2776,15 @@ def check_agent_answer(run) -> None:
     reply = HOME / "mcp" / "reply.txt"
     run.expect(reply.exists() and "Answer 1." in reply.read_text(), "an agent still reads a cleared reply",
                reply.read_text() if reply.exists() else None)
+    shown = view("formatted")["shown"]
+    run.expect(shown["formatted"] == [["heading", "paragraph", "list", "code", "table", "quote", "list", "picture",
+                                       "rule", "paragraph"]],
+               "a reply's Markdown is formatted, without its HTML", shown["formatted"])
+    ends = [view(name)["shown"]["scrolled"] for name in ("scrolled", "top")]
+    run.expect(ends[0] > 0 and ends[1] == 0, "End and Home scroll it", ends)
+    said = view("next-turn")["shown"].get("says") or ""
+    run.expect(said.startswith("Previous message: ## How the cache works"),
+               "at work on the next turn, the agent's reply is headed as the one before", said[:60])
     after = view("after", launch=2)
     run.expect(not listed(after, "photos endpoint") and after.get("hiddenMessages", 0) >= 2,
                "what was cleared stays hidden after a restart", (says(after), after.get("hiddenMessages")))

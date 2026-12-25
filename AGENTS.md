@@ -471,7 +471,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           list, or in its place when narrow: what the agent
                           asks or its last message, its turn's files,
                           messages and facts; no terminal output, so Answer
-                          goes to the terminal: Act::Answer),
+                          goes to the terminal: Act::Answer; a GPUI list of
+                          Pieces, so a long message costs what's on
+                          screen), prose.rs
+                          (Prose: what agents wrote as formatted Markdown
+                          from markdown_blocks::parse_message, parsed when
+                          it changes; no HTML, pictures as their
+                          descriptions, links by links::open),
                           overlaps.rs (files other workspaces change too);
                           agent_hooks.rs: hook,
                           status, notify, turns, blocks and review requests

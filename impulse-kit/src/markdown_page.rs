@@ -60,7 +60,7 @@ pub struct PageText {
 }
 
 impl PageText {
-    fn new(inlines: Inlines) -> Self {
+    pub fn new(inlines: Inlines) -> Self {
         let mut text = String::new();
         let mut spans = Vec::with_capacity(inlines.len());
         for span in inlines {
