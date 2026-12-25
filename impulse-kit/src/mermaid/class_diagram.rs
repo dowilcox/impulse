@@ -149,14 +149,14 @@ pub(super) fn render(
             continue;
         }
 
-        if let Some(rest) = strip_kw_ci(line, "direction") {
+        if let Some(rest) = super::strip_keyword_ci(line, "direction") {
             if let Some(dir) = Direction::parse(rest) {
                 graph.direction = dir;
             }
             continue;
         }
 
-        if let Some(rest) = strip_kw_ci(line, "namespace") {
+        if let Some(rest) = super::strip_keyword_ci(line, "namespace") {
             let name = rest.trim().trim_end_matches('{').trim();
             if !name.is_empty() {
                 if graph.namespaces.len() >= MAX_SUBGRAPHS {
@@ -171,12 +171,12 @@ pub(super) fn render(
             continue;
         }
 
-        if strip_kw_ci(line, "note").is_some()
-            || strip_kw_ci(line, "style").is_some()
-            || strip_kw_ci(line, "classDef").is_some()
-            || strip_kw_ci(line, "cssClass").is_some()
-            || strip_kw_ci(line, "link").is_some()
-            || strip_kw_ci(line, "click").is_some()
+        if super::strip_keyword_ci(line, "note").is_some()
+            || super::strip_keyword_ci(line, "style").is_some()
+            || super::strip_keyword_ci(line, "classDef").is_some()
+            || super::strip_keyword_ci(line, "cssClass").is_some()
+            || super::strip_keyword_ci(line, "link").is_some()
+            || super::strip_keyword_ci(line, "click").is_some()
         {
             continue;
         }
@@ -195,7 +195,7 @@ pub(super) fn render(
         }
 
         // `class Name { ...` or `class Name`
-        if let Some(rest) = strip_kw_ci(line, "class") {
+        if let Some(rest) = super::strip_keyword_ci(line, "class") {
             let rest = rest.trim();
             if let Some(open_pos) = rest.find('{') {
                 let name_part = rest[..open_pos].trim();
@@ -565,15 +565,30 @@ fn offset_along(origin: (f32, f32), toward: (f32, f32), dist: f32, perp: f32) ->
     )
 }
 
+/// Converts Mermaid's tilde generic syntax (`List~T~`, `Map~String, List~Int~~`)
+/// into angle brackets (`List<T>`, `Map<String, List<Int>>`) while preserving
+/// leading `~` package-private UML visibility markers.
 fn format_generics(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
-    let mut open = false;
-    for ch in s.chars() {
-        if ch == '~' {
-            out.push(if open { '>' } else { '<' });
-            open = !open;
-        } else {
+    let mut depth = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch != '~' {
             out.push(ch);
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p]);
+        let next = chars.get(i + 1).copied();
+        let opens = prev.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '?');
+        if opens {
+            out.push('<');
+            depth += 1;
+        } else if depth > 0 {
+            out.push('>');
+            depth -= 1;
+        } else {
+            out.push('~');
         }
     }
     out
@@ -690,17 +705,5 @@ fn split_side(side: &str, is_left: bool) -> (&str, Option<String>) {
             }
         }
         (s, None)
-    }
-}
-
-fn strip_kw_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
     }
 }

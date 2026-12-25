@@ -770,15 +770,8 @@ fn parse_subgraph_title(rest: &str) -> String {
 }
 
 fn strip_keyword<'a>(stmt: &'a str, kw: &str) -> Option<&'a str> {
-    if stmt.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = stmt.split_at(kw.len());
-    if head == kw && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
-    }
+    let tail = stmt.strip_prefix(kw)?;
+    (tail.is_empty() || tail.starts_with(char::is_whitespace)).then_some(tail)
 }
 
 fn parse_style_props(props: &str) -> NodeStyle {
@@ -884,6 +877,25 @@ fn parse_single_node<'a>(
 
 /// Matches any Mermaid flowchart node shape delimiter at the start of `s`.
 fn parse_shape_label(s: &str) -> Option<(NodeShape, &str, &str)> {
+    // Disambiguate `[/...]` (Parallelogram `/]` vs Trapezoid `\]`) and
+    // `[\...]` (ParallelogramAlt `\]` vs TrapezoidAlt `/]`) by picking the
+    // earliest closing delimiter outside quotes so two nodes on one line
+    // (`A[/Trap\] --> B[/Para/]`) don't match across each other.
+    if let Some(after_open) = s.strip_prefix("[/") {
+        return pick_earliest_close(
+            after_open,
+            ("/]", NodeShape::Parallelogram),
+            ("\\]", NodeShape::Trapezoid),
+        );
+    }
+    if let Some(after_open) = s.strip_prefix("[\\") {
+        return pick_earliest_close(
+            after_open,
+            ("\\]", NodeShape::ParallelogramAlt),
+            ("/]", NodeShape::TrapezoidAlt),
+        );
+    }
+
     // Ordered longest-delimiter first so `(((` matches before `((` before `(`.
     const SHAPES: &[(&str, &str, NodeShape)] = &[
         ("(((", ")))", NodeShape::DoubleCircle),
@@ -892,10 +904,6 @@ fn parse_shape_label(s: &str) -> Option<(NodeShape, &str, &str)> {
         ("[[", "]]", NodeShape::Subroutine),
         ("[(", ")]", NodeShape::Cylinder),
         ("{{", "}}", NodeShape::Hexagon),
-        ("[/", "/]", NodeShape::Parallelogram),
-        ("[\\", "\\]", NodeShape::ParallelogramAlt),
-        ("[/", "\\]", NodeShape::Trapezoid),
-        ("[\\", "/]", NodeShape::TrapezoidAlt),
         (">", "]", NodeShape::Asymmetric),
         ("[", "]", NodeShape::Rect),
         ("(", ")", NodeShape::Rounded),
@@ -912,6 +920,28 @@ fn parse_shape_label(s: &str) -> Option<(NodeShape, &str, &str)> {
         }
     }
     None
+}
+
+fn pick_earliest_close<'a>(
+    after_open: &'a str,
+    first: (&str, NodeShape),
+    second: (&str, NodeShape),
+) -> Option<(NodeShape, &'a str, &'a str)> {
+    let a = find_closing(after_open, first.0).map(|pos| (pos, first.0.len(), first.1));
+    let b = find_closing(after_open, second.0).map(|pos| (pos, second.0.len(), second.1));
+    let (pos, len, shape) = match (a, b) {
+        (Some(x), Some(y)) => {
+            if x.0 <= y.0 {
+                x
+            } else {
+                y
+            }
+        }
+        (Some(x), None) => x,
+        (None, Some(y)) => y,
+        (None, None) => return None,
+    };
+    Some((shape, &after_open[..pos], &after_open[pos + len..]))
 }
 
 /// Finds `close` outside matching double quotes (and for single-char closers,

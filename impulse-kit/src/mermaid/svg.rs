@@ -71,10 +71,10 @@ pub(crate) fn clean_label(raw: &str) -> String {
     s = s
         .replace("#quot;", "\"")
         .replace("&quot;", "\"")
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
-        .replace("&nbsp;", " ");
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
     s.trim().to_string()
 }
 

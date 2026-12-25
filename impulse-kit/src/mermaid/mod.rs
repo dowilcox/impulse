@@ -187,14 +187,60 @@ impl MermaidTheme {
 
     /// High-contrast text color (`#14141a` or `#ffffff`) for labels drawn on
     /// top of a colored fill (pie slices, Gantt bars, badges).
-    pub(crate) fn readable_on(&self, fill_hex: &str) -> &'static str {
-        let text = Rgba::from_hex(fill_hex).readable_text();
+    pub(crate) fn readable_on(&self, fill_color: &str) -> &'static str {
+        let rgba = parse_css_rgba(fill_color).unwrap_or_else(|| Rgba::from_hex(&self.surface));
+        let text = rgba.readable_text();
         if text.relative_luminance() > 0.5 {
             "#ffffff"
         } else {
             "#14141a"
         }
     }
+}
+
+/// Parses `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, or `rgba(...)` into
+/// [`Rgba`], returning `None` for unrecognized formats.
+pub(crate) fn parse_css_rgba(color: &str) -> Option<Rgba> {
+    let s = color.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let mut expanded = String::with_capacity(7);
+            expanded.push('#');
+            for c in hex.chars() {
+                expanded.push(c);
+                expanded.push(c);
+            }
+            return Some(Rgba::from_hex(&expanded));
+        }
+        if (hex.len() == 6 || hex.len() == 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(Rgba::from_hex(s));
+        }
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let inner = lower
+        .strip_prefix("rgb(")
+        .or_else(|| lower.strip_prefix("rgba("))
+        .and_then(|rest| rest.strip_suffix(')'))?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return None;
+    }
+    let channel = |part: &str| -> Option<f32> {
+        if let Some(pct) = part.strip_suffix('%') {
+            let v: f32 = pct.trim().parse().ok()?;
+            Some((v / 100.0).clamp(0.0, 1.0))
+        } else {
+            let v: f32 = part.parse().ok()?;
+            Some((v / 255.0).clamp(0.0, 1.0))
+        }
+    };
+    Some(Rgba::new(
+        channel(parts[0])?,
+        channel(parts[1])?,
+        channel(parts[2])?,
+        1.0,
+    ))
 }
 
 pub(crate) fn rgba_to_hex(c: Rgba) -> String {
@@ -310,17 +356,44 @@ pub fn render(source: &str, theme: &MermaidTheme) -> Result<RenderedDiagram, Mer
 /// whitespace/punctuation (case-sensitive for Mermaid camelCase keywords,
 /// case-insensitive for single-word lowercase keywords like `flowchart`/`pie`).
 fn is_keyword_line(line: &str, keyword: &str) -> bool {
-    let Some(rest) = line.strip_prefix(keyword).or_else(|| {
-        if keyword.chars().all(|c| c.is_ascii_lowercase()) && line.len() >= keyword.len() {
-            let (head, tail) = line.split_at(keyword.len());
-            head.eq_ignore_ascii_case(keyword).then_some(tail)
-        } else {
-            None
-        }
-    }) else {
+    let Some(head) = line.get(..keyword.len()) else {
         return false;
     };
-    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == ';')
+    let rest = &line[keyword.len()..];
+    let matched = if keyword.chars().all(|c| c.is_ascii_lowercase()) {
+        head.eq_ignore_ascii_case(keyword)
+    } else {
+        head == keyword
+    };
+    matched
+        && (rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == ';'))
+}
+
+/// Strips an ASCII keyword prefix (case-insensitive) when followed by
+/// end-of-string or whitespace, safely handling arbitrary UTF-8.
+pub(crate) fn strip_keyword_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    let tail = &s[kw.len()..];
+    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
+/// Strips an ASCII keyword prefix (case-insensitive) when followed by
+/// end-of-string, whitespace, or `:`, safely handling arbitrary UTF-8.
+pub(crate) fn strip_keyword_ci_colon<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let head = s.get(..kw.len())?;
+    let tail = &s[kw.len()..];
+    if head.eq_ignore_ascii_case(kw)
+        && (tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || c == ':'))
+    {
+        Some(tail)
+    } else {
+        None
+    }
 }
 
 /// Strips optional leading YAML frontmatter (`--- ... ---`), `%%{...}%%`

@@ -282,12 +282,29 @@ pub(crate) fn compute(
     let mut layer_spans: Vec<(f32, f32)> = Vec::with_capacity(layers.len());
     for (r, layer) in layers.iter().enumerate() {
         if r > 0 {
-            let enters_new_group = layer.iter().any(|&u| {
-                nodes[u].group.is_some()
-                    && !layers[r - 1]
-                        .iter()
-                        .any(|&p| nodes[p].group == nodes[u].group)
-            });
+            let enters_new_group = match config.direction {
+                Direction::BottomUp => layers[r - 1].iter().any(|&p| {
+                    nodes[p].group.is_some()
+                        && !layer.iter().any(|&u| nodes[u].group == nodes[p].group)
+                }),
+                Direction::TopDown => layer.iter().any(|&u| {
+                    nodes[u].group.is_some()
+                        && !layers[r - 1]
+                            .iter()
+                            .any(|&p| nodes[p].group == nodes[u].group)
+                }),
+                Direction::LeftRight | Direction::RightLeft => {
+                    layer.iter().any(|&u| {
+                        nodes[u].group.is_some()
+                            && !layers[r - 1]
+                                .iter()
+                                .any(|&p| nodes[p].group == nodes[u].group)
+                    }) || layers[r - 1].iter().any(|&p| {
+                        nodes[p].group.is_some()
+                            && !layer.iter().any(|&u| nodes[u].group == nodes[p].group)
+                    })
+                }
+            };
             let extra = if enters_new_group { 28.0 } else { 0.0 };
             rank_cursor += config.rank_sep + extra;
         }
@@ -763,7 +780,7 @@ pub(crate) fn intersect_border(rect: Rect, shape: BorderShape, tx: f32, ty: f32)
     let cy = rect.cy();
     let dx = tx - cx;
     let dy = ty - cy;
-    if dx.abs() < 1e-4 && dy.abs() < 1e-4 {
+    if dx.abs() <= 1e-4 && dy.abs() <= 1e-4 {
         return (cx, cy);
     }
     let hw = (rect.w * 0.5).max(1.0);

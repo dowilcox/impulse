@@ -22,10 +22,16 @@ fn assert_valid_svg(rendered: &RenderedDiagram) {
         rendered.width,
         rendered.height
     );
-    // Must already be completely clean with no scripts, foreignObject, or event handlers.
+    // Must already be completely clean with no scripts, foreignObject, event
+    // handlers, or non-finite coordinates.
     assert_eq!(sanitize_svg(&rendered.svg), rendered.svg);
     assert!(!rendered.svg.contains("<script"));
     assert!(!rendered.svg.contains("<foreignObject"));
+    assert!(
+        !rendered.svg.contains("NaN") && !rendered.svg.contains("inf"),
+        "SVG contains non-finite coordinate: {}",
+        rendered.svg
+    );
 }
 
 #[test]
@@ -460,4 +466,168 @@ fn error_fallback_and_safety_limits() {
         render(&many_tasks, &theme),
         Err(MermaidError::TooComplex(_))
     ));
+}
+
+#[test]
+fn multibyte_utf8_across_all_diagram_types_never_panics() {
+    let theme = MermaidTheme::default();
+
+    // Unsupported header starting with multibyte UTF-8 (CJK / emoji).
+    assert!(matches!(
+        render("🚀流程图\nA --> B", &theme),
+        Err(MermaidError::UnsupportedDiagram(_))
+    ));
+    assert!(matches!(
+        render("日本語ダイアグラム\nA --> B", &theme),
+        Err(MermaidError::UnsupportedDiagram(_))
+    ));
+
+    // Flowchart with CJK/emoji IDs, labels, and subgraphs.
+    let fc = render(
+        "flowchart BT\nsubgraph 组 [🚀服务组]\n  节点A[開始] -->|完了| 节点B[終了]\nend",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&fc);
+    assert!(fc.svg.contains("🚀服务组"));
+    assert!(fc.svg.contains("開始"));
+
+    // Sequence with CJK/emoji participants, notes, and messages.
+    let seq = render(
+        "sequenceDiagram\nparticipant 客 as クライアント\nparticipant 鯖 as 🚀サーバー\n客->>鯖: こんにちは\nNote over 客,鯖: とても長い日本語のノートメッセージです",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&seq);
+    assert!(seq.svg.contains("クライアント"));
+
+    // State with CJK/emoji state names.
+    let st = render(
+        "stateDiagram-v2\n[*] --> 待機\n待機 --> 実行中 : 開始\n実行中 --> [*]",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&st);
+    assert!(st.svg.contains("待機"));
+
+    // Class with CJK/emoji names and nested generics.
+    let cls = render(
+        "classDiagram\nclass ユーザー {\n  +Map~String, List~Int~~ 履歴\n  ~int 内部\n}\nユーザー --> データ",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&cls);
+    assert!(cls.svg.contains("Map&lt;String, List&lt;Int&gt;&gt;"));
+    assert!(cls.svg.contains("~int 内部"));
+
+    // ER with multibyte characters adjacent to `--` / `..` (formerly panicking on char boundary).
+    let er = render(
+        "erDiagram\n顧客 ||--o{ 注文 : 発注\n日本語--テスト\n注文 { string 名前 PK }",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&er);
+    assert!(er.svg.contains("顧客"));
+
+    // Pie with CJK/emoji labels.
+    let p = render(
+        "pie\ntitle 言語シェア\n\"🦀 Rust\" : 70\n\"日本語\" : 30",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&p);
+    assert!(p.svg.contains("🦀 Rust"));
+
+    // Gantt with CJK/emoji task names and multibyte metadata tokens.
+    let g = render(
+        "gantt\ntitle 予定表\nsection 設計\n仕様書 : 2026-01-01, 5d\n確認🚀 : 3日",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&g);
+    assert!(g.svg.contains("予定表"));
+}
+
+#[test]
+fn gantt_handles_huge_durations_overflow_milestones_and_multiyear_spans() {
+    let theme = MermaidTheme::default();
+
+    // Huge durations and overflow must return Err(TooComplex), never panic or produce NaN/inf.
+    for huge in [
+        "gantt\nsection S\nA : 2026-01-01, 1e15d",
+        "gantt\nsection S\nA : 2026-01-01, 100000000d",
+        "gantt\nsection S\nA : 1e308w",
+        "gantt\nsection S\nA : 1e308d\nB : 1e308d",
+        "gantt\nsection S\nA : 2020-01-01, 2200-01-01",
+    ] {
+        assert!(
+            matches!(render(huge, &theme), Err(MermaidError::TooComplex(_))),
+            "expected TooComplex for {huge:?}"
+        );
+    }
+
+    // `crit` after `milestone` must not overwrite Milestone status; milestone near right edge renders cleanly.
+    let ms = render(
+        "gantt\nsection S\nBuild : 2025-11-01, 100d\nLaunch Release : milestone, crit, 2026-02-09, 0d",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&ms);
+    // Multi-year span includes year in axis labels.
+    assert!(ms.svg.contains("2025") && ms.svg.contains("2026"));
+    // Milestone renders as a diamond polygon.
+    assert!(ms.svg.contains("<polygon"));
+    assert!(ms.svg.contains("Launch Release"));
+}
+
+#[test]
+fn parser_and_svg_edge_cases_regression() {
+    let theme = MermaidTheme::default();
+
+    // Extreme pie ratio (~100% vs tiny slice) must emit a circle rather than a dropped degenerate arc.
+    let extreme_pie = render("pie\n\"Dominant\" : 100000\n\"Tiny\" : 1", &theme).unwrap();
+    assert_valid_svg(&extreme_pie);
+    assert!(extreme_pie.svg.contains("<circle"));
+    assert!(extreme_pie.svg.contains("100%"));
+
+    // State starting with `note` (`notebook --> closed`) must not be swallowed as a note block.
+    let st = render(
+        "stateDiagram-v2\nnotebook --> closed\nclosed --> archived",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&st);
+    assert!(st.svg.contains("notebook"));
+    assert!(st.svg.contains("closed"));
+    assert!(st.svg.contains("archived"));
+
+    // Trapezoid + Parallelogram on the same flowchart line must not greedily match across nodes.
+    let fc = render("flowchart LR\nA[/Trap\\] --> B[/Para/]", &theme).unwrap();
+    assert_valid_svg(&fc);
+    assert!(fc.svg.contains(">Trap<"));
+    assert!(fc.svg.contains(">Para<"));
+    assert!(!fc.svg.contains("Trap\\] --> B[/Para"));
+
+    // Sequence diagram with hyphenated `-x` participant and `box ... end` around participants.
+    let seq = render(
+        "sequenceDiagram\nbox Backend\nparticipant service-x\nparticipant db\nend\nalt ok\nservice-x -> db: query\nend",
+        &theme,
+    )
+    .unwrap();
+    assert_valid_svg(&seq);
+    assert!(seq.svg.contains("service-x"));
+    assert!(seq.svg.contains("db"));
+    assert!(seq.svg.contains("query"));
+    assert!(seq.svg.contains("alt"));
+
+    // `readable_on` handles 3-digit hex (`#fff`) and `rgb(...)` fills properly.
+    assert_eq!(theme.readable_on("#fff"), "#14141a");
+    assert_eq!(theme.readable_on("#000"), "#ffffff");
+    assert_eq!(theme.readable_on("rgb(255, 255, 255)"), "#14141a");
+    assert_eq!(theme.readable_on("rgb(10, 10, 20)"), "#ffffff");
+
+    // `&amp;lt;` decodes to `&lt;` (displayed as literal `&lt;`, not `<`).
+    let amp = render("flowchart TD\nA[\"&amp;lt;tag&amp;gt;\"]", &theme).unwrap();
+    assert_valid_svg(&amp);
+    assert!(amp.svg.contains("&amp;lt;tag&amp;gt;"));
 }

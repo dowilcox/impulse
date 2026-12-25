@@ -41,9 +41,9 @@ use gpui_kit::{
     canvas, div, list, prelude::*, px, relative, size, AnyElement, App, Bounds, ClipboardItem,
     Context, CursorStyle, Entity, ExternalPaths, FocusHandle, FontStyle, FontWeight, Hitbox,
     HitboxBehavior, Hsla, Image, ImgResourceLoader, KeyBinding, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Resource,
-    ScrollHandle, SharedString, Size, StrikethroughStyle, Subscription, Task, TextRun, WeakEntity,
-    Window,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, Resource, ScrollHandle, SharedString, Size, StrikethroughStyle, Subscription,
+    SvgRenderer, Task, TextRun, WeakEntity, Window,
 };
 use impulse_kit::markdown_blocks::{self, Align};
 use impulse_kit::markdown_page::{
@@ -408,41 +408,45 @@ const MAX_MERMAID_CACHE: usize = 64;
 
 type MermaidCacheKey = (Arc<str>, MermaidTheme);
 
-/// Cached outcome of rendering a Mermaid block off the main thread.
+/// Cached outcome of rendering and rasterizing a Mermaid block off the main
+/// thread directly into a GPUI [`RenderImage`].
 #[derive(Clone)]
 pub(crate) enum MermaidEntry {
     Ready {
-        image: Arc<Image>,
+        image: Arc<RenderImage>,
         width: f32,
         height: f32,
     },
     Failed(String),
 }
 
-/// Renders one Mermaid diagram source for `theme` (safe to run on a background
-/// thread). Verifies `svg_preview::fits_preview` before constructing the GPUI
-/// SVG image.
-pub(crate) fn render_mermaid_entry(source: &str, theme: &MermaidTheme) -> MermaidEntry {
+/// Renders and rasterizes one Mermaid diagram source for `theme` on a
+/// background thread via GPUI's [`SvgRenderer`]. Rasterization errors fall
+/// back cleanly to [`MermaidEntry::Failed`] rather than showing a blank box.
+pub(crate) fn render_mermaid_entry(
+    source: &str,
+    theme: &MermaidTheme,
+    svg_renderer: &SvgRenderer,
+) -> MermaidEntry {
     match impulse_kit::mermaid::render(source, theme) {
         Ok(rendered) => {
             if !impulse_kit::svg_preview::fits_preview(&rendered.svg, 2.0) {
                 return MermaidEntry::Failed("diagram exceeds render size limit".into());
             }
-            let image = Arc::new(Image::from_bytes(
-                gpui_kit::ImageFormat::Svg,
-                rendered.svg.into_bytes(),
-            ));
-            MermaidEntry::Ready {
-                image,
-                width: rendered.width,
-                height: rendered.height,
+            match svg_renderer.render_single_frame(rendered.svg.as_bytes(), 1.0) {
+                Ok(image) => MermaidEntry::Ready {
+                    image,
+                    width: rendered.width,
+                    height: rendered.height,
+                },
+                Err(err) => MermaidEntry::Failed(format!("SVG render failed: {err}")),
             }
         }
         Err(err) => MermaidEntry::Failed(err.to_string()),
     }
 }
 
-/// Bounded cache of rendered Mermaid diagrams keyed by `(source, theme)`.
+/// Bounded cache of rasterized Mermaid diagrams keyed by `(source, theme)`.
 #[derive(Default)]
 pub(crate) struct MermaidCache {
     entries: HashMap<MermaidCacheKey, MermaidEntry>,
@@ -459,13 +463,14 @@ impl MermaidCache {
     }
 
     /// Inserts `entry` for `(source, theme)`, returning any evicted GPUI
-    /// [`Image`] assets so the caller can release them from GPUI's cache.
+    /// [`RenderImage`] textures so the caller can drop them from every
+    /// window's sprite atlas via `cx.drop_image`.
     pub(crate) fn insert(
         &mut self,
         source: Arc<str>,
         theme: MermaidTheme,
         entry: MermaidEntry,
-    ) -> Vec<Arc<Image>> {
+    ) -> Vec<Arc<RenderImage>> {
         let mut evicted = Vec::new();
         let key = (source, theme);
         if let Some(old) = self.entries.insert(key.clone(), entry) {
@@ -485,6 +490,19 @@ impl MermaidCache {
             }
         }
         evicted
+    }
+
+    /// Drains all cached entries and returns their [`RenderImage`] textures
+    /// for release when the preview is closed.
+    pub(crate) fn drain_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self.order.clear();
+        self.entries
+            .drain()
+            .filter_map(|(_, entry)| match entry {
+                MermaidEntry::Ready { image, .. } => Some(image),
+                MermaidEntry::Failed(_) => None,
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -615,6 +633,12 @@ impl MarkdownPreview {
                 }
             }
         });
+        cx.on_release(|preview: &mut Self, cx| {
+            for img in preview.mermaid_cache.drain_images() {
+                cx.drop_image(img, None);
+            }
+        })
+        .detach();
         MarkdownPreview {
             editor,
             state: state.clone(),
@@ -1077,11 +1101,12 @@ impl MarkdownPreview {
         }
         let (sender, receiver) = async_channel::unbounded();
         let theme_for_bg = theme.clone();
+        let svg_renderer = cx.svg_renderer();
         let work = cx.background_spawn(async move {
             let mut batch = Vec::new();
             let mut shown = Instant::now();
             for source in wanted {
-                let entry = render_mermaid_entry(&source, &theme_for_bg);
+                let entry = render_mermaid_entry(&source, &theme_for_bg, &svg_renderer);
                 batch.push((source, entry));
                 if shown.elapsed() >= HIGHLIGHT_BATCH {
                     if sender.send(std::mem::take(&mut batch)).await.is_err() {
@@ -1104,7 +1129,7 @@ impl MarkdownPreview {
                                 .mermaid_cache
                                 .insert(source.clone(), theme.clone(), entry);
                         for img in evicted {
-                            img.remove_asset(cx);
+                            cx.drop_image(img, None);
                         }
                         preview.remeasure_mermaid(&source);
                     }
@@ -1128,6 +1153,14 @@ impl MarkdownPreview {
         }
     }
 
+    fn remeasure_all_mermaid(&self) {
+        for (index, row) in self.page.rows.iter().enumerate() {
+            if matches!(row.content, Content::Mermaid { .. }) {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
+    }
+
     /// Follows the theme: everything's drawn anew when it changes.
     fn refresh_look(&mut self, cx: &mut Context<Self>) {
         let look = Look::now(cx);
@@ -1142,6 +1175,7 @@ impl MarkdownPreview {
             self.highlight_rest(cx);
         }
         if !same_mermaid {
+            self.remeasure_all_mermaid();
             self.render_mermaid(cx);
         }
     }
@@ -2665,15 +2699,16 @@ mod tests {
         let light = MermaidTheme::from_theme(
             &impulse_kit::theme::builtin_theme("catppuccin-latte").unwrap(),
         );
+        let svg_renderer = SvgRenderer::new(Arc::new(()));
         let src: Arc<str> = "flowchart LR\nA[Build] --> B[Test]".into();
 
-        let dark_entry = render_mermaid_entry(&src, &dark);
-        let light_entry = render_mermaid_entry(&src, &light);
+        let dark_entry = render_mermaid_entry(&src, &dark, &svg_renderer);
+        let light_entry = render_mermaid_entry(&src, &light, &svg_renderer);
         assert!(matches!(dark_entry, MermaidEntry::Ready { .. }));
         assert!(matches!(light_entry, MermaidEntry::Ready { .. }));
 
         // Invalid diagram falls back to Failed without panicking.
-        let failed = render_mermaid_entry("unknownDiagram\nx -> y", &dark);
+        let failed = render_mermaid_entry("unknownDiagram\nx -> y", &dark, &svg_renderer);
         assert!(matches!(failed, MermaidEntry::Failed(_)));
 
         let mut cache = MermaidCache::default();
@@ -2688,14 +2723,19 @@ mod tests {
             .is_empty());
         assert_eq!(cache.len(), 2);
 
-        // Filling past MAX_MERMAID_CACHE evicts oldest entries and returns their images.
+        // Filling past MAX_MERMAID_CACHE evicts oldest entries and returns their RenderImages.
         let mut evicted_count = 0usize;
         for i in 0..MAX_MERMAID_CACHE {
             let s: Arc<str> = format!("flowchart TD\nA{i} --> B{i}").into();
-            let entry = render_mermaid_entry(&s, &dark);
+            let entry = render_mermaid_entry(&s, &dark, &svg_renderer);
             evicted_count += cache.insert(s, dark.clone(), entry).len();
         }
         assert_eq!(cache.len(), MAX_MERMAID_CACHE);
         assert!(evicted_count >= 2);
+
+        // Draining on tab release returns all remaining RenderImages and empties the cache.
+        let drained = cache.drain_images();
+        assert_eq!(drained.len(), MAX_MERMAID_CACHE);
+        assert_eq!(cache.len(), 0);
     }
 }

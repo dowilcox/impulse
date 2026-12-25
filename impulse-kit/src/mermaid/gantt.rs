@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 
 use super::svg::{approx_text_width, clean_label, SvgBuilder, TextAnchor};
 use super::{
@@ -18,6 +18,9 @@ const TITLE_FONT: f32 = 15.0;
 const SECTION_FONT: f32 = 12.0;
 const TASK_FONT: f32 = 11.5;
 const AXIS_FONT: f32 = 10.5;
+/// Maximum Gantt time span (~100 years) so date arithmetic and SVG coordinates
+/// stay finite and readable.
+const MAX_GANTT_SPAN_DAYS: f64 = 36_500.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TaskStatus {
@@ -58,29 +61,29 @@ pub(super) fn render(
         if is_ignored_line(line) {
             continue;
         }
-        if let Some(rest) = strip_kw_ci(line, "title") {
+        if let Some(rest) = super::strip_keyword_ci(line, "title") {
             let t = clean_label(rest);
             if !t.is_empty() {
                 title = Some(t);
             }
             continue;
         }
-        if let Some(rest) = strip_kw_ci(line, "dateFormat") {
+        if let Some(rest) = super::strip_keyword_ci(line, "dateFormat") {
             let fmt = rest.trim();
             if !fmt.is_empty() {
                 date_format = fmt.to_string();
             }
             continue;
         }
-        if strip_kw_ci(line, "axisFormat").is_some()
-            || strip_kw_ci(line, "excludes").is_some()
-            || strip_kw_ci(line, "todayMarker").is_some()
-            || strip_kw_ci(line, "tickInterval").is_some()
-            || strip_kw_ci(line, "weekday").is_some()
+        if super::strip_keyword_ci(line, "axisFormat").is_some()
+            || super::strip_keyword_ci(line, "excludes").is_some()
+            || super::strip_keyword_ci(line, "todayMarker").is_some()
+            || super::strip_keyword_ci(line, "tickInterval").is_some()
+            || super::strip_keyword_ci(line, "weekday").is_some()
         {
             continue;
         }
-        if let Some(rest) = strip_kw_ci(line, "section") {
+        if let Some(rest) = super::strip_keyword_ci(line, "section") {
             let name = clean_label(rest);
             let idx = sections.len();
             sections.push(name);
@@ -136,7 +139,9 @@ pub(super) fn render(
                     continue;
                 }
                 "crit" => {
-                    status = TaskStatus::Crit;
+                    if status != TaskStatus::Milestone {
+                        status = TaskStatus::Crit;
+                    }
                     continue;
                 }
                 "milestone" => {
@@ -147,7 +152,7 @@ pub(super) fn render(
                 _ => {}
             }
 
-            if let Some(after_rest) = strip_kw_ci(part, "after") {
+            if let Some(after_rest) = super::strip_keyword_ci(part, "after") {
                 let latest = after_rest
                     .split_whitespace()
                     .filter_map(|dep| id_end_days.get(dep).copied())
@@ -169,7 +174,7 @@ pub(super) fn render(
                 continue;
             }
 
-            if let Some(days) = parse_duration_days(part) {
+            if let Some(days) = parse_duration_days(part)? {
                 duration_days = Some(days);
                 continue;
             }
@@ -187,6 +192,9 @@ pub(super) fn render(
         } else {
             start + duration_days.unwrap_or(1.0).max(0.25)
         };
+        if !start.is_finite() || !end.is_finite() || (end - start) > MAX_GANTT_SPAN_DAYS {
+            return Err(MermaidError::TooComplex("Gantt duration exceeds limit"));
+        }
         if let Some(task_id) = id {
             id_end_days.insert(task_id, end);
         }
@@ -213,7 +221,15 @@ pub(super) fn render(
         .map(|t| t.end_day)
         .fold(f64::NEG_INFINITY, f64::max)
         .max(min_day + 1.0);
-    let span_days = (max_day - min_day).max(1.0);
+    let span_days = max_day - min_day;
+    if !min_day.is_finite()
+        || !max_day.is_finite()
+        || !span_days.is_finite()
+        || span_days > MAX_GANTT_SPAN_DAYS
+    {
+        return Err(MermaidError::TooComplex("Gantt time span exceeds limit"));
+    }
+    let span_days = span_days.max(1.0);
 
     let pad = 22.0f32;
     let title_h = if title.is_some() { 32.0 } else { 0.0 };
@@ -285,6 +301,14 @@ pub(super) fn render(
     // Vertical gridlines + axis date ticks.
     let tick_count = 6usize;
     let origin = base_date.unwrap_or_else(|| NaiveDate::from_ymd_opt(2024, 1, 1).unwrap());
+    let add_days = |day: f64| -> Option<NaiveDate> {
+        let days = day.round() as i64;
+        Duration::try_days(days).and_then(|d| origin.checked_add_signed(d))
+    };
+    let multi_year = match (add_days(min_day), add_days(max_day)) {
+        (Some(a), Some(b)) => a.year() != b.year(),
+        _ => false,
+    };
     for i in 0..=tick_count {
         let frac = i as f64 / tick_count as f64;
         let day = min_day + span_days * frac;
@@ -299,8 +323,11 @@ pub(super) fn render(
             Some("3,3"),
         );
         let label = if base_date.is_some() {
-            let d = origin + Duration::days(day.round() as i64);
-            d.format("%b %d").to_string()
+            match add_days(day) {
+                Some(d) if multi_year => d.format("%Y-%m-%d").to_string(),
+                Some(d) => d.format("%b %d").to_string(),
+                None => format!("Day {}", day.round() as i64),
+            }
         } else {
             format!("Day {}", day.round() as i64)
         };
@@ -371,17 +398,32 @@ pub(super) fn render(
                 Some(&theme.fg),
                 1.0,
             );
-            svg.text_line(
-                x1 + r + 8.0,
-                cy,
-                &task.name,
-                TASK_FONT,
-                &theme.fg,
-                false,
-                false,
-                false,
-                TextAnchor::Start,
-            );
+            let text_w = approx_text_width(&task.name, TASK_FONT);
+            if x1 + r + 8.0 + text_w <= width - pad {
+                svg.text_line(
+                    x1 + r + 8.0,
+                    cy,
+                    &task.name,
+                    TASK_FONT,
+                    &theme.fg,
+                    false,
+                    false,
+                    false,
+                    TextAnchor::Start,
+                );
+            } else {
+                svg.text_line(
+                    (x1 - r - 8.0).max(chart_x + 4.0),
+                    cy,
+                    &task.name,
+                    TASK_FONT,
+                    &theme.fg,
+                    false,
+                    false,
+                    false,
+                    TextAnchor::End,
+                );
+            }
         } else {
             let bar_w = (x2 - x1).max(8.0);
             let bar_h = 20.0;
@@ -454,33 +496,30 @@ fn parse_date(s: &str, format: &str) -> Option<NaiveDate> {
         .ok()
 }
 
-fn parse_duration_days(s: &str) -> Option<f64> {
+fn parse_duration_days(s: &str) -> Result<Option<f64>, MermaidError> {
     let s = s.trim();
-    if s.len() < 2 {
-        return None;
+    let Some((last_idx, unit)) = s.char_indices().next_back() else {
+        return Ok(None);
+    };
+    if last_idx == 0 {
+        return Ok(None);
     }
-    let (num, unit) = s.split_at(s.len() - 1);
-    let val: f64 = num.parse().ok()?;
-    if val <= 0.0 || !val.is_finite() {
-        return None;
+    let num = &s[..last_idx];
+    let Ok(val) = num.parse::<f64>() else {
+        return Ok(None);
+    };
+    if val <= 0.0 {
+        return Ok(None);
     }
-    match unit {
-        "d" | "D" => Some(val),
-        "w" | "W" => Some(val * 7.0),
-        "h" | "H" => Some(val / 24.0),
-        "m" | "M" => Some(val / (24.0 * 60.0)),
-        _ => None,
+    let days = match unit {
+        'd' | 'D' => val,
+        'w' | 'W' => val * 7.0,
+        'h' | 'H' => val / 24.0,
+        'm' | 'M' => val / (24.0 * 60.0),
+        _ => return Ok(None),
+    };
+    if !days.is_finite() || days > MAX_GANTT_SPAN_DAYS {
+        return Err(MermaidError::TooComplex("Gantt duration exceeds limit"));
     }
-}
-
-fn strip_kw_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
-    }
+    Ok(Some(days))
 }

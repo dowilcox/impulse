@@ -47,7 +47,7 @@ pub(super) fn render(
             show_data = true;
             continue;
         }
-        if let Some(after) = strip_prefix_ci(line, "title") {
+        if let Some(after) = super::strip_keyword_ci(line, "title") {
             let t = clean_label(after);
             if !t.is_empty() {
                 title = Some(t);
@@ -125,60 +125,65 @@ pub(super) fn render(
     }
 
     // Pie slices.
-    if slices.len() == 1 {
-        let color = &theme.palette[0];
-        svg.circle(cx, cy, radius, color, Some(&theme.bg), 2.0);
-        svg.text_line(
-            cx,
-            cy,
-            "100%",
-            SLICE_FONT,
-            theme.readable_on(color),
-            true,
-            false,
-            false,
-            TextAnchor::Middle,
-        );
-    } else {
-        let mut angle = -FRAC_PI_2;
-        for (i, slice) in slices.iter().enumerate() {
-            let frac = (slice.value / total) as f32;
-            let sweep = frac * TAU;
-            let end_angle = angle + sweep;
-            let color = &theme.palette[i % theme.palette.len()];
-
-            let x1 = cx + radius * angle.cos();
-            let y1 = cy + radius * angle.sin();
-            let x2 = cx + radius * end_angle.cos();
-            let y2 = cy + radius * end_angle.sin();
-            let large_arc = if sweep > std::f32::consts::PI { 1 } else { 0 };
-            let d = format!(
-                "M {cx:.1} {cy:.1} L {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large_arc} 1 {x2:.1} {y2:.1} Z"
-            );
-            svg.path(&d, color, Some(&theme.bg), 1.8, None);
-
-            // Percentage inside slices large enough to read cleanly.
-            if frac >= 0.06 {
-                let mid = angle + sweep * 0.5;
-                let lr = radius * 0.64;
-                let lx = cx + lr * mid.cos();
-                let ly = cy + lr * mid.sin();
-                let pct = format!("{}%", (frac * 100.0).round() as i64);
-                svg.text_line(
-                    lx,
-                    ly,
-                    &pct,
-                    SLICE_FONT,
-                    theme.readable_on(color),
-                    true,
-                    false,
-                    false,
-                    TextAnchor::Middle,
-                );
-            }
-
-            angle = end_angle;
+    let mut angle = -FRAC_PI_2;
+    for (i, slice) in slices.iter().enumerate() {
+        let frac = (slice.value / total) as f32;
+        let sweep = frac * TAU;
+        if sweep < 1e-4 {
+            continue;
         }
+        let color = &theme.palette[i % theme.palette.len()];
+        if sweep >= TAU - 1e-3 {
+            // Degenerate ~360° arc has coincident start/end points and would be
+            // dropped by SVG renderers; emit a full circle instead.
+            svg.circle(cx, cy, radius, color, Some(&theme.bg), 2.0);
+            svg.text_line(
+                cx,
+                cy,
+                "100%",
+                SLICE_FONT,
+                theme.readable_on(color),
+                true,
+                false,
+                false,
+                TextAnchor::Middle,
+            );
+            angle += sweep;
+            continue;
+        }
+
+        let end_angle = angle + sweep;
+        let x1 = cx + radius * angle.cos();
+        let y1 = cy + radius * angle.sin();
+        let x2 = cx + radius * end_angle.cos();
+        let y2 = cy + radius * end_angle.sin();
+        let large_arc = if sweep > std::f32::consts::PI { 1 } else { 0 };
+        let d = format!(
+            "M {cx:.1} {cy:.1} L {x1:.1} {y1:.1} A {radius:.1} {radius:.1} 0 {large_arc} 1 {x2:.1} {y2:.1} Z"
+        );
+        svg.path(&d, color, Some(&theme.bg), 1.8, None);
+
+        // Percentage inside slices large enough to read cleanly.
+        if frac >= 0.06 {
+            let mid = angle + sweep * 0.5;
+            let lr = radius * 0.64;
+            let lx = cx + lr * mid.cos();
+            let ly = cy + lr * mid.sin();
+            let pct = format!("{}%", (frac * 100.0).round() as i64);
+            svg.text_line(
+                lx,
+                ly,
+                &pct,
+                SLICE_FONT,
+                theme.readable_on(color),
+                true,
+                false,
+                false,
+                TextAnchor::Middle,
+            );
+        }
+
+        angle = end_angle;
     }
 
     // Legend.
@@ -232,16 +237,4 @@ fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
     haystack
         .to_ascii_lowercase()
         .find(&needle.to_ascii_lowercase())
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
-    }
 }

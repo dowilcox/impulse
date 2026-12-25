@@ -150,8 +150,9 @@ pub(super) fn render(
             continue;
         }
 
-        // Skip single-line or multi-line notes cleanly.
-        if line.len() >= 4 && line[..4].eq_ignore_ascii_case("note") {
+        // Skip single-line or multi-line notes cleanly (word-boundary safe so
+        // states like `notebook --> closed` aren't mistaken for notes).
+        if super::strip_keyword_ci(line, "note").is_some() {
             if !line.contains(':') {
                 in_note = true;
             }
@@ -167,7 +168,7 @@ pub(super) fn render(
             continue;
         }
 
-        if let Some(rest) = strip_kw_ci(line, "direction") {
+        if let Some(rest) = super::strip_keyword_ci(line, "direction") {
             if graph.composite_stack.is_empty() {
                 if let Some(dir) = Direction::parse(rest) {
                     graph.direction = dir;
@@ -177,7 +178,7 @@ pub(super) fn render(
         }
 
         // Composite state opening: `state "Title" as id {` or `state id {`
-        if let Some(rest) = strip_kw_ci(line, "state") {
+        if let Some(rest) = super::strip_keyword_ci(line, "state") {
             let rest = rest.trim();
             if let Some(before_brace) = rest.strip_suffix('{') {
                 if graph.composites.len() >= MAX_SUBGRAPHS {
@@ -530,7 +531,7 @@ fn split_quoted_as(s: &str) -> Option<(String, String)> {
         if let Some(close) = after_open.find('"') {
             let label = clean_label(&after_open[..close]);
             let tail = after_open[close + 1..].trim();
-            if let Some(id) = strip_kw_ci(tail, "as") {
+            if let Some(id) = super::strip_keyword_ci(tail, "as") {
                 let id = id.trim();
                 if !id.is_empty() {
                     return Some((label, id.to_string()));
@@ -539,16 +540,4 @@ fn split_quoted_as(s: &str) -> Option<(String, String)> {
         }
     }
     None
-}
-
-fn strip_kw_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
-    }
 }

@@ -97,6 +97,9 @@ struct SequenceDiagram {
     index: HashMap<String, usize>,
     events: Vec<SeqEvent>,
     msg_counter: usize,
+    /// Tracks open `box` (false) vs combined fragment block (true) frames so
+    /// a `box`'s closing `end` never pops a fragment block.
+    open_frames: Vec<bool>,
 }
 
 impl SequenceDiagram {
@@ -108,6 +111,7 @@ impl SequenceDiagram {
             index: HashMap::new(),
             events: Vec::new(),
             msg_counter: 0,
+            open_frames: Vec::new(),
         }
     }
 
@@ -234,6 +238,23 @@ pub(super) fn render(
             } if *idx + 1 == n => {
                 let (_, w, _) = measure_multiline(text, NOTE_FONT, 15.0, 22);
                 right_margin = right_margin.max(pad + w + 42.0);
+            }
+            SeqEvent::Note {
+                placement: NotePlacement::Over(a, b),
+                text,
+            } => {
+                let (_, tw, _) = measure_multiline(text, NOTE_FONT, 15.5, 24);
+                let w = (tw + 20.0).max(76.0);
+                let lo = (*a).min(*b);
+                let hi = (*a).max(*b);
+                let span_between: f32 = gaps[lo..hi].iter().sum();
+                let half_overhang = ((w - span_between) * 0.5).max(32.0);
+                if lo == 0 {
+                    left_margin = left_margin.max(pad + half_overhang);
+                }
+                if hi + 1 == n {
+                    right_margin = right_margin.max(pad + half_overhang);
+                }
             }
             SeqEvent::Message {
                 from,
@@ -396,16 +417,16 @@ pub(super) fn render(
             SeqEvent::BlockSection { label } => {
                 if let Some(top) = block_stack.last_mut() {
                     top.sections.push((cursor_y, label.clone()));
+                    cursor_y += 22.0;
                 }
-                cursor_y += 22.0;
             }
             SeqEvent::BlockEnd => {
-                cursor_y += 10.0;
                 if let Some(mut blk) = block_stack.pop() {
+                    cursor_y += 10.0;
                     blk.bottom = cursor_y;
                     finished_blocks.push(blk);
+                    cursor_y += 12.0;
                 }
-                cursor_y += 12.0;
             }
         }
     }
@@ -786,28 +807,28 @@ fn parse_line(line: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
         seq.autonumber = true;
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "title") {
+    if let Some(rest) = super::strip_keyword_ci_colon(line, "title") {
         let rest = rest.trim().trim_start_matches(':').trim();
         if !rest.is_empty() {
             seq.title = Some(clean_label(rest));
         }
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "participant") {
+    if let Some(rest) = super::strip_keyword_ci(line, "participant") {
         let (id, label) = split_alias(rest);
         if !id.is_empty() {
             seq.ensure_participant(id, label, Some(ParticipantKind::Box))?;
         }
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "actor") {
+    if let Some(rest) = super::strip_keyword_ci(line, "actor") {
         let (id, label) = split_alias(rest);
         if !id.is_empty() {
             seq.ensure_participant(id, label, Some(ParticipantKind::Actor))?;
         }
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "activate") {
+    if let Some(rest) = super::strip_keyword_ci(line, "activate") {
         let id = rest.trim();
         if !id.is_empty() {
             let idx = seq.ensure_participant(id, None, None)?;
@@ -815,7 +836,7 @@ fn parse_line(line: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
         }
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "deactivate") {
+    if let Some(rest) = super::strip_keyword_ci(line, "deactivate") {
         let id = rest.trim();
         if !id.is_empty() {
             let idx = seq.ensure_participant(id, None, None)?;
@@ -823,15 +844,18 @@ fn parse_line(line: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
         }
         return Ok(());
     }
-    if let Some(rest) = strip_prefix_ci(line, "note") {
+    if let Some(rest) = super::strip_keyword_ci(line, "note") {
         return parse_note(rest.trim(), seq);
     }
     if line.eq_ignore_ascii_case("end") {
-        seq.push_event(SeqEvent::BlockEnd)?;
+        if seq.open_frames.pop() == Some(true) {
+            seq.push_event(SeqEvent::BlockEnd)?;
+        }
         return Ok(());
     }
     for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
-        if let Some(rest) = strip_prefix_ci(line, kw) {
+        if let Some(rest) = super::strip_keyword_ci(line, kw) {
+            seq.open_frames.push(true);
             seq.push_event(SeqEvent::BlockStart {
                 kind: kw.to_string(),
                 label: clean_label(rest),
@@ -840,18 +864,21 @@ fn parse_line(line: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
         }
     }
     for kw in ["else", "and", "option"] {
-        if let Some(rest) = strip_prefix_ci(line, kw) {
+        if let Some(rest) = super::strip_keyword_ci(line, kw) {
             seq.push_event(SeqEvent::BlockSection {
                 label: clean_label(rest),
             })?;
             return Ok(());
         }
     }
-    if strip_prefix_ci(line, "box").is_some()
-        || strip_prefix_ci(line, "create").is_some()
-        || strip_prefix_ci(line, "destroy").is_some()
-        || strip_prefix_ci(line, "link").is_some()
-        || strip_prefix_ci(line, "links").is_some()
+    if super::strip_keyword_ci(line, "box").is_some() {
+        seq.open_frames.push(false);
+        return Ok(());
+    }
+    if super::strip_keyword_ci(line, "create").is_some()
+        || super::strip_keyword_ci(line, "destroy").is_some()
+        || super::strip_keyword_ci(line, "link").is_some()
+        || super::strip_keyword_ci(line, "links").is_some()
     {
         return Ok(());
     }
@@ -885,19 +912,19 @@ fn parse_note(rest: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
     };
     let target = target.trim();
     let text = clean_label(text);
-    if let Some(who) = strip_prefix_ci(target, "left of") {
+    if let Some(who) = super::strip_keyword_ci(target, "left of") {
         let p = seq.ensure_participant(who.trim(), None, None)?;
         seq.push_event(SeqEvent::Note {
             placement: NotePlacement::LeftOf(p),
             text,
         })?;
-    } else if let Some(who) = strip_prefix_ci(target, "right of") {
+    } else if let Some(who) = super::strip_keyword_ci(target, "right of") {
         let p = seq.ensure_participant(who.trim(), None, None)?;
         seq.push_event(SeqEvent::Note {
             placement: NotePlacement::RightOf(p),
             text,
         })?;
-    } else if let Some(who) = strip_prefix_ci(target, "over") {
+    } else if let Some(who) = super::strip_keyword_ci(target, "over") {
         let parts: Vec<&str> = who
             .split(',')
             .map(str::trim)
@@ -920,7 +947,6 @@ fn parse_note(rest: &str, seq: &mut SequenceDiagram) -> Result<(), MermaidError>
 }
 
 fn parse_message(line: &str) -> Option<(&str, ArrowStyle, bool, bool, &str, String)> {
-    // Ordered longest arrow first so `-->>` matches before `-->` before `->`.
     const ARROWS: &[(&str, ArrowStyle)] = &[
         ("-->>", ArrowStyle::DottedArrow),
         ("->>", ArrowStyle::SolidArrow),
@@ -937,10 +963,26 @@ fn parse_message(line: &str) -> Option<(&str, ArrowStyle, bool, bool, &str, Stri
         None => (line, String::new()),
     };
 
+    // Evaluate every arrow occurrence in `head` so hyphenated participant names
+    // like `service-x -> db` don't match `-x` inside the participant name.
+    // Prefer candidates whose target contains no arrow operator, then prefer
+    // whitespace-delimited operators, then longest operator, then earliest pos.
+    struct Candidate<'a> {
+        rank: (bool, bool, usize, std::cmp::Reverse<usize>),
+        from: &'a str,
+        style: ArrowStyle,
+        activate: bool,
+        deactivate: bool,
+        to: &'a str,
+    }
+    let mut best: Option<Candidate<'_>> = None;
+
     for &(op, style) in ARROWS {
-        if let Some(pos) = head.find(op) {
-            let from = head[..pos].trim();
-            let mut to = head[pos + op.len()..].trim();
+        for (pos, _) in head.match_indices(op) {
+            let raw_from = &head[..pos];
+            let raw_to = &head[pos + op.len()..];
+            let from = raw_from.trim();
+            let mut to = raw_to.trim();
             if from.is_empty() || to.is_empty() {
                 continue;
             }
@@ -953,12 +995,31 @@ fn parse_message(line: &str) -> Option<(&str, ArrowStyle, bool, bool, &str, Stri
                 deactivate = true;
                 to = stripped.trim();
             }
-            if !to.is_empty() {
-                return Some((from, style, activate, deactivate, to, msg_text));
+            if to.is_empty() {
+                continue;
+            }
+
+            let target_clean = !ARROWS.iter().any(|&(other, _)| to.contains(other))
+                && !to.starts_with('>')
+                && !to.starts_with('-');
+            let spaced = raw_from.ends_with(char::is_whitespace)
+                && (raw_to.starts_with(char::is_whitespace) || activate || deactivate);
+            let rank = (target_clean, spaced, op.len(), std::cmp::Reverse(pos));
+
+            if best.as_ref().is_none_or(|b| rank > b.rank) {
+                best = Some(Candidate {
+                    rank,
+                    from,
+                    style,
+                    activate,
+                    deactivate,
+                    to,
+                });
             }
         }
     }
-    None
+
+    best.map(|c| (c.from, c.style, c.activate, c.deactivate, c.to, msg_text))
 }
 
 fn split_alias(rest: &str) -> (&str, Option<String>) {
@@ -969,19 +1030,5 @@ fn split_alias(rest: &str) -> (&str, Option<String>) {
         (id, (!label.is_empty()).then_some(label))
     } else {
         (trimmed, None)
-    }
-}
-
-fn strip_prefix_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw)
-        && (tail.is_empty() || tail.starts_with(|c: char| c.is_whitespace() || c == ':'))
-    {
-        Some(tail)
-    } else {
-        None
     }
 }

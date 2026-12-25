@@ -100,7 +100,7 @@ pub(super) fn render(
             continue;
         }
 
-        if let Some(rest) = strip_kw_ci(line, "direction") {
+        if let Some(rest) = super::strip_keyword_ci(line, "direction") {
             if let Some(dir) = Direction::parse(rest) {
                 graph.direction = dir;
             }
@@ -470,7 +470,7 @@ fn parse_relation(line: &str, graph: &mut ErGraph) -> Result<Option<ErRelation>,
         None => (line.trim(), String::new()),
     };
 
-    // Find `--` or `..` connector with two-char cardinality markers on each side.
+    // Find `--` or `..` connector with two-char ASCII cardinality markers on each side.
     let (conn_pos, dashed) = if let Some(p) = head.find("--") {
         (p, false)
     } else if let Some(p) = head.find("..") {
@@ -479,11 +479,15 @@ fn parse_relation(line: &str, graph: &mut ErGraph) -> Result<Option<ErRelation>,
         return Ok(None);
     };
 
-    if conn_pos < 2 || conn_pos + 4 > head.len() {
+    let Some(left_start) = conn_pos.checked_sub(2) else {
         return Ok(None);
-    }
-    let left_marker = &head[conn_pos - 2..conn_pos];
-    let right_marker = &head[conn_pos + 2..conn_pos + 4];
+    };
+    let Some(left_marker) = head.get(left_start..conn_pos) else {
+        return Ok(None);
+    };
+    let Some(right_marker) = head.get(conn_pos + 2..conn_pos + 4) else {
+        return Ok(None);
+    };
     let Some(from_card) = parse_left_card(left_marker) else {
         return Ok(None);
     };
@@ -491,7 +495,7 @@ fn parse_relation(line: &str, graph: &mut ErGraph) -> Result<Option<ErRelation>,
         return Ok(None);
     };
 
-    let from_name = head[..conn_pos - 2].trim();
+    let from_name = head[..left_start].trim();
     let to_name = head[conn_pos + 4..].trim();
     if from_name.is_empty() || to_name.is_empty() {
         return Ok(None);
@@ -526,17 +530,5 @@ fn parse_right_card(m: &str) -> Option<Cardinality> {
         "|{" | "}|" => Some(Cardinality::OneOrMore),
         "o{" | "}o" => Some(Cardinality::ZeroOrMore),
         _ => None,
-    }
-}
-
-fn strip_kw_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() < kw.len() {
-        return None;
-    }
-    let (head, tail) = s.split_at(kw.len());
-    if head.eq_ignore_ascii_case(kw) && (tail.is_empty() || tail.starts_with(char::is_whitespace)) {
-        Some(tail)
-    } else {
-        None
     }
 }
