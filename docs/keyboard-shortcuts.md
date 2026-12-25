@@ -368,7 +368,6 @@ The palette command **Send Selection to Agent** has no shortcut. In the terminal
 | Y                      | Copy the subagent's report or the message                                   |
 | S                      | All repositories, or only this one                                          |
 | X, Z                   | Clear finished messages, show cleared ones (Agent Activity only)            |
-| Shift+Esc              | Stop answering an agent and go back to the list                             |
 | Esc                    | Leave the detail, then close                                                |
 
 See [Agent Activity](agents.md#agent-activity).

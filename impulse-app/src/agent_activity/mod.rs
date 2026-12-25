@@ -21,6 +21,7 @@ mod detail;
 mod model;
 mod overlaps;
 mod place;
+mod prose;
 mod render;
 mod rows;
 mod snapshot;
@@ -56,7 +57,7 @@ use crate::workbench_chrome::parts::kept;
 use crate::workbench_chrome::{hsla, icon, icon_button, paint_ring_in};
 use crate::workspace::Surface;
 
-pub(crate) use self::place::{ActivityPlace, Pin};
+pub(crate) use self::place::{ActivityPlace, Pin, ACTIVITY_ICON};
 pub(crate) use self::rows::{shown_text, RowKey};
 
 /// Short coalescing window so bursts of parallel subagent hook events collapse
@@ -297,9 +298,8 @@ impl AgentActivityView {
         let header = cx.new(|_| bar(BarKind::Header));
         let footer = cx.new(|_| bar(BarKind::Footer));
         let detail_bottom = Rc::new(Cell::new(0.));
-        let detail = cx.new(|cx| {
-            ActivityDetail::new(palette.clone(), host.clone(), detail_bottom.clone(), cx)
-        });
+        let detail =
+            cx.new(|_| ActivityDetail::new(palette.clone(), host.clone(), detail_bottom.clone()));
         let rings = cx.new(|_| ActivityRings { rings: rings_buf });
         let (wake_tx, wake_rx) = async_channel::bounded(1);
         let focus = cx.focus_handle();
@@ -561,9 +561,7 @@ impl AgentActivityView {
             row,
             agent,
         };
-        let terminal = terminal.and_then(|id| self.terminal(id, cx));
-        self.detail
-            .update(cx, |detail, cx| detail.show(data, terminal, cx));
+        self.detail.update(cx, |detail, cx| detail.show(data, cx));
     }
 
     fn terminal(&self, id: EntityId, cx: &App) -> Option<Entity<TerminalView>> {
@@ -807,7 +805,7 @@ impl AgentActivityView {
             return self.toggle(key, cx);
         }
         let is_menu = self.mode == Mode::Menu;
-        if is_menu && matches!(act, Act::Answer | Act::Message) {
+        if is_menu && act == Act::Message {
             return self.expand(Some((key.clone(), act)), window, cx);
         }
         // What stays in the list leaves the menu open.
@@ -922,15 +920,6 @@ impl AgentActivityView {
         };
         let workspace = agent.workspace.id;
         match act {
-            Act::Answer => {
-                self.select(RowKey::Agent(id), cx);
-                if !self.is_wide() {
-                    self.set_in_detail(true, cx);
-                }
-                self.detail.update(cx, |detail, cx| {
-                    detail.start_answering(window, cx);
-                });
-            }
             Act::InsertHeld => {
                 terminal.update(cx, |t, cx| agent_messages::insert_held(&agent.pane, t, cx));
                 agent_messages::bump_activity();
@@ -953,6 +942,7 @@ impl AgentActivityView {
                 w.reveal_terminal(&terminal, window, cx);
                 w.show_problems(window, cx);
             }),
+            // Answer too: a question is answered where all of it shows.
             _ => self.with_workbench(window, cx, move |w, window, cx| {
                 w.reveal_terminal(&terminal, window, cx)
             }),
@@ -1091,7 +1081,8 @@ impl AgentActivityView {
                 .child(div().flex_1().min_w_0().child(match (asks, writing.refused) {
                     (true, true) => {
                         "Not sent: it's waiting for an answer, and Return could accept the \
-                         highlighted choice. Answer it first; the message stays here."
+                         highlighted choice. Answer it in its terminal first; the message stays \
+                         here."
                     }
                     (true, false) => {
                         "It's waiting for an answer. A message can be sent once that's given."
@@ -1142,8 +1133,7 @@ impl AgentActivityView {
     // MARK: The keyboard
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Only the list's: the message box and the answer box have their
-        // own.
+        // Only the list's: the message box has its own.
         if !self.focus.is_focused(window) {
             return;
         }
@@ -1162,8 +1152,8 @@ impl AgentActivityView {
             "k" | "up" => (0., -1.),
             "pagedown" => (1., 0.),
             "pageup" => (-1., 0.),
-            "home" => (-1000., 0.),
-            "end" => (1000., 0.),
+            "home" => (f32::NEG_INFINITY, 0.),
+            "end" => (f32::INFINITY, 0.),
             _ => (0., 0.),
         });
         if let Some((pages, lines)) = scroll.filter(|s| *s != (0., 0.)) {
@@ -1486,7 +1476,7 @@ impl AgentActivityView {
             "inDetail": self.in_detail,
             "wide": self.is_wide(),
             "focused": self.focus.is_focused(window),
-            "output": self.detail.read(cx).debug_state(window),
+            "shown": self.detail.read(cx).debug_state(),
             "writing": self.writing.as_ref().map(|w| w.to.clone()),
             "refused": self.writing.as_ref().is_some_and(|w| w.refused),
             "hiddenMessages": self.facts.hidden_messages(),

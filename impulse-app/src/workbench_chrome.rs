@@ -33,6 +33,11 @@ pub(crate) fn icon(name: &str, size: f32, color: KitRgba) -> impl IntoElement {
         .text_color(hsla(color))
 }
 
+/// What the titlebar needs after the part over the sidebar: a tab, the new
+/// tab buttons, the agents' buttons, the search field with its text, the
+/// diff pill and Linux's window buttons.
+const TITLEBAR_FULL_WIDTH: f32 = 700.;
+
 /// `help` and the command's shortcut, as Swift's tooltips have it ("Toggle
 /// Sidebar (⌘B)"): the binding in effect, so Linux's on Linux and the
 /// user's own when overridden.
@@ -1324,6 +1329,10 @@ impl Workbench {
                 .child(diff_stat(r.added, r.removed, p))
                 .into_any_element()
         });
+        // In a narrow window the field is its icon alone, so the window's own
+        // buttons after it aren't pushed out.
+        let roomy = f32::from(crate::window_frame::visible(window).size.width)
+            >= leading_width.unwrap_or(260.) + TITLEBAR_FULL_WIDTH;
         let palette_button = div()
             .id("search-field")
             .block_mouse_except_scroll()
@@ -1332,8 +1341,8 @@ impl Workbench {
             .items_center()
             .gap(px(6.))
             .h(px(24.))
-            .pl(px(8.))
-            .pr(px(4.))
+            .pl(px(if roomy { 8. } else { 6. }))
+            .pr(px(if roomy { 4. } else { 6. }))
             .rounded(px(metrics::RADIUS))
             .bg(hsla(p.raised))
             .hover(|s| s.bg(hsla(p.pressed)))
@@ -1348,22 +1357,23 @@ impl Workbench {
             )))
             .on_click(cx.listener(|w, _, window, cx| w.run_command("command_palette", window, cx)))
             .child(icon("search", 12., p.text_tertiary))
-            .child("Search or run a command")
-            .child(
-                // The Swift `KeyHint` (3 here: GPUI adds the border to the
-                // width, SwiftUI doesn't).
-                div()
-                    .h(px(16.))
-                    .px(px(3.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(hsla(p.hairline_strong))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(shortcut),
-            )
+            .when(roomy, |d| {
+                d.child("Search or run a command").child(
+                    // The Swift `KeyHint` (3 here: GPUI adds the border to
+                    // the width, SwiftUI doesn't).
+                    div()
+                        .h(px(16.))
+                        .px(px(3.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(hsla(p.hairline_strong))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(shortcut),
+                )
+            })
             .into_any_element();
         // The window-level actions 4 apart; gaps fall through to the drag layer.
         let mut trailing = div().flex().flex_none().items_center().h_full();
@@ -1372,7 +1382,14 @@ impl Workbench {
             .block_mouse_except_scroll()
             .child(self.agents_button(cx))
             .into_any_element();
-        let actions = [agents, palette_button].into_iter().chain(diff_pill);
+        let activity = div()
+            .flex_none()
+            .block_mouse_except_scroll()
+            .child(self.activity_button(cx))
+            .into_any_element();
+        let actions = [agents, activity, palette_button]
+            .into_iter()
+            .chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
                 trailing = trailing.child(space(4.));
@@ -3223,7 +3240,7 @@ impl Workbench {
 impl Workbench {
     /// The sidebar's height under the titlebar and over the status bar.
     fn dock_height(window: &Window) -> f32 {
-        f32::from(window.viewport_size().height)
+        f32::from(crate::window_frame::visible(window).size.height)
             - metrics::TITLEBAR_HEIGHT
             - metrics::STATUS_BAR_HEIGHT
     }

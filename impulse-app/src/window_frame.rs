@@ -13,7 +13,8 @@ use std::cell::Cell;
 
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, CursorStyle, Decorations, MouseButton, ResizeEdge, Window,
+    div, point, prelude::*, px, AnyElement, Bounds, CursorStyle, Decorations, MouseButton, Pixels,
+    ResizeEdge, Window,
 };
 use impulse_kit::chrome::ChromePalette;
 
@@ -27,6 +28,19 @@ thread_local! {
 /// Whether Impulse draws the frame (Linux, client-side decorated).
 pub(crate) fn is_ours(window: &Window) -> bool {
     cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Client { .. })
+}
+
+/// The part of the window that shows its content: without the shadow drawn
+/// around the frame when that's ours.
+pub(crate) fn visible(window: &Window) -> Bounds<Pixels> {
+    let (size, shadow) = (
+        window.viewport_size(),
+        gpui_kit::component::window_paddings(window),
+    );
+    Bounds::from_corners(
+        point(shadow.left, shadow.top),
+        point(size.width - shadow.right, size.height - shadow.bottom),
+    )
 }
 
 /// Whether the titlebar's empty stretches move the window: always on

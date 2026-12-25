@@ -5,9 +5,10 @@
 # the way the real agents' hooks do. It never talks to any model.
 #
 #   claude waiting   asks to approve an edit (the agent needs you)
+#   claude explains  replies at length in Markdown; a key starts its next turn
 #   claude asks      asks to run a command and reads one key as the answer,
-#                    which goes to ~/mcp/answer.txt with the terminal's
-#                    size before and after; then goes on and ends its turn
+#                    which goes to ~/mcp/answer.txt; then goes on and ends
+#                    its turn
 #   claude working   keeps working on a prompt
 #   claude turn      makes one edit (a checkpointed turn), then waits
 #   claude done      finishes a turn without editing anything
@@ -100,13 +101,31 @@ case "$mode" in
     printf '%sRun npm test -- trails?%s\n' "$yellow" "$reset"
     printf '  %s❯ 1. Yes%s\n' "$bold" "$reset"
     printf '    2. No, and say what to do instead\n'
-    before=$(stty size)
     hook PermissionRequest "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
     IFS= read -rsn1 key
-    printf 'key=%s\nbefore=%s\nafter=%s\n' "$key" "$before" "$(stty size)" > "$HOME/mcp/answer.txt"
+    printf '%s' "$key" > "$HOME/mcp/answer.txt"
     hook PostToolUse "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
     echo; step "Bash" "npm test -- trails (12 passed)"
     hook Stop "{$s,\"last_assistant_message\":\"All 12 trail tests pass.\"}"
+    ;;
+  explains)
+    # A long reply in Markdown, with HTML and a hidden character; a key
+    # starts another turn, which goes on.
+    s='"session_id":"demo-session"'
+    hook UserPromptSubmit "{$s}"
+    prompt_line "How does the forecast cache work?"
+    step "Read" "src/forecast.ts"
+    reply='## How the cache works\n\nEach forecast is kept for **ten minutes**, by `trailId`, in [`src/forecast.ts`](src/forecast.ts). The [weather API](https://example.com/api) allows *60 calls* a minute.\n\n'
+    reply+='1. `forecastFor()` looks in the map first\n2. A miss asks the service:\n   - with the key, above 1500 m\n   - without it, below\n3. An error is ~~kept~~ never kept\n\n'
+    reply+='```ts\nconst cached = cache.get(trailId);\nif (cached && Date.now() - cached.at < TEN_MINUTES) return { ...cached.forecast, fromCache: true, age: Date.now() - cached.at };\n```\n\n'
+    reply+='| Case | Calls | Time |\n|:--|--:|--:|\n| Hit | 0 | 1 ms |\n| Miss | 1 | 240 ms |\n\n> A restart empties it.\n\n- [x] Tests pass\n- [ ] A size limit\n\n'
+    reply+='The <Cache> component takes a Map<string, Forecast>. <!-- not cleared --> Mind the \u202ehidden\u202c.\n\n<script>alert(1)</script>\n\n![A chart of the hits](https://example.com/hits.png)\n\n---\n\nNothing else reads the map.'
+    hook Stop "{$s,\"last_assistant_message\":\"$reply\"}"
+    printf '%s>%s ' "$cyan" "$reset"
+    IFS= read -rsn1
+    hook UserPromptSubmit "{$s}"
+    prompt_line "Add the size limit."
+    while true; do sleep 1; done
     ;;
   finish)
     hook UserPromptSubmit '{"session_id":"demo-session"}'

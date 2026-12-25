@@ -1009,9 +1009,15 @@ fn perform_now(action: &str, cx: &mut App) {
     // A click goes to the window, outside the workbench's update (its
     // handlers update the workbench themselves).
     if let ("click", Some(at)) = (name, argument) {
-        let point = at
-            .split_once(':')
-            .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?)));
+        let point = match at {
+            // The titlebar's buttons, wherever they are in the window.
+            "agents-button" | "activity-button" => with_workbench(cx, |w, _, _| {
+                w.debug_titlebar_button(at == "activity-button")
+            }),
+            _ => at
+                .split_once(':')
+                .and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))),
+        };
         let Some((x, y)) = point else {
             return unknown();
         };
@@ -2150,6 +2156,11 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         "trustEnabled": workbench.trust.is_enabled(),
         "agentActivity": workbench.debug_activity().map(|v| v.read(cx).debug_state(window, cx)),
         "agentCounts": workbench.agent_counts(cx).summary(),
+        "agentsMenu": workbench.debug_agents_menu(window),
+        "terminalFocused": workbench
+            .focused_surface()
+            .and_then(Surface::terminal)
+            .is_some_and(|t| t.read(cx).focus_handle().contains_focused(window, cx)),
         "repository": workbench.git.active.as_ref().map(|r| r.read(cx).root.clone()),
         "tabs": tabs,
         "activeTabInView": active_tab_in_view(workbench),
@@ -2468,6 +2479,12 @@ pub(crate) fn overlay_probe() -> impl gpui_kit::IntoElement {
     .top_0()
     .left_0()
     .size_full()
+}
+
+/// Where the window's last frame drew an overlay with the probe in it.
+pub(crate) fn overlay_bounds(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+    let id = window.window_handle().window_id();
+    OVERLAY.with(|o| o.borrow().get(&id).copied())
 }
 
 /// The window's last frame drew an overlay with the probe in it.

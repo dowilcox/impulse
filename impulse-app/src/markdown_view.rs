@@ -90,7 +90,7 @@ impl MarkdownColors {
     }
 }
 
-const MONO: &str = "JetBrains Mono";
+pub(crate) const MONO: &str = "JetBrains Mono";
 /// A code block's text size.
 const CODE: f32 = BODY * 0.88;
 /// Rows are measured this far past the edges of the page, so scrolling
@@ -1996,7 +1996,7 @@ pub(crate) fn debug_shown(
 }
 
 /// A span's run (its whole text) in the page's font, or the code font.
-fn span_run(span: &PageSpan, c: MarkdownColors, color: Hsla, bold: bool) -> TextRun {
+pub(crate) fn span_run(span: &PageSpan, c: MarkdownColors, color: Hsla, bold: bool) -> TextRun {
     let mut font = gpui_kit::font(if span.code {
         MONO
     } else {

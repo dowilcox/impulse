@@ -1,5 +1,6 @@
 //! What a click on a link from text Impulse didn't write does: a program's
-//! output in the terminal, or a language server's Markdown in the editor's
+//! output in the terminal, an agent's message in Agent Activity's detail
+//! (`agent_activity/prose.rs`), or a language server's Markdown in the editor's
 //! hover, diagnostic and completion popovers and its signature help (GPUI
 //! Kit's text views take it as their default,
 //! `gpui_kit::base::text::set_default_link_click`). Web links open in the
@@ -69,12 +70,23 @@ pub(crate) fn mail_address_only(url: &str) -> String {
 /// handler of their own.
 pub(crate) fn init(cx: &mut App) {
     gpui_kit::base::text::set_default_link_click(cx, |url, _, window, cx| {
-        open_from_language_server(url, window, cx)
+        open(url, "A language server's text", window, cx)
     });
 }
 
-/// Open `url`, from a language server's text in `window`.
-fn open_from_language_server(url: &str, window: &mut Window, cx: &mut App) {
+/// Whether `url` names a scheme, so [`open`] can do something with it: not a
+/// path ("src/main.rs"), nor one with a line ("main.rs:12").
+pub(crate) fn is_url(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-'))
+    })
+}
+
+/// Open `url`, linked to by `source` ("An agent's text") in `window`.
+pub(crate) fn open(url: &str, source: &'static str, window: &mut Window, cx: &mut App) {
     match action(url) {
         LinkAction::Open(url) => cx.open_url(&url),
         LinkAction::Local(path) => {
@@ -105,7 +117,7 @@ fn open_from_language_server(url: &str, window: &mut Window, cx: &mut App) {
         LinkAction::Ask => {
             let open = url.to_string();
             crate::alert::Alert::new("Open this link?")
-                .message(format!("A language server's text linked to:\n\n{url}"))
+                .message(format!("{source} linked to:\n\n{url}"))
                 .button("Open", move |window, cx| {
                     window.close_dialog(cx);
                     cx.open_url(&open);

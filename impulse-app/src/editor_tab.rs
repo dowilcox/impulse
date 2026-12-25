@@ -2879,7 +2879,7 @@ impl gpui_kit::Element for OverCaret {
         if top + line_height <= input.top() || top >= input.bottom() {
             return;
         }
-        let viewport = window.viewport_size();
+        let shown = crate::window_frame::visible(window);
         let size = self.content.layout_as_root(
             gpui_kit::Size {
                 width: gpui_kit::AvailableSpace::MaxContent,
@@ -2888,9 +2888,12 @@ impl gpui_kit::Element for OverCaret {
             window,
             cx,
         );
-        let x = caret.left().min(viewport.width - size.width).max(px(0.));
+        let x = caret
+            .left()
+            .min(shown.right() - size.width)
+            .max(shown.left());
         let above = top - size.height;
-        let y = if above >= px(0.) {
+        let y = if above >= shown.top() {
             above
         } else {
             top + line_height

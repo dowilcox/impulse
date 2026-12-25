@@ -2571,8 +2571,9 @@ def check_non_interruptive(run) -> None:
 
 # ---------------------------------------------------------------------------
 # Agent Activity: one view per window over whichever workspace is on show, the
-# titlebar's menu over the same rows, pinning, answering a blocked agent with
-# one key, approving a request, and Clear, which holds after a restart.
+# titlebar's menu over the same rows, pinning, going to a blocked agent's
+# terminal to answer it, approving a request, and Clear, which holds after a
+# restart.
 
 ANSWER = HOME / "mcp" / "answer.txt"
 ACTIVITY_MESSAGE = "Please add thumbUrl to the photo payload."
@@ -2593,7 +2594,9 @@ def setup_agent_activity() -> None:
 
 
 ACTIVITY_ACTIONS = [
-    "until=prompt", "command=agent_activity", "sleep=1", "dump=idle", "command=agent_activity", "sleep=1",
+    # The titlebar's button opens it, and closes it again.
+    "until=prompt", "sleep=1", "click=activity-button", "sleep=1", "dump=idle", "click=activity-button", "sleep=1",
+    "dump=clicked-away",
     # A subagent tree here, a blocked agent and a finished one beside it.
     "run=claude subagents", "until=30:file:~/mcp/subagents-ready",
     "select-workspace=add-trail-photos", "until=prompt", "run=claude done",
@@ -2621,26 +2624,35 @@ ACTIVITY_ACTIONS = [
 
 ANSWER_ACTIONS = [
     "until=prompt", "select-workspace=fix-elevation", "until=prompt", "run=codex asks", "until=30:agent:needsInput",
+    # Answer in the menu goes straight to its terminal.
+    "select-workspace=trailhead", "agents-menu", "until=10:activity:npm test", "activity-select=npm test", "sleep=1",
+    "key=a", "sleep=1", "dump=menu-answer",
     "select-workspace=trailhead", "command=agent_activity", "until=10:activity:npm test",
     # The composer keeps what's written for a blocked agent.
     "activity-select=npm test", "key=m", "sleep=1", "key=1", "key=ctrl-enter", "sleep=2", "dump=refused",
     "key=escape", "sleep=1",
-    # Answered with one key, by the keyboard put there on purpose.
-    "activity-select=npm test", "sleep=1", "key=a", "sleep=1", "dump=answering", "key=1",
-    f"until=20:file:{ANSWER}", "sleep=2", "dump=answered",
+    # So does Answer in the view; the next key is the agent's.
+    "activity-select=npm test", "sleep=1", "dump=question", "key=a", "sleep=1", "dump=answering", "key=1",
+    f"until=20:file:{ANSWER}", "sleep=2",
+    "select-workspace=trailhead", "command=agent_activity", "until=10:activity:All 12 trail tests",
+    "activity-select=All 12 trail tests", "sleep=1", "dump=answered",
     # Clear hides what's finished.
-    "command=agent_activity", "sleep=1", "command=agent_activity", "sleep=1",
     "activity-select=photos endpoint", "sleep=1", "key=x", "sleep=1", "dump=cleared",
     "key=z", "sleep=1", "dump=shown-again",
     # An agent still reads the reply.
     "command=agent_activity", "sleep=1",
     "run=impulse tasks reply add-trail-photos > ~/mcp/reply.txt 2>&1; touch ~/mcp/replied",
     "until=20:file:~/mcp/replied",
+    # A reply in Markdown, then its agent at work on the next turn.
+    "run=claude explains", "until=30:agent:done", "command=agent_activity", "until=10:activity:How the cache works",
+    "activity-select=How the cache works", "sleep=1", "dump=formatted",
+    "key=right", "key=end", "sleep=1", "dump=scrolled", "key=home", "sleep=1", "dump=top", "key=left", "command=agent_activity", "sleep=1", "key=1",
+    "until=20:agent:working", "command=agent_activity", "sleep=1", "activity-select=Working", "sleep=1", "dump=next-turn",
 ]
 
 
 def activity(run, name: str, launch: int = 1) -> dict:
-    return run.dump(name, launch=launch).get("agentActivity") or {"rows": [], "placement": None, "output": {}}
+    return run.dump(name, launch=launch).get("agentActivity") or {"rows": [], "placement": None, "shown": {}}
 
 
 def activity_rows(state: dict, text: str = "") -> list[dict]:
@@ -2662,8 +2674,13 @@ def check_agent_activity(run) -> None:
     idle = run.dump("idle")
     run.expect(idle.get("agentCounts") in ("", None), "nothing is counted while nothing runs", idle.get("agentCounts"))
 
+    run.expect(view("idle")["placement"] == "full", "the titlebar's button opens the view", view("idle")["placement"])
+    away = run.dump("clicked-away")
+    run.expect(away["agentActivity"] is None and away["terminalFocused"],
+               "another click closes it, with the keyboard back in the terminal", (away["agentActivity"], away["terminalFocused"]))
+
     before, menu, full = run.dump("before"), view("menu"), view("full")
-    run.expect(before["agentActivity"] is None, "toggling twice closes the view")
+    run.expect(before["agentActivity"] is None, "opening the view leaves nothing behind once it's closed")
     run.expect(menu["placement"] == "menu" and full["placement"] == "full", "the menu and the view open",
                (menu["placement"], full["placement"]))
     run.expect(menu["counts"] == full["counts"] == before["agentCounts"] == "1 needs you · 1 finished · 1 working",
@@ -2705,6 +2722,29 @@ def check_agent_activity(run) -> None:
                "unpinning puts it back over the content", (tools(run.dump("unpinned")), view("unpinned")["placement"]))
 
 
+MENU_ACTIONS = [
+    "until=prompt", "run=claude done", "until=20:agent:done", "sleep=1",
+    "click=agents-button", "sleep=1", "dump=open", "click=agents-button", "sleep=1", "dump=closed",
+    "click=agents-button", "sleep=1",
+]
+
+
+def check_agents_menu(run) -> None:
+    place = run.dump("open").get("agentsMenu") or {}
+    if not run.expect(bool(place.get("menu")), "a click on the Agents button opens its menu", place):
+        return
+    # Each as left, top, right, bottom in the window. The menu is measured
+    # inside its border.
+    button, menu, area = place["button"], place["menu"], place["area"]
+    run.expect(abs(menu[2] - button[2]) <= 1.5 and 0 < menu[1] - button[3] <= 6,
+               "the menu hangs from its button, their right edges in line", place)
+    run.expect(area[0] <= menu[0] and menu[2] <= area[2] and menu[3] <= area[3],
+               "whole in what the window shows", place)
+    if place["ownFrame"]:
+        run.expect(area[0] > 0 and area[1] > 0, "in a window with a shadow around its frame", place)
+    run.expect(run.dump("closed").get("agentsMenu") is None, "another click closes it", run.dump("closed").get("agentsMenu"))
+
+
 def check_agent_answer(run) -> None:
     view, listed = functools.partial(activity, run), activity_rows
 
@@ -2714,11 +2754,19 @@ def check_agent_answer(run) -> None:
     refused = view("refused")
     run.expect(refused.get("refused") and refused.get("writing"), "a message to a blocked agent isn't sent", refused)
     run.expect(bool(listed(refused, "npm test")), "which goes on waiting", says(refused))
-    answer = dict(line.split("=", 1) for line in ANSWER.read_text().splitlines()) if ANSWER.exists() else {}
-    run.expect(answer.get("key") == "1", "the pressed key answers the agent", answer)
-    run.expect(bool(answer.get("before")) and answer.get("before") == answer.get("after"),
-               "showing its output leaves the terminal's size alone", answer)
+    question = view("question")["shown"].get("says")
+    run.expect(question == "Question: Bash: npm test -- trails", "the detail says what the agent asks", question)
+    for name, where in (("menu-answer", "the menu"), ("answering", "the view")):
+        dump = run.dump(name)
+        active = next((w["name"] for w in dump["workspaces"] if w["active"]), None)
+        run.expect(active == "fix-elevation" and dump["agentActivity"] is None and dump["terminalFocused"],
+                   f"Answer in {where} goes to the agent's terminal, with the keyboard there",
+                   (active, dump["agentActivity"], dump["terminalFocused"]))
+    answer = ANSWER.read_text() if ANSWER.exists() else None
+    run.expect(answer == "1", "where the next key answers it, and none before it did", answer)
     run.expect(not listed(view("answered"), "npm test -- trails"), "and it's no longer blocked", says(view("answered")))
+    last = view("answered")["shown"].get("says")
+    run.expect(last == "Last message: All 12 trail tests pass.", "the detail then says its last message", last)
 
     run.expect(not listed(view("cleared"), "photos endpoint") and view("cleared")["hiddenMessages"] >= 2,
                "Clear hides the finished messages", (says(view("cleared")), view("cleared").get("hiddenMessages")))
@@ -2728,6 +2776,18 @@ def check_agent_answer(run) -> None:
     reply = HOME / "mcp" / "reply.txt"
     run.expect(reply.exists() and "Answer 1." in reply.read_text(), "an agent still reads a cleared reply",
                reply.read_text() if reply.exists() else None)
+    shown = view("formatted")["shown"]
+    run.expect(shown["formatted"] == [["heading", "paragraph", "list", "code", "table", "quote", "list",
+                                       "paragraph", "paragraph", "picture", "rule", "paragraph"]],
+               "a reply's Markdown is formatted, its HTML as text", shown["formatted"])
+    rows = says(view("formatted"))
+    run.expect(any("Finished: How the cache works Each forecast is kept for ten minutes, by trailId, in src/forecast.ts." in r
+                   for r in rows), "its row has the words without the Markdown", rows)
+    ends = [view(name)["shown"]["scrolled"] for name in ("scrolled", "top")]
+    run.expect(ends[0] > 0 and ends[1] == 0, "End and Home scroll it", ends)
+    said = view("next-turn")["shown"].get("says") or ""
+    run.expect(said.startswith("Previous message: ## How the cache works"),
+               "at work on the next turn, the agent's reply is headed as the one before", said[:60])
     after = view("after", launch=2)
     run.expect(not listed(after, "photos endpoint") and after.get("hiddenMessages", 0) >= 2,
                "what was cleared stays hidden after a restart", (says(after), after.get("hiddenMessages")))
@@ -2822,8 +2882,10 @@ SCENARIOS = [
                                         "window, pinning, approving a request without a toast over it",
      "session": THREE, "setup": setup_agent_activity, "actions": ACTIVITY_ACTIONS,
      "check": check_agent_activity, "timeout": 300},
-    {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, one key answers it without "
-                                               "resizing its terminal, and Clear, which holds after a restart",
+    {"name": "agents-menu", "about": "the Agents menu hangs from its button, also where Impulse draws the window's frame",
+     "session": ONE, "own_frame": True, "actions": MENU_ACTIONS, "check": check_agents_menu},
+    {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, Answer goes to the "
+                                               "agent's terminal, and Clear, which holds after a restart",
      "session": THREE, "persist": True, "setup": setup_agent_activity, "actions": ANSWER_ACTIONS,
      "relaunch": ["sleep=3", "command=agent_activity", "sleep=2", "dump=after"],
      "check": check_agent_answer, "timeout": 300},

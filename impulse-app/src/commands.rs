@@ -357,7 +357,7 @@ const WORKBENCH: &[(&str, &str, &str, &[&str], &str)] = &[
             "agy",
             "antigravity",
         ],
-        "git-fork",
+        crate::agent_activity::ACTIVITY_ICON,
     ),
     (
         "command_history",

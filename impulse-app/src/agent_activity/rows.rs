@@ -16,11 +16,12 @@ use impulse_kit::agents::counts::{agent_need, AgentCounts, AgentNeed};
 use impulse_kit::agents::state_machine::AgentState;
 
 use super::model::{
-    compact_preview, format_elapsed, format_finished_subagent_duration,
-    format_running_subagent_duration, format_state_duration, order_repo_topology, MessageEntry,
-    TopologyNode,
+    format_elapsed, format_finished_subagent_duration, format_running_subagent_duration,
+    format_state_duration, order_repo_topology, MessageEntry, TopologyNode,
 };
-use crate::agent_messages::{ActivityWait, MessageDeliveryStatus};
+use crate::agent_messages::{
+    compact_preview, markdown_preview, ActivityWait, MessageDeliveryStatus,
+};
 use crate::agent_requests::{FinishReadyItem, PendingRequestSummary, RequestKind};
 
 /// A group of rows with a heading that collapses it.
@@ -116,7 +117,8 @@ pub(crate) struct AgentEntry {
     pub requested_tool: Option<String>,
     pub status_message: Option<String>,
     pub last_tool: Option<String>,
-    pub last_message: Option<String>,
+    /// Whole, as the turn ended with it.
+    pub last_message: Option<SharedString>,
     /// The last turn ended "failed" or "interrupted".
     pub turn_ended: Option<&'static str>,
     pub turn_count: usize,
@@ -194,10 +196,15 @@ impl AgentEntry {
             .as_deref()
             .map(|m| compact_preview(m, 200))
             .filter(|m| !m.is_empty());
+        // A failed turn's is often the error, which isn't Markdown.
+        let failed = self.turn_ended == Some("failed");
         let said = self
             .last_message
             .as_deref()
-            .map(|m| compact_preview(m, 200))
+            .map(|m| match failed {
+                true => compact_preview(m, 200),
+                false => markdown_preview(m, 200),
+            })
             .filter(|m| !m.is_empty());
         match self.state {
             AgentState::Working => status
@@ -370,7 +377,7 @@ impl Facts {
 /// What can be done with a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Act {
-    /// Put the keyboard in the answer box of a blocked agent.
+    /// Go to a blocked agent's terminal, to answer it there.
     Answer,
     /// Type the held messages into the prompt, after the draft.
     InsertHeld,
@@ -1058,12 +1065,12 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use super::*;
 
-    fn workspace(id: u64, name: &str, repo: &str, is_task: bool) -> WorkspaceEntry {
+    pub(crate) fn workspace(id: u64, name: &str, repo: &str, is_task: bool) -> WorkspaceEntry {
         WorkspaceEntry {
             id,
             name: name.into(),
@@ -1084,7 +1091,7 @@ mod tests {
         }
     }
 
-    fn agent(id: u64, state: AgentState, workspace: WorkspaceEntry) -> AgentEntry {
+    pub(crate) fn agent(id: u64, state: AgentState, workspace: WorkspaceEntry) -> AgentEntry {
         AgentEntry {
             terminal: EntityId::from(id),
             pane: format!("p{id}"),
@@ -1474,6 +1481,9 @@ mod tests {
         a.state = AgentState::Done;
         a.last_message = Some("Fixed it.".into());
         assert_eq!(a.headline(), "Fixed it.");
+        a.last_message = Some("## Fixed\n\n- `my_fn` in **src/*.rs**".into());
+        assert_eq!(a.headline(), "Fixed my_fn in src/*.rs");
+        a.last_message = Some("Fixed it.".into());
         a.turn_ended = Some("failed");
         assert_eq!(a.headline(), "Failed: Fixed it.");
         assert_eq!(a.place(), "Codex · main");

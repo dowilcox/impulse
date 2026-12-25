@@ -17,7 +17,7 @@ use impulse_kit::git::ended_tasks::{self, EndedTask};
 use impulse_kit::git::task_registry::{self, TaskRegistry};
 use impulse_kit::problems::Severity;
 
-use super::model::{clean_task_brief, compact_preview, hydrate_messages, MessageEntry};
+use super::model::{clean_task_brief, hydrate_messages, MessageEntry};
 use super::rows::{AgentEntry, Facts, FinishEntry, SubagentEntry, WorkspaceEntry};
 use crate::agent_messages::{self, ActivitySnapshot};
 use crate::repository_state::RepositoryStore;
@@ -337,10 +337,7 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                     .clone()
                     .or_else(|| tracker.subagents.summary()),
                 last_tool: tracker.last_tool.clone(),
-                last_message: tracker
-                    .last_turn_message
-                    .as_deref()
-                    .map(|m| compact_preview(m, 300)),
+                last_message: tracker.last_turn_message.clone().map(Into::into),
                 turn_ended: tracker.turn_ended_label(),
                 turn_count: crate::agent_checkpoints::turns(&tracker.id).len(),
                 workspace: entry.clone(),

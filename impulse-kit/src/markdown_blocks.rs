@@ -6,6 +6,8 @@
 
 use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
 
+use crate::hidden_text::revealed_prose;
+
 /// One run of text and how it looks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -107,12 +109,120 @@ pub fn parse(source: &str) -> Vec<Block> {
         }])];
     }
     let arena = comrak::Arena::new();
+    blocks(document(&arena, source), 0)
+}
+
+/// A message someone typed or an agent wrote, as blocks: as [`parse`] reads
+/// it, but with nothing it says left out. A line's end stays one, as in the
+/// terminal it was written for; HTML, comments included, is the text that
+/// was typed; and characters that would hide or reorder what it says are
+/// written out ([`crate::hidden_text::revealed_prose`]). One too large to
+/// parse is a single paragraph of what it says.
+pub fn parse_message(source: &str) -> Vec<Block> {
+    let typed = || {
+        vec![Block::Paragraph(vec![Span {
+            text: revealed_prose(source.trim()),
+            ..Span::default()
+        }])]
+    };
+    if source.len() > crate::markdown_preview::MAX_MARKDOWN_SIZE {
+        return typed();
+    }
+    let arena = comrak::Arena::new();
+    let root = document(&arena, source);
+    let nodes: Vec<_> = root.descendants().collect();
+    for node in nodes {
+        let mut html = None;
+        {
+            let value = &mut node.data_mut().value;
+            match value {
+                NodeValue::SoftBreak => *value = NodeValue::LineBreak,
+                NodeValue::Text(text) => {
+                    let shown = revealed_prose(text);
+                    if shown != **text {
+                        *value = NodeValue::Text(shown.into());
+                    }
+                }
+                NodeValue::Code(code) => code.literal = revealed_prose(&code.literal),
+                NodeValue::CodeBlock(code) => {
+                    code.literal = revealed_prose(&code.literal.replace("\r\n", "\n"));
+                }
+                NodeValue::HtmlInline(html) => {
+                    let typed = revealed_prose(&html.replace("\r\n", "\n"));
+                    *value = NodeValue::Text(typed.into());
+                }
+                NodeValue::HtmlBlock(block) => {
+                    let typed = block.literal.replace("\r\n", "\n");
+                    html = Some(revealed_prose(typed.trim_end_matches('\n')));
+                    *value = NodeValue::Paragraph;
+                }
+                _ => {}
+            }
+        }
+        if let Some(html) = html {
+            node.append(arena.alloc(NodeValue::Text(html.into()).into()));
+        }
+    }
+    let blocks = blocks(root, 0);
+    // Link definitions alone make no block.
+    if blocks.is_empty() && !source.trim().is_empty() {
+        return typed();
+    }
+    blocks
+}
+
+/// How much of a message [`message_text`] reads: enough for a preview of a
+/// couple of hundred characters in any script, however long the message.
+const PREVIEWED: usize = 1024;
+
+/// What the start of a message says without its Markdown's marks, a line to
+/// each block: headings, emphasis, bullets, quotes, fences and where links
+/// lead are gone, and the words, code and HTML as typed are there. Read as
+/// [`parse_message`] does; and whether the message goes on past it.
+pub fn message_text(source: &str) -> (String, bool) {
+    let source = source.trim_start_matches(['\r', '\n']).trim_end();
+    let start = &source[..source.floor_char_boundary(PREVIEWED)];
+    let mut text = String::with_capacity(start.len());
+    push_text(&mut text, &parse_message(start));
+    (text, start.len() < source.len())
+}
+
+fn push_text(out: &mut String, blocks: &[Block]) {
+    fn push_line(out: &mut String, inlines: &Inlines) {
+        for span in inlines {
+            out.push_str(&span.text);
+        }
+        out.push('\n');
+    }
+    for block in blocks {
+        match block {
+            Block::Heading { text, .. } | Block::Paragraph(text) => push_line(out, text),
+            Block::Code { text, .. } | Block::Image { alt: text, .. } => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            Block::Quote(blocks) => push_text(out, blocks),
+            Block::List { items, .. } => {
+                for item in items {
+                    push_text(out, &item.blocks);
+                }
+            }
+            Block::Table { header, rows, .. } => {
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    push_line(out, cell);
+                }
+            }
+            Block::Rule => {}
+        }
+    }
+}
+
+fn document<'a>(arena: &'a comrak::Arena<'a>, source: &str) -> &'a AstNode<'a> {
     let mut options = comrak::Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
     options.extension.tasklist = true;
-    let root = comrak::parse_document(&arena, source, &options);
-    blocks(root, 0)
+    comrak::parse_document(arena, source, &options)
 }
 
 fn blocks<'a>(parent: &'a AstNode<'a>, depth: usize) -> Vec<Block> {
@@ -425,6 +535,133 @@ mod tests {
             })
             .max()
             .unwrap_or(0)
+    }
+
+    /// Every text in `blocks`, a line to each.
+    fn texts(blocks: &[Block]) -> Vec<String> {
+        let joined = |spans: &Inlines| spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        blocks
+            .iter()
+            .flat_map(|block| match block {
+                Block::Heading { text, .. } | Block::Paragraph(text) => vec![joined(text)],
+                Block::Code { text, .. } => vec![text.clone()],
+                Block::Quote(inner) => texts(inner),
+                Block::List { items, .. } => items.iter().flat_map(|i| texts(&i.blocks)).collect(),
+                Block::Table { header, rows, .. } => header
+                    .iter()
+                    .chain(rows.iter().flatten())
+                    .map(joined)
+                    .collect(),
+                Block::Image { alt, .. } => vec![alt.clone()],
+                Block::Rule => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_message_shows_html_as_typed_and_the_preview_leaves_it_out() {
+        let line = "Use the <Button> component with Vec<String> here. <!-- secret note --> Done.";
+        assert_eq!(texts(&parse_message(line)), [line]);
+        assert_eq!(
+            texts(&parse(line)),
+            ["Use the  component with Vec here.  Done."]
+        );
+
+        // Blocks, their lines kept, and nothing in them read as Markdown.
+        for html in [
+            "<!-- one\n\ntwo -->",
+            "<script>\nalert(\"**x**\")\n</script>",
+            "<div onclick=\"x\">\n  <b>hi</b>\n</div>",
+        ] {
+            assert_eq!(texts(&parse_message(html)), [html]);
+            assert_eq!(parse(html), []);
+        }
+        assert_eq!(
+            texts(&parse_message("One <b>line</b>\nand **another**")),
+            ["One <b>line</b>\nand another"]
+        );
+    }
+
+    #[test]
+    fn a_message_shows_html_wherever_it_is() {
+        let source = "# A <h> heading\n\n- item <i>\n- <!-- in a list -->\n\n\
+                      > quote <q>\n>\n> <div>\n> in it\n> </div>\n\n\
+                      | a <th> | b |\n|--|--|\n| Vec<u8> | c |\n\n\
+                      [a <link>](https://a.example)\n\n![a <picture>](p.png)\n\n\
+                      **bold <em>**";
+        assert_eq!(
+            texts(&parse_message(source)),
+            [
+                "A <h> heading",
+                "item <i>",
+                "<!-- in a list -->",
+                "quote <q>",
+                "<div>\nin it\n</div>",
+                "a <th>",
+                "b",
+                "Vec<u8>",
+                "c",
+                "a <link>",
+                "a <picture>",
+                "bold <em>"
+            ]
+        );
+        assert!(!format!("{:?}", parse(source)).contains('<'));
+    }
+
+    #[test]
+    fn a_message_writes_out_what_hides_text() {
+        assert_eq!(
+            texts(&parse_message(
+                "a\u{200B}b `c\u{202E}d` &#x202E;e\n\n```\nf\u{2066}\n```\n\n<g\u{200B}>"
+            )),
+            [
+                "a\\u{200B}b c\\u{202E}d \\u{202E}e",
+                "f\\u{2066}",
+                "<g\\u{200B}>"
+            ]
+        );
+        // Nothing but a link's definition, which makes no text.
+        let hidden = "[//]: # (a note)";
+        assert_eq!(texts(&parse_message(hidden)), [hidden]);
+        assert_eq!(parse_message(" \n"), []);
+    }
+
+    #[test]
+    fn a_messages_text_has_its_words_without_the_marks() {
+        let text = |source: &str| message_text(source).0.trim_end().to_string();
+        assert_eq!(
+            text("## How the cache works\n\nEach forecast is kept for **ten** *minutes* by `id`."),
+            "How the cache works\nEach forecast is kept for ten minutes by id."
+        );
+        assert_eq!(
+            text("- one\n- [ ] two\n  1. three\n\n> four"),
+            "one\ntwo\nthree\nfour"
+        );
+        assert_eq!(
+            text("```rust\nlet v: Vec<u8>;\n```\n---\nend"),
+            "let v: Vec<u8>;\nend"
+        );
+        assert_eq!(
+            text("See [the docs](https://a.example/x) ![a chart](c.png)"),
+            "See the docs a chart"
+        );
+        assert_eq!(text("| a | b |\n|--|--|\n| 1 | 2 |"), "a\nb\n1\n2");
+        // Nothing here is Markdown.
+        for plain in [
+            "Renamed last_turn_message to my_name_2 in src/*.rs",
+            "Vec<String> <!-- note --> 2 * 3 * 4 ~/x #12",
+        ] {
+            assert_eq!(text(plain), plain);
+        }
+    }
+
+    #[test]
+    fn only_the_start_of_a_long_message_is_read() {
+        let long = "é **word** ".repeat(100_000);
+        let (text, more) = message_text(&long);
+        assert!(more && text.len() <= PREVIEWED && text.starts_with("é word é word"));
+        assert_eq!(message_text("short\n\n"), ("short\n".into(), false));
     }
 
     #[test]

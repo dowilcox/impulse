@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use impulse_kit::agents::cleared_replies;
 use impulse_kit::agents::task_messages::SavedReply;
 
-use crate::agent_messages::{ActivityMessage, MessageDeliveryStatus};
+use crate::agent_messages::{
+    markdown_preview, reply_preview, ActivityMessage, MessageDeliveryStatus, PREVIEW,
+};
 
 /// Live or hydrated (`SavedReply`) inter-agent message card entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,42 +233,11 @@ pub(crate) fn clean_task_brief(brief: &str) -> Option<&str> {
     (!stripped.is_empty()).then_some(stripped)
 }
 
-/// Single-line compact preview matching `agent_messages::compact_preview`.
-pub(crate) fn compact_preview(text: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        let has_any = text.lines().any(|l| !l.trim().is_empty());
-        return if has_any { "…".into() } else { String::new() };
-    }
-    let mut out = String::with_capacity(max_chars.min(text.len()));
-    let mut count = 0usize;
-    let mut need_space = false;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if need_space {
-            if count == max_chars {
-                out.push('…');
-                return out;
-            }
-            out.push(' ');
-            count += 1;
-        }
-        need_space = true;
-        for ch in line.chars() {
-            if count == max_chars {
-                out.push('…');
-                return out;
-            }
-            out.push(ch);
-            count += 1;
-        }
-    }
-    out
-}
-
 /// Combines live `Mailbox` `ActivityMessage`s with historical answered
 /// `SavedReply` records from `.git/impulse/replies.json`.
 ///
 /// - When a `SavedReply` matches a live `ActivityMessage` (same `id`, Unix-second
-///   `sent` timestamp, and `compact_preview(&saved.body, 180)`), it is NOT
+///   `sent` timestamp, and the same `body_preview`), it is NOT
 ///   duplicated; instead its full un-truncated `body` and `reply` text enrich
 ///   the live `MessageEntry` for inline expansion!
 /// - Historical `SavedReply`s from prior app sessions are appended and sorted
@@ -316,12 +287,9 @@ pub(crate) fn hydrate_messages(
             continue;
         }
 
-        let preview = compact_preview(&reply.body, 180);
+        let preview = markdown_preview(&reply.body, PREVIEW);
         let described_reply = reply.reply.describe(&reply.agent);
-        let trimmed_reply_preview = {
-            let t = compact_preview(&described_reply, 180);
-            (!t.is_empty()).then_some(t)
-        };
+        let trimmed_reply_preview = reply_preview(&reply.reply, &described_reply);
         let full_reply = (!described_reply.trim().is_empty()).then_some(described_reply);
 
         // Check whether this SavedReply corresponds to a live in-memory message

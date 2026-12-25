@@ -1,42 +1,28 @@
-//! Beside the list, what the selected row stands for: an agent with the end
-//! of its terminal's output, its last turn's changes, its messages and what
-//! its row leaves out; or a request, a finish, a subagent or a message in
-//! full.
+//! Beside the list, what the selected row stands for: an agent with what it
+//! asks or last said, its last turn's changes, its messages and what its row
+//! leaves out; or a request, a finish, a subagent or a message in full.
 //!
-//! The output is a copy of the terminal's last lines as text. The terminal
-//! itself is never drawn here: that would tell its program a new size
-//! (`TerminalView::fit`) and make it redraw. A blocked agent is answered by
-//! putting the keyboard in that output on purpose; then the keys pressed go
-//! to its program, one by one, while it still waits for an answer.
+//! Text only, as it was reported, what agents wrote formatted as Markdown
+//! ([`Prose`]). An agent's terminal isn't shown here, so
+//! nothing here types into one either: Answer goes to the terminal.
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    div, prelude::*, px, Context, Div, EntityId, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    Point, Role, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window,
+    div, list, prelude::*, px, relative, AnyElement, Context, Div, EntityId, FontWeight,
+    ListAlignment, ListOffset, ListState, Role, SharedString, Task, WeakEntity, Window,
 };
 use impulse_git::types::FileChange;
 use impulse_kit::agents::counts::AgentNeed;
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
+use super::prose::{self, Prose};
 use super::render::{action_button, line, status_color};
-use super::rows::{AgentEntry, Row, RowKey, SubagentEntry};
+use super::rows::{Act, AgentEntry, Row, RowKey, SubagentEntry};
 use super::AgentActivityView;
-use crate::terminal_view::TerminalView;
-use crate::workbench_chrome::{diff_stat, hsla, icon, icon_button};
-
-/// Lines of output shown: enough of a question for its choices.
-const TAIL_LINES: usize = 16;
-const QUESTION_LINES: usize = 26;
-
-/// At most this often the output is read again while it changes.
-const TAIL_EVERY: Duration = Duration::from_millis(120);
-
-/// Keys pressed this soon after a question came up, or the box got the
-/// keyboard, were meant for what was there before.
-const SETTLE: Duration = Duration::from_millis(350);
+use crate::markdown_view::MarkdownColors;
+use crate::workbench_chrome::{diff_stat, hsla, icon_button};
 
 const FILES_SHOWN: usize = 8;
 
@@ -74,15 +60,68 @@ pub(crate) struct ActivityDetail {
     narrow: bool,
     /// The arrow keys scroll it.
     active: bool,
-    scroll: ScrollHandle,
-    pub(crate) answer: FocusHandle,
-    /// The question the keyboard is answering, and since when it could.
-    answering: Option<(Instant, Instant)>,
-    terminal: Option<(WeakEntity<TerminalView>, Subscription)>,
-    tail: SharedString,
-    tail_version: u64,
-    tail_wait: Option<Task<()>>,
+    /// Under the head, and the rows of its list.
+    pieces: Vec<Piece>,
+    list: ListState,
     changes: Changes,
+}
+
+/// A row of the detail's list.
+#[derive(Clone, PartialEq)]
+enum Piece {
+    /// Over a text an agent wrote.
+    Heading(&'static str),
+    /// A part of that text.
+    Prose(Rc<Prose>, usize),
+    /// Everything else, in one.
+    Rest,
+}
+
+/// Rows are measured this far past the edges, once: a page down has to know
+/// the heights it passes.
+const OVERDRAW: f32 = 2000.;
+/// Around the rows, and over a section.
+const MARGIN: f32 = 14.;
+const SECTION_GAP: f32 = 18.;
+const HEADING_GAP: f32 = 6.;
+
+/// What `data` shows, with the texts `old` has parsed already.
+fn pieces(data: &DetailData, old: &[Piece]) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let write = |pieces: &mut Vec<Piece>, title, text: &str| {
+        let parsed = old.iter().find_map(|piece| match piece {
+            Piece::Prose(prose, _) if prose.is_of(text) => Some(prose.clone()),
+            _ => None,
+        });
+        let prose = parsed.unwrap_or_else(|| Prose::new(text.to_string().into()));
+        pieces.push(Piece::Heading(title));
+        pieces.extend((0..prose.parts()).map(|part| Piece::Prose(prose.clone(), part)));
+    };
+    match (&data.row, &data.agent) {
+        (Some(Row::Subagent { subagent, .. }), _) => {
+            pieces.push(Piece::Rest);
+            if let Some(report) = subagent.result.as_ref().filter(|r| !r.trim().is_empty()) {
+                write(&mut pieces, "Report", report);
+            }
+        }
+        (Some(Row::Message { message, .. }), _) => {
+            if trouble(message).is_some() {
+                pieces.push(Piece::Rest);
+            }
+            write(&mut pieces, "Message", &message.full_body);
+            if let Some(reply) = &message.full_reply {
+                write(&mut pieces, "Reply", reply);
+            }
+        }
+        (Some(Row::Request { .. } | Row::Finish { .. }), _) | (_, None) => pieces.push(Piece::Rest),
+        (_, Some(agent)) => {
+            if let Some(said @ Says::Message { .. }) = says(agent) {
+                write(&mut pieces, said.title(), said.text());
+            }
+            pieces.push(Piece::Rest);
+        }
+    }
+    pieces
 }
 
 impl ActivityDetail {
@@ -90,7 +129,6 @@ impl ActivityDetail {
         palette: ChromePalette,
         host: WeakEntity<AgentActivityView>,
         bottom: Rc<std::cell::Cell<f32>>,
-        cx: &mut Context<Self>,
     ) -> Self {
         Self {
             palette,
@@ -99,13 +137,8 @@ impl ActivityDetail {
             data: DetailData::default(),
             narrow: false,
             active: false,
-            scroll: ScrollHandle::new(),
-            answer: cx.focus_handle(),
-            answering: None,
-            terminal: None,
-            tail: SharedString::default(),
-            tail_version: 0,
-            tail_wait: None,
+            pieces: Vec::new(),
+            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
             changes: Changes::default(),
         }
     }
@@ -117,81 +150,34 @@ impl ActivityDetail {
         }
     }
 
-    fn terminal(&self) -> Option<gpui_kit::Entity<TerminalView>> {
-        self.terminal.as_ref()?.0.upgrade()
-    }
-
-    pub(crate) fn show(
-        &mut self,
-        data: DetailData,
-        terminal: Option<gpui_kit::Entity<TerminalView>>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn show(&mut self, data: DetailData, cx: &mut Context<Self>) {
         let key = |d: &DetailData| d.row.as_ref().and_then(Row::key);
-        let other = key(&self.data) != key(&data);
+        let terminal = |d: &DetailData| d.agent.as_ref().map(|a| a.terminal);
         let changed = self.data != data;
-        if other {
-            self.scroll.set_offset(Point::default());
-        }
-        let id = |t: &gpui_kit::Entity<TerminalView>| t.entity_id();
-        if self.terminal().as_ref().map(id) != terminal.as_ref().map(id) {
-            self.answering = None;
-            self.tail_wait = None;
-            self.tail_version = 0;
-            self.tail = SharedString::default();
+        let another = key(&self.data) != key(&data);
+        if terminal(&self.data) != terminal(&data) {
             self.changes = Changes::default();
-            self.terminal = terminal.map(|t| {
-                let follow = cx.observe(&t, |detail, _, cx| detail.output_changed(cx));
-                (t.downgrade(), follow)
-            });
         }
         self.data = data;
-        self.read_tail(cx);
+        if changed {
+            let old = std::mem::take(&mut self.pieces);
+            self.pieces = pieces(&self.data, &old);
+            let (old, new) = (&old, &self.pieces);
+            if another {
+                self.list.reset(new.len());
+            } else {
+                // What's the same stays where it was scrolled.
+                let same = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+                let most = old.len().min(new.len()) - same;
+                let ends = old.iter().rev().zip(new.iter().rev()).take(most);
+                let end = ends.take_while(|(a, b)| a == b).count();
+                self.list
+                    .splice(same..old.len() - end, new.len() - end - same);
+            }
+            self.measure_rest();
+        }
         self.read_changes(cx);
-        if changed || other {
-            cx.notify();
-        }
-    }
-
-    /// The terminal notified: read its output again soon, once for all
-    /// that comes until then, and only while it's looked at.
-    fn output_changed(&mut self, cx: &mut Context<Self>) {
-        let version = self
-            .terminal()
-            .map_or(0, |t| t.read(cx).backend.output_version());
-        if self.tail_wait.is_some() || version == self.tail_version {
-            return;
-        }
-        self.tail_wait = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TAIL_EVERY).await;
-            let _ = this.update(cx, |detail, cx| {
-                detail.tail_wait = None;
-                let seen = detail
-                    .host
-                    .upgrade()
-                    .is_some_and(|host| host.read(cx).is_visible(cx));
-                if seen {
-                    detail.read_tail(cx);
-                }
-            });
-        }));
-    }
-
-    fn read_tail(&mut self, cx: &mut Context<Self>) {
-        let Some(terminal) = self.terminal() else {
-            return;
-        };
-        let view = terminal.read(cx);
-        let lines = if view.asks_something() {
-            QUESTION_LINES
-        } else {
-            TAIL_LINES
-        };
-        let version = view.backend.output_version();
-        let tail = view.tail(lines);
-        self.tail_version = version;
-        if self.tail.as_ref() != tail.as_str() {
-            self.tail = tail.into();
+        if changed {
             cx.notify();
         }
     }
@@ -224,95 +210,43 @@ impl ActivityDetail {
             let _ = this.update(cx, |detail, cx| {
                 detail.changes.files = Rc::new(files);
                 detail.changes.read = true;
+                detail.measure_rest();
                 cx.notify();
             });
         }));
     }
 
-    // MARK: Answering
-
-    /// The keyboard goes to the question, if there still is one.
-    pub(crate) fn start_answering(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(terminal) = self.terminal() else {
-            return false;
-        };
-        if !terminal.read(cx).asks_something() {
-            return false;
-        }
-        // What's answered is what's shown.
-        self.read_tail(cx);
-        self.answering = Some((terminal.read(cx).agent.machine.since(), Instant::now()));
-        self.scroll.set_offset(Point::default());
-        window.focus(&self.answer, cx);
-        cx.notify();
-        true
-    }
-
-    fn answer_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let k = &event.keystroke;
-        // The app's and the desktop's shortcuts stay theirs.
-        if k.modifiers.platform {
-            return;
-        }
-        cx.stop_propagation();
-        if k.key == "escape" && k.modifiers.shift {
-            return self.stop_answering(window, cx);
-        }
-        let Some(terminal) = self.terminal() else {
-            return self.stop_answering(window, cx);
-        };
-        let (asks, since) = {
-            let t = terminal.read(cx);
-            (t.asks_something(), t.agent.machine.since())
-        };
-        if !asks {
-            return self.stop_answering(window, cx);
-        }
-        // Another question than the one the keyboard was put to: it gets a
-        // moment on screen before a key counts.
-        let now = Instant::now();
-        let (question, from) = *self.answering.get_or_insert((since, now));
-        if question != since {
-            self.answering = Some((since, now));
-            self.read_tail(cx);
-            return cx.notify();
-        }
-        // A key held down answers once.
-        if event.is_held || now.duration_since(from) < SETTLE {
-            return;
-        }
-        terminal.update(cx, |t, cx| t.answer_key(k, cx));
-        if !terminal.read(cx).asks_something() {
-            self.stop_answering(window, cx);
+    /// The height of what isn't a text changes with what it says.
+    fn measure_rest(&self) {
+        if let Some(n) = self.pieces.iter().position(|p| *p == Piece::Rest) {
+            self.list.remeasure_items(n..n + 1);
         }
     }
 
-    fn stop_answering(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.answering = None;
-        let host = self.host.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = host.update(cx, |view, cx| view.focus_list(window, cx));
-        });
-        cx.notify();
-    }
-
-    /// Scroll it by the keyboard.
+    /// Scroll it by the keyboard; infinitely many pages go to an end.
     pub(crate) fn scroll_by(&mut self, pages: f32, lines: f32, cx: &mut Context<Self>) {
-        let page = self.scroll.bounds().size.height * 0.85;
-        let mut offset = self.scroll.offset();
-        let furthest = -self.scroll.max_offset().y;
-        offset.y = (offset.y - page * pages - px(40.) * lines)
-            .max(furthest)
-            .min(Pixels::ZERO);
-        self.scroll.set_offset(offset);
+        let page = self.list.viewport_bounds().size.height * 0.85;
+        if pages == f32::NEG_INFINITY {
+            // By row: the heights far from what's on screen aren't known.
+            self.list.scroll_to(ListOffset::default());
+        } else if pages == f32::INFINITY {
+            self.list.scroll_to_end();
+        } else {
+            self.list.scroll_by(page * pages + px(40.) * lines);
+        }
         cx.notify();
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn debug_state(&self, window: &Window) -> serde_json::Value {
+    pub(crate) fn debug_state(&self) -> serde_json::Value {
         serde_json::json!({
-            "tail": self.tail.as_ref(),
-            "answering": self.answer.is_focused(window),
+            "says": self.data.agent.as_ref().and_then(says)
+                .map(|said| format!("{}: {}", said.title(), said.text())),
+            "formatted": self.pieces.iter().filter_map(|piece| match piece {
+                Piece::Prose(prose, 0) => Some(prose.debug_parts()),
+                _ => None,
+            }).collect::<Vec<_>>(),
+            "scrolled": f32::from(-self.list.scroll_px_offset_for_scrollbar().y),
             "files": self.changes.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
             "messages": self.data.messages.len(),
         })
@@ -340,10 +274,39 @@ impl ActivityDetail {
     fn paragraph(&self, text: impl Into<SharedString>, color: KitRgba) -> Div {
         div()
             .min_w_0()
-            .text_size(px(12.))
-            .line_height(gpui_kit::relative(1.45))
+            .text_size(px(prose::TEXT))
+            .line_height(relative(prose::LINE))
             .text_color(hsla(color))
             .child(text.into())
+    }
+
+    /// Row `n` of the list.
+    fn piece(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(piece), Some(row)) = (self.pieces.get(n), &self.data.row) else {
+            return div().into_any_element();
+        };
+        let above = match piece {
+            _ if n == 0 => MARGIN,
+            Piece::Heading(_) | Piece::Rest => SECTION_GAP,
+            Piece::Prose(_, 0) => HEADING_GAP,
+            Piece::Prose(prose, part) => prose.gap(*part),
+        };
+        let inside = match piece {
+            Piece::Heading(title) => self.heading(title),
+            Piece::Prose(prose, part) => {
+                let colors = *cx.global::<MarkdownColors>();
+                prose.part(*part, hsla(self.palette.text), colors)
+            }
+            Piece::Rest => self.body(row),
+        };
+        div()
+            .id(("act-piece", n))
+            .w_full()
+            .px(px(16.))
+            .pt(px(above))
+            .when(n + 1 == self.pieces.len(), |d| d.pb(px(MARGIN)))
+            .child(inside)
+            .into_any_element()
     }
 
     /// What it's about and what can be done, over the scrolled part.
@@ -396,10 +359,13 @@ impl ActivityDetail {
             ),
             _ => (row.key(), row.actions()),
         };
+        // Answer goes to the terminal: one button for it is enough.
+        let answers = actions.iter().any(|a| a.act == Act::Answer);
         let buttons = key.map(|key| {
             div().flex().flex_wrap().gap(px(6.)).children(
                 actions
                     .iter()
+                    .filter(|a| !(answers && a.act == Act::Open))
                     .enumerate()
                     .map(|(n, action)| action_button(&key, action, n == 0, &self.host, p)),
             )
@@ -464,91 +430,6 @@ impl ActivityDetail {
             .children(buttons)
     }
 
-    /// The end of the terminal's output. While the agent waits for an
-    /// answer it takes the keyboard when clicked.
-    fn output(&self, agent: &AgentEntry, window: &Window, cx: &mut Context<Self>) -> Div {
-        let p = &self.palette;
-        let asks = agent.need() == Some(AgentNeed::Blocked);
-        let focused = asks && self.answer.is_focused(window);
-        let text = if self.tail.is_empty() {
-            SharedString::from("Nothing printed yet.")
-        } else {
-            self.tail.clone()
-        };
-        let mut screen = div()
-            .id("act-output")
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(metrics::RADIUS_SMALL + 2.))
-            .bg(hsla(p.window))
-            .border_1()
-            .border_color(hsla(if focused {
-                p.accent
-            } else if asks {
-                p.attention.opacity(0.6)
-            } else {
-                p.hairline
-            }))
-            .font_family("JetBrains Mono")
-            .text_size(px(11.))
-            .line_height(gpui_kit::relative(1.45))
-            .text_color(hsla(if self.tail.is_empty() {
-                p.text_tertiary
-            } else {
-                p.text_secondary
-            }))
-            .role(Role::Terminal)
-            .aria_label(format!("Output of {}", agent.place()))
-            .aria_value(text.clone())
-            .child(text);
-        if asks {
-            // The terminal's context, so its keys (Tab, Ctrl+C on Linux)
-            // reach the program here as they do there.
-            screen = screen
-                .track_focus(&self.answer)
-                .key_context(crate::terminal_view::CONTEXT)
-                .cursor_pointer()
-                .on_key_down(cx.listener(Self::answer_key))
-                .on_click(cx.listener(|detail, _, window, cx| {
-                    detail.start_answering(window, cx);
-                }));
-        }
-        let hint = asks.then(|| {
-            let (text, color) = if focused {
-                (
-                    format!(
-                        "Your keys go to {}. Shift+Esc goes back to the list.",
-                        agent.agent_name
-                    ),
-                    p.accent,
-                )
-            } else {
-                (
-                    "Click the output, or press A, to answer with your keyboard.".to_string(),
-                    p.text_secondary,
-                )
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(icon("keyboard", 12., color))
-                .child(line(text, 11.5, color))
-        });
-        self.block(
-            if asks { "Question" } else { "Output" },
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(screen)
-                .children(hint),
-        )
-    }
-
     fn changes(&self, agent: &AgentEntry) -> Option<Div> {
         let files = &self.changes.files;
         if agent.turn_count == 0 || !self.changes.read {
@@ -581,7 +462,7 @@ impl ActivityDetail {
             .hover(|s| s.bg(hsla(p.hover)))
             .on_click(move |_, window, cx| {
                 let _ = host.update(cx, |view, cx| {
-                    view.perform(&key, super::rows::Act::ReviewTurn, window, cx)
+                    view.perform(&key, Act::ReviewTurn, window, cx)
                 });
             })
             .children(files.iter().take(FILES_SHOWN).map(|file| {
@@ -711,13 +592,16 @@ impl ActivityDetail {
         self.block("Workspace", list)
     }
 
-    fn agent_body(&self, agent: &AgentEntry, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn agent_body(&self, agent: &AgentEntry) -> Div {
         let p = &self.palette;
-        let asks = agent.need() == Some(AgentNeed::Blocked);
-        let question = agent.question().filter(|_| asks);
         body()
-            .children(question.map(|q| self.paragraph(q, p.text)))
-            .child(self.output(agent, window, cx))
+            .children(
+                says(agent)
+                    .filter(|said| matches!(said, Says::Question(_)))
+                    .map(|said| {
+                        self.block(said.title(), self.paragraph(said.text().clone(), p.text))
+                    }),
+            )
             .children(self.changes(agent))
             .children(self.messages())
             .children(
@@ -730,7 +614,8 @@ impl ActivityDetail {
             .child(self.facts(agent))
     }
 
-    fn body(&self, row: &Row, window: &Window, cx: &mut Context<Self>) -> Div {
+    /// [`Piece::Rest`].
+    fn body(&self, row: &Row) -> Div {
         let p = &self.palette;
         match row {
             Row::Request { request, .. } => body()
@@ -750,22 +635,10 @@ impl ActivityDetail {
             }
             Row::Subagent { subagent, .. } => self.subagent_body(subagent),
             Row::Message { message, .. } => {
-                let failed = match &message.status {
-                    crate::agent_messages::MessageDeliveryStatus::Failed(why) => Some(why.clone()),
-                    _ => message.waiting_for.clone(),
-                };
-                body()
-                    .children(failed.map(|why| self.paragraph(why, p.attention)))
-                    .child(self.block("Message", self.paragraph(message.full_body.clone(), p.text)))
-                    .children(
-                        message
-                            .full_reply
-                            .clone()
-                            .map(|r| self.block("Reply", self.paragraph(r, p.text))),
-                    )
+                body().children(trouble(message).map(|why| self.paragraph(why, p.attention)))
             }
             _ => match &self.data.agent {
-                Some(agent) => self.agent_body(agent, window, cx),
+                Some(agent) => self.agent_body(agent),
                 None => body(),
             },
         }
@@ -795,13 +668,6 @@ impl ActivityDetail {
                     self.paragraph(crate::workbench_chrome::abbreviate_home(&w), p.text),
                 )
             }))
-            .children(
-                subagent
-                    .result
-                    .clone()
-                    .filter(|r| !r.trim().is_empty())
-                    .map(|r| self.block("Report", self.paragraph(r, p.text))),
-            )
     }
 }
 
@@ -813,28 +679,54 @@ fn subagent_kind(subagent: &SubagentEntry) -> String {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Says {
+    /// As it was asked.
+    Question(SharedString),
+    /// `previous`: from the turn before the one under way.
+    Message { text: SharedString, previous: bool },
+}
+
+impl Says {
+    fn title(&self) -> &'static str {
+        match self {
+            Says::Question(_) => "Question",
+            Says::Message { previous: true, .. } => "Previous message",
+            Says::Message { .. } => "Last message",
+        }
+    }
+
+    fn text(&self) -> &SharedString {
+        match self {
+            Says::Question(text) | Says::Message { text, .. } => text,
+        }
+    }
+}
+
+/// What an agent waits to have answered, else what it last said, whole.
+fn says(agent: &AgentEntry) -> Option<Says> {
+    if agent.need() == Some(AgentNeed::Blocked) {
+        return Some(Says::Question(agent.question()?.into()));
+    }
+    let text = agent.last_message.clone()?;
+    let previous = agent.state == AgentState::Working;
+    (!text.trim().is_empty()).then_some(Says::Message { text, previous })
+}
+
+/// Why a message didn't arrive, or what it waits for.
+fn trouble(message: &super::model::MessageEntry) -> Option<String> {
+    match &message.status {
+        crate::agent_messages::MessageDeliveryStatus::Failed(why) => Some(why.clone()),
+        _ => message.waiting_for.clone(),
+    }
+}
+
 fn body() -> Div {
-    div().flex().flex_col().gap(px(18.)).px(px(16.)).py(px(14.))
+    div().flex().flex_col().gap(px(SECTION_GAP))
 }
 
 impl Render for ActivityDetail {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The question went away while it had the keyboard.
-        let asks = self
-            .data
-            .agent
-            .as_ref()
-            .is_some_and(|a| a.need() == Some(AgentNeed::Blocked));
-        if self.answering.is_some() && !asks {
-            self.answering = None;
-            let (host, answer) = (self.host.clone(), self.answer.clone());
-            window.defer(cx, move |window, cx| {
-                // The box isn't drawn any more, so nothing has the keyboard.
-                if answer.is_focused(window) || window.focused(cx).is_none() {
-                    let _ = host.update(cx, |view, cx| view.focus_list(window, cx));
-                }
-            });
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let row = self.data.row.clone();
         let base = div()
@@ -863,15 +755,12 @@ impl Render for ActivityDetail {
             );
         };
         let head = self.head(&row, cx);
-        let body = self.body(&row, window, cx);
         base.child(head).child(
             div()
                 .id("agent-activity-detail-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(body),
+                .child(list(self.list.clone(), cx.processor(Self::piece)).size_full()),
         )
     }
 }
@@ -884,5 +773,71 @@ pub(crate) fn terminal_of(row: &Row) -> Option<EntityId> {
         Row::Wait { terminal, .. } => *terminal,
         Row::Subagent { subagent, .. } => Some(subagent.parent),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::rows::tests::{agent, workspace};
+    use super::*;
+
+    #[test]
+    fn only_what_an_agent_wrote_is_formatted_and_parsed_once() {
+        let mut a = agent(1, AgentState::Done, workspace(1, "main", "repo", false));
+        a.last_message = Some("One\n\n- two\n- three".into());
+        let mut data = DetailData {
+            agent: Some(a),
+            ..DetailData::default()
+        };
+        let first = pieces(&data, &[]);
+        assert!(matches!(
+            first[..],
+            [
+                Piece::Heading("Last message"),
+                Piece::Prose(_, 0),
+                Piece::Prose(_, 1),
+                Piece::Prose(_, 2),
+                Piece::Rest
+            ]
+        ));
+        assert!(pieces(&data, &first) == first);
+
+        let agent = data.agent.as_mut().unwrap();
+        agent.state = AgentState::NeedsInput;
+        agent.asks = Some("Run **this**?".into());
+        assert!(pieces(&data, &first) == [Piece::Rest]);
+    }
+
+    #[test]
+    fn an_agent_shows_its_question_or_else_its_last_message_whole() {
+        let shown = |a: &AgentEntry| match says(a) {
+            Some(said @ Says::Message { .. }) => {
+                let title = said.title();
+                let Says::Message { text, .. } = said else {
+                    unreachable!()
+                };
+                Some((title, text.to_string()))
+            }
+            _ => None,
+        };
+        let mut a = agent(1, AgentState::Done, workspace(1, "main", "repo", false));
+        assert_eq!(says(&a), None);
+        a.last_message = Some("  ".into());
+        assert_eq!(says(&a), None);
+        let long = format!("Fixed it.\n\n{}", "word ".repeat(400));
+        a.last_message = Some(long.clone().into());
+        assert_eq!(shown(&a), Some(("Last message", long.clone())));
+        a.state = AgentState::Idle;
+        assert_eq!(shown(&a), Some(("Last message", long.clone())));
+        // At work on the next turn, it's the one before's.
+        a.state = AgentState::Working;
+        assert_eq!(shown(&a), Some(("Previous message", long)));
+
+        a.state = AgentState::NeedsInput;
+        // Nothing said what it asks: no section, and not an old message.
+        assert_eq!(says(&a), None);
+        a.requested_tool = Some("Bash".into());
+        a.asks = Some("cargo test".into());
+        assert_eq!(says(&a), Some(Says::Question("Bash: cargo test".into())));
     }
 }
