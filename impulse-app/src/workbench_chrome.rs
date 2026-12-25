@@ -145,14 +145,40 @@ pub(crate) fn progress_ring(
 ) -> impl IntoElement {
     gpui_kit::canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| paint_ring(bounds, progress, color, line_width, turn, window),
+        move |bounds, _, window, cx| {
+            paint_ring_in(bounds, progress, color, line_width, turn, window, cx)
+        },
     )
     .size(px(size))
     .flex_none()
 }
 
-/// `progress_ring` painted in `bounds`.
-pub(crate) fn paint_ring(
+/// Paint the track ring (and optionally a full 100% foreground ring) as a
+/// zero-tessellation `PaintQuad` circle border centered on `bounds`'s edge.
+fn paint_ring_circle_quad(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    color: Hsla,
+    line_width: f32,
+    window: &mut Window,
+) {
+    let scale = window.scale_factor();
+    let snapped_w = (line_width * scale).round().max(1.0) / scale;
+    let half_w = px(snapped_w / 2.);
+    let outer_bounds = bounds.dilate(half_w);
+    let outer_radius = outer_bounds.size.width / 2.;
+    window.paint_quad(gpui_kit::quad(
+        outer_bounds,
+        gpui_kit::Corners::all(outer_radius),
+        gpui_kit::transparent_black(),
+        gpui_kit::Edges::all(px(snapped_w)),
+        color,
+        gpui_kit::BorderStyle::Solid,
+    ));
+}
+
+/// Stroke the foreground progress arc in `bounds` (used for determinate
+/// partial progress, or when `App` is unavailable).
+fn paint_ring_arc(
     bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     progress: Option<f32>,
     color: KitRgba,
@@ -162,34 +188,108 @@ pub(crate) fn paint_ring(
 ) {
     use std::f32::consts::PI;
     let width = px(line_width);
-    // On the frame's edge, half the line outside it, as SwiftUI strokes a
-    // circle (Swift's ProgressRing).
     let radius = bounds.size.width / 2.;
     let center = bounds.center();
-    let arc = |from: f32, to: f32| {
-        let mut path = gpui_kit::PathBuilder::stroke(width);
-        let steps = 32;
-        for step in 0..=steps {
-            let angle = from + (to - from) * step as f32 / steps as f32;
-            let at = gpui_kit::point(
-                center.x + radius * angle.cos(),
-                center.y + radius * angle.sin(),
-            );
-            if step == 0 {
-                path.move_to(at);
-            } else {
-                path.line_to(at);
-            }
-        }
-        path.build().ok()
-    };
-    if let Some(path) = arc(0., 2. * PI) {
-        window.paint_path(path, hsla(color.opacity(0.25)));
-    }
     let start = -PI / 2. + turn * 2. * PI;
     let sweep = progress.unwrap_or(0.28).clamp(0.02, 1.) * 2. * PI;
-    if let Some(path) = arc(start, start + sweep) {
+    let mut path = gpui_kit::PathBuilder::stroke(width);
+    let steps = 32;
+    for step in 0..=steps {
+        let angle = start + sweep * step as f32 / steps as f32;
+        let at = gpui_kit::point(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        if step == 0 {
+            path.move_to(at);
+        } else {
+            path.line_to(at);
+        }
+    }
+    if let Ok(path) = path.build() {
         window.paint_path(path, hsla(color));
+    }
+}
+
+/// `progress_ring` painted in `bounds` using a `PaintQuad` track and a cached
+/// rotated SVG atlas sprite when `progress` is `None`.
+pub(crate) fn paint_ring_in(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    progress: Option<f32>,
+    color: KitRgba,
+    line_width: f32,
+    turn: f32,
+    window: &mut Window,
+    cx: &gpui_kit::App,
+) {
+    paint_ring_circle_quad(bounds, hsla(color.opacity(0.25)), line_width, window);
+    match progress {
+        None => {
+            let scale = window.scale_factor();
+            let svg_side = bounds.size.width * (24.0 / 21.0);
+            let svg_bounds = gpui_kit::Bounds::new(
+                bounds.center() - gpui_kit::point(svg_side / 2., svg_side / 2.),
+                gpui_kit::size(svg_side, svg_side),
+            );
+            let angle = gpui_kit::radians(turn * std::f32::consts::TAU);
+            let center = svg_bounds.center();
+            let matrix = gpui_kit::TransformationMatrix::unit()
+                .translate(center.scale(scale))
+                .rotate(angle)
+                .translate(center.scale(-scale));
+            if window
+                .paint_svg(
+                    svg_bounds,
+                    "icons/progress-arc.svg".into(),
+                    crate::resources::own_icon("progress-arc.svg"),
+                    matrix,
+                    hsla(color),
+                    cx,
+                )
+                .is_err()
+            {
+                paint_ring_arc(bounds, None, color, line_width, turn, window);
+            }
+        }
+        Some(p) if p >= 0.999 => {
+            paint_ring_circle_quad(bounds, hsla(color), line_width, window);
+        }
+        Some(p) => {
+            paint_ring_arc(bounds, Some(p), color, line_width, turn, window);
+        }
+    }
+}
+
+/// `progress_ring` painted in `bounds` without `App` access.
+pub(crate) fn paint_ring(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    progress: Option<f32>,
+    color: KitRgba,
+    line_width: f32,
+    turn: f32,
+    window: &mut Window,
+) {
+    paint_ring_circle_quad(bounds, hsla(color.opacity(0.25)), line_width, window);
+    if progress.is_some_and(|p| p >= 0.999) {
+        paint_ring_circle_quad(bounds, hsla(color), line_width, window);
+    } else {
+        paint_ring_arc(bounds, progress, color, line_width, turn, window);
+    }
+}
+
+/// Chrome tab label for `surface`, stripping animated spinner glyphs from
+/// recognized agent terminal titles so tabs match `TerminalView::chrome_key`.
+pub(crate) fn surface_tab_title(surface: &Surface, cx: &gpui_kit::App) -> String {
+    match surface {
+        Surface::Terminal(t) => {
+            let shown = t.read(cx).chrome_title();
+            if shown.is_empty() {
+                crate::workspace::shell_name()
+            } else {
+                shown.to_string()
+            }
+        }
+        other => other.title(cx),
     }
 }
 
@@ -314,46 +414,13 @@ pub(crate) fn native_segmented(
 /// turning clockwise a spoke per `step`, the newest brightest. `color` is
 /// the label color it's drawn in at low strength.
 pub(crate) fn spinner(color: KitRgba, size: f32, step: usize) -> impl IntoElement {
-    use std::f32::consts::PI;
-    const SPOKES: usize = 8;
-    gpui_kit::canvas(
-        |_, _, _| {},
-        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _, window, _| {
-            let center = bounds.center();
-            let scale = bounds.size.width / 13.5;
-            let (inner, outer, half) = (scale * 2.5, scale * 6.25, scale * 0.95);
-            let head = step % SPOKES;
-            for spoke in 0..SPOKES {
-                let angle = -PI / 2. + spoke as f32 * 2. * PI / SPOKES as f32;
-                let (dx, dy) = (angle.cos(), angle.sin());
-                // A capsule from `inner` to `outer` along the spoke.
-                let mut path = gpui_kit::PathBuilder::fill();
-                let ends = [(outer - half, angle), (inner + half, angle + PI)];
-                for (index, (distance, facing)) in ends.into_iter().enumerate() {
-                    let middle =
-                        gpui_kit::point(center.x + distance * dx, center.y + distance * dy);
-                    for i in 0..=6 {
-                        let a = facing - PI / 2. + PI * i as f32 / 6.;
-                        let at =
-                            gpui_kit::point(middle.x + half * a.cos(), middle.y + half * a.sin());
-                        if index == 0 && i == 0 {
-                            path.move_to(at);
-                        } else {
-                            path.line_to(at);
-                        }
-                    }
-                }
-                path.close();
-                let age = (head + SPOKES - spoke) % SPOKES;
-                let strength = 0.35 * (1. - age as f32 / SPOKES as f32 * 0.75);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, hsla(color.opacity(strength)));
-                }
-            }
-        },
-    )
-    .size(px(size))
-    .flex_none()
+    let angle = (step % 8) as f32 * std::f32::consts::FRAC_PI_4;
+    svg()
+        .path("icons/spinner-spokes.svg")
+        .size(px(size))
+        .flex_none()
+        .text_color(hsla(color))
+        .with_transformation(gpui_kit::Transformation::rotate(gpui_kit::radians(angle)))
 }
 
 /// Text set with Swift's `.tracking(0.6)` (its uppercase section headers):
@@ -876,7 +943,7 @@ impl Workbench {
             let color = if active { p.text } else { p.text_secondary };
             let compact = tab.pinned;
             let drop_color = hsla(p.selection);
-            let title = surface.title(cx);
+            let title = surface_tab_title(surface, cx);
             let disambig = disambiguations.get(index).cloned().flatten();
             let full_label = match &disambig {
                 Some(dir) => format!("{dir}{title}"),
@@ -1380,7 +1447,7 @@ impl Workbench {
                                     let active = idx == ws.active;
                                     let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
                                     let attention = !active && Self::tab_needs_attention(tab, cx);
-                                    let base = tab.focused_surface().title(cx);
+                                    let base = surface_tab_title(tab.focused_surface(), cx);
                                     let name = match prefixes.get(idx).and_then(|p| p.as_deref()) {
                                         Some(dir) => format!("{dir}{base}"),
                                         None => base,
@@ -1819,7 +1886,7 @@ impl Workbench {
                 let surface = tab.focused_surface();
                 let active_tab = selected && t == workspace.active;
                 let menu = self.tab_menu(index, t, cx);
-                let title = surface.title(cx);
+                let title = surface_tab_title(surface, cx);
                 let disambig = ws_disambig.get(t).cloned().flatten();
                 let attention = !active_tab && Self::tab_needs_attention(tab, cx);
                 let dirty = tab.panes.values().any(|s| s.is_dirty(cx));

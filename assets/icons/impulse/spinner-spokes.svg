@@ -1,0 +1,22 @@
+<!-- Impulse's own icon: 8-spoke macOS ProgressView spinner (step = 0),
+     13.5x13.5 geometry scaled 16/9 into 24x24 viewBox with per-spoke opacity. -->
+<svg
+  class="lucide lucide-spinner-spokes"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="3.377778"
+  stroke-linecap="round"
+>
+  <line x1="12" y1="5.866667" x2="12" y2="2.577778" stroke-opacity="0.35" />
+  <line x1="16.336922" y1="7.663078" x2="18.662517" y2="5.337483" stroke-opacity="0.1203125" />
+  <line x1="18.133333" y1="12" x2="21.422222" y2="12" stroke-opacity="0.153125" />
+  <line x1="16.336922" y1="16.336922" x2="18.662517" y2="18.662517" stroke-opacity="0.1859375" />
+  <line x1="12" y1="18.133333" x2="12" y2="21.422222" stroke-opacity="0.21875" />
+  <line x1="7.663078" y1="16.336922" x2="5.337483" y2="18.662517" stroke-opacity="0.2515625" />
+  <line x1="5.866667" y1="12" x2="2.577778" y2="12" stroke-opacity="0.284375" />
+  <line x1="7.663078" y1="7.663078" x2="5.337483" y2="5.337483" stroke-opacity="0.3171875" />
+</svg>

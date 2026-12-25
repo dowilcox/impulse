@@ -600,25 +600,26 @@ impl Workbench {
         }
         let p = &self.palette;
         let tab_id = tab.id;
-        let group_name: SharedString = format!("pane-hdr-{tab_id}-{id}").into();
-        let ws_root = self.workspace().root.clone();
-        let drag_title = surface.name(cx);
+        let ws_root = &self.workspace().root;
+        let group_name: Option<SharedString> =
+            show_pane_header.then(|| format!("pane-hdr-{tab_id}-{id}").into());
 
         let left = match surface {
             Surface::Editor(editor) if show_breadcrumbs => {
-                self.editor_breadcrumbs_left(tab_id, id, editor, &ws_root, focused, cx)
+                self.editor_breadcrumbs_left(tab_id, id, editor, ws_root, focused, cx)
             }
-            _ => self.surface_header_left(surface, &ws_root, focused, cx),
+            _ => self.surface_header_left(surface, ws_root, focused, cx),
         };
 
         let editor_actions = match surface {
             Surface::Editor(editor) if show_breadcrumbs => {
-                Some(self.editor_breadcrumbs_right(tab_id, id, editor, &ws_root, cx))
+                Some(self.editor_breadcrumbs_right(tab_id, id, editor, ws_root, cx))
             }
             _ => None,
         };
 
-        let pane_actions = show_pane_header.then(|| {
+        let pane_actions = group_name.as_ref().map(|group_name| {
+            let group_for_hover = group_name.clone();
             let zoomed = tab.zoomed == Some(id);
             let is_split = tab.is_split();
             let header_btn = |btn_id: (&'static str, u64),
@@ -652,8 +653,7 @@ impl Workbench {
                 .items_center()
                 .gap(px(2.))
                 .when(!focused, |d| {
-                    d.invisible()
-                        .group_hover(group_name.clone(), |s| s.visible())
+                    d.invisible().group_hover(group_for_hover, |s| s.visible())
                 })
                 .when(is_split, |d| {
                     d.child(
@@ -698,7 +698,6 @@ impl Workbench {
         let has_both_right = editor_actions.is_some() && pane_actions.is_some();
         let mut bar = div()
             .id(("pane-header", id))
-            .group(group_name)
             .flex()
             .flex_none()
             .items_center()
@@ -712,8 +711,9 @@ impl Workbench {
             .text_size(px(11.5))
             .text_color(hsla(if focused { p.text } else { p.text_secondary }));
 
-        if show_pane_header {
-            bar = bar.cursor_grab().on_drag(
+        if let Some(group_name) = group_name {
+            let drag_title = surface.name(cx);
+            bar = bar.group(group_name).cursor_grab().on_drag(
                 DraggedPane {
                     tab_id,
                     pane_id: id,
@@ -794,46 +794,59 @@ impl Workbench {
             },
         };
 
-        let (primary, secondary, needs_attention): (String, Option<String>, bool) = match surface {
-            Surface::Editor(e) => {
-                let ed = e.read(cx);
-                let label = if ed.untitled.is_some() || ed.path.as_os_str().is_empty() {
-                    ed.title.clone()
-                } else {
-                    workspace_relative_path(&ed.path, ws_root)
-                };
-                (label, None, false)
-            }
-            Surface::Terminal(t) => {
-                let view = t.read(cx);
-                let attention = view.agent.needs_attention;
-                if let (Some(agent), Some(state)) = (&view.agent.agent, view.agent.state()) {
-                    let state_str = crate::agent_views::state_label(state).to_string();
-                    (agent.display_name.clone(), Some(state_str), attention)
-                } else {
-                    let shell = crate::workspace::shell_name();
-                    let cwd = abbreviate_home(&view.cwd);
-                    let title_is_path = view.title.starts_with("~/")
-                        || view.title.starts_with('/')
-                        || view.title == cwd;
-                    if !view.title.is_empty() && view.title != shell {
-                        let sub = if title_is_path {
-                            Some(shell)
-                        } else if !cwd.is_empty() {
-                            Some(cwd)
-                        } else {
-                            None
-                        };
-                        (view.title.clone(), sub, attention)
-                    } else if !cwd.is_empty() {
-                        (cwd, Some(shell), attention)
+        let (primary, secondary, needs_attention): (SharedString, Option<SharedString>, bool) =
+            match surface {
+                Surface::Editor(e) => {
+                    let ed = e.read(cx);
+                    let label = if ed.untitled.is_some() || ed.path.as_os_str().is_empty() {
+                        ed.title.clone()
                     } else {
-                        (shell, None, attention)
+                        workspace_relative_path(&ed.path, ws_root)
+                    };
+                    (label.into(), None, false)
+                }
+                Surface::Terminal(t) => {
+                    let view = t.read(cx);
+                    let attention = view.agent.needs_attention;
+                    if let (Some(agent), Some(state)) = (&view.agent.agent, view.agent.state()) {
+                        let state_str: SharedString = crate::agent_views::state_label(state).into();
+                        (
+                            agent.display_name.clone().into(),
+                            Some(state_str),
+                            attention,
+                        )
+                    } else {
+                        let shell = crate::workspace::shell_name();
+                        let title_has_path_prefix =
+                            view.title.starts_with("~/") || view.title.starts_with('/');
+                        if !view.title.is_empty() && view.title != shell && title_has_path_prefix {
+                            (view.title.clone().into(), Some(shell.into()), attention)
+                        } else {
+                            let cwd = abbreviate_home(&view.cwd);
+                            if !view.title.is_empty() && view.title != shell {
+                                let sub = if view.title == cwd {
+                                    Some(shell.into())
+                                } else if !cwd.is_empty() {
+                                    Some(cwd.into())
+                                } else {
+                                    None
+                                };
+                                (view.title.clone().into(), sub, attention)
+                            } else if !cwd.is_empty() {
+                                (cwd.into(), Some(shell.into()), attention)
+                            } else {
+                                (shell.into(), None, attention)
+                            }
+                        }
                     }
                 }
-            }
-            _ => (surface.name(cx), None, false),
-        };
+                Surface::Settings(_) => ("Settings".into(), None, false),
+                Surface::Keybindings(_) => ("Keyboard Shortcuts".into(), None, false),
+                Surface::Problems(_) => ("Problems".into(), None, false),
+                Surface::ProjectSetup(_) => ("Project Setup".into(), None, false),
+                Surface::AgentActivity(_) => ("Agent Activity".into(), None, false),
+                _ => (surface.name(cx).into(), None, false),
+            };
 
         div()
             .flex()

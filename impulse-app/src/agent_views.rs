@@ -2247,8 +2247,43 @@ impl crate::workbench::Workbench {
         if self.spinner.is_some() || !self.rings_turn(window, cx) {
             return;
         }
+        static EPOCH: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+            std::sync::OnceLock::new();
+        let mut last_turn = ring_turn();
+        let mut catch_up = false;
         self.spinner = Some(cx.spawn_in(window, async move |workbench, cx| loop {
-            cx.background_executor().timer(SPINNER_STEP).await;
+            let step_ns = SPINNER_STEP.as_nanos();
+            let anchored = EPOCH
+                .get_or_init(|| std::sync::Mutex::new(None))
+                .lock()
+                .ok()
+                .and_then(|g| *g);
+            let delay = if catch_up {
+                std::time::Duration::from_millis(2)
+            } else if let Some(epoch) = anchored {
+                let rem_ns = epoch.elapsed().as_nanos() % step_ns;
+                std::time::Duration::from_nanos((step_ns - rem_ns) as u64 + 500_000)
+            } else {
+                std::time::Duration::from_millis(15)
+            };
+            cx.background_executor().timer(delay).await;
+            let turn = ring_turn();
+            #[cfg(debug_assertions)]
+            let fixed_turn =
+                crate::display_options::reduce_motion() || crate::debug_snapshot::checks_kept();
+            #[cfg(not(debug_assertions))]
+            let fixed_turn = crate::display_options::reduce_motion();
+            if !fixed_turn && turn == last_turn {
+                catch_up = anchored.is_some();
+                continue;
+            }
+            if !fixed_turn && (anchored.is_none() || catch_up) {
+                if let Ok(mut g) = EPOCH.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+                    *g = Some(std::time::Instant::now());
+                }
+            }
+            catch_up = false;
+            last_turn = turn;
             let turning = workbench.update_in(cx, |workbench, window, cx| {
                 let turning = workbench.rings_turn(window, cx);
                 if turning {
