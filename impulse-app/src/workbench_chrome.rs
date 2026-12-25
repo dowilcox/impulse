@@ -145,14 +145,92 @@ pub(crate) fn progress_ring(
 ) -> impl IntoElement {
     gpui_kit::canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| paint_ring(bounds, progress, color, line_width, turn, window),
+        move |bounds, _, window, cx| {
+            paint_ring_in(bounds, progress, color, line_width, turn, window, cx)
+        },
     )
     .size(px(size))
     .flex_none()
 }
 
-/// `progress_ring` painted in `bounds`.
-pub(crate) fn paint_ring(
+/// Device-pixel-snapped ring geometry shared by the `PaintQuad` circle track
+/// and the rotated `progress-arc.svg` sprite so both have identical odd/even
+/// device-pixel parity and an exact integer-device-pixel origin, making
+/// GPUI's `snap_bounds` an identity op with zero rotation wobble at any DPI.
+#[derive(Clone, Copy, Debug)]
+struct RingDeviceLayout {
+    quad_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    quad_radius: gpui_kit::Pixels,
+    stroke_width: gpui_kit::Pixels,
+    svg_bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    cx_dev: f32,
+    cy_dev: f32,
+    #[cfg(test)]
+    n_quad: i32,
+    #[cfg(test)]
+    n_svg: i32,
+}
+
+fn ring_device_layout(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    line_width: f32,
+    scale: f32,
+) -> RingDeviceLayout {
+    let w_dev = (line_width * scale).round().max(1.0);
+    let n_quad = (f32::from(bounds.size.width) * scale + w_dev)
+        .round()
+        .max(2.0) as i32;
+    let center = bounds.center();
+    let left_quad = (f32::from(center.x) * scale - n_quad as f32 * 0.5).round();
+    let top_quad = (f32::from(center.y) * scale - n_quad as f32 * 0.5).round();
+    let cx_dev = left_quad + n_quad as f32 * 0.5;
+    let cy_dev = top_quad + n_quad as f32 * 0.5;
+
+    let parity = n_quad.rem_euclid(2);
+    let target_svg = f32::from(bounds.size.width) * (24.0 / 21.0) * scale;
+    let k = ((target_svg - parity as f32) * 0.5).round() as i32;
+    let n_svg = (2 * k + parity).max(if parity == 0 { 2 } else { 3 });
+    let left_svg = cx_dev - n_svg as f32 * 0.5;
+    let top_svg = cy_dev - n_svg as f32 * 0.5;
+
+    let quad_side = n_quad as f32 / scale;
+    let svg_side = n_svg as f32 / scale;
+    RingDeviceLayout {
+        quad_bounds: gpui_kit::Bounds::new(
+            gpui_kit::point(px(left_quad / scale), px(top_quad / scale)),
+            gpui_kit::size(px(quad_side), px(quad_side)),
+        ),
+        quad_radius: px(quad_side * 0.5),
+        stroke_width: px(w_dev / scale),
+        svg_bounds: gpui_kit::Bounds::new(
+            gpui_kit::point(px(left_svg / scale), px(top_svg / scale)),
+            gpui_kit::size(px(svg_side), px(svg_side)),
+        ),
+        cx_dev,
+        cy_dev,
+        #[cfg(test)]
+        n_quad,
+        #[cfg(test)]
+        n_svg,
+    }
+}
+
+/// Paint the track ring (and optionally a full 100% foreground ring) as a
+/// zero-tessellation `PaintQuad` circle border centered on `layout`'s center.
+fn paint_ring_circle_quad(layout: &RingDeviceLayout, color: Hsla, window: &mut Window) {
+    window.paint_quad(gpui_kit::quad(
+        layout.quad_bounds,
+        gpui_kit::Corners::all(layout.quad_radius),
+        gpui_kit::transparent_black(),
+        gpui_kit::Edges::all(layout.stroke_width),
+        color,
+        gpui_kit::BorderStyle::Solid,
+    ));
+}
+
+/// Stroke the foreground progress arc in `bounds` (used for determinate
+/// partial progress, or when `App` is unavailable).
+fn paint_ring_arc(
     bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     progress: Option<f32>,
     color: KitRgba,
@@ -162,34 +240,105 @@ pub(crate) fn paint_ring(
 ) {
     use std::f32::consts::PI;
     let width = px(line_width);
-    // On the frame's edge, half the line outside it, as SwiftUI strokes a
-    // circle (Swift's ProgressRing).
     let radius = bounds.size.width / 2.;
     let center = bounds.center();
-    let arc = |from: f32, to: f32| {
-        let mut path = gpui_kit::PathBuilder::stroke(width);
-        let steps = 32;
-        for step in 0..=steps {
-            let angle = from + (to - from) * step as f32 / steps as f32;
-            let at = gpui_kit::point(
-                center.x + radius * angle.cos(),
-                center.y + radius * angle.sin(),
-            );
-            if step == 0 {
-                path.move_to(at);
-            } else {
-                path.line_to(at);
-            }
-        }
-        path.build().ok()
-    };
-    if let Some(path) = arc(0., 2. * PI) {
-        window.paint_path(path, hsla(color.opacity(0.25)));
-    }
     let start = -PI / 2. + turn * 2. * PI;
     let sweep = progress.unwrap_or(0.28).clamp(0.02, 1.) * 2. * PI;
-    if let Some(path) = arc(start, start + sweep) {
+    let mut path = gpui_kit::PathBuilder::stroke(width);
+    let steps = 32;
+    for step in 0..=steps {
+        let angle = start + sweep * step as f32 / steps as f32;
+        let at = gpui_kit::point(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        if step == 0 {
+            path.move_to(at);
+        } else {
+            path.line_to(at);
+        }
+    }
+    if let Ok(path) = path.build() {
         window.paint_path(path, hsla(color));
+    }
+}
+
+/// `progress_ring` painted in `bounds` using a `PaintQuad` track and a cached
+/// rotated SVG atlas sprite when `progress` is `None`.
+pub(crate) fn paint_ring_in(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    progress: Option<f32>,
+    color: KitRgba,
+    line_width: f32,
+    turn: f32,
+    window: &mut Window,
+    cx: &gpui_kit::App,
+) {
+    let scale = window.scale_factor();
+    let layout = ring_device_layout(bounds, line_width, scale);
+    paint_ring_circle_quad(&layout, hsla(color.opacity(0.25)), window);
+    match progress {
+        None => {
+            let angle = gpui_kit::radians(turn * std::f32::consts::TAU);
+            let pivot_px = gpui_kit::point(px(layout.cx_dev), px(layout.cy_dev));
+            let matrix = gpui_kit::TransformationMatrix::unit()
+                .translate(pivot_px.scale(1.0))
+                .rotate(angle)
+                .translate(pivot_px.scale(-1.0));
+            if window
+                .paint_svg(
+                    layout.svg_bounds,
+                    "icons/progress-arc.svg".into(),
+                    crate::resources::own_icon("progress-arc.svg"),
+                    matrix,
+                    hsla(color),
+                    cx,
+                )
+                .is_err()
+            {
+                paint_ring_arc(bounds, None, color, line_width, turn, window);
+            }
+        }
+        Some(p) if p >= 0.999 => {
+            paint_ring_circle_quad(&layout, hsla(color), window);
+        }
+        Some(p) => {
+            paint_ring_arc(bounds, Some(p), color, line_width, turn, window);
+        }
+    }
+}
+
+/// `progress_ring` painted in `bounds` without `App` access.
+pub(crate) fn paint_ring(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    progress: Option<f32>,
+    color: KitRgba,
+    line_width: f32,
+    turn: f32,
+    window: &mut Window,
+) {
+    let layout = ring_device_layout(bounds, line_width, window.scale_factor());
+    paint_ring_circle_quad(&layout, hsla(color.opacity(0.25)), window);
+    if progress.is_some_and(|p| p >= 0.999) {
+        paint_ring_circle_quad(&layout, hsla(color), window);
+    } else {
+        paint_ring_arc(bounds, progress, color, line_width, turn, window);
+    }
+}
+
+/// Chrome tab label for `surface`, stripping animated spinner glyphs from
+/// recognized agent terminal titles so tabs match `TerminalView::chrome_key`.
+pub(crate) fn surface_tab_title(surface: &Surface, cx: &gpui_kit::App) -> String {
+    match surface {
+        Surface::Terminal(t) => {
+            let shown = t.read(cx).chrome_title();
+            if shown.is_empty() {
+                crate::workspace::shell_name()
+            } else {
+                shown.to_string()
+            }
+        }
+        other => other.title(cx),
     }
 }
 
@@ -314,46 +463,13 @@ pub(crate) fn native_segmented(
 /// turning clockwise a spoke per `step`, the newest brightest. `color` is
 /// the label color it's drawn in at low strength.
 pub(crate) fn spinner(color: KitRgba, size: f32, step: usize) -> impl IntoElement {
-    use std::f32::consts::PI;
-    const SPOKES: usize = 8;
-    gpui_kit::canvas(
-        |_, _, _| {},
-        move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _, window, _| {
-            let center = bounds.center();
-            let scale = bounds.size.width / 13.5;
-            let (inner, outer, half) = (scale * 2.5, scale * 6.25, scale * 0.95);
-            let head = step % SPOKES;
-            for spoke in 0..SPOKES {
-                let angle = -PI / 2. + spoke as f32 * 2. * PI / SPOKES as f32;
-                let (dx, dy) = (angle.cos(), angle.sin());
-                // A capsule from `inner` to `outer` along the spoke.
-                let mut path = gpui_kit::PathBuilder::fill();
-                let ends = [(outer - half, angle), (inner + half, angle + PI)];
-                for (index, (distance, facing)) in ends.into_iter().enumerate() {
-                    let middle =
-                        gpui_kit::point(center.x + distance * dx, center.y + distance * dy);
-                    for i in 0..=6 {
-                        let a = facing - PI / 2. + PI * i as f32 / 6.;
-                        let at =
-                            gpui_kit::point(middle.x + half * a.cos(), middle.y + half * a.sin());
-                        if index == 0 && i == 0 {
-                            path.move_to(at);
-                        } else {
-                            path.line_to(at);
-                        }
-                    }
-                }
-                path.close();
-                let age = (head + SPOKES - spoke) % SPOKES;
-                let strength = 0.35 * (1. - age as f32 / SPOKES as f32 * 0.75);
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, hsla(color.opacity(strength)));
-                }
-            }
-        },
-    )
-    .size(px(size))
-    .flex_none()
+    let angle = (step % 8) as f32 * std::f32::consts::FRAC_PI_4;
+    svg()
+        .path("icons/spinner-spokes.svg")
+        .size(px(size))
+        .flex_none()
+        .text_color(hsla(color))
+        .with_transformation(gpui_kit::Transformation::rotate(gpui_kit::radians(angle)))
 }
 
 /// Text set with Swift's `.tracking(0.6)` (its uppercase section headers):
@@ -876,7 +992,7 @@ impl Workbench {
             let color = if active { p.text } else { p.text_secondary };
             let compact = tab.pinned;
             let drop_color = hsla(p.selection);
-            let title = surface.title(cx);
+            let title = surface_tab_title(surface, cx);
             let disambig = disambiguations.get(index).cloned().flatten();
             let full_label = match &disambig {
                 Some(dir) => format!("{dir}{title}"),
@@ -1380,7 +1496,7 @@ impl Workbench {
                                     let active = idx == ws.active;
                                     let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
                                     let attention = !active && Self::tab_needs_attention(tab, cx);
-                                    let base = tab.focused_surface().title(cx);
+                                    let base = surface_tab_title(tab.focused_surface(), cx);
                                     let name = match prefixes.get(idx).and_then(|p| p.as_deref()) {
                                         Some(dir) => format!("{dir}{base}"),
                                         None => base,
@@ -1819,7 +1935,7 @@ impl Workbench {
                 let surface = tab.focused_surface();
                 let active_tab = selected && t == workspace.active;
                 let menu = self.tab_menu(index, t, cx);
-                let title = surface.title(cx);
+                let title = surface_tab_title(surface, cx);
                 let disambig = ws_disambig.get(t).cloned().flatten();
                 let attention = !active_tab && Self::tab_needs_attention(tab, cx);
                 let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
@@ -3558,7 +3674,66 @@ fn keep_in_view(
 
 #[cfg(test)]
 mod tests {
-    use super::{keep_in_view, truncate_middle};
+    use super::{keep_in_view, ring_device_layout, truncate_middle};
+    use gpui_kit::{point, px, size, Bounds};
+
+    fn round_half_toward_zero(x: f32) -> f32 {
+        let floor = x.floor();
+        let diff = x - floor;
+        if diff < 0.5 {
+            floor
+        } else if diff > 0.5 {
+            x.ceil()
+        } else if x >= 0.0 {
+            floor
+        } else {
+            x.ceil()
+        }
+    }
+
+    fn gpui_snap_bounds_dev(b: Bounds<gpui_kit::Pixels>, scale: f32) -> (f32, f32, f32, f32) {
+        let l = round_half_toward_zero(f32::from(b.left()) * scale);
+        let t = round_half_toward_zero(f32::from(b.top()) * scale);
+        let r = round_half_toward_zero(f32::from(b.right()) * scale);
+        let bot = round_half_toward_zero(f32::from(b.bottom()) * scale);
+        (l, t, r - l, bot - t)
+    }
+
+    #[test]
+    fn ring_device_layout_shares_exact_center_and_parity_across_dpi_scales() {
+        let rings = [(10.0_f32, 1.4_f32), (11.0, 1.6), (13.0, 1.6), (15.0, 1.6)];
+        let origins = [(0.0_f32, 0.0_f32), (17.3, 9.7), (241.6, 18.4)];
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25];
+
+        for &scale in &scales {
+            for &(ox, oy) in &origins {
+                for &(s, lw) in &rings {
+                    let bounds = Bounds::new(point(px(ox), px(oy)), size(px(s), px(s)));
+                    let layout = ring_device_layout(bounds, lw, scale);
+                    assert_eq!((layout.n_svg - layout.n_quad).rem_euclid(2), 0);
+
+                    let (ql, qt, qw, qh) = gpui_snap_bounds_dev(layout.quad_bounds, scale);
+                    assert_eq!((qw, qh), (layout.n_quad as f32, layout.n_quad as f32));
+                    assert_eq!(
+                        (ql + qw * 0.5, qt + qh * 0.5),
+                        (layout.cx_dev, layout.cy_dev)
+                    );
+
+                    let (sl, st, sw, sh) = gpui_snap_bounds_dev(layout.svg_bounds, scale);
+                    assert_eq!((sw, sh), (layout.n_svg as f32, layout.n_svg as f32));
+                    // Simulate GPUI Window::paint_svg final_bounds centering (2x smooth tile).
+                    let tile_half = (sw * 2.0).ceil() / 4.0;
+                    let final_ox = round_half_toward_zero((sl + sw * 0.5) - tile_half);
+                    let final_oy = round_half_toward_zero((st + sh * 0.5) - tile_half);
+                    let final_w = (tile_half * 2.0).ceil();
+                    assert_eq!(
+                        (final_ox + final_w * 0.5, final_oy + final_w * 0.5),
+                        (layout.cx_dev, layout.cy_dev),
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_active_tab_stays_in_view_as_it_grows() {

@@ -1,0 +1,14 @@
+<!-- Impulse's own icon: 28%-sweep (100.8 deg) progress arc for indeterminate rings. -->
+<svg
+  class="lucide lucide-progress-arc"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2.75"
+  stroke-linecap="round"
+>
+  <path d="M 12 1.5 A 10.5 10.5 0 0 1 22.314 13.968" />
+</svg>

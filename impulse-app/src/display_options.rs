@@ -7,7 +7,9 @@
 //! preference (`SystemAppearance`) so automatic appearance mode can follow it.
 //! On macOS they're read from AppKit (`NSWorkspace` and `NSGlobalDomain`'s
 //! `AppleInterfaceStyle`); on Linux, from the XDG Desktop Portal
-//! (`org.freedesktop.portal.Settings`) and GNOME's `gsettings`. Where neither
+//! (`org.freedesktop.portal.Settings`) and GNOME's `gsettings`, alongside
+//! AT-SPI's `org.a11y.Status.ScreenReaderEnabled` so `screen_reader_active`
+//! distinguishes an active screen reader from `IsEnabled` alone. Where neither
 //! is available, Increase Contrast and Reduce Motion are off and System
 //! Appearance defaults to dark.
 //!
@@ -48,6 +50,34 @@ static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Whether spinners and other non-essential animation stay still.
 pub fn reduce_motion() -> bool {
     REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
+/// Linux AT-SPI `org.a11y.Status.ScreenReaderEnabled` (distinct from
+/// `IsEnabled`, which desktop toolkits and utilities turn on without Orca).
+#[cfg(not(target_os = "macos"))]
+static LINUX_SCREEN_READER_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn linux_screen_reader_enabled() -> bool {
+    LINUX_SCREEN_READER_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether an assistive screen reader is actively attached to `window`.
+#[cfg(target_os = "macos")]
+pub(crate) fn screen_reader_active(window: &gpui_kit::Window) -> bool {
+    window.is_a11y_active()
+}
+
+/// Whether an assistive screen reader is actively attached to `window`.
+///
+/// On Linux (`accesskit_unix`), `window.is_a11y_active()` becomes `true`
+/// whenever `org.a11y.Status.IsEnabled` is `true` (enabled by toolkits, zoom,
+/// and password managers even with no screen reader running), so we also
+/// require `ScreenReaderEnabled`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn screen_reader_active(window: &gpui_kit::Window) -> bool {
+    window.is_a11y_active() && linux_screen_reader_enabled()
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
@@ -92,6 +122,9 @@ impl Options {
 
 /// Read the options and follow their changes.
 pub fn init(cx: &mut App) {
+    #[cfg(not(target_os = "macos"))]
+    follow_screen_reader(cx);
+
     let Some(options) = read() else {
         cx.set_global(IncreaseContrast(false));
         cx.set_global(SystemAppearance { is_light: false });
@@ -227,6 +260,92 @@ fn update_bit(
     };
     let now = if set { before | bit } else { before & !bit };
     now == before || changed.send_blocking(Options::from_bits(now)).is_ok()
+}
+
+/// Follow AT-SPI `org.a11y.Status.ScreenReaderEnabled` off the main thread so
+/// `screen_reader_active` never blocks startup and updates windows live.
+#[cfg(not(target_os = "macos"))]
+fn follow_screen_reader(cx: &mut App) {
+    use std::io::BufRead as _;
+
+    let (tx, rx) = async_channel::unbounded::<bool>();
+    cx.spawn(async move |cx| {
+        while let Ok(enabled) = rx.recv().await {
+            if LINUX_SCREEN_READER_ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
+
+    std::thread::spawn(move || {
+        if let Some(enabled) = read_a11y_screen_reader() {
+            if tx.send_blocking(enabled).is_err() {
+                return;
+            }
+        }
+
+        let mut command = std::process::Command::new("gdbus");
+        command.args([
+            "monitor",
+            "--session",
+            "--dest",
+            "org.a11y.Bus",
+            "--object-path",
+            "/org/a11y/bus",
+        ]);
+        configure_monitor_command(&mut command);
+        if let Ok(mut child) = command.spawn() {
+            let mut receiver_dropped = false;
+            if let Some(stdout) = child.stdout.take() {
+                for line in std::io::BufReader::new(stdout)
+                    .lines()
+                    .map_while(Result::ok)
+                {
+                    let Some(change) = parse_a11y_screen_reader_changed(&line) else {
+                        continue;
+                    };
+                    let Some(val) = change.or_else(read_a11y_screen_reader) else {
+                        continue;
+                    };
+                    if tx.send_blocking(val).is_err() {
+                        receiver_dropped = true;
+                        break;
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if receiver_dropped || tx.is_closed() {
+                return;
+            }
+        }
+
+        // Fallback when `gdbus` is unavailable or exited early.
+        let mut fallback = std::process::Command::new("gsettings");
+        fallback.args([
+            "monitor",
+            "org.gnome.desktop.a11y.applications",
+            "screen-reader-enabled",
+        ]);
+        configure_monitor_command(&mut fallback);
+        let Ok(mut child) = fallback.spawn() else {
+            return;
+        };
+        if let Some(stdout) = child.stdout.take() {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                let val = line.rsplit(':').next().map(str::trim) == Some("true");
+                if tx.send_blocking(val).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
 }
 
 /// Monitor GNOME `gsettings` keys and the XDG Desktop Portal `SettingChanged`
@@ -535,6 +654,193 @@ fn parse_portal_setting_changed(line: &str) -> Option<PortalSetting> {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_variant_bool(s: &str) -> Option<bool> {
+    let mut inner = s.trim();
+    if !inner.starts_with('<') || !inner.ends_with('>') {
+        return None;
+    }
+    while let Some(s) = inner.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        inner = s.trim();
+    }
+    let val = if let Some(rest) = inner.strip_prefix("boolean") {
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            return None;
+        }
+        trimmed
+    } else {
+        inner
+    };
+    match val {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse `gdbus call ... Properties.Get org.a11y.Status ScreenReaderEnabled`
+/// output (`(<true>,)`, `(<false>,)`, `(<boolean true>,)`).
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_a11y_screen_reader_get(s: &str) -> Option<bool> {
+    let mut inner = s.trim();
+    if !inner.starts_with('(') || !inner.ends_with(')') {
+        return None;
+    }
+    while let Some(s) = inner.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        inner = s.trim().trim_end_matches(',').trim();
+    }
+    parse_variant_bool(inner)
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn split_top_level_commas(s: &str) -> impl Iterator<Item = &str> {
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut idx = 0;
+    let mut done = false;
+
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            idx += 1;
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'(' | b'[' | b'{' | b'<' => depth += 1,
+                b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    let part = &s[start..idx - 1];
+                    start = idx;
+                    return Some(part);
+                }
+                _ => {}
+            }
+        }
+        done = true;
+        if quote.is_some() || depth != 0 {
+            return None;
+        }
+        Some(&s[start..])
+    })
+}
+
+/// Parse a `gdbus monitor` line for `org.freedesktop.DBus.Properties.PropertiesChanged`
+/// on `org.a11y.Status`:
+/// - `Some(Some(val))` when `ScreenReaderEnabled` is in the changed dict,
+/// - `Some(None)` when `ScreenReaderEnabled` is only in the invalidated array,
+/// - `None` otherwise.
+#[cfg(any(not(target_os = "macos"), test))]
+fn parse_a11y_screen_reader_changed(line: &str) -> Option<Option<bool>> {
+    let (_, after_sig) = line.split_once("org.freedesktop.DBus.Properties.PropertiesChanged")?;
+    let args = after_sig.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut parts = split_top_level_commas(args);
+    let iface = parts.next()?.trim().trim_matches(['\'', '"']);
+    if iface != "org.a11y.Status" {
+        return None;
+    }
+    let changed_raw = parts.next()?.trim();
+    let invalidated_raw = parts.next()?.trim().trim_end_matches(',').trim();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let changed_dict = changed_raw
+        .strip_prefix("@a{sv}")
+        .map(str::trim)
+        .unwrap_or(changed_raw)
+        .strip_prefix('{')?
+        .strip_suffix('}')?
+        .trim();
+    if !changed_dict.is_empty() {
+        for entry in split_top_level_commas(changed_dict) {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k, v) = entry.split_once(':')?;
+            let key = k.trim().trim_matches(['\'', '"']);
+            if key == "ScreenReaderEnabled" {
+                return Some(Some(parse_variant_bool(v.trim())?));
+            }
+        }
+    }
+
+    let invalidated_arr = invalidated_raw
+        .strip_prefix("@as")
+        .map(str::trim)
+        .unwrap_or(invalidated_raw)
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .trim();
+    if !invalidated_arr.is_empty() {
+        for item in split_top_level_commas(invalidated_arr) {
+            let key = item.trim().trim_matches(['\'', '"']);
+            if key == "ScreenReaderEnabled" {
+                return Some(None);
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_a11y_screen_reader_raw() -> Option<String> {
+    let output = std::process::Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout",
+            "1",
+            "--dest",
+            "org.a11y.Bus",
+            "--object-path",
+            "/org/a11y/bus",
+            "--method",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.a11y.Status",
+            "ScreenReaderEnabled",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_a11y_screen_reader() -> Option<bool> {
+    read_a11y_screen_reader_raw()
+        .as_deref()
+        .and_then(parse_a11y_screen_reader_get)
+        .or_else(|| {
+            read_gsettings_raw(
+                "org.gnome.desktop.a11y.applications",
+                "screen-reader-enabled",
+            )
+            .map(|s| s.trim() == "true")
+        })
+}
+
 #[cfg(not(target_os = "macos"))]
 fn read_portal_raw(key: &str) -> Option<String> {
     let output = std::process::Command::new("gdbus")
@@ -743,5 +1049,115 @@ mod tests {
             assert_eq!(options.reduce_motion, bits & 2 != 0);
             assert_eq!(options.system_is_light, bits & 4 != 0);
         }
+    }
+
+    #[test]
+    fn parse_a11y_screen_reader_get_values() {
+        assert_eq!(parse_a11y_screen_reader_get("(<true>,)"), Some(true));
+        assert_eq!(parse_a11y_screen_reader_get("(<false>,)\n"), Some(false));
+        assert_eq!(
+            parse_a11y_screen_reader_get("(<boolean true>,)"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_get("(<boolean false>,)\n"),
+            Some(false)
+        );
+        assert_eq!(parse_a11y_screen_reader_get("(<<true>>,)"), Some(true));
+        assert_eq!(parse_a11y_screen_reader_get("(true,)"), None);
+        assert_eq!(parse_a11y_screen_reader_get("<true>"), None);
+        assert_eq!(parse_a11y_screen_reader_get("(<uint32 1>,)"), None);
+        assert_eq!(parse_a11y_screen_reader_get("(<booleantrue>,)"), None);
+        assert_eq!(parse_a11y_screen_reader_get("malformed"), None);
+        assert_eq!(parse_a11y_screen_reader_get(""), None);
+    }
+
+    #[test]
+    fn parse_a11y_screen_reader_changed_signals() {
+        // Single-key changed dicts.
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <true>}, @as [])"
+            ),
+            Some(Some(true))
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <false>}, [])"
+            ),
+            Some(Some(false))
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <boolean true>}, @as [])"
+            ),
+            Some(Some(true))
+        );
+        // Multi-key changed dicts alongside IsEnabled.
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'IsEnabled': <true>, 'ScreenReaderEnabled': <false>}, @as [])"
+            ),
+            Some(Some(false))
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <boolean true>, 'IsEnabled': <true>}, [])"
+            ),
+            Some(Some(true))
+        );
+        // IsEnabled-only dict returns None.
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'IsEnabled': <true>}, @as [])"
+            ),
+            None
+        );
+        // Invalidated array without changed dict entry returns Some(None).
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', @a{sv} {}, ['ScreenReaderEnabled'])"
+            ),
+            Some(None)
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {}, ['IsEnabled', 'ScreenReaderEnabled'])"
+            ),
+            Some(None)
+        );
+        // Invalidated IsEnabled-only returns None.
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', @a{sv} {}, ['IsEnabled'])"
+            ),
+            None
+        );
+        // Unrelated interfaces, signals, and malformed lines.
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Bus', {'ScreenReaderEnabled': <true>}, @as [])"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <uint32 1>}, @as [])"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "/org/a11y/bus: org.freedesktop.DBus.Properties.PropertiesChanged ('org.a11y.Status', {'ScreenReaderEnabled': <true>)"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_a11y_screen_reader_changed(
+                "Monitoring signals on object /org/a11y/bus owned by :1.15"
+            ),
+            None
+        );
+        assert_eq!(parse_a11y_screen_reader_changed(""), None);
     }
 }

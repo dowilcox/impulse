@@ -771,20 +771,7 @@ impl Workbench {
             )
         });
         // Not for every line of output.
-        Self::follow(
-            &terminal,
-            |t, _| {
-                let subagents: Vec<(String, bool)> = t
-                    .agent
-                    .subagents
-                    .all()
-                    .iter()
-                    .map(|s| (s.id.clone(), s.is_running()))
-                    .collect();
-                (t.chrome_key(), t.agent.machine.since(), subagents)
-            },
-            cx,
-        );
+        Self::follow_terminal(&terminal, cx);
         cx.subscribe_in(
             &terminal,
             window,
