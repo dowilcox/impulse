@@ -63,7 +63,11 @@ struct OverlapDialog {
 impl OverlapDialog {
     fn check(&mut self, pair: Pair, window: &mut Window, cx: &mut Context<Self>) {
         let key = pair.key();
+        if matches!(self.conflicts.get(&key), Some(None)) {
+            return;
+        }
         self.conflicts.insert(key.clone(), None);
+        cx.notify();
         let work = cx
             .background_executor()
             .spawn(async move { tasks::conflicts(&pair).unwrap_or_default() });

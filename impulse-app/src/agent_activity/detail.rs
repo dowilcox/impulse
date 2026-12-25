@@ -20,8 +20,8 @@ use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 use super::prose::{self, Prose};
 use super::render::{action_button, line, status_color};
 use super::rows::{Act, AgentEntry, Row, RowKey, SubagentEntry};
-use super::AgentActivityView;
-use crate::markdown_view::MarkdownColors;
+use super::{ActivityScrollbar, AgentActivityView};
+use crate::markdown_view::{MarkdownColors, MONO};
 use crate::workbench_chrome::{diff_stat, hsla, icon_button};
 
 const FILES_SHOWN: usize = 8;
@@ -53,6 +53,7 @@ struct Changes {
 pub(crate) struct ActivityDetail {
     pub(crate) palette: ChromePalette,
     host: WeakEntity<AgentActivityView>,
+    scrollbar: WeakEntity<ActivityScrollbar>,
     /// Where its head ends in the window, for the toasts to stay below.
     bottom: Rc<std::cell::Cell<f32>>,
     data: DetailData,
@@ -125,20 +126,27 @@ fn pieces(data: &DetailData, old: &[Piece]) -> Vec<Piece> {
 }
 
 impl ActivityDetail {
+    pub(crate) fn new_list_state() -> ListState {
+        ListState::new(0, ListAlignment::Top, px(OVERDRAW))
+    }
+
     pub(crate) fn new(
         palette: ChromePalette,
         host: WeakEntity<AgentActivityView>,
         bottom: Rc<std::cell::Cell<f32>>,
+        list: ListState,
+        scrollbar: WeakEntity<ActivityScrollbar>,
     ) -> Self {
         Self {
             palette,
             host,
+            scrollbar,
             bottom,
             data: DetailData::default(),
             narrow: false,
             active: false,
             pieces: Vec::new(),
-            list: ListState::new(0, ListAlignment::Top, px(OVERDRAW)),
+            list,
             changes: Changes::default(),
         }
     }
@@ -178,6 +186,7 @@ impl ActivityDetail {
         }
         self.read_changes(cx);
         if changed {
+            let _ = self.scrollbar.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
     }
@@ -211,6 +220,7 @@ impl ActivityDetail {
                 detail.changes.files = Rc::new(files);
                 detail.changes.read = true;
                 detail.measure_rest();
+                let _ = detail.scrollbar.update(cx, |_, cx| cx.notify());
                 cx.notify();
             });
         }));
@@ -234,6 +244,7 @@ impl ActivityDetail {
         } else {
             self.list.scroll_by(page * pages + px(40.) * lines);
         }
+        let _ = self.scrollbar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -472,7 +483,7 @@ impl ActivityDetail {
                     .gap(px(8.))
                     .child(
                         line(file.path.clone(), 11.5, p.text)
-                            .font_family("JetBrains Mono")
+                            .font_family(MONO)
                             .flex_1(),
                     )
                     .children(file.added.zip(file.removed).map(|(added, removed)| {
@@ -608,7 +619,8 @@ impl ActivityDetail {
                 agent
                     .workspace
                     .brief
-                    .clone()
+                    .as_deref()
+                    .map(revealed_lines)
                     .map(|brief| self.block("Task", self.paragraph(brief, p.text))),
             )
             .child(self.facts(agent))
@@ -621,8 +633,7 @@ impl ActivityDetail {
             Row::Request { request, .. } => body()
                 .children(request.summary.clone().filter(|s| !s.is_empty()).map(|s| {
                     // Whole, with what would hide in it written out.
-                    let lines = s.lines().map(impulse_kit::hidden_text::revealed);
-                    self.paragraph(lines.collect::<Vec<_>>().join("\n"), p.text)
+                    self.paragraph(revealed_lines(&s), p.text)
                 }))
                 .children(request.repository.clone().map(|r| {
                     self.block(
@@ -703,10 +714,51 @@ impl Says {
     }
 }
 
+/// Reveal hidden/bidi characters line by line while preserving line breaks.
+fn revealed_lines(text: &str) -> String {
+    text.lines()
+        .map(impulse_kit::hidden_text::revealed)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The full text of what an agent is asking, without truncating to a single
+/// 200-character preview line, with hidden characters revealed on every line.
+fn full_question(agent: &AgentEntry) -> Option<String> {
+    let asks = agent
+        .asks
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .map(revealed_lines);
+    let tool = agent
+        .requested_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(revealed_lines);
+    let status = || {
+        agent
+            .status_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(revealed_lines)
+    };
+    match (tool, asks) {
+        (Some(tool), Some(asks)) if !asks.starts_with(tool.as_str()) => {
+            Some(format!("{tool}: {asks}"))
+        }
+        (_, Some(asks)) => Some(asks),
+        (Some(tool), None) => Some(status().unwrap_or_else(|| format!("Asks to use {tool}"))),
+        (None, None) => status(),
+    }
+}
+
 /// What an agent waits to have answered, else what it last said, whole.
 fn says(agent: &AgentEntry) -> Option<Says> {
     if agent.need() == Some(AgentNeed::Blocked) {
-        return Some(Says::Question(agent.question()?.into()));
+        return Some(Says::Question(full_question(agent)?.into()));
     }
     let text = agent.last_message.clone()?;
     let previous = agent.state == AgentState::Working;
@@ -839,5 +891,23 @@ mod tests {
         a.requested_tool = Some("Bash".into());
         a.asks = Some("cargo test".into());
         assert_eq!(says(&a), Some(Says::Question("Bash: cargo test".into())));
+
+        // Long multi-line asks are kept in full and hidden chars are revealed.
+        let long_ask = format!(
+            "line 1 \u{202E}hidden\n{}",
+            "cargo test --workspace ".repeat(20)
+        );
+        a.asks = Some(long_ask.clone());
+        let expected = format!(
+            "Bash: line 1 \\u{{202E}}hidden\n{}",
+            "cargo test --workspace ".repeat(20).trim_end()
+        );
+        assert_eq!(says(&a), Some(Says::Question(expected.into())));
+
+        // Task briefs also reveal hidden characters line by line.
+        assert_eq!(
+            revealed_lines("First \u{202E}line\nSecond \u{200B}line"),
+            "First \\u{202E}line\nSecond \\u{200B}line"
+        );
     }
 }

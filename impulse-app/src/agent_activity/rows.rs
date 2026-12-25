@@ -158,22 +158,26 @@ impl AgentEntry {
         let asks = self
             .asks
             .as_deref()
-            .map(|a| compact_preview(a, 200))
+            .map(|a| shown_text(a, 200))
             .filter(|a| !a.is_empty());
-        match (&self.requested_tool, asks) {
+        let tool = self
+            .requested_tool
+            .as_deref()
+            .map(|t| shown_text(t, 200))
+            .filter(|t| !t.is_empty());
+        let status = || {
+            self.status_message
+                .as_deref()
+                .map(|m| shown_text(m, 200))
+                .filter(|m| !m.is_empty())
+        };
+        match (tool, asks) {
             (Some(tool), Some(asks)) if !asks.starts_with(tool.as_str()) => {
                 Some(format!("{tool}: {asks}"))
             }
             (_, Some(asks)) => Some(asks),
-            (Some(tool), None) => Some(match self.status_message.as_deref() {
-                Some(message) if !message.is_empty() => compact_preview(message, 200),
-                _ => format!("Asks to use {tool}"),
-            }),
-            (None, None) => self
-                .status_message
-                .as_deref()
-                .map(|m| compact_preview(m, 200))
-                .filter(|m| !m.is_empty()),
+            (Some(tool), None) => Some(status().unwrap_or_else(|| format!("Asks to use {tool}"))),
+            (None, None) => status(),
         }
     }
 
@@ -186,7 +190,12 @@ impl AgentEntry {
                     .unwrap_or_else(|| "Waits for an answer in its terminal".into())
             }
             Some(AgentNeed::HeldMessages) => {
-                let from = self.held_from.as_deref().unwrap_or("another agent");
+                let from = self
+                    .held_from
+                    .as_deref()
+                    .map(|f| shown_text(f, 200))
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or_else(|| "another agent".into());
                 return format!("A message from {from} waits behind your draft");
             }
             None => {}
@@ -194,7 +203,7 @@ impl AgentEntry {
         let status = self
             .status_message
             .as_deref()
-            .map(|m| compact_preview(m, 200))
+            .map(|m| shown_text(m, 200))
             .filter(|m| !m.is_empty());
         // A failed turn's is often the error, which isn't Markdown.
         let failed = self.turn_ended == Some("failed");
@@ -202,13 +211,19 @@ impl AgentEntry {
             .last_message
             .as_deref()
             .map(|m| match failed {
-                true => compact_preview(m, 200),
+                true => shown_text(m, 200),
                 false => markdown_preview(m, 200),
             })
             .filter(|m| !m.is_empty());
         match self.state {
             AgentState::Working => status
-                .or_else(|| self.last_tool.as_ref().map(|tool| format!("Using {tool}")))
+                .or_else(|| {
+                    self.last_tool
+                        .as_deref()
+                        .map(|tool| shown_text(tool, 200))
+                        .filter(|tool| !tool.is_empty())
+                        .map(|tool| format!("Using {tool}"))
+                })
                 .unwrap_or_else(|| "Working".into()),
             _ => match self.turn_ended {
                 Some(ended @ ("failed" | "interrupted")) => {
@@ -1551,5 +1566,31 @@ pub(super) mod tests {
         assert!(listing.rows.iter().any(
             |r| matches!(r, Row::Subagent { duration, .. } if duration.as_ref() == "Ran 12s")
         ));
+    }
+
+    #[test]
+    fn agent_question_and_headline_reveal_hidden_characters() {
+        let mut a = agent(
+            1,
+            AgentState::NeedsInput,
+            workspace(1, "main", "repo", false),
+        );
+        a.requested_tool = Some("Bash".into());
+        a.asks = Some("rm -rf \u{202E}safe".into());
+        assert_eq!(a.question().as_deref(), Some("Bash: rm -rf \\u{202E}safe"));
+
+        a.asks = None;
+        a.status_message = Some("Need\u{200B}input".into());
+        assert_eq!(a.question().as_deref(), Some("Need\\u{200B}input"));
+
+        a.state = AgentState::Working;
+        a.status_message = Some("Running \u{202E}ok".into());
+        assert_eq!(a.headline(), "Running \\u{202E}ok");
+
+        a.state = AgentState::Done;
+        a.status_message = None;
+        a.turn_ended = Some("failed");
+        a.last_message = Some("Error \u{2066}hidden".into());
+        assert_eq!(a.headline(), "Failed: Error \\u{2066}hidden");
     }
 }

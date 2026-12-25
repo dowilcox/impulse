@@ -6,7 +6,7 @@
 
 use comrak::nodes::{AstNode, ListType, NodeValue, TableAlignment};
 
-use crate::hidden_text::revealed_prose;
+use crate::hidden_text::{has_right_to_left, revealed, revealed_prose, revealed_prose_with_rtl};
 
 /// One run of text and how it looks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,8 +120,9 @@ pub fn parse(source: &str) -> Vec<Block> {
 /// parse is a single paragraph of what it says.
 pub fn parse_message(source: &str) -> Vec<Block> {
     let typed = || {
+        let normalized = source.replace("\r\n", "\n");
         vec![Block::Paragraph(vec![Span {
-            text: revealed_prose(source.trim()),
+            text: revealed_prose(normalized.trim()),
             ..Span::default()
         }])]
     };
@@ -132,23 +133,31 @@ pub fn parse_message(source: &str) -> Vec<Block> {
     let root = document(&arena, source);
     let nodes: Vec<_> = root.descendants().collect();
     for node in nodes {
+        // Compute RTL context at the enclosing paragraph/heading/cell level
+        // before mutating so styled spans like "שלום **C++\u{200E}** עולם"
+        // keep valid direction marks.
+        let rtl = node_needs_rtl_check(node) && container_rtl(node);
         let mut html = None;
         {
             let value = &mut node.data_mut().value;
             match value {
                 NodeValue::SoftBreak => *value = NodeValue::LineBreak,
                 NodeValue::Text(text) => {
-                    let shown = revealed_prose(text);
+                    let shown = revealed_prose_with_rtl(text, rtl);
                     if shown != **text {
                         *value = NodeValue::Text(shown.into());
                     }
                 }
-                NodeValue::Code(code) => code.literal = revealed_prose(&code.literal),
+                NodeValue::Code(code) => {
+                    code.literal = revealed_prose_with_rtl(&code.literal, rtl);
+                }
                 NodeValue::CodeBlock(code) => {
-                    code.literal = revealed_prose(&code.literal.replace("\r\n", "\n"));
+                    let normalized = code.literal.replace("\r\n", "\n");
+                    code.literal = revealed_prose(&normalized);
                 }
                 NodeValue::HtmlInline(html) => {
-                    let typed = revealed_prose(&html.replace("\r\n", "\n"));
+                    let normalized = html.replace("\r\n", "\n");
+                    let typed = revealed_prose_with_rtl(&normalized, rtl);
                     *value = NodeValue::Text(typed.into());
                 }
                 NodeValue::HtmlBlock(block) => {
@@ -163,12 +172,78 @@ pub fn parse_message(source: &str) -> Vec<Block> {
             node.append(arena.alloc(NodeValue::Text(html.into()).into()));
         }
     }
-    let blocks = blocks(root, 0);
-    // Link definitions alone make no block.
-    if blocks.is_empty() && !source.trim().is_empty() {
+    let mut blocks = blocks(root, 0);
+    reveal_block_metadata(&mut blocks);
+    // Link definitions alone, empty-label links, or invisible blocks make no
+    // visible text: show what was typed instead.
+    if !source.trim().is_empty() && !has_visible_text(&blocks) {
         return typed();
     }
     blocks
+}
+
+fn has_direction_mark(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}'))
+}
+
+fn node_needs_rtl_check<'a>(node: &'a AstNode<'a>) -> bool {
+    match &node.data().value {
+        NodeValue::Text(text) => has_direction_mark(text),
+        NodeValue::Code(code) => has_direction_mark(&code.literal),
+        NodeValue::HtmlInline(html) => has_direction_mark(html),
+        _ => false,
+    }
+}
+
+fn container_rtl<'a>(node: &'a AstNode<'a>) -> bool {
+    let container = node
+        .ancestors()
+        .find(|ancestor| {
+            matches!(
+                ancestor.data().value,
+                NodeValue::Paragraph | NodeValue::Heading(_) | NodeValue::TableCell
+            )
+        })
+        .unwrap_or(node);
+    container.descendants().any(|desc| match &desc.data().value {
+        NodeValue::Text(t) => has_right_to_left(t),
+        NodeValue::Code(c) => has_right_to_left(&c.literal),
+        NodeValue::HtmlInline(h) => has_right_to_left(h),
+        _ => false,
+    })
+}
+
+fn reveal_block_metadata(blocks: &mut [Block]) {
+    for block in blocks {
+        match block {
+            Block::Code { language, .. } => *language = revealed(language),
+            Block::Image { url, .. } => *url = revealed(url),
+            Block::Quote(inner) => reveal_block_metadata(inner),
+            Block::List { items, .. } => {
+                for item in items {
+                    reveal_block_metadata(&mut item.blocks);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_visible_text(blocks: &[Block]) -> bool {
+    let inlines_visible = |spans: &Inlines| spans.iter().any(|s| !s.text.trim().is_empty());
+    blocks.iter().any(|block| match block {
+        Block::Heading { text, .. } | Block::Paragraph(text) => inlines_visible(text),
+        Block::Code { text, .. } => !text.trim().is_empty(),
+        Block::Image { url, alt } => !alt.trim().is_empty() || !url.trim().is_empty(),
+        Block::Quote(inner) => has_visible_text(inner),
+        Block::List { items, .. } => items.iter().any(|item| has_visible_text(&item.blocks)),
+        Block::Table { header, rows, .. } => header
+            .iter()
+            .chain(rows.iter().flatten())
+            .any(inlines_visible),
+        Block::Rule => false,
+    })
 }
 
 /// How much of a message [`message_text`] reads: enough for a preview of a
@@ -197,8 +272,12 @@ fn push_text(out: &mut String, blocks: &[Block]) {
     for block in blocks {
         match block {
             Block::Heading { text, .. } | Block::Paragraph(text) => push_line(out, text),
-            Block::Code { text, .. } | Block::Image { alt: text, .. } => {
+            Block::Code { text, .. } => {
                 out.push_str(text);
+                out.push('\n');
+            }
+            Block::Image { url, alt } => {
+                out.push_str(if alt.trim().is_empty() { url } else { alt });
                 out.push('\n');
             }
             Block::Quote(blocks) => push_text(out, blocks),
@@ -625,6 +704,52 @@ mod tests {
         let hidden = "[//]: # (a note)";
         assert_eq!(texts(&parse_message(hidden)), [hidden]);
         assert_eq!(parse_message(" \n"), []);
+    }
+
+    #[test]
+    fn parse_message_handles_rtl_spans_crlf_empty_links_and_metadata() {
+        // Styled span inside an RTL paragraph keeps its valid direction mark.
+        let rtl = "שלום **C++\u{200E}** עולם";
+        assert_eq!(texts(&parse_message(rtl)), ["שלום C++\u{200E} עולם"]);
+        // An English paragraph still escapes stray direction marks.
+        assert_eq!(
+            texts(&parse_message("Hello **C++\u{200E}** world")),
+            ["Hello C++\\u{200E} world"]
+        );
+
+        // Empty-label link produces no visible text, so falls back to typed().
+        assert_eq!(
+            texts(&parse_message("[](https://a.example)")),
+            ["[](https://a.example)"]
+        );
+        // CRLF in fallback typed() is normalized rather than escaped as \u{D}.
+        assert_eq!(
+            texts(&parse_message("[//]: # (one)\r\n[//]: # (two)")),
+            ["[//]: # (one)\n[//]: # (two)"]
+        );
+
+        // Image URL and Code language escape hidden characters.
+        let parsed = parse_message("![](https://a.example/\u{202E}x.png)");
+        assert_eq!(
+            parsed,
+            vec![Block::Image {
+                url: "https://a.example/\\u{202E}x.png".into(),
+                alt: String::new(),
+            }]
+        );
+        // message_text / push_text falls back to the escaped URL when alt is empty.
+        assert_eq!(
+            message_text("![](https://a.example/\u{202E}x.png)").0.trim_end(),
+            "https://a.example/\\u{202E}x.png"
+        );
+        let code = parse_message("```rust\u{202E}x\nlet a = 1;\n```");
+        assert_eq!(
+            code,
+            vec![Block::Code {
+                language: "rust\\u{202E}x".into(),
+                text: "let a = 1;".into(),
+            }]
+        );
     }
 
     #[test]

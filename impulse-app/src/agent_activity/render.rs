@@ -244,7 +244,7 @@ impl ActivityContent {
     }
 
     pub(crate) fn glyph(&self, agent: &AgentEntry) -> AnyElement {
-        if agent.need().is_none() && agent.state == AgentState::Working {
+        if agent.state == AgentState::Working {
             self.ring(12., 1.6)
         } else {
             crate::agent_views::agent_glyph(agent.state, 14., &self.palette)

@@ -124,6 +124,8 @@ def own_frame(wanted: bool):
     x11.XInternAtom.argtypes, x11.XInternAtom.restype = [handle, ctypes.c_char_p, ctypes.c_int], number
     x11.XListProperties.argtypes = [handle, number, ctypes.POINTER(ctypes.c_int)]
     x11.XListProperties.restype = ctypes.POINTER(number)
+    x11.XFree.argtypes = [handle]
+    x11.XFree.restype = ctypes.c_int
     x11.XChangeProperty.argtypes = [handle, number, number, number, ctypes.c_int, ctypes.c_int,
                                     ctypes.POINTER(number), ctypes.c_int]
     x11.XDeleteProperty.argtypes = [handle, number, number]
@@ -140,7 +142,11 @@ def own_frame(wanted: bool):
 
     count = ctypes.c_int()
     listed = x11.XListProperties(display, root, ctypes.byref(count))
-    managed = atom("_NET_SUPPORTED") in [listed[n] for n in range(count.value)]
+    try:
+        managed = bool(listed) and atom("_NET_SUPPORTED") in [listed[n] for n in range(count.value)]
+    finally:
+        if listed:
+            x11.XFree(listed)
     # XA_ATOM and XA_WINDOW, by their fixed numbers.
     hints = [] if managed else [("_NET_SUPPORTED", 4, atom("_GTK_FRAME_EXTENTS")), ("_NET_WM_CM_OWNER", 33, root)]
     for name, kind, value in hints:
