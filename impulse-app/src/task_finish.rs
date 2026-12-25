@@ -1285,25 +1285,35 @@ impl Workbench {
         }
     }
 
-    /// Pause at `step` waiting for the user without stealing focus.
+    /// Pause at `step` waiting for the user without stealing focus. If a
+    /// user-triggered 1-click background run paused, announce it once
+    /// (matching [`stop`]); agent-started runs are announced by
+    /// `answer_when_finish_stops` instead.
+    #[allow(clippy::too_many_arguments)]
     fn pause_waiting(
+        &mut self,
         view: &Entity<TaskFinishView>,
         step: Step,
         text: String,
         resume: Step,
         remedy: Option<Remedy>,
-        cx: &mut gpui_kit::App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        view.update(cx, |v, cx| {
+        let notify = view.update(cx, |v, cx| {
             v.statuses.insert(step, Status::Waiting(text));
             v.resume_at = Some(resume);
             v.remedy = remedy;
             v.is_running = false;
             v.check = None;
             cx.notify();
+            std::mem::replace(&mut v.notify_on_background_stop, false)
         });
         crate::agent_messages::bump_activity();
         gpui_kit::App::defer(cx, crate::badge::update);
+        if notify {
+            self.announce_finish_outcome(view, window, cx);
+        }
     }
 
     fn set_status(
@@ -1362,7 +1372,7 @@ impl Workbench {
                     )
                 }
             };
-            Self::pause_waiting(&view, step, text, step, None, cx);
+            self.pause_waiting(&view, step, text, step, None, window, cx);
             return;
         }
         match step {
@@ -1577,12 +1587,13 @@ impl Workbench {
             && tasks::load_project_config(&root).is_some()
             && tasks::already_trusted_project_config(&root).is_none()
         {
-            Self::pause_waiting(
+            self.pause_waiting(
                 &view,
                 Step::Check,
                 "Project settings need your trust before running the check script. Open Finish to review and trust them, or skip the check.".into(),
                 Step::Check,
                 Some(Remedy::SkipCheck),
+                window,
                 cx,
             );
             return;
@@ -2060,7 +2071,7 @@ impl Workbench {
                 return w.archive_finished_task(view, window, cx);
             };
             if view.read(cx).background_run {
-                Self::pause_waiting(
+                w.pause_waiting(
                     &view,
                     Step::CleanUp,
                     format!(
@@ -2068,9 +2079,9 @@ impl Workbench {
                     ),
                     Step::CleanUp,
                     None,
+                    window,
                     cx,
                 );
-                w.announce_finish_outcome(&view, window, cx);
                 return;
             }
             let workbench = cx.entity().downgrade();
@@ -2138,15 +2149,15 @@ impl Workbench {
         }
         let script = tasks::already_trusted_project_config(&root).and_then(|c| c.archive_script);
         if view.read(cx).background_run && script.is_some() && !self.trust.is_trusted(&root) {
-            Self::pause_waiting(
+            self.pause_waiting(
                 &view,
                 Step::CleanUp,
                 "This task's archive script needs your confirmation because the folder is restricted. Open Finish to confirm.".into(),
                 Step::CleanUp,
                 None,
+                window,
                 cx,
             );
-            self.announce_finish_outcome(&view, window, cx);
             return;
         }
         let root2 = root.clone();

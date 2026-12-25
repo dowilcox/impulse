@@ -308,14 +308,21 @@ impl AgentEventLog {
     /// Return all retained events with `event.cursor > after_cursor` matching
     /// `filter`, along with the current `latest_cursor`.
     pub fn poll(&self, after_cursor: u64, filter: &EventFilter) -> EventPollSlice {
-        let dropped_older = after_cursor > 0
-            && self
-                .oldest_cursor()
-                .is_some_and(|oldest| after_cursor.saturating_add(1) < oldest);
+        // After an app restart `self.next_cursor` restarts at 0 while callers
+        // may still hold a higher cursor from the previous run. Flag
+        // `dropped_older` and return all retained matching events so callers
+        // reset their cursor instead of stalling until `next_cursor` catches up.
+        let stale_future_cursor = after_cursor > self.next_cursor;
+        let dropped_older = stale_future_cursor
+            || (after_cursor > 0
+                && self
+                    .oldest_cursor()
+                    .is_some_and(|oldest| after_cursor.saturating_add(1) < oldest));
+        let effective_after = if stale_future_cursor { 0 } else { after_cursor };
         let events = self
             .events
             .iter()
-            .filter(|e| e.cursor > after_cursor && filter.matches(e))
+            .filter(|e| e.cursor > effective_after && filter.matches(e))
             .cloned()
             .collect();
         EventPollSlice {
@@ -486,6 +493,93 @@ pub struct FollowerEdge {
     pub target_folder: String,
 }
 
+/// Build the combined directed dependency graph over folder nodes
+/// (`"f:<folder>"`) and pane nodes (`"p:<pane>"`) representing
+/// `followers ∪ WaitGraph`:
+/// - `f:<folder> -> p:<pane>` for every pane belonging to `<folder>`
+/// - `p:<follower_pane> -> f:<target_folder>` and `f:<follower_folder> -> f:<target_folder>`
+///   for every active follower subscription
+/// - `p:<waiter> -> p:<waited>` for every active `WaitGraph` edge
+///
+/// Keeping `f -> p` one-directional (without `p -> f`) prevents two independent
+/// panes in the same workspace from falsely looking mutually reachable when one
+/// waits on the other, while still catching every cross-workspace and mixed
+/// follower/wait cycle.
+fn build_dependency_graph(
+    existing_followers: &[FollowerEdge],
+    wait_edges: &[(String, String)],
+    pane_folders: &HashMap<String, String>,
+    extra_pane_folders: &[(&str, &str)],
+) -> HashMap<String, Vec<String>> {
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    let f_node = |f: &str| format!("f:{f}");
+    let p_node = |p: &str| format!("p:{p}");
+
+    fn link_folder_to_pane(adj: &mut HashMap<String, Vec<String>>, folder: &str, pane: &str) {
+        if !folder.is_empty() && !pane.is_empty() {
+            adj.entry(format!("f:{folder}"))
+                .or_default()
+                .push(format!("p:{pane}"));
+        }
+    }
+
+    for (pane, folder) in pane_folders {
+        link_folder_to_pane(&mut adj, folder, pane);
+    }
+    for (pane, folder) in extra_pane_folders {
+        link_folder_to_pane(&mut adj, folder, pane);
+    }
+
+    for edge in existing_followers {
+        link_folder_to_pane(&mut adj, &edge.follower_folder, &edge.follower_pane);
+        if !edge.follower_pane.is_empty() && !edge.target_folder.is_empty() {
+            adj.entry(p_node(&edge.follower_pane))
+                .or_default()
+                .push(f_node(&edge.target_folder));
+        }
+        if !edge.follower_folder.is_empty() && !edge.target_folder.is_empty() {
+            adj.entry(f_node(&edge.follower_folder))
+                .or_default()
+                .push(f_node(&edge.target_folder));
+        }
+    }
+
+    for (waiter, waited) in wait_edges {
+        if !waiter.is_empty() && !waited.is_empty() {
+            adj.entry(p_node(waiter)).or_default().push(p_node(waited));
+        }
+    }
+
+    adj
+}
+
+fn is_reachable(
+    adj: &HashMap<String, Vec<String>>,
+    starts: Vec<String>,
+    goals: &HashSet<String>,
+) -> bool {
+    let mut stack = Vec::new();
+    let mut visited = HashSet::new();
+    for start in starts {
+        if visited.insert(start.clone()) {
+            stack.push(start);
+        }
+    }
+    while let Some(node) = stack.pop() {
+        if goals.contains(&node) {
+            return true;
+        }
+        if let Some(neighbors) = adj.get(&node) {
+            for next in neighbors {
+                if visited.insert(next.clone()) {
+                    stack.push(next.clone());
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Checks whether adding subscription `(follower_pane in follower_folder) -> target_folder`
 /// would create a cycle in `followers ∪ WaitGraph` (at either pane or workspace-folder
 /// granularity).
@@ -510,90 +604,64 @@ pub fn would_create_follower_cycle(
         return true;
     }
 
-    // Build combined directed dependency graph over folder nodes ("f:<folder>")
-    // and pane nodes ("p:<pane>"), linking each pane to and from its workspace
-    // folder when checking cross-workspace cycles so a child workspace cannot
-    // follow its parent workspace even before/after new panes attach.
-    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
-    let f_node = |f: &str| format!("f:{f}");
-    let p_node = |p: &str| format!("p:{p}");
-
-    fn link_pane_folder(adj: &mut HashMap<String, Vec<String>>, pane: &str, folder: &str) {
-        if !pane.is_empty() && !folder.is_empty() {
-            let p = format!("p:{pane}");
-            let f = format!("f:{folder}");
-            adj.entry(p.clone()).or_default().push(f.clone());
-            adj.entry(f).or_default().push(p);
-        }
-    }
-
-    link_pane_folder(&mut adj, follower_pane, follower_folder);
+    let mut extra = Vec::with_capacity(1 + target_panes.len());
+    extra.push((follower_pane, follower_folder));
     for tp in target_panes {
-        link_pane_folder(&mut adj, tp, target_folder);
+        extra.push((tp.as_str(), target_folder));
     }
-    for (pane, folder) in pane_folders {
-        link_pane_folder(&mut adj, pane, folder);
-    }
-
-    for edge in existing_followers {
-        link_pane_folder(&mut adj, &edge.follower_pane, &edge.follower_folder);
-        if !edge.follower_pane.is_empty() && !edge.target_folder.is_empty() {
-            adj.entry(p_node(&edge.follower_pane))
-                .or_default()
-                .push(f_node(&edge.target_folder));
-        }
-        if !edge.follower_folder.is_empty() && !edge.target_folder.is_empty() {
-            adj.entry(f_node(&edge.follower_folder))
-                .or_default()
-                .push(f_node(&edge.target_folder));
-        }
-    }
-
-    for (waiter, waited) in wait_edges {
-        if !waiter.is_empty() && !waited.is_empty() {
-            adj.entry(p_node(waiter)).or_default().push(p_node(waited));
-        }
-    }
+    let adj = build_dependency_graph(existing_followers, wait_edges, pane_folders, &extra);
 
     // Adding edge `follower -> target` creates a cycle iff `target` can already
     // reach `follower` (`p:<follower_pane>` or `f:<follower_folder>`).
     let mut goals = HashSet::new();
     if !follower_pane.is_empty() {
-        goals.insert(p_node(follower_pane));
+        goals.insert(format!("p:{follower_pane}"));
     }
     if !follower_folder.is_empty() {
-        goals.insert(f_node(follower_folder));
+        goals.insert(format!("f:{follower_folder}"));
     }
 
-    let mut stack = Vec::new();
-    let mut visited = HashSet::new();
+    let mut starts = Vec::new();
     if !target_folder.is_empty() {
-        let start = f_node(target_folder);
-        visited.insert(start.clone());
-        stack.push(start);
+        starts.push(format!("f:{target_folder}"));
     }
     for tp in target_panes {
         if !tp.is_empty() {
-            let start = p_node(tp);
-            if visited.insert(start.clone()) {
-                stack.push(start);
-            }
+            starts.push(format!("p:{tp}"));
         }
     }
 
-    while let Some(node) = stack.pop() {
-        if goals.contains(&node) {
-            return true;
-        }
-        if let Some(neighbors) = adj.get(&node) {
-            for next in neighbors {
-                if visited.insert(next.clone()) {
-                    stack.push(next.clone());
-                }
-            }
-        }
+    is_reachable(&adj, starts, &goals)
+}
+
+/// Checks whether adding `WaitGraph` edges `waiter_pane -> target_panes`
+/// would create a cycle in `followers ∪ WaitGraph` (for example, when
+/// `A --(follower)--> B` already exists and `B` tries to wait on `A`).
+pub fn would_create_wait_cycle(
+    waiter_pane: &str,
+    target_panes: &[String],
+    existing_followers: &[FollowerEdge],
+    wait_edges: &[(String, String)],
+    pane_folders: &HashMap<String, String>,
+) -> bool {
+    if waiter_pane.is_empty() || target_panes.is_empty() {
+        return false;
     }
-    false
+    if target_panes.iter().any(|p| p == waiter_pane) {
+        return true;
+    }
+
+    let adj = build_dependency_graph(existing_followers, wait_edges, pane_folders, &[]);
+    let mut goals = HashSet::new();
+    goals.insert(format!("p:{waiter_pane}"));
+
+    let starts: Vec<String> = target_panes
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("p:{p}"))
+        .collect();
+
+    is_reachable(&adj, starts, &goals)
 }
 
 // MARK: Per-task last-turn.json persistence & clean message truncation
@@ -884,6 +952,96 @@ mod tests {
             &wait_edges,
             &pane_folders,
         ));
+    }
+
+    #[test]
+    fn wait_dag_rejects_cycles_across_followers_and_allows_same_workspace_wait() {
+        let mut pane_folders = HashMap::new();
+        pane_folders.insert("p_main".to_string(), "/repo".to_string());
+        pane_folders.insert("p_main_2".to_string(), "/repo".to_string());
+        pane_folders.insert("p_t1".to_string(), "/repo.worktrees/t1".to_string());
+        pane_folders.insert("p_t2".to_string(), "/repo.worktrees/t2".to_string());
+
+        let followers = vec![FollowerEdge {
+            follower_pane: "p_main".into(),
+            follower_folder: "/repo".into(),
+            target_folder: "/repo.worktrees/t1".into(),
+        }];
+
+        // Parent `p_main` waiting on child `p_t1` (same direction as follower) is allowed.
+        assert!(!would_create_wait_cycle(
+            "p_main",
+            &["p_t1".into()],
+            &followers,
+            &[],
+            &pane_folders,
+        ));
+
+        // Child `p_t1` waiting on parent `p_main` closes `p_main --(follower)--> t1 --(wait)--> p_main`.
+        assert!(would_create_wait_cycle(
+            "p_t1",
+            &["p_main".into()],
+            &followers,
+            &[],
+            &pane_folders,
+        ));
+
+        // Two distinct agents in the same workspace can wait on each other without a false cycle.
+        assert!(!would_create_wait_cycle(
+            "p_main",
+            &["p_main_2".into()],
+            &followers,
+            &[],
+            &pane_folders,
+        ));
+
+        // Transitive 3-hop cycle: `p_main --(follower)--> t1`, `p_t1 --(wait)--> p_t2`,
+        // now `p_t2` waiting on `p_main` must be rejected.
+        let wait_edges = vec![("p_t1".to_string(), "p_t2".to_string())];
+        assert!(would_create_wait_cycle(
+            "p_t2",
+            &["p_main".into()],
+            &followers,
+            &wait_edges,
+            &pane_folders,
+        ));
+    }
+
+    #[test]
+    fn poll_flags_dropped_older_and_resets_after_restart_cursor() {
+        let mut log = AgentEventLog::with_capacity(500);
+        // Empty fresh log polled with stale cursor from before restart.
+        let empty_stale = log.poll(42, &EventFilter::default());
+        assert_eq!(empty_stale.cursor, 0);
+        assert!(empty_stale.dropped_older);
+        assert!(empty_stale.events.is_empty());
+
+        // New events arrive after restart (cursors 1, 2); stale cursor 42 > 2
+        // still flags dropped_older and returns all retained matching events.
+        log.push(NewLifecycleEvent::new(
+            AgentEventKind::TurnStarted,
+            Some("/repo".into()),
+            "t1",
+            "/repo.worktrees/t1",
+        ));
+        log.push(NewLifecycleEvent::new(
+            AgentEventKind::TurnFinished,
+            Some("/repo".into()),
+            "t1",
+            "/repo.worktrees/t1",
+        ));
+        let stale = log.poll(42, &EventFilter::default());
+        assert_eq!(stale.cursor, 2);
+        assert!(stale.dropped_older);
+        assert_eq!(stale.events.len(), 2);
+        assert_eq!(stale.events[0].cursor, 1);
+        assert_eq!(stale.events[1].cursor, 2);
+
+        // Once the caller advances to cursor 2, polling again is clean.
+        let caught_up = log.poll(2, &EventFilter::default());
+        assert_eq!(caught_up.cursor, 2);
+        assert!(!caught_up.dropped_older);
+        assert!(caught_up.events.is_empty());
     }
 
     #[test]

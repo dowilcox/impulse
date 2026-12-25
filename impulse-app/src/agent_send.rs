@@ -95,6 +95,32 @@ pub fn sent_message(agent: &str, busy: bool) -> String {
     }
 }
 
+/// Whether the delayed `\r` after `paste_to_program` is still safe to send:
+/// never send `\r` if the terminal returned to its shell prompt, if the agent
+/// exited during the 50 ms window, or if a foreground TUI dropped out of
+/// direct/grid mode.
+fn can_submit_paste(
+    was_direct: bool,
+    had_agent: bool,
+    is_direct_now: bool,
+    at_prompt: bool,
+    has_live_agent: bool,
+) -> bool {
+    if at_prompt {
+        return false;
+    }
+    if had_agent && !has_live_agent {
+        return false;
+    }
+    if was_direct && !is_direct_now {
+        return false;
+    }
+    if !had_agent && !is_direct_now {
+        return false;
+    }
+    true
+}
+
 impl TerminalView {
     /// Type `text` into the agent's prompt as a paste, without pressing
     /// Return. While the agent is mid-turn it waits until the turn ends.
@@ -113,28 +139,44 @@ impl TerminalView {
     }
 
     /// Paste text into the program now, optionally pressing Return after
-    /// it (a moment later, so the program has taken the paste). Never Return
-    /// while the agent waits for an answer: it could accept the choice its
-    /// prompt has highlighted. The text then waits for the user's own
-    /// Return, and this is false.
+    /// it (a moment later, so the program has taken the paste). Never pastes
+    /// or presses Return while the agent waits for an answer: either could
+    /// accept the choice its prompt has highlighted. Returns false when
+    /// refused so callers (e.g. the composer) keep the draft text intact.
     pub(crate) fn paste_into_program(
         &mut self,
         text: &str,
         submit: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.asks_something() {
+            return false;
+        }
         self.paste_to_program(text);
         if !submit {
             return true;
         }
-        if self.asks_something() {
-            return false;
-        }
+        let was_direct = self.direct || self.takes_grid();
+        let had_agent = self.agent.agent.is_some();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
             let _ = this.update(cx, |view, cx| {
+                // If the agent or TUI exited during the 50 ms window, never
+                // press Return and run pasted text in the shell.
+                let is_direct_now = view.takes_grid();
+                let has_live_agent = view.agent.agent.is_some()
+                    && view.agent.state() != Some(AgentState::Exited);
+                if !can_submit_paste(
+                    was_direct,
+                    had_agent,
+                    is_direct_now,
+                    view.at_prompt(),
+                    has_live_agent,
+                ) {
+                    return;
+                }
                 // It may have asked something in between.
                 if view.asks_something() {
                     let agent = view.agent.agent.as_ref().map(|a| a.display_name.clone());
@@ -616,5 +658,24 @@ mod tests {
             sent_message("Codex", false),
             "Sent to Codex. Review it in its prompt, then press Return."
         );
+    }
+
+    #[test]
+    fn can_submit_paste_blocks_return_after_agent_or_tui_exit() {
+        // Foreground agent still live -> allowed.
+        assert!(can_submit_paste(true, true, true, false, true));
+        // Background agent (not yet rendered) still live -> allowed.
+        assert!(can_submit_paste(false, true, false, false, true));
+        // Agent exited during the 50 ms window -> refused.
+        assert!(!can_submit_paste(true, true, true, false, false));
+        assert!(!can_submit_paste(false, true, false, false, false));
+        // Terminal returned to shell prompt -> refused.
+        assert!(!can_submit_paste(true, true, false, true, true));
+        assert!(!can_submit_paste(false, true, false, true, true));
+        // Foreground TUI dropped out of grid mode -> refused.
+        assert!(!can_submit_paste(true, true, false, false, true));
+        assert!(!can_submit_paste(true, false, false, false, false));
+        // Non-agent TUI still in grid mode -> allowed.
+        assert!(can_submit_paste(true, false, true, false, false));
     }
 }

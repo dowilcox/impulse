@@ -52,7 +52,7 @@ pub fn hook_with(
     match event {
         "SessionStart" => return Some(AgentHook::SessionStarted),
         "SessionEnd" => {
-            return Some(if details.termination == Some("clear") {
+            return Some(if matches!(details.termination, Some("clear" | "resume")) {
                 AgentHook::SessionStarted
             } else {
                 AgentHook::SessionEnded
@@ -685,7 +685,22 @@ mod tests {
             ),
             Some(AgentHook::SessionEnded)
         );
-        // `/clear` resets the session back to idle rather than exiting.
+        // `/clear` and `/resume` switch sessions back to idle rather than exiting.
+        for reason in ["clear", "resume"] {
+            assert_eq!(
+                hook_with(
+                    Some("claude"),
+                    "SessionEnd",
+                    None,
+                    None,
+                    Details {
+                        invocation: None,
+                        termination: Some(reason),
+                    }
+                ),
+                Some(AgentHook::SessionStarted)
+            );
+        }
         assert_eq!(
             hook_with(
                 Some("claude"),
@@ -694,10 +709,10 @@ mod tests {
                 None,
                 Details {
                     invocation: None,
-                    termination: Some("clear"),
+                    termination: Some("logout"),
                 }
             ),
-            Some(AgentHook::SessionStarted)
+            Some(AgentHook::SessionEnded)
         );
     }
 }

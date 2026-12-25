@@ -232,6 +232,10 @@ impl AgentRequestQueue {
         self.items.first().map(|r| r.id)
     }
 
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.items.iter().any(|r| r.id == id)
+    }
+
     pub(crate) fn count_for_repository(&self, repo_canonical: &str) -> usize {
         self.items
             .iter()
@@ -240,12 +244,13 @@ impl AgentRequestQueue {
     }
 
     /// Remove requests whose caller has disconnected (`is_cancelled()`).
-    /// Returns true if any entries were pruned.
-    pub(crate) fn prune_disconnected(&mut self) -> bool {
-        let before = self.items.len();
+    /// Returns the IDs of all pruned entries.
+    pub(crate) fn prune_disconnected_ids(&mut self) -> Vec<u64> {
+        let mut pruned = Vec::new();
         let mut kept = Vec::with_capacity(self.items.len());
         for mut item in self.items.drain(..) {
             if (item.is_cancelled)() {
+                pruned.push(item.id);
                 item.on_window_close = None;
                 if let Some(on_disconnect) = item.on_disconnect.take() {
                     on_disconnect();
@@ -255,11 +260,16 @@ impl AgentRequestQueue {
             }
         }
         self.items = kept;
-        let changed = self.items.len() != before;
-        if changed {
+        if !pruned.is_empty() {
             self.revision += 1;
         }
-        changed
+        pruned
+    }
+
+    /// Remove requests whose caller has disconnected (`is_cancelled()`).
+    /// Returns true if any entries were pruned.
+    pub(crate) fn prune_disconnected(&mut self) -> bool {
+        !self.prune_disconnected_ids().is_empty()
     }
 
     pub(crate) fn take_review(&mut self, id: u64) -> Option<RequestAction> {
@@ -291,13 +301,13 @@ impl AgentRequestQueue {
 
     /// Take up to `limit` pending `SendMessage` approve actions matching
     /// `(sender_pane, target_folder)` in FIFO order (skipping disconnected
-    /// callers), disarming their window-close hooks.
+    /// callers), disarming their window-close hooks and returning `(id, action)`.
     pub(crate) fn take_matching_message_approvals(
         &mut self,
         sender_pane: &str,
         target_folder: &str,
         limit: usize,
-    ) -> Vec<RequestAction> {
+    ) -> Vec<(u64, RequestAction)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -313,9 +323,10 @@ impl AgentRequestQueue {
                 && !(item.is_cancelled)()
                 && item.approve.is_some();
             if matches {
+                let id = item.id;
                 item.disarm();
                 if let Some(approve) = item.approve.take() {
-                    taken.push(approve);
+                    taken.push((id, approve));
                 }
             } else {
                 kept.push(item);
@@ -381,8 +392,8 @@ impl Workbench {
     }
 
     /// Show `toast` unless the user already sees what it's about as a row of
-    /// Agent Activity or the Agents menu. Looked at once this window's
-    /// state is free to be read.
+    /// Agent Activity or the Agents menu, or the request is no longer pending.
+    /// Looked at once this window's state is free to be read.
     pub(crate) fn toast_unless_listed(
         &mut self,
         row: RowKey,
@@ -392,10 +403,28 @@ impl Workbench {
     ) {
         let workbench = cx.entity();
         window.defer(cx, move |window, cx| {
-            if !Self::activity_shows_row(&workbench, &row, window, cx) {
+            let still_pending = match &row {
+                RowKey::Request(id) => workbench.read(cx).agent_requests.contains(*id),
+                _ => true,
+            };
+            if still_pending && !Self::activity_shows_row(&workbench, &row, window, cx) {
                 crate::toasts::show(window, cx, toast.about(row));
             }
         });
+    }
+
+    fn prune_disconnected_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let pruned = self.agent_requests.prune_disconnected_ids();
+        if pruned.is_empty() {
+            return false;
+        }
+        for id in pruned {
+            crate::toasts::dismiss_about(&RowKey::Request(id), window, cx);
+        }
+        crate::agent_messages::bump_activity();
+        gpui_kit::App::defer(cx, crate::badge::update);
+        cx.notify();
+        true
     }
 
     fn ensure_request_pruner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -404,12 +433,8 @@ impl Workbench {
         }
         self.agent_request_pruner = Some(cx.spawn_in(window, async move |workbench, cx| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let keep = workbench.update(cx, |w, cx| {
-                if w.agent_requests.prune_disconnected() {
-                    crate::agent_messages::bump_activity();
-                    gpui_kit::App::defer(cx, crate::badge::update);
-                    cx.notify();
-                }
+            let keep = workbench.update_in(cx, |w, window, cx| {
+                w.prune_disconnected_requests(window, cx);
                 if w.agent_requests.is_empty() {
                     w.agent_request_pruner = None;
                     false
@@ -430,7 +455,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.agent_requests.prune_disconnected();
+        self.prune_disconnected_requests(window, cx);
         let Some(action) = self.agent_requests.take_review(id) else {
             return false;
         };
@@ -449,7 +474,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.agent_requests.prune_disconnected();
+        self.prune_disconnected_requests(window, cx);
         let Some(action) = self.agent_requests.take_approve(id) else {
             return false;
         };
@@ -468,7 +493,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.agent_requests.prune_disconnected();
+        self.prune_disconnected_requests(window, cx);
         let Some(action) = self.agent_requests.take_decline(id) else {
             return false;
         };
@@ -490,16 +515,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        self.agent_requests.prune_disconnected();
+        self.prune_disconnected_requests(window, cx);
         let actions =
             self.agent_requests
                 .take_matching_message_approvals(sender_pane, target_folder, limit);
         let count = actions.len();
         if count > 0 {
+            for (id, _) in &actions {
+                crate::toasts::dismiss_about(&RowKey::Request(*id), window, cx);
+            }
             crate::agent_messages::bump_activity();
             gpui_kit::App::defer(cx, crate::badge::update);
             cx.notify();
-            for action in actions {
+            for (_, action) in actions {
                 action(self, window, cx);
             }
         }
@@ -548,11 +576,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_requests.prune_disconnected() {
-            crate::agent_messages::bump_activity();
-            gpui_kit::App::defer(cx, crate::badge::update);
-            cx.notify();
-        }
+        self.prune_disconnected_requests(window, cx);
         if let Some(id) = self.agent_requests.first_id() {
             self.review_agent_request(id, window, cx);
             return;
@@ -631,7 +655,7 @@ mod tests {
         let c3 = Rc::new(Cell::new(false));
         let cl3 = Rc::new(Cell::new(false));
         let dc3 = Rc::new(Cell::new(false));
-        let _id3 = queue.enqueue(dummy_request(
+        let id3 = queue.enqueue(dummy_request(
             "Task 3",
             c3.clone(),
             cl3.clone(),
@@ -653,9 +677,11 @@ mod tests {
         assert!(!dc1.get());
         assert_eq!(queue.len(), 2);
 
-        // Disconnected caller on id3 is pruned automatically.
+        // Disconnected caller on id3 is pruned automatically and its ID is returned.
+        assert!(queue.contains(id3));
         c3.set(true);
-        assert!(queue.prune_disconnected());
+        assert_eq!(queue.prune_disconnected_ids(), vec![id3]);
+        assert!(!queue.contains(id3));
         assert!(dc3.get());
         assert!(!cl3.get());
         assert_eq!(queue.len(), 1);
@@ -714,7 +740,7 @@ mod tests {
         let cl_other = Rc::new(Cell::new(false));
         let cl_task = Rc::new(Cell::new(false));
 
-        queue.enqueue(dummy_message_request(
+        let m1_id = queue.enqueue(dummy_message_request(
             "m1",
             "pane-a",
             "/repo/t1",
@@ -745,7 +771,7 @@ mod tests {
             Rc::new(Cell::new(false)),
             true,
         ));
-        queue.enqueue(dummy_message_request(
+        let m2_id = queue.enqueue(dummy_message_request(
             "m2",
             "pane-a",
             "/repo/t1",
@@ -762,7 +788,8 @@ mod tests {
         ));
 
         let taken = queue.take_matching_message_approvals("pane-a", "/repo/t1", 2);
-        assert_eq!(taken.len(), 2);
+        let taken_ids: Vec<u64> = taken.iter().map(|(id, _)| *id).collect();
+        assert_eq!(taken_ids, vec![m1_id, m2_id]);
         assert!(!cl1.get(), "disarmed on approve");
         assert!(!cl2.get(), "disarmed on approve");
 
