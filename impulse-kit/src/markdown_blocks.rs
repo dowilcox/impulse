@@ -79,6 +79,12 @@ pub fn is_shell(language: &str) -> bool {
     )
 }
 
+/// Whether a code block's language names a Mermaid diagram, which the
+/// Markdown preview renders natively to SVG.
+pub fn is_mermaid(language: &str) -> bool {
+    crate::mermaid::is_mermaid_language(language)
+}
+
 /// A shell block's command for its Run button: `$ ` prompts stripped, and
 /// when a block has any, only the prompted lines.
 pub fn shell_command(text: &str) -> String {

@@ -159,6 +159,12 @@ pub enum Content {
         first: bool,
         last: bool,
     },
+    /// A fenced `mermaid` diagram block: rendered natively to SVG in the
+    /// preview (falling back to the source in `texts[text]` on error or
+    /// when toggled to source view).
+    Mermaid {
+        text: usize,
+    },
     TableRow {
         aligns: Arc<[Align]>,
         /// Its cells, one text each.
@@ -400,6 +406,7 @@ impl Page {
                     most * line + 17.
                 }
                 // Not known until it's loaded.
+                Content::Mermaid { .. } => 12. * line,
                 Content::Image { .. } => 10. * line,
                 Content::Rule => 1.,
             }
@@ -426,6 +433,7 @@ impl Page {
                     let text = &self.texts[code.text].text[range.clone()];
                     (&code.language, text, first, last).hash(h);
                 }
+                Content::Mermaid { text } => self.text_keys[*text].hash(h),
                 Content::TableRow {
                     aligns,
                     cells,
@@ -566,6 +574,9 @@ impl Flattener {
                 let text = self.text(text);
                 self.row(top, Content::Paragraph { text });
             }
+            Block::Code { language, text } if markdown_blocks::is_mermaid(&language) => {
+                self.mermaid(text, top);
+            }
             Block::Code { language, text } => self.code(language, text, top),
             Block::Quote(blocks) => self.wrapped(WrapKind::Quote, top, 0., blocks, Flow::Nested),
             Block::List {
@@ -615,6 +626,17 @@ impl Flattener {
             Block::Image { url, alt } => self.row(top, Content::Image { url, alt }),
             Block::Rule => self.row(top, Content::Rule),
         }
+    }
+
+    /// A Mermaid diagram block: one row whose source stays in `texts` so
+    /// selecting and copying across the page still includes it.
+    fn mermaid(&mut self, source: String, top: f32) {
+        self.page.texts.push(PageText {
+            text: source.into(),
+            spans: Vec::new(),
+        });
+        let text = self.page.texts.len() - 1;
+        self.row(top, Content::Mermaid { text });
     }
 
     /// A code block, a few lines to a row.
@@ -882,5 +904,44 @@ mod tests {
         let page = Page::parse(&format!("{}deep", "> ".repeat(20_000)));
         assert!(page.rows.iter().all(|r| r.wraps.len() <= 130));
         assert!(page.average_height(600.) > 0.);
+    }
+
+    #[test]
+    fn mermaid_fences_flatten_as_one_row_and_copy_their_source() {
+        let diagram = (0..12)
+            .map(|i| format!("    N{i} --> N{}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!("flowchart TD\n{diagram}");
+        let md = format!("Before\n\n```mermaid\n{source}\n```\n\nAfter\n");
+        let page = Page::parse(&md);
+
+        assert_eq!(page.rows.len(), 3);
+        assert!(page.codes.is_empty());
+        assert_eq!(page.rows[1].content, Content::Mermaid { text: 1 });
+        assert_eq!(&*page.texts[1].text, source);
+
+        // Selecting across the diagram copies its underlying Mermaid source.
+        let (start, end) = page.everything().unwrap();
+        assert_eq!(page.copy(start, end), format!("Before\n{source}\nAfter"));
+
+        // Editing the diagram splices only its row.
+        let edited = Page::parse("Before\n\n```mermaid\npie\n\"A\" : 1\n```\n\nAfter\n");
+        assert_eq!(
+            edited.rows_changed(&page),
+            Change {
+                same_above: 1,
+                same_below: 1,
+                before: 3,
+                after: 3,
+            }
+        );
+
+        // Agent prose (`parse_message`) keeps mermaid as a plain code block.
+        let msg_blocks = markdown_blocks::parse_message(&md);
+        assert!(msg_blocks.iter().any(|b| matches!(
+            b,
+            Block::Code { language, text } if language == "mermaid" && text == &source
+        )));
     }
 }

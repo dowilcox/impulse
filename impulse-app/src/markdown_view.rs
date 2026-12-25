@@ -50,6 +50,7 @@ use impulse_kit::markdown_page::{
     heading_size, At, Content, Marker, Page, PageSpan, Row, WrapKind, BODY, LINE_HEIGHT,
     PAGE_PADDING,
 };
+use impulse_kit::mermaid::MermaidTheme;
 
 use crate::editor_git::EditorGitAction;
 use crate::editor_tab::{EditorTab, EditorTabChanged};
@@ -71,6 +72,19 @@ pub(crate) struct MarkdownColors {
 }
 
 impl gpui_kit::Global for MarkdownColors {}
+
+/// The active theme's Mermaid diagram palette, updated alongside
+/// [`MarkdownColors`] whenever the theme changes.
+#[derive(Clone)]
+pub(crate) struct MermaidColors(pub Arc<MermaidTheme>);
+
+impl gpui_kit::Global for MermaidColors {}
+
+impl MermaidColors {
+    pub(crate) fn new(theme: &impulse_kit::theme::ResolvedTheme) -> Self {
+        MermaidColors(Arc::new(MermaidTheme::from_theme(theme)))
+    }
+}
 
 impl MarkdownColors {
     pub(crate) fn new(theme: &impulse_kit::theme::ResolvedTheme) -> Self {
@@ -181,10 +195,11 @@ fn local_link(folder: &Path, path: &Path) -> Option<PathBuf> {
     Some(found)
 }
 
-/// A preview's theme: the page's colors, and code's.
+/// A preview's theme: the page's colors, Mermaid palette, and code's.
 #[derive(Clone)]
 struct Look {
     colors: MarkdownColors,
+    mermaid: Arc<MermaidTheme>,
     /// highlight.js's colors: function names colored, except a shell's
     /// commands, which it leaves plain (the editor's colors).
     shell: Arc<HighlightTheme>,
@@ -198,6 +213,10 @@ impl Look {
                 .try_global::<MarkdownColors>()
                 .copied()
                 .unwrap_or_else(|| MarkdownColors::new(&impulse_kit::theme::get_theme(""))),
+            mermaid: cx
+                .try_global::<MermaidColors>()
+                .map(|m| m.0.clone())
+                .unwrap_or_else(|| Arc::new(MermaidTheme::default())),
             shell: gpui_kit::component::ActiveTheme::theme(cx)
                 .highlight_theme
                 .clone(),
@@ -384,6 +403,95 @@ type MixedStyle = (f32, bool, Option<Align>);
 
 /// The most paragraphs with inline code whose lines are kept.
 const MAX_MIXED: usize = 2000;
+/// Maximum cached rendered Mermaid diagrams per preview.
+const MAX_MERMAID_CACHE: usize = 64;
+
+type MermaidCacheKey = (Arc<str>, MermaidTheme);
+
+/// Cached outcome of rendering a Mermaid block off the main thread.
+#[derive(Clone)]
+pub(crate) enum MermaidEntry {
+    Ready {
+        image: Arc<Image>,
+        width: f32,
+        height: f32,
+    },
+    Failed(String),
+}
+
+/// Renders one Mermaid diagram source for `theme` (safe to run on a background
+/// thread). Verifies `svg_preview::fits_preview` before constructing the GPUI
+/// SVG image.
+pub(crate) fn render_mermaid_entry(source: &str, theme: &MermaidTheme) -> MermaidEntry {
+    match impulse_kit::mermaid::render(source, theme) {
+        Ok(rendered) => {
+            if !impulse_kit::svg_preview::fits_preview(&rendered.svg, 2.0) {
+                return MermaidEntry::Failed("diagram exceeds render size limit".into());
+            }
+            let image = Arc::new(Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                rendered.svg.into_bytes(),
+            ));
+            MermaidEntry::Ready {
+                image,
+                width: rendered.width,
+                height: rendered.height,
+            }
+        }
+        Err(err) => MermaidEntry::Failed(err.to_string()),
+    }
+}
+
+/// Bounded cache of rendered Mermaid diagrams keyed by `(source, theme)`.
+#[derive(Default)]
+pub(crate) struct MermaidCache {
+    entries: HashMap<MermaidCacheKey, MermaidEntry>,
+    order: std::collections::VecDeque<MermaidCacheKey>,
+}
+
+impl MermaidCache {
+    pub(crate) fn get(&self, source: &Arc<str>, theme: &MermaidTheme) -> Option<&MermaidEntry> {
+        self.entries.get(&(source.clone(), theme.clone()))
+    }
+
+    pub(crate) fn contains(&self, source: &Arc<str>, theme: &MermaidTheme) -> bool {
+        self.entries.contains_key(&(source.clone(), theme.clone()))
+    }
+
+    /// Inserts `entry` for `(source, theme)`, returning any evicted GPUI
+    /// [`Image`] assets so the caller can release them from GPUI's cache.
+    pub(crate) fn insert(
+        &mut self,
+        source: Arc<str>,
+        theme: MermaidTheme,
+        entry: MermaidEntry,
+    ) -> Vec<Arc<Image>> {
+        let mut evicted = Vec::new();
+        let key = (source, theme);
+        if let Some(old) = self.entries.insert(key.clone(), entry) {
+            if let MermaidEntry::Ready { image, .. } = old {
+                evicted.push(image);
+            }
+            return evicted;
+        }
+        self.order.push_back(key);
+        while self.entries.len() > MAX_MERMAID_CACHE {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(MermaidEntry::Ready { image, .. }) = self.entries.remove(&oldest) {
+                    evicted.push(image);
+                }
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// The rendered preview of a Markdown or SVG file, kept by its
 /// [`EditorTab`] and drawn in its place or beside it.
@@ -415,6 +523,15 @@ pub(crate) struct MarkdownPreview {
     /// The code blocks' sideways scrolls and widest lines, by code block.
     code_scrolls: HashMap<usize, ScrollHandle>,
     code_widths: HashMap<usize, Pixels>,
+    /// Cached Mermaid SVG renders keyed by `(source, theme)`.
+    mermaid_cache: MermaidCache,
+    /// Mermaid blocks toggled to show raw source instead of the rendered SVG,
+    /// keyed by `Page::texts` index.
+    mermaid_source_open: HashSet<usize>,
+    /// Sideways scroll handles and measured widest lines for Mermaid
+    /// source/fallback blocks, by text index.
+    mermaid_scrolls: HashMap<usize, ScrollHandle>,
+    mermaid_widths: HashMap<usize, Pixels>,
     /// The images drawn, by link: the file each leads to, and when that was
     /// looked up.
     images: HashMap<String, (Instant, Option<PathBuf>)>,
@@ -439,6 +556,7 @@ pub(crate) struct MarkdownPreview {
     pressed: Option<(String, Point<Pixels>)>,
     _sizes: Option<Task<()>>,
     _highlight: Option<Task<()>>,
+    _mermaid: Option<Task<()>>,
     _changes: Subscription,
     #[cfg(debug_assertions)]
     renders: usize,
@@ -512,6 +630,10 @@ impl MarkdownPreview {
             mixed: HashMap::new(),
             code_scrolls: HashMap::new(),
             code_widths: HashMap::new(),
+            mermaid_cache: MermaidCache::default(),
+            mermaid_source_open: HashSet::new(),
+            mermaid_scrolls: HashMap::new(),
+            mermaid_widths: HashMap::new(),
             images: HashMap::new(),
             image_files: HashMap::new(),
             images_changed: HashSet::new(),
@@ -529,6 +651,7 @@ impl MarkdownPreview {
             last_edit: Instant::now(),
             _sizes: None,
             _highlight: None,
+            _mermaid: None,
             _changes: changes,
             #[cfg(debug_assertions)]
             renders: 0,
@@ -731,7 +854,16 @@ impl MarkdownPreview {
             .into_iter()
             .filter_map(|(text, mixed)| Some((texts.moved(text)?, mixed)))
             .collect();
+        self.mermaid_source_open = std::mem::take(&mut self.mermaid_source_open)
+            .into_iter()
+            .filter_map(|text| texts.moved(text))
+            .collect();
+        self.mermaid_scrolls = std::mem::take(&mut self.mermaid_scrolls)
+            .into_iter()
+            .filter_map(|(text, scroll)| Some((texts.moved(text)?, scroll)))
+            .collect();
         self.code_widths.clear();
+        self.mermaid_widths.clear();
         let code_of = |text: usize| {
             let codes = &self.page.codes;
             codes.binary_search_by_key(&text, |code| code.text).ok()
@@ -761,6 +893,7 @@ impl MarkdownPreview {
         self.select(selection, cx);
         self.highlight_rest(cx);
         self.measure_images(cx);
+        self.render_mermaid(cx);
         cx.notify();
     }
 
@@ -919,10 +1052,87 @@ impl MarkdownPreview {
         }));
     }
 
+    /// Renders any Mermaid blocks not yet cached for the current theme on a
+    /// background thread, prioritizing diagrams on screen and below first.
+    fn render_mermaid(&mut self, cx: &mut Context<Self>) {
+        let from = self.list.logical_scroll_top().item_ix;
+        let theme = (*self.look.mermaid).clone();
+        let rows_len = self.page.rows.len();
+        let split = from.min(rows_len);
+        let mut seen = HashSet::new();
+        let wanted: Vec<Arc<str>> = self.page.rows[split..]
+            .iter()
+            .chain(&self.page.rows[..split])
+            .filter_map(|row| match row.content {
+                Content::Mermaid { text } => Some(self.page.texts[text].text.clone()),
+                _ => None,
+            })
+            .filter(|source| {
+                seen.insert(source.clone()) && !self.mermaid_cache.contains(source, &theme)
+            })
+            .collect();
+        if wanted.is_empty() {
+            self._mermaid = None;
+            return;
+        }
+        let (sender, receiver) = async_channel::unbounded();
+        let theme_for_bg = theme.clone();
+        let work = cx.background_spawn(async move {
+            let mut batch = Vec::new();
+            let mut shown = Instant::now();
+            for source in wanted {
+                let entry = render_mermaid_entry(&source, &theme_for_bg);
+                batch.push((source, entry));
+                if shown.elapsed() >= HIGHLIGHT_BATCH {
+                    if sender.send(std::mem::take(&mut batch)).await.is_err() {
+                        return;
+                    }
+                    shown = Instant::now();
+                }
+            }
+            if !batch.is_empty() {
+                let _ = sender.send(batch).await;
+            }
+        });
+        self._mermaid = Some(cx.spawn(async move |preview, cx| {
+            while let Ok(done) = receiver.recv().await {
+                let theme = theme.clone();
+                let updated = preview.update(cx, |preview, cx| {
+                    for (source, entry) in done {
+                        let evicted =
+                            preview
+                                .mermaid_cache
+                                .insert(source.clone(), theme.clone(), entry);
+                        for img in evicted {
+                            img.remove_asset(cx);
+                        }
+                        preview.remeasure_mermaid(&source);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+            drop(work);
+        }));
+    }
+
+    fn remeasure_mermaid(&self, source: &str) {
+        for (index, row) in self.page.rows.iter().enumerate() {
+            if let Content::Mermaid { text } = row.content {
+                if &*self.page.texts[text].text == source {
+                    self.list.remeasure_items(index..index + 1);
+                }
+            }
+        }
+    }
+
     /// Follows the theme: everything's drawn anew when it changes.
     fn refresh_look(&mut self, cx: &mut Context<Self>) {
         let look = Look::now(cx);
         let same_code = look.colors_code_as(&self.look);
+        let same_mermaid = look.mermaid == self.look.mermaid;
         if look.colors != self.look.colors {
             self.mixed.clear();
         }
@@ -930,6 +1140,9 @@ impl MarkdownPreview {
         if !same_code {
             self.colors.iter_mut().for_each(|colors| *colors = None);
             self.highlight_rest(cx);
+        }
+        if !same_mermaid {
+            self.render_mermaid(cx);
         }
     }
 
@@ -1337,6 +1550,7 @@ impl MarkdownPreview {
                 window,
                 cx,
             ),
+            Content::Mermaid { text } => self.mermaid_block(page, index, *text, window, cx),
             Content::TableRow {
                 aligns,
                 cells,
@@ -1604,6 +1818,175 @@ impl MarkdownPreview {
                 .size_full(),
             )
             .child("\u{25b6} Run")
+    }
+
+    /// A fenced `mermaid` block: draws the cached theme-aware SVG with a
+    /// subtle Source toggle, or falls back cleanly to the fenced source code
+    /// while rendering, when toggled, or if parsing fails.
+    fn mermaid_block(
+        &mut self,
+        page: &Arc<Page>,
+        row: usize,
+        text: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let c = self.look.colors;
+        let source = &page.texts[text].text;
+        let show_source = self.mermaid_source_open.contains(&text);
+        let cached = self.mermaid_cache.get(source, &self.look.mermaid).cloned();
+
+        if let (
+            false,
+            Some(MermaidEntry::Ready {
+                image,
+                width,
+                height,
+            }),
+        ) = (show_source, &cached)
+        {
+            let width = *width;
+            let height = *height;
+            return div()
+                .relative()
+                .p(px(14.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c.border)
+                .bg(c.bg)
+                .flex()
+                .justify_center()
+                .child(
+                    gpui_kit::img(image.clone())
+                        .max_w_full()
+                        .w(px(width))
+                        .h(px(height))
+                        .aspect_ratio(width / height.max(1.0))
+                        .object_fit(gpui_kit::ObjectFit::ScaleDown),
+                )
+                .child(self.mermaid_toggle_button(row, text, "Source", cx))
+                .into_any_element();
+        }
+
+        // Fallback or Source view: selectable monospace code block.
+        let runs = code_runs(0..source.len(), None, c.fg);
+        let lines = PageText::plain(
+            text,
+            0,
+            SharedString::new(source.as_ref()),
+            runs,
+            &self.screen,
+        )
+        .selected(self.selected_in(page, text), selection_color(cx));
+
+        let width = *self.mermaid_widths.entry(text).or_insert_with(|| {
+            let widest_line = source
+                .split('\n')
+                .max_by_key(|line| line.len())
+                .unwrap_or("");
+            let line = SharedString::new(widest_line);
+            let runs = code_runs(0..line.len(), None, c.fg);
+            let shaped = window.text_system().shape_line(line, px(CODE), &runs, None);
+            shaped.width().ceil()
+        });
+        let scroll = self.mermaid_scrolls.entry(text).or_default().clone();
+
+        let toggle_ready = matches!(cached, Some(MermaidEntry::Ready { .. }));
+        let failure_note = match &cached {
+            Some(MermaidEntry::Failed(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+
+        div()
+            .relative()
+            .px(px(16.))
+            .py(px(14.))
+            .when(toggle_ready, |d| d.pr(px(82.)))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c.border)
+            .bg(c.code_bg)
+            .font_family(MONO)
+            .text_size(px(CODE))
+            .line_height(px(BODY * LINE_HEIGHT))
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id(("md-mermaid-code", row))
+                            .whitespace_nowrap()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&scroll)
+                            .child(div().w(width).min_w_full().child(lines)),
+                    )
+                    .horizontal_scrollbar(&scroll),
+            )
+            .when(toggle_ready, |d| {
+                d.child(self.mermaid_toggle_button(row, text, "Diagram", cx))
+            })
+            .when_some(failure_note, |d, note| {
+                d.child(
+                    div()
+                        .mt(px(8.))
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(c.border)
+                        .font_family(crate::workbench::UI_FONT)
+                        .text_size(px(11.5))
+                        .line_height(relative(1.3))
+                        .text_color(c.quote)
+                        .child(format!("Mermaid preview unavailable ({note})")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Subtle toggle button on a rendered Mermaid diagram (or its Source view).
+    fn mermaid_toggle_button(
+        &self,
+        row: usize,
+        text: usize,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let c = self.look.colors;
+        let screen = self.screen.clone();
+        div()
+            .id(("md-mermaid-toggle", row))
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(c.fg.opacity(0.35))
+            .bg(c.bg.opacity(0.85))
+            .font_family(crate::workbench::UI_FONT)
+            .text_size(px(11.5))
+            .line_height(relative(1.3))
+            .text_color(c.fg)
+            .opacity(0.65)
+            .hover(|s| s.opacity(1.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |preview, _, _, cx| {
+                if !preview.mermaid_source_open.remove(&text) {
+                    preview.mermaid_source_open.insert(text);
+                }
+                preview.list.remeasure_items(row..row + 1);
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, _, _| screen.buttons.borrow_mut().push(bounds),
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(label)
     }
 
     /// The SVG drawn centered and scaled down to fit.
@@ -2273,5 +2656,46 @@ mod tests {
         assert_eq!(file("notes.txt", b"not an image"), None);
         assert_eq!(file("empty.png", b""), None);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn mermaid_cache_keys_by_source_and_theme_and_evicts_past_limit() {
+        let dark =
+            MermaidTheme::from_theme(&impulse_kit::theme::builtin_theme("tokyo-night").unwrap());
+        let light = MermaidTheme::from_theme(
+            &impulse_kit::theme::builtin_theme("catppuccin-latte").unwrap(),
+        );
+        let src: Arc<str> = "flowchart LR\nA[Build] --> B[Test]".into();
+
+        let dark_entry = render_mermaid_entry(&src, &dark);
+        let light_entry = render_mermaid_entry(&src, &light);
+        assert!(matches!(dark_entry, MermaidEntry::Ready { .. }));
+        assert!(matches!(light_entry, MermaidEntry::Ready { .. }));
+
+        // Invalid diagram falls back to Failed without panicking.
+        let failed = render_mermaid_entry("unknownDiagram\nx -> y", &dark);
+        assert!(matches!(failed, MermaidEntry::Failed(_)));
+
+        let mut cache = MermaidCache::default();
+        assert!(cache
+            .insert(src.clone(), dark.clone(), dark_entry)
+            .is_empty());
+        assert!(cache.contains(&src, &dark));
+        assert!(!cache.contains(&src, &light));
+
+        assert!(cache
+            .insert(src.clone(), light.clone(), light_entry)
+            .is_empty());
+        assert_eq!(cache.len(), 2);
+
+        // Filling past MAX_MERMAID_CACHE evicts oldest entries and returns their images.
+        let mut evicted_count = 0usize;
+        for i in 0..MAX_MERMAID_CACHE {
+            let s: Arc<str> = format!("flowchart TD\nA{i} --> B{i}").into();
+            let entry = render_mermaid_entry(&s, &dark);
+            evicted_count += cache.insert(s, dark.clone(), entry).len();
+        }
+        assert_eq!(cache.len(), MAX_MERMAID_CACHE);
+        assert!(evicted_count >= 2);
     }
 }

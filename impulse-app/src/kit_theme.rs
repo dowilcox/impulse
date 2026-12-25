@@ -349,6 +349,7 @@ pub fn apply(theme: &ResolvedTheme, p: &ChromePalette, settings: &Settings, cx: 
     // Review colors code as highlight.js does, function names included.
     cx.set_global(ReviewHighlight(review_highlight));
     cx.set_global(crate::markdown_view::MarkdownColors::new(theme));
+    cx.set_global(crate::markdown_view::MermaidColors::new(theme));
     cx.set_global(EditorBackdrop {
         background: hsla(Rgba::from_hex(&theme.bg)),
         current_line: settings
