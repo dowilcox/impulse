@@ -1,59 +1,63 @@
-//! Live Inter-Agent Activity "Mission Control" tab (`Surface::AgentActivity`):
-//! displays urgent items needing user input (`PendingRequest`, `FinishReady`,
-//! `AgentState::NeedsInput`, held `WaitingOnDraft` messages), hierarchical
-//! multi-repository fleet topology (`Repository → Coordinator → Child Tasks`),
-//! active `WaitGraph` edges, running & finished subagents (with inline report
-//! inspection and worktree launch), and live + hydrated (`SavedReply`)
-//! inter-agent messages.
+//! Agent Activity: what every agent of the window does and what needs the
+//! user, in one tree, with the selected row in full beside it. The window
+//! has one, shown over the tab (`place.rs`) or kept in a split or tab. The
+//! titlebar's Agents menu is the same list, shorter and without the detail.
 //!
-//! GPU & cache design:
-//! - `ActivityRow` variants contain ZERO positional `idx: usize` fields so
-//!   prepending new messages or subagents leaves historical rows equal under
-//!   `PartialEq` and preserves their measured heights in `ListState`.
-//! - `diff_hunks` applies multi-hunk `ListState::splice` calls back-to-front so
-//!   distant relative-age rollovers never unmeasure unchanged rows in between.
-//! - Finished subagents display frozen run durations (`"Ran 12s"`) and never
-//!   schedule 1 Hz timer ticks.
-//! - `ActivityCache` reuses `ActivitySnapshot` (`Mailbox` messages + waits)
-//!   across 20 Hz `SUBAGENT_ACTIVITY_REV` tool updates.
-//! - `ActivityContent` is wrapped in `kept(&self.content)` while BOTH the
-//!   75 ms working spinner (`ActivityRings`) and the 60–144 FPS fading
-//!   scrollbar (`ActivityScrollbar`) render in lightweight sibling overlay
-//!   entities so neither animation ever busts `ActivityContent`'s GPU cache!
+//! `snapshot` reads the window into plain `Facts`, `rows` makes the rows
+//! and their actions of them, `render` draws the list and the bars, and
+//! `detail` what's beside it.
+//!
+//! What keeps drawing cheap:
+//! - Everything is read outside `render`, so no terminal or store is
+//!   something the view depends on, and only when `agent_messages` says
+//!   something changed (bursts are read once) or an age shown turns.
+//! - `diff_hunks` splices only the rows that changed into the list; no row
+//!   knows its position, so one added above leaves the others as they are.
+//! - The list, the bars and the detail are views kept as drawn. The working
+//!   rings (`ActivityRings`) and the fading scrollbar (`ActivityScrollbar`)
+//!   are painted beside them, so turning and fading draw none of it again.
 
+mod detail;
 mod model;
+mod overlaps;
+mod place;
 mod render;
+mod rows;
 mod snapshot;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures::FutureExt as _;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, App, Bounds, ContentMask, Context, Entity, EntityId,
-    FocusHandle, FontWeight, KeyDownEvent, ListState, Pixels, Point, ScrollHandle, Size,
+    canvas, div, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, ContentMask, Context,
+    Entity, EntityId, FocusHandle, KeyDownEvent, ListState, Pixels, Point, Role, Size,
     StyleRefinement, Subscription, Task, WeakEntity, Window,
 };
-use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
-use impulse_kit::git::task_overlap::Pair;
-use impulse_kit::git::task_registry;
+use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
 
-use self::model::{next_age_tick, ActivityFilter, ActivityRow, RowKey};
-use self::render::{ActivityContent, HEADER_HEIGHT};
-use self::snapshot::{build_snapshot_state, ActivityCache, ViewUiState};
+use self::detail::{ActivityDetail, DetailData};
+use self::model::next_age_tick;
+use self::render::{
+    act_for_key, ActivityBar, ActivityContent, BarKind, BarState, FOOTER_HEIGHT, HEADER_HEIGHT,
+};
+use self::rows::{
+    is_finished, list, Act, AgentEntry, Facts, ListUi, Mode, RepoScope, Row, SectionKey,
+};
+use self::snapshot::ActivityCache;
 use crate::agent_composer::{AgentComposer, ComposerEvent};
 use crate::agent_messages;
-use crate::tasks;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::parts::kept;
-use crate::workbench_chrome::{chrome_button, hsla, icon, paint_ring_in, ButtonKind};
+use crate::workbench_chrome::{hsla, icon, icon_button, paint_ring_in};
 use crate::workspace::Surface;
+
+pub(crate) use self::place::{ActivityPlace, Pin};
+pub(crate) use self::rows::RowKey;
 
 /// Short coalescing window so bursts of parallel subagent hook events collapse
 /// into a single snapshot rebuild and repaint.
@@ -146,19 +150,18 @@ impl ScrollbarHandle for SharedListScroll {
     }
 }
 
-/// Lightweight sibling overlay entity hosting `.vertical_scrollbar` outside
-/// `kept(&self.content)`.
+/// The list's scrollbar, beside the kept list.
 pub(crate) struct ActivityScrollbar {
     handle: SharedListScroll,
 }
 
 impl Render for ActivityScrollbar {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // Plain `div()` (no `.id(...)`) so no hitbox covers the list cards beneath;
-        // only `Scrollbar` itself registers a hitbox on the narrow track edge.
+        // Without an id it has no hitbox over the rows; only the bar's own
+        // narrow edge does.
         div()
             .absolute()
-            .top(px(HEADER_HEIGHT))
+            .top_0()
             .left_0()
             .right_0()
             .bottom_0()
@@ -166,14 +169,31 @@ impl Render for ActivityScrollbar {
     }
 }
 
-/// Inline docked composer session for steering any live agent directly from
-/// Mission Control without yanking focus to its terminal tab.
-struct SteerSession {
+/// Narrower than this, the detail takes the list's place.
+const WIDE: f32 = 760.;
+
+/// A key that acts, pressed this soon after the selection moved by itself,
+/// was meant for the row that was there.
+const SETTLE: Duration = Duration::from_millis(400);
+
+/// Where a view is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Over the window's content.
+    Full,
+    /// In a pane.
+    Pinned,
+    /// The titlebar's menu.
+    Menu,
+}
+
+/// Writing a message to an agent, under the list and the detail.
+struct Writing {
     terminal: WeakEntity<TerminalView>,
-    terminal_id: EntityId,
-    target_label: String,
+    to: String,
     composer: Entity<AgentComposer>,
-    focus_pending: bool,
+    /// It wasn't sent, as the agent waits for an answer.
+    refused: bool,
     _subscription: Subscription,
 }
 
@@ -182,697 +202,1099 @@ pub struct AgentActivityView {
     pub(crate) focus: FocusHandle,
     workbench: WeakEntity<Workbench>,
     view_id: EntityId,
+    mode: Mode,
+    placement: Placement,
     content: Entity<ActivityContent>,
+    header: Entity<ActivityBar>,
+    footer: Entity<ActivityBar>,
+    detail: Entity<ActivityDetail>,
     scrollbar: Entity<ActivityScrollbar>,
     rings: Entity<ActivityRings>,
     scroll_dirty: Rc<Cell<bool>>,
     scroll_dragging: Rc<Cell<bool>>,
     cache: ActivityCache,
-    ui: ViewUiState,
-    actionable: Vec<(usize, RowKey)>,
-    steer: Option<SteerSession>,
+    facts: Facts,
+    ui: ListUi,
+    /// The detail has the keyboard's arrows; in a narrow view it's shown
+    /// instead of the list.
+    in_detail: bool,
+    /// The view's width, as last laid out.
+    width: Rc<Cell<f32>>,
+    /// Where its controls at the top end, for the toasts to stay below.
+    header_bottom: Rc<Cell<f32>>,
+    detail_bottom: Rc<Cell<f32>>,
+    /// The selection moved without the user.
+    moved_at: Option<Instant>,
+    writing: Option<Writing>,
     last_revision: (u64, u64),
     has_spinners: bool,
-    running_subagent_instants: Vec<Instant>,
-    bucketed_instants: Vec<Instant>,
-    bucketed_systems: Vec<SystemTime>,
+    running: Vec<Instant>,
+    ages: Vec<Instant>,
+    message_ages: Vec<SystemTime>,
     dirty: bool,
     was_visible: bool,
     wake_tx: async_channel::Sender<()>,
     _refresh: Option<Task<()>>,
     spinner: Option<Task<()>>,
+    _focus_out: Option<Subscription>,
 }
 
 impl AgentActivityView {
-    pub fn new(
+    pub(crate) fn new(
         palette: ChromePalette,
         workbench: WeakEntity<Workbench>,
+        mode: Mode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let rings_buf: Rings = Default::default();
         let list = ActivityContent::new_list_state();
         let scroll_dirty = Rc::new(Cell::new(false));
         let scroll_dragging = Rc::new(Cell::new(false));
-
-        let shared_scroll = SharedListScroll {
+        let handle = SharedListScroll {
             list: list.clone(),
             scroll_dirty: scroll_dirty.clone(),
             dragging: scroll_dragging.clone(),
         };
-        let scrollbar = cx.new(|_| ActivityScrollbar {
-            handle: shared_scroll,
+        let scrollbar = cx.new(|_| ActivityScrollbar { handle });
+        // The wheel scrolls inside the list: the bar beside it follows.
+        let bar = scrollbar.downgrade();
+        list.set_scroll_handler(move |_, _, cx| {
+            let _ = bar.update(cx, |_, cx| cx.notify());
         });
 
-        // Two-way sync (1/2): wheel scrolling inside `List` wakes the sibling
-        // `ActivityScrollbar` during input dispatch (`DrawPhase::None`).
-        {
-            let sb_weak = scrollbar.downgrade();
-            list.set_scroll_handler(move |_, _, cx| {
-                let _ = sb_weak.update(cx, |_, cx| cx.notify());
-            });
-        }
-
-        let host_weak = cx.weak_entity();
-        let sb_weak = scrollbar.downgrade();
+        let host = cx.weak_entity();
         let content = cx.new(|_| {
             ActivityContent::new(
                 palette.clone(),
-                workbench.clone(),
-                host_weak,
-                sb_weak,
+                host.clone(),
+                scrollbar.downgrade(),
+                mode,
                 list,
                 rings_buf.clone(),
             )
         });
+        let placement = match mode {
+            Mode::Full => Placement::Full,
+            Mode::Menu => Placement::Menu,
+        };
+        let state = BarState {
+            counts: Default::default(),
+            scope: RepoScope::All,
+            repositories: 0,
+            current_repo: None,
+            hidden_messages: 0,
+            show_hidden: false,
+            placement,
+            shortcut: String::new(),
+        };
+        let bar = |kind| ActivityBar {
+            kind,
+            state: state.clone(),
+            palette: palette.clone(),
+            host: host.clone(),
+        };
+        let header = cx.new(|_| bar(BarKind::Header));
+        let footer = cx.new(|_| bar(BarKind::Footer));
+        let detail_bottom = Rc::new(Cell::new(0.));
+        let detail = cx.new(|cx| {
+            ActivityDetail::new(palette.clone(), host.clone(), detail_bottom.clone(), cx)
+        });
         let rings = cx.new(|_| ActivityRings { rings: rings_buf });
         let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let focus = cx.focus_handle();
+        // A menu goes away with the keyboard.
+        let focus_out = (mode == Mode::Menu).then(|| {
+            cx.on_focus_out(&focus, window, |view, _, window, cx| {
+                view.with_workbench(window, cx, |w, window, cx| {
+                    w.close_agents_menu(false, window, cx)
+                });
+            })
+        });
 
         let mut view = Self {
             palette,
-            focus: cx.focus_handle(),
+            focus,
             workbench,
             view_id: cx.entity_id(),
+            mode,
+            placement,
             content,
+            header,
+            footer,
+            detail,
             scrollbar,
             rings,
             scroll_dirty,
             scroll_dragging,
             cache: ActivityCache::default(),
-            ui: ViewUiState::default(),
-            actionable: Vec::new(),
-            steer: None,
+            facts: Facts::default(),
+            ui: ListUi::default(),
+            in_detail: false,
+            width: Rc::new(Cell::new(0.)),
+            header_bottom: Rc::new(Cell::new(0.)),
+            detail_bottom,
+            moved_at: None,
+            writing: None,
             last_revision: (0, 0),
             has_spinners: false,
-            running_subagent_instants: Vec::new(),
-            bucketed_instants: Vec::new(),
-            bucketed_systems: Vec::new(),
+            running: Vec::new(),
+            ages: Vec::new(),
+            message_ages: Vec::new(),
             dirty: true,
             was_visible: true,
             wake_tx,
             _refresh: None,
             spinner: None,
+            _focus_out: focus_out,
         };
         view.start_refresh(wake_rx, cx);
-        // Populate the initial snapshot right after `show_agent_activity`
-        // releases its mutable borrow of `Workbench`, before the first frame.
-        let this = cx.entity();
-        gpui_kit::App::defer(cx, move |cx| {
-            this.update(cx, |view, cx| {
-                view.refresh_now(cx);
-                let _ = view.wake_tx.try_send(());
-            });
-        });
         view
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(steer) = &self.steer {
-            let handle = steer
+        let handle = match &self.writing {
+            Some(writing) => writing
                 .composer
                 .read(cx)
                 .editor
                 .read(cx)
                 .focus_handle()
-                .clone();
-            window.focus(&handle, cx);
-        } else {
-            window.focus(&self.focus, cx);
+                .clone(),
+            None => self.focus.clone(),
+        };
+        window.focus(&handle, cx);
+    }
+
+    /// The keyboard back to the list.
+    pub(crate) fn focus_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_placement(&mut self, placement: Placement, cx: &mut Context<Self>) {
+        if self.placement != placement {
+            self.placement = placement;
+            self.show_bars(cx);
+            cx.notify();
         }
     }
 
-    /// Whether this Agent Activity view is currently visible in the active tab
-    /// (including as one pane of a split, unless another pane is zoomed).
-    fn is_visible(&self, cx: &App) -> bool {
-        let Some(workbench) = self.workbench.upgrade() else {
-            return false;
-        };
-        let workbench = workbench.read(cx);
-        let Some(tab) = workbench.workspace().active_tab() else {
-            return false;
-        };
-        let is_me = |surface: &Surface| matches!(surface, Surface::AgentActivity(v) if v.entity_id() == self.view_id);
-        if let Some(zoomed) = tab.zoomed {
-            tab.panes.get(&zoomed).is_some_and(is_me)
-        } else {
-            tab.panes.values().any(is_me)
-        }
+    /// On screen: over the window's content, in the active tab, or as the
+    /// open menu.
+    pub(crate) fn is_visible(&self, cx: &App) -> bool {
+        self.workbench
+            .upgrade()
+            .is_some_and(|w| w.read(cx).shows_activity(self.view_id))
     }
 
     fn should_spin(&self, window: &Window) -> bool {
         self.has_spinners && window.is_window_active() && !crate::display_options::reduce_motion()
     }
 
-    /// Rebuild the cached snapshot and splice only changed hunks into the
-    /// virtualized list. Runs outside `render()` so reading terminals never
-    /// registers them in GPUI's `accessed_entities`.
-    pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
-        self.dirty = false;
-        self.was_visible = true;
-        self.ui.steering_terminal = self.steer.as_ref().map(|s| s.terminal_id);
+    fn is_wide(&self) -> bool {
+        self.width.get() >= WIDE
+    }
 
-        let mut state = build_snapshot_state(&self.workbench, &mut self.cache, &self.ui, cx);
+    /// The detail is on show: beside the list, or in its place.
+    fn shows_detail(&self, cx: &App) -> bool {
+        self.mode == Mode::Full
+            && self.ui.selected.as_ref().is_some_and(RowKey::has_detail)
+            && (self.is_wide() || self.in_detail)
+            && !matches!(self.content.read(cx).rows.first(), Some(Row::Empty) | None)
+    }
 
-        // If the previously selected row vanished (e.g. request approved), clamp
-        // selection to the nearest surviving actionable row.
-        if let Some(sel) = &self.ui.selected {
-            if !state.actionable.iter().any(|(_, k)| k == sel) {
-                self.ui.selected = state.actionable.first().map(|(_, k)| k.clone());
-                state = build_snapshot_state(&self.workbench, &mut self.cache, &self.ui, cx);
+    /// Where its controls at the top end, in the window.
+    pub(crate) fn controls_bottom(&self, cx: &App) -> f32 {
+        let detail = if self.shows_detail(cx) {
+            self.detail_bottom.get()
+        } else {
+            0.
+        };
+        self.header_bottom.get().max(detail)
+    }
+
+    /// Whether the row of `key` can be seen now: a toast about it would say
+    /// it twice.
+    pub(crate) fn shows_row(&self, key: &RowKey, cx: &App) -> bool {
+        if !self.is_wide() && self.shows_detail(cx) {
+            return self.ui.selected.as_ref() == Some(key);
+        }
+        let content = self.content.read(cx);
+        let index = content
+            .rows
+            .iter()
+            .position(|row| row.key().as_ref() == Some(key));
+        index.is_some_and(|index| content.is_on_show(index))
+    }
+
+    /// The toasts about rows on show said it already.
+    fn quiet_toasts(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let requests = self.facts.requests.iter().map(|r| RowKey::Request(r.id));
+        let finishes = self.facts.finishes.iter().map(|f| RowKey::Finish(f.view));
+        for key in requests.chain(finishes) {
+            if self.shows_row(&key, cx) {
+                crate::toasts::dismiss_about(&key, window, cx);
             }
         }
+    }
 
-        let spinners_changed = self.has_spinners != state.has_spinners;
-        self.last_revision = state.revision;
-        self.has_spinners = state.has_spinners;
-        self.running_subagent_instants = state.running_subagent_instants;
-        self.bucketed_instants = state.bucketed_instants;
-        self.bucketed_systems = state.bucketed_systems;
-        self.actionable = state.actionable;
+    pub(crate) fn menu_height(&self, cx: &App) -> f32 {
+        HEADER_HEIGHT + FOOTER_HEIGHT + self.content.read(cx).height()
+    }
 
-        let filter = self.ui.filter;
-        let repo_scope = self.ui.repo_scope;
-        self.content.update(cx, |content, cx| {
-            content.apply_update(state.counts, filter, repo_scope, state.rows, cx);
-        });
-        if spinners_changed {
+    // MARK: Reading
+
+    /// Read the window again and show it. Not while the workbench is being
+    /// changed: it's read here.
+    pub(crate) fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        let Some(workbench) = self.workbench.upgrade() else {
+            return;
+        };
+        self.dirty = false;
+        self.was_visible = true;
+        self.last_revision = agent_messages::activity_view_revision();
+        self.facts = snapshot::read(workbench.read(cx), &mut self.cache, cx);
+        self.relist(cx);
+    }
+
+    /// The rows again, of what was last read.
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        let make = |view: &Self| {
+            list(
+                &view.facts,
+                &view.ui,
+                view.mode,
+                Instant::now(),
+                SystemTime::now(),
+            )
+        };
+        let mut listing = make(self);
+        if let Some(next) = self.next_selection(&listing.rows, cx) {
+            if self.ui.selected.is_some() {
+                self.moved_at = Some(Instant::now());
+            }
+            self.ui.selected = next;
+            listing = make(self);
+        }
+        let spinners_changed = self.has_spinners != listing.spins;
+        self.has_spinners = listing.spins;
+        self.running = listing.running;
+        self.ages = listing.ages;
+        self.message_ages = listing.message_ages;
+        let height = self.content.read(cx).height();
+        self.content
+            .update(cx, |content, cx| content.apply(listing.rows, cx));
+        self.show_bars(cx);
+        self.show_detail(cx);
+        let resized = self.mode == Mode::Menu && height != self.content.read(cx).height();
+        if spinners_changed || resized {
             cx.notify();
         }
     }
 
-    // MARK: Interactive header, card,steer & dialog actions
-
-    pub(crate) fn click_filter(&mut self, target: ActivityFilter, cx: &mut Context<Self>) {
-        let next = self.ui.filter.toggle(target);
-        if self.ui.filter != next {
-            self.ui.filter = next;
-            self.refresh_now(cx);
+    /// What to select when the selected row is gone, or none was: the row
+    /// that took its place, at first the first one.
+    fn next_selection(&self, rows: &[Row], cx: &App) -> Option<Option<RowKey>> {
+        let there = |key: &RowKey| rows.iter().any(|r| r.key().as_ref() == Some(key));
+        let selected = self.ui.selected.as_ref();
+        if selected.is_some_and(there) {
+            return None;
         }
+        let was = selected.and_then(|key| {
+            let before = &self.content.read(cx).rows;
+            before.iter().position(|r| r.key().as_ref() == Some(key))
+        });
+        let next = selection_after(rows, was);
+        (next.as_ref() != selected).then_some(next)
     }
 
-    pub(crate) fn toggle_repo_scope(&mut self, cx: &mut Context<Self>) {
-        self.ui.repo_scope = self.ui.repo_scope.toggle();
-        self.refresh_now(cx);
+    fn show_bars(&mut self, cx: &mut Context<Self>) {
+        let state = BarState {
+            counts: self.facts.counts(),
+            scope: self.ui.scope,
+            repositories: self.facts.repositories,
+            current_repo: self.facts.current_repo_name.clone(),
+            hidden_messages: self.facts.hidden_messages(),
+            show_hidden: self.ui.show_hidden,
+            placement: self.placement,
+            shortcut: place::activity_shortcut(cx),
+        };
+        ActivityBar::show(&self.header, &state, cx);
+        ActivityBar::show(&self.footer, &state, cx);
     }
 
-    pub(crate) fn toggle_section(&mut self, section: model::SectionKind, cx: &mut Context<Self>) {
-        if !self.ui.collapsed_sections.remove(&section) {
-            self.ui.collapsed_sections.insert(section);
+    fn row(&self, key: &RowKey, cx: &App) -> Option<Row> {
+        let rows = &self.content.read(cx).rows;
+        rows.iter()
+            .find(|row| row.key().as_ref() == Some(key))
+            .cloned()
+    }
+
+    fn selected_row(&self, cx: &App) -> Option<Row> {
+        self.row(self.ui.selected.as_ref()?, cx)
+    }
+
+    fn show_detail(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Menu {
+            return;
         }
-        self.refresh_now(cx);
+        let row = self.selected_row(cx);
+        let terminal = row.as_ref().and_then(detail::terminal_of);
+        let agent = terminal.and_then(|t| self.facts.agent(t)).cloned();
+        let data = DetailData {
+            subagents: self
+                .facts
+                .subagents
+                .iter()
+                .filter(|s| Some(s.parent) == terminal)
+                .cloned()
+                .collect(),
+            messages: agent.as_ref().map_or_else(Vec::new, |agent| {
+                self.facts
+                    .messages_with(agent)
+                    .filter(|m| self.ui.show_hidden || !m.hidden)
+                    .take(5)
+                    .cloned()
+                    .collect()
+            }),
+            row,
+            agent,
+        };
+        let terminal = terminal.and_then(|id| self.terminal(id, cx));
+        self.detail
+            .update(cx, |detail, cx| detail.show(data, terminal, cx));
     }
 
-    pub(crate) fn toggle_message_expand(&mut self, key: String, cx: &mut Context<Self>) {
-        self.ui.selected = Some(RowKey::Message(key.clone()));
-        if !self.ui.expanded_messages.remove(&key) {
-            self.ui.expanded_messages.insert(key);
-        }
-        self.refresh_now(cx);
+    fn terminal(&self, id: EntityId, cx: &App) -> Option<Entity<TerminalView>> {
+        let workbench = self.workbench.upgrade()?;
+        let found = workbench
+            .read(cx)
+            .workspaces
+            .iter()
+            .flat_map(|w| w.all_surfaces())
+            .filter_map(Surface::terminal)
+            .find(|t| t.entity_id() == id)
+            .cloned();
+        found
     }
 
-    pub(crate) fn toggle_subagent_expand(
-        &mut self,
-        key: (EntityId, String),
-        cx: &mut Context<Self>,
-    ) {
-        self.ui.selected = Some(RowKey::Subagent(key.0, key.1.clone()));
-        if !self.ui.expanded_subagents.remove(&key) {
-            self.ui.expanded_subagents.insert(key);
-        }
-        self.refresh_now(cx);
-    }
+    // MARK: The list's state
 
-    pub(crate) fn select_row(&mut self, key: RowKey, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, key: RowKey, cx: &mut Context<Self>) {
+        self.moved_at = None;
         if self.ui.selected.as_ref() != Some(&key) {
             self.ui.selected = Some(key);
-            self.refresh_now(cx);
+            self.relist(cx);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn toggle_steer(
+    pub(crate) fn click(
         &mut self,
-        terminal: WeakEntity<TerminalView>,
-        pane_id: String,
-        target_label: String,
-        root: String,
-        trusted: bool,
+        key: &RowKey,
+        twice: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(term_entity) = terminal.upgrade() else {
-            return;
+        if self.focus.is_focused(window) || !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
+        self.select(key.clone(), cx);
+        if matches!(key, RowKey::Section(_) | RowKey::Finished(_)) {
+            return self.toggle(key, cx);
+        }
+        if self.mode == Mode::Menu || twice {
+            return self.open_row(window, cx);
+        }
+        if !self.is_wide() {
+            self.set_in_detail(true, cx);
+        }
+    }
+
+    /// Show the row of `key`, opening what hides it.
+    pub(crate) fn reveal(&mut self, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let RowKey::Message(_) = &key {
+            self.ui.collapsed.remove(&SectionKey::Messages);
+        }
+        self.focus_list(window, cx);
+        self.select(key, cx);
+        self.scroll_to_selected(cx);
+    }
+
+    fn toggle(&mut self, key: &RowKey, cx: &mut Context<Self>) {
+        match key {
+            RowKey::Section(section) => {
+                if !self.ui.collapsed.remove(section) {
+                    self.ui.collapsed.insert(section.clone());
+                }
+            }
+            RowKey::Finished(terminal) => {
+                if !self.ui.finished_shown.remove(terminal) {
+                    self.ui.finished_shown.insert(*terminal);
+                }
+            }
+            _ => return,
+        }
+        self.relist(cx);
+    }
+
+    pub(crate) fn toggle_scope(&mut self, cx: &mut Context<Self>) {
+        self.ui.scope = match self.ui.scope {
+            RepoScope::All => RepoScope::Current,
+            RepoScope::Current => RepoScope::All,
         };
-        let term_id = term_entity.entity_id();
-        if self
-            .steer
-            .as_ref()
-            .is_some_and(|s| s.terminal_id == term_id)
-        {
-            self.close_steer(window, cx);
+        self.relist(cx);
+    }
+
+    pub(crate) fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        self.ui.show_hidden = !self.ui.show_hidden;
+        self.relist(cx);
+    }
+
+    /// Hide the finished messages listed. Agents can still read their
+    /// replies: nothing is deleted.
+    pub(crate) fn clear_messages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = &self.content.read(cx).rows;
+        let messages: Vec<_> = listed
+            .iter()
+            .filter_map(|row| match row {
+                Row::Message { message, .. } if !message.hidden && is_finished(message) => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if messages.is_empty() {
             return;
         }
-
-        let theme = term_entity.read(cx).theme.clone();
-        let palette = self.palette.clone();
-        let composer = cx.new(|cx| {
-            AgentComposer::new(
-                pane_id,
-                target_label.clone(),
-                root,
-                trusted,
-                theme,
-                palette,
+        if let Err(error) = self.cache.clear(&messages) {
+            crate::toasts::show(
+                window,
                 cx,
-            )
+                crate::toasts::Toast::new(
+                    crate::toasts::Kind::Warning,
+                    format!("Some messages couldn't be cleared: {error}"),
+                ),
+            );
+        }
+        self.refresh_now(cx);
+    }
+
+    fn set_in_detail(&mut self, to: bool, cx: &mut Context<Self>) {
+        if self.in_detail != to {
+            self.in_detail = to;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn leave_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_in_detail(false, cx);
+        self.focus_list(window, cx);
+        self.scroll_to_selected(cx);
+    }
+
+    fn scroll_to_selected(&mut self, cx: &mut Context<Self>) {
+        let selected = self.ui.selected.clone();
+        self.content.update(cx, |content, cx| {
+            let index = content
+                .rows
+                .iter()
+                .position(|row| row.key().is_some() && row.key() == selected);
+            let Some(index) = index else {
+                return;
+            };
+            content.list.scroll_to_reveal_item(index);
+            cx.notify();
         });
-        let term_for_sub = terminal.clone();
-        let subscription = cx.subscribe_in(
-            &composer,
-            window,
-            move |view, _, event: &ComposerEvent, window, cx| match event {
-                ComposerEvent::Send { text, submit } => {
-                    if let Some(t) = term_for_sub.upgrade() {
-                        let direct = t.read(cx).direct;
-                        if direct {
-                            t.update(cx, |tv, cx| tv.paste_into_program(text, *submit, cx));
-                        } else {
-                            // Never execute a natural-language prompt as a shell
-                            // command if the agent exited back to the shell prompt.
-                            t.update(cx, |tv, cx| tv.set_draft(text, cx));
+        self.scrollbar.update(cx, |_, cx| cx.notify());
+    }
+
+    // MARK: Actions
+
+    fn with_workbench(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        run: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
+    ) {
+        let workbench = self.workbench.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workbench.update(cx, |w, cx| run(w, window, cx));
+        });
+    }
+
+    pub(crate) fn pin(&mut self, pin: Pin, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_workbench(window, cx, move |w, window, cx| {
+            w.pin_agent_activity(pin, window, cx)
+        });
+    }
+
+    pub(crate) fn unpin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_workbench(window, cx, |w, window, cx| {
+            w.unpin_agent_activity(window, cx)
+        });
+    }
+
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = self.mode == Mode::Menu;
+        self.with_workbench(window, cx, move |w, window, cx| {
+            if menu {
+                w.close_agents_menu(true, window, cx)
+            } else {
+                w.close_agent_activity(window, cx)
+            }
+        });
+    }
+
+    pub(crate) fn open_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_workbench(window, cx, |w, window, cx| {
+            w.close_agents_menu(true, window, cx);
+            w.present_agent_integration(crate::agent_integration::Part::Hooks, window, cx)
+        });
+    }
+
+    /// From the menu to the full view, at the same row, going on with
+    /// `then` there.
+    pub(crate) fn expand(
+        &mut self,
+        then: Option<(RowKey, Act)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.ui.selected.clone();
+        self.with_workbench(window, cx, move |w, window, cx| {
+            let view = w.open_agent_activity(window, cx);
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |view, cx| {
+                    view.refresh_now(cx);
+                    match then {
+                        Some((key, act)) => {
+                            view.select(key.clone(), cx);
+                            view.perform(&key, act, window, cx);
+                        }
+                        None => {
+                            if let Some(key) = selected {
+                                view.select(key, cx);
+                            }
                         }
                     }
-                    if *submit {
-                        view.close_steer(window, cx);
-                    }
-                }
-                ComposerEvent::Close => view.close_steer(window, cx),
-                ComposerEvent::Interrupt => {
-                    if let Some(t) = term_for_sub.upgrade() {
-                        t.update(cx, |tv, _| tv.backend.write(&[0x03]));
-                    }
-                }
-            },
-        );
-
-        self.steer = Some(SteerSession {
-            terminal,
-            terminal_id: term_id,
-            target_label,
-            composer,
-            focus_pending: true,
-            _subscription: subscription,
+                    view.scroll_to_selected(cx);
+                })
+            });
         });
-        self.refresh_now(cx);
+    }
+
+    /// Return on the selected row, or a click in the menu.
+    fn open_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.selected_row(cx) else {
+            return;
+        };
+        match (row.key(), act_for_key(&row, "enter")) {
+            (Some(key), Some(act)) => self.perform(&key, act, window, cx),
+            _ => self.set_in_detail(true, cx),
+        }
+    }
+
+    /// Do `act` with the row of `key`.
+    pub(crate) fn perform(
+        &mut self,
+        key: &RowKey,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if act == Act::Toggle {
+            return self.toggle(key, cx);
+        }
+        let is_menu = self.mode == Mode::Menu;
+        if is_menu && matches!(act, Act::Answer | Act::Message) {
+            return self.expand(Some((key.clone(), act)), window, cx);
+        }
+        // What stays in the list leaves the menu open.
+        if is_menu
+            && !matches!(
+                act,
+                Act::Approve | Act::Decline | Act::Land | Act::InsertHeld
+            )
+        {
+            self.close(window, cx);
+        }
+        match key {
+            RowKey::Request(id) => {
+                let id = *id;
+                self.with_workbench(window, cx, move |w, window, cx| {
+                    match act {
+                        Act::Approve => w.approve_agent_request(id, window, cx),
+                        Act::Decline => w.decline_agent_request(id, window, cx),
+                        _ => w.review_agent_request(id, window, cx),
+                    };
+                });
+            }
+            RowKey::Finish(id) => {
+                let id = *id;
+                self.with_workbench(window, cx, move |w, window, cx| {
+                    let found = w
+                        .finish_ready_items(cx)
+                        .into_iter()
+                        .find(|item| item.view.entity_id() == id);
+                    let Some(item) = found else {
+                        return;
+                    };
+                    if act == Act::Land {
+                        w.start_finish_in_background(item.view, window, cx);
+                    } else {
+                        w.reveal_finish_tab(&item.view, window, cx);
+                    }
+                });
+            }
+            RowKey::Agent(id) | RowKey::Finished(id) => self.act_on_agent(*id, act, window, cx),
+            RowKey::Subagent(parent, id) => {
+                let found = self
+                    .facts
+                    .subagents
+                    .iter()
+                    .find(|s| s.parent == *parent && s.id == *id)
+                    .cloned();
+                let Some(subagent) = found else {
+                    return;
+                };
+                match act {
+                    Act::OpenWorktree => {
+                        let Some(folder) = subagent.worktree else {
+                            return;
+                        };
+                        self.with_workbench(window, cx, move |w, window, cx| {
+                            w.open_workspace(Path::new(&folder), window, cx)
+                        });
+                    }
+                    Act::CopyReport => copy(subagent.result.unwrap_or_default(), cx),
+                    _ => self.act_on_agent(*parent, act, window, cx),
+                }
+            }
+            RowKey::Wait(id) => {
+                let Some(wait) = self.facts.waits.iter().find(|w| w.wait_id == *id) else {
+                    return;
+                };
+                let pane = match act {
+                    Act::OpenOther => wait.target_pane.clone(),
+                    _ => wait.waiter_pane.clone(),
+                };
+                self.go_to(pane, None, window, cx);
+            }
+            RowKey::Message(key) => {
+                let Some(message) = self.facts.messages.iter().find(|m| m.key == *key) else {
+                    return;
+                };
+                match act {
+                    Act::CopyMessage => {
+                        let text = match &message.full_reply {
+                            Some(reply) => format!("{}\n\n{reply}", message.full_body),
+                            None => message.full_body.clone(),
+                        };
+                        copy(text, cx);
+                    }
+                    Act::OpenOther => {
+                        let (pane, folder) =
+                            (message.sender_pane.clone(), message.sender_folder.clone());
+                        self.go_to(pane, folder, window, cx);
+                    }
+                    _ => {
+                        let (pane, folder) =
+                            (message.target_pane.clone(), message.target_folder.clone());
+                        self.go_to(pane, folder, window, cx);
+                    }
+                }
+            }
+            RowKey::Section(_) => {}
+        }
+    }
+
+    fn act_on_agent(
+        &mut self,
+        id: EntityId,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(terminal), Some(agent)) = (self.terminal(id, cx), self.facts.agent(id).cloned())
+        else {
+            return;
+        };
+        let workspace = agent.workspace.id;
+        match act {
+            Act::Answer => {
+                self.select(RowKey::Agent(id), cx);
+                if !self.is_wide() {
+                    self.set_in_detail(true, cx);
+                }
+                self.detail.update(cx, |detail, cx| {
+                    detail.start_answering(window, cx);
+                });
+            }
+            Act::InsertHeld => {
+                terminal.update(cx, |t, cx| agent_messages::insert_held(&agent.pane, t, cx));
+                agent_messages::bump_activity();
+                self.refresh_now(cx);
+            }
+            Act::Message => self.write_to(&agent, terminal, window, cx),
+            Act::ReviewTurn => self.with_workbench(window, cx, move |w, window, cx| {
+                w.review_last_agent_turn(Some(terminal), window, cx)
+            }),
+            Act::FinishTask => self.with_workbench(window, cx, move |w, window, cx| {
+                let index = w.workspaces.iter().position(|ws| ws.id == workspace);
+                if index.is_some() {
+                    w.open_finish_task(index, window, cx);
+                }
+            }),
+            Act::Overlaps => self.with_workbench(window, cx, move |w, window, cx| {
+                w.show_overlaps(workspace, window, cx)
+            }),
+            Act::Problems => self.with_workbench(window, cx, move |w, window, cx| {
+                w.reveal_terminal(&terminal, window, cx);
+                w.show_problems(window, cx);
+            }),
+            _ => self.with_workbench(window, cx, move |w, window, cx| {
+                w.reveal_terminal(&terminal, window, cx)
+            }),
+        }
+    }
+
+    /// The terminal of `pane`, else the folder it was in.
+    fn go_to(
+        &self,
+        pane: String,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_workbench(window, cx, move |w, window, cx| {
+            let terminal = (!pane.is_empty())
+                .then(|| agent_messages::terminal_for_pane(&pane, cx))
+                .flatten();
+            if let Some(terminal) = terminal {
+                return w.reveal_terminal(&terminal, window, cx);
+            }
+            match folder.filter(|f| !f.is_empty() && Path::new(f).is_dir()) {
+                Some(folder) => w.open_workspace(Path::new(&folder), window, cx),
+                None => w.set_notice("That terminal is closed.".into(), cx),
+            }
+        });
+    }
+
+    // MARK: Writing to an agent
+
+    fn write_to(
+        &mut self,
+        agent: &AgentEntry,
+        terminal: Entity<TerminalView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self
+            .writing
+            .as_ref()
+            .is_some_and(|w| w.terminal.entity_id() == terminal.entity_id());
+        if !same {
+            let theme = terminal.read(cx).theme.clone();
+            let palette = self.palette.clone();
+            let (pane, to) = (agent.pane.clone(), agent.place());
+            let (root, trusted) = (
+                agent.workspace.root.to_string_lossy().into_owned(),
+                agent.workspace.trusted,
+            );
+            let composer = cx
+                .new(|cx| AgentComposer::new(pane, to.clone(), root, trusted, theme, palette, cx));
+            let subscription = cx.subscribe_in(&composer, window, Self::composer_event);
+            self.writing = Some(Writing {
+                terminal: terminal.downgrade(),
+                to,
+                composer,
+                refused: false,
+                _subscription: subscription,
+            });
+        }
+        self.focus(window, cx);
         cx.notify();
     }
 
-    fn close_steer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.steer.take().is_some() {
-            window.focus(&self.focus, cx);
-            self.refresh_now(cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn open_overlaps_dialog(
+    fn composer_event(
         &mut self,
-        workspace_id: u64,
+        composer: &Entity<AgentComposer>,
+        event: &ComposerEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(wb_entity) = self.workbench.upgrade() else {
-            return;
+        let terminal = self.writing.as_ref().and_then(|w| w.terminal.upgrade());
+        let Some(terminal) = terminal else {
+            return self.stop_writing(window, cx);
         };
-        let (palette, path, main, pairs) = {
-            let wb = wb_entity.read(cx);
-            let Some(ws) = wb.workspaces.iter().find(|w| w.id == workspace_id) else {
-                return;
-            };
-            if ws.task.overlaps.is_empty() {
-                return;
+        match event {
+            ComposerEvent::Send { text, submit } => {
+                // Text and Return in a prompt that asks something could
+                // accept its highlighted choice. It stays here instead.
+                if terminal.read(cx).asks_something() {
+                    composer.update(cx, |c, cx| c.set_text(text.clone(), cx));
+                    if let Some(writing) = &mut self.writing {
+                        writing.refused = true;
+                    }
+                    return cx.notify();
+                }
+                terminal.update(cx, |t, cx| {
+                    if t.direct {
+                        t.paste_into_program(text, *submit, cx);
+                    } else {
+                        // The agent is gone: never a command for the shell.
+                        t.set_draft(text, cx);
+                    }
+                });
+                if *submit {
+                    self.stop_writing(window, cx);
+                } else if let Some(writing) = &mut self.writing {
+                    writing.refused = false;
+                    cx.notify();
+                }
             }
-            let path = task_registry::canonical(&ws.root.to_string_lossy());
-            let main = task_registry::canonical(&tasks::main_checkout_root(&path));
-            (wb.palette.clone(), path, main, ws.task.overlaps.clone())
-        };
-        let workbench = self.workbench.clone();
-        let dialog_view = cx.new(|_| ActivityOverlapDialog {
-            palette,
-            workbench,
-            workspace_id,
-            path,
-            main,
-            pairs,
-            conflicts: HashMap::new(),
-            scroll: ScrollHandle::new(),
-        });
-        crate::overlays::open_dialog(window, cx, move |dialog, _, _| {
-            dialog
-                .w(px(420.))
-                .title("Changed in more than one workspace")
-                .child(dialog_view.clone())
-        });
+            ComposerEvent::Close => self.stop_writing(window, cx),
+            ComposerEvent::Interrupt => {
+                terminal.update(cx, |t, _| t.backend.write(&[0x03]));
+            }
+        }
     }
 
-    // MARK: First-class keyboard navigation (`on_key_down`)
+    fn stop_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.writing.take().is_some() {
+            self.focus_list(window, cx);
+        }
+    }
+
+    fn writing_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let writing = self.writing.as_ref()?;
+        let p = &self.palette;
+        // Said before anything is written, as sending will be refused.
+        let asks = writing
+            .terminal
+            .upgrade()
+            .is_some_and(|t| t.read(cx).asks_something());
+        let note =
+            (asks || writing.refused).then(|| {
+                div()
+                .id("agent-activity-not-sent")
+                .role(Role::Status)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(7.))
+                .text_size(px(11.5))
+                .text_color(hsla(p.attention))
+                .child(icon("circle-alert", 12., p.attention))
+                .child(div().flex_1().min_w_0().child(match (asks, writing.refused) {
+                    (true, true) => {
+                        "Not sent: it's waiting for an answer, and Return could accept the \
+                         highlighted choice. Answer it first; the message stays here."
+                    }
+                    (true, false) => {
+                        "It's waiting for an answer. A message can be sent once that's given."
+                    }
+                    _ => "Not sent yet. It has its answer now, so the message can go.",
+                }))
+            });
+        let close = icon_button(
+            "act-writing-close",
+            "x",
+            "Close the message",
+            22.,
+            12.,
+            false,
+            p,
+        )
+        .on_click(cx.listener(|view, _, window, cx| view.stop_writing(window, cx)));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .bg(hsla(p.chrome))
+                // The composer brings the line above it.
+                .when(note.is_some(), |d| {
+                    d.border_t_1().border_color(hsla(p.hairline_strong))
+                })
+                .children(note)
+                .child(
+                    div()
+                        .flex()
+                        .child(div().flex_1().min_w_0().child(writing.composer.clone()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .pt(px(5.))
+                                .pr(px(8.))
+                                .border_t_1()
+                                .border_color(hsla(p.hairline))
+                                .child(close),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: The keyboard
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Never intercept keystrokes while the docked `AgentComposer` editor
-        // (or a modal dialog) owns focus!
+        // Only the list's: the message box and the answer box have their
+        // own.
         if !self.focus.is_focused(window) {
             return;
         }
-        let mods = &event.keystroke.modifiers;
-        if mods.platform || mods.control || mods.alt {
+        let m = &event.keystroke.modifiers;
+        if m.platform || m.control || m.alt || m.shift {
             return;
         }
-        let key = event.keystroke.key.as_str();
-
-        if let Some(target_filter) = ActivityFilter::from_key(key) {
+        if self.key(event.keystroke.key.as_str(), event.is_held, window, cx) {
             cx.stop_propagation();
-            self.click_filter(target_filter, cx);
-            return;
         }
+    }
 
+    fn key(&mut self, key: &str, held: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let scroll = self.in_detail.then_some(match key {
+            "j" | "down" => (0., 1.),
+            "k" | "up" => (0., -1.),
+            "pagedown" => (1., 0.),
+            "pageup" => (-1., 0.),
+            "home" => (-1000., 0.),
+            "end" => (1000., 0.),
+            _ => (0., 0.),
+        });
+        if let Some((pages, lines)) = scroll.filter(|s| *s != (0., 0.)) {
+            self.detail
+                .update(cx, |detail, cx| detail.scroll_by(pages, lines, cx));
+            return true;
+        }
         match key {
-            "escape" => {
-                cx.stop_propagation();
-                if self.ui.filter != ActivityFilter::All
-                    || self.ui.repo_scope != model::RepoScope::AllWorkspaces
-                {
-                    self.ui.filter = ActivityFilter::All;
-                    self.ui.repo_scope = model::RepoScope::AllWorkspaces;
-                    self.refresh_now(cx);
-                } else if self.ui.selected.take().is_some() {
-                    self.refresh_now(cx);
+            "j" | "down" => self.move_selection(1, cx),
+            "k" | "up" => self.move_selection(-1, cx),
+            "pagedown" => self.move_selection(10, cx),
+            "pageup" => self.move_selection(-10, cx),
+            "home" => self.move_selection(isize::MIN, cx),
+            "end" => self.move_selection(isize::MAX, cx),
+            "right" | "l" | "space" => self.go_in(window, cx),
+            "left" | "h" => self.go_out(window, cx),
+            "escape" if self.in_detail => self.leave_detail(window, cx),
+            // In a pane it isn't Escape's to close.
+            "escape" if self.placement == Placement::Pinned => return false,
+            "escape" => self.close(window, cx),
+            _ if held => {}
+            "s" => self.toggle_scope(cx),
+            "x" if self.mode == Mode::Full => self.clear_messages(window, cx),
+            "z" if self.mode == Mode::Full => self.toggle_hidden(cx),
+            "enter" => {
+                if !self.just_moved() {
+                    self.open_row(window, cx)
                 }
             }
-            "j" | "down" => {
-                cx.stop_propagation();
-                self.move_selection(1, cx);
+            key => {
+                let Some(row) = self.selected_row(cx) else {
+                    return false;
+                };
+                let (Some(act), Some(row_key)) = (act_for_key(&row, key), row.key()) else {
+                    return false;
+                };
+                if !self.just_moved() {
+                    self.perform(&row_key, act, window, cx);
+                }
             }
-            "k" | "up" => {
-                cx.stop_propagation();
-                self.move_selection(-1, cx);
-            }
-            "enter" | "space" => {
-                cx.stop_propagation();
-                self.activate_selected(key == "space", window, cx);
-            }
-            "a" => {
-                cx.stop_propagation();
-                self.approve_selected(window, cx);
-            }
-            "d" => {
-                cx.stop_propagation();
-                self.decline_selected(window, cx);
-            }
-            "r" => {
-                cx.stop_propagation();
-                self.review_selected(window, cx);
-            }
-            "c" | "m" => {
-                cx.stop_propagation();
-                self.steer_selected(window, cx);
-            }
-            _ => {}
         }
+        true
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.actionable.is_empty() {
+    /// The row under the keyboard changed a moment ago, not by the user.
+    fn just_moved(&self) -> bool {
+        self.moved_at.is_some_and(|at| at.elapsed() < SETTLE)
+    }
+
+    fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
+        let rows = &self.content.read(cx).rows;
+        let keys: Vec<RowKey> = rows.iter().filter_map(Row::key).collect();
+        if keys.is_empty() {
             return;
         }
-        let next_pos = match &self.ui.selected {
-            Some(cur) => match self.actionable.iter().position(|(_, k)| k == cur) {
-                Some(pos) => {
-                    (pos as isize + delta).clamp(0, self.actionable.len() as isize - 1) as usize
-                }
-                None => 0,
-            },
-            None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    self.actionable.len() - 1
-                }
-            }
-        };
-        let next_key = self.actionable[next_pos].1.clone();
-        self.ui.selected = Some(next_key.clone());
-        self.refresh_now(cx);
-        if let Some((row_ix, _)) = self.actionable.iter().find(|(_, k)| *k == next_key) {
-            let row_ix = *row_ix;
-            self.content.update(cx, |content, cx| {
-                content.list.scroll_to_reveal_item(row_ix);
-                let _ = content.scrollbar.update(cx, |_, cx| cx.notify());
-                cx.notify();
-            });
-        }
+        let at = keys
+            .iter()
+            .position(|k| Some(k) == self.ui.selected.as_ref())
+            .unwrap_or(0);
+        let next = (at as isize)
+            .saturating_add(by)
+            .clamp(0, keys.len() as isize - 1) as usize;
+        self.select(keys[next].clone(), cx);
+        self.scroll_to_selected(cx);
     }
 
-    fn defer_workbench(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) + 'static,
-    ) {
-        let wb = self.workbench.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = wb.update(cx, |w, cx| f(w, window, cx));
-        });
-    }
-
-    fn selected_row(&self, cx: &App) -> Option<ActivityRow> {
-        let sel = self.ui.selected.as_ref()?;
-        let (ix, _) = self.actionable.iter().find(|(_, k)| k == sel)?;
-        self.content.read(cx).rows.get(*ix).cloned()
-    }
-
-    fn activate_selected(&mut self, space_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// → opens what's closed, then goes into the detail.
+    fn go_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.selected_row(cx) else {
             return;
         };
-        match row {
-            ActivityRow::Message { msg, .. } => {
-                self.toggle_message_expand(msg.key, cx);
-            }
-            ActivityRow::Subagent { entry, .. } => {
-                let has_report = entry.result.as_ref().is_some_and(|r| !r.trim().is_empty());
-                if has_report {
-                    self.toggle_subagent_expand((entry.parent_id, entry.subagent_id), cx);
-                } else if !space_only {
-                    if let Some(t) = entry.parent_terminal.upgrade() {
-                        self.defer_workbench(window, cx, move |w, window, cx| {
-                            w.reveal_terminal(&t, window, cx);
-                        });
-                    }
+        let key = row.key();
+        match (&row, key) {
+            (
+                Row::Section {
+                    collapsed: true, ..
                 }
-            }
-            ActivityRow::FleetAgent { entry, .. } => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_terminal(&t, window, cx);
-                    });
-                }
-            }
-            ActivityRow::NeedsInput { entry, .. } => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_terminal(&t, window, cx);
-                    });
-                }
-            }
-            ActivityRow::HeldDraft { entry, .. } => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_terminal(&t, window, cx);
-                    });
-                }
-            }
-            ActivityRow::Wait { wait, .. } => {
-                if let Some(t) = agent_messages::terminal_for_pane(&wait.waiter_pane, cx) {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_terminal(&t, window, cx);
-                    });
-                }
-            }
-            ActivityRow::PendingRequest { req, .. } => {
-                let req_id = req.id;
-                self.defer_workbench(window, cx, move |w, window, cx| {
-                    w.review_agent_request(req_id, window, cx);
-                });
-            }
-            ActivityRow::PendingFinish { finish, .. } => {
-                if let Some(v) = finish.view.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_finish_tab(&v, window, cx);
-                    });
-                }
-            }
-            _ => {}
+                | Row::Finished {
+                    expanded: false, ..
+                },
+                Some(key),
+            ) => self.toggle(&key, cx),
+            (Row::Section { .. }, _) => self.move_selection(1, cx),
+            _ if self.mode == Mode::Menu => self.expand(None, window, cx),
+            _ => self.set_in_detail(true, cx),
         }
     }
 
-    fn approve_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row(cx) else {
-            return;
-        };
-        match row {
-            ActivityRow::PendingRequest { req, .. } if req.approve_label.is_some() => {
-                let req_id = req.id;
-                self.defer_workbench(window, cx, move |w, window, cx| {
-                    w.approve_agent_request(req_id, window, cx);
-                });
-            }
-            ActivityRow::PendingFinish { finish, .. } => {
-                if let Some(v) = finish.view.upgrade() {
-                    let one_click = finish.one_click_label.is_some();
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        if one_click {
-                            w.start_finish_in_background(v, window, cx);
-                        } else {
-                            w.reveal_finish_tab(&v, window, cx);
-                        }
-                    });
+    /// ← leaves the detail, closes what's open, and goes to the heading.
+    fn go_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_detail {
+            return self.leave_detail(window, cx);
+        }
+        match self.selected_row(cx) {
+            Some(
+                row @ (Row::Section {
+                    collapsed: false, ..
+                }
+                | Row::Finished { expanded: true, .. }),
+            ) => {
+                if let Some(key) = row.key() {
+                    self.toggle(&key, cx);
                 }
             }
-            ActivityRow::HeldDraft { entry, .. } => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    let pid = entry.pane_id;
-                    t.update(cx, |tv, cx| agent_messages::insert_held(&pid, tv, cx));
-                    agent_messages::bump_activity();
-                    self.refresh_now(cx);
+            Some(Row::Section { .. }) | None => {}
+            Some(row) => {
+                let rows = &self.content.read(cx).rows;
+                let at = rows.iter().position(|r| *r == row).unwrap_or(0);
+                let heading = rows[..at]
+                    .iter()
+                    .rev()
+                    .find(|r| matches!(r, Row::Section { .. }))
+                    .and_then(Row::key);
+                if let Some(key) = heading {
+                    self.select(key, cx);
+                    self.scroll_to_selected(cx);
                 }
             }
-            ActivityRow::NeedsInput { entry, .. } => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_terminal(&t, window, cx);
-                    });
-                }
-            }
-            _ => {}
         }
     }
 
-    fn decline_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ActivityRow::PendingRequest { req, .. }) = self.selected_row(cx) else {
-            return;
-        };
-        let req_id = req.id;
-        self.defer_workbench(window, cx, move |w, window, cx| {
-            w.decline_agent_request(req_id, window, cx);
-        });
-    }
-
-    fn review_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row(cx) else {
-            return;
-        };
-        match row {
-            ActivityRow::PendingRequest { req, .. } => {
-                let req_id = req.id;
-                self.defer_workbench(window, cx, move |w, window, cx| {
-                    w.review_agent_request(req_id, window, cx);
-                });
-            }
-            ActivityRow::PendingFinish { finish, .. } => {
-                if let Some(v) = finish.view.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.reveal_finish_tab(&v, window, cx);
-                    });
-                }
-            }
-            ActivityRow::FleetAgent { entry, .. } if entry.turn_count > 0 => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.review_last_agent_turn(Some(t), window, cx);
-                    });
-                }
-            }
-            ActivityRow::NeedsInput { entry, .. } if entry.turn_count > 0 => {
-                if let Some(t) = entry.terminal.upgrade() {
-                    self.defer_workbench(window, cx, move |w, window, cx| {
-                        w.review_last_agent_turn(Some(t), window, cx);
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn steer_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row(cx) else {
-            return;
-        };
-        match row {
-            ActivityRow::FleetAgent { entry, .. } => {
-                let target = format!("{} ({})", entry.agent_name, entry.workspace_name);
-                let root = entry.workspace_root.to_string_lossy().into_owned();
-                self.toggle_steer(
-                    entry.terminal,
-                    entry.pane_id,
-                    target,
-                    root,
-                    entry.trusted,
-                    window,
-                    cx,
-                );
-            }
-            ActivityRow::NeedsInput { entry, .. } => {
-                let target = format!("{} ({})", entry.agent_name, entry.workspace_name);
-                let root = entry.workspace_root.to_string_lossy().into_owned();
-                self.toggle_steer(
-                    entry.terminal,
-                    entry.pane_id,
-                    target,
-                    root,
-                    entry.trusted,
-                    window,
-                    cx,
-                );
-            }
-            ActivityRow::HeldDraft { entry, .. } => {
-                let target = format!("{} ({})", entry.agent_name, entry.workspace_name);
-                let root = entry.workspace_root.to_string_lossy().into_owned();
-                self.toggle_steer(
-                    entry.terminal,
-                    entry.pane_id,
-                    target,
-                    root,
-                    entry.trusted,
-                    window,
-                    cx,
-                );
-            }
-            ActivityRow::Subagent { entry, .. } => {
-                let target = format!("{} ({})", entry.parent_agent, entry.workspace_name);
-                let root = entry.parent_workspace_root.to_string_lossy().into_owned();
-                self.toggle_steer(
-                    entry.parent_terminal,
-                    entry.parent_pane_id,
-                    target,
-                    root,
-                    entry.parent_trusted,
-                    window,
-                    cx,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    // MARK: Background push + adaptive timer loops
+    // MARK: Following the agents
 
     fn next_age_delay(&self, cx: &App) -> Option<Duration> {
         if !self.is_visible(cx) {
             return None;
         }
         next_age_tick(
-            &self.running_subagent_instants,
-            &self.bucketed_instants,
-            &self.bucketed_systems,
+            &self.running,
+            &self.ages,
+            &self.message_ages,
             Instant::now(),
             SystemTime::now(),
         )
@@ -978,152 +1400,46 @@ impl AgentActivityView {
         }));
     }
 
-    fn render_steer_bar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let steer = self.steer.as_mut()?;
-        if std::mem::take(&mut steer.focus_pending) {
-            let handle = steer
+    /// The theme's colors, set on this view, for the ones inside it.
+    fn pass_palette(&mut self, cx: &mut Context<Self>) {
+        if self.content.read(cx).palette == self.palette {
+            return;
+        }
+        let p = self.palette.clone();
+        self.content.update(cx, |v, _| v.palette = p.clone());
+        self.header.update(cx, |v, _| v.palette = p.clone());
+        self.footer.update(cx, |v, _| v.palette = p.clone());
+        self.detail.update(cx, |v, _| v.palette = p.clone());
+        if let (Some(writing), Some(workbench)) = (&self.writing, self.workbench.upgrade()) {
+            let theme = workbench.read(cx).theme.clone();
+            writing
                 .composer
-                .read(cx)
-                .editor
-                .read(cx)
-                .focus_handle()
-                .clone();
-            window.focus(&handle, cx);
+                .update(cx, |c, cx| c.set_theme(theme, p, cx));
         }
-        let p = &self.palette;
-        let term_reveal = steer.terminal.clone();
-        let wb_reveal = self.workbench.clone();
-        let label = steer.target_label.clone();
-        let composer = steer.composer.clone();
-
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w_full()
-                .bg(hsla(p.chrome))
-                .border_t_1()
-                .border_color(hsla(p.hairline_strong))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .px(px(16.))
-                        .py(px(6.))
-                        .border_b_1()
-                        .border_color(hsla(p.hairline))
-                        .child(icon("message-square-plus", 12., p.accent))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla(p.text))
-                                .child(format!("Steering {label}")),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(hsla(p.text_tertiary))
-                                .child("· sends directly without leaving Agent Activity"),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            chrome_button(
-                                "act-steer-open-terminal",
-                                "Open in Terminal",
-                                None,
-                                ButtonKind::Secondary,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    view.close_steer(window, cx);
-                                    if let Some(t) = term_reveal.upgrade() {
-                                        let wb = wb_reveal.clone();
-                                        window.defer(cx, move |window, cx| {
-                                            let _ = wb.update(cx, |w, cx| {
-                                                w.compose_for_terminal(&t, window, cx);
-                                            });
-                                        });
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            chrome_button(
-                                "act-steer-close",
-                                "Close",
-                                None,
-                                ButtonKind::Ghost,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.close_steer(window, cx);
-                                },
-                            )),
-                        ),
-                )
-                .child(composer)
-                .into_any_element(),
-        )
+        // A notify while drawing is lost.
+        let (content, header, footer, detail) = (
+            self.content.clone(),
+            self.header.clone(),
+            self.footer.clone(),
+            self.detail.clone(),
+        );
+        App::defer(cx, move |cx| {
+            content.update(cx, |_, cx| cx.notify());
+            header.update(cx, |_, cx| cx.notify());
+            footer.update(cx, |_, cx| cx.notify());
+            detail.update(cx, |_, cx| cx.notify());
+        });
     }
-}
 
-impl Render for AgentActivityView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Propagate theme palette changes applied directly to `self.palette`
-        // by `Workbench::apply_theme`.
-        if self.content.read(cx).palette != self.palette {
-            let palette = self.palette.clone();
-            self.content.update(cx, |content, _| {
-                content.palette = palette.clone();
-            });
-            if let Some(steer) = &self.steer {
-                if let Some(wb) = self.workbench.upgrade() {
-                    let theme = wb.read(cx).theme.clone();
-                    steer
-                        .composer
-                        .update(cx, |c, cx| c.set_theme(theme, palette, cx));
-                }
-            }
-            let content = self.content.clone();
-            gpui_kit::App::defer(cx, move |cx| {
-                content.update(cx, |_, cx| cx.notify());
-            });
-        }
-
-        // Wake the refresh loop if hidden earlier or new activity arrived.
-        let needs_refresh = !self.was_visible
-            || self.dirty
-            || agent_messages::activity_view_revision() != self.last_revision;
-        if needs_refresh {
-            self.was_visible = true;
-            self.dirty = true;
-            let _ = self.wake_tx.try_send(());
-        }
-        self.ensure_spinner(window, cx);
-
-        // Two-way sync (2/2): when the user drags the scrollbar thumb or clicks
-        // the scrollbar track, render `self.content` uncached on that frame for
-        // zero-lag scrolling, and re-record `kept`'s cached state once settled.
-        // During all 60–144 FPS scrollbar hover/fade frames (`scroll_dirty == false`),
-        // `kept(&self.content)` is 100% cached!
-        let actively_scrolled = self.scroll_dirty.take() || self.scroll_dragging.get();
-        let content_el = if actively_scrolled {
-            let content = self.content.clone();
-            if !self.scroll_dragging.get() {
-                gpui_kit::App::defer(cx, move |cx| {
-                    content.update(cx, |_, cx| cx.notify());
-                });
+    /// The list with its rings and scrollbar over it.
+    fn list_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+        // Dragging the scrollbar scrolls the list without a notify: drawn
+        // for each of those frames, and once more, kept, when it's over.
+        let dragging = self.scroll_dragging.get();
+        let content = if self.scroll_dirty.take() || dragging {
+            if !dragging {
+                let content = self.content.clone();
+                App::defer(cx, move |cx| content.update(cx, |_, cx| cx.notify()));
             }
             div()
                 .size_full()
@@ -1136,230 +1452,232 @@ impl Render for AgentActivityView {
                 window,
             )
         };
+        div()
+            .relative()
+            .h_full()
+            .min_w_0()
+            .child(content)
+            .child(self.scrollbar.clone())
+            .child(self.rings.clone())
+    }
 
-        let steer_bar = self.render_steer_bar(window, cx);
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_state(&self, window: &Window, cx: &App) -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = self
+            .content
+            .read(cx)
+            .rows
+            .iter()
+            .filter(|row| row.key().is_some())
+            .map(|row| {
+                serde_json::json!({
+                    "says": row.spoken(),
+                    "needsYou": row.needs_you(),
+                    "selected": row.key() == self.ui.selected,
+                    "actions": row.actions().iter().map(|a| a.label.to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "placement": format!("{:?}", self.placement).to_lowercase(),
+            "counts": self.facts.counts().summary(),
+            "rows": rows,
+            "detail": self.shows_detail(cx),
+            "inDetail": self.in_detail,
+            "wide": self.is_wide(),
+            "focused": self.focus.is_focused(window),
+            "output": self.detail.read(cx).debug_state(window),
+            "writing": self.writing.as_ref().map(|w| w.to.clone()),
+            "refused": self.writing.as_ref().is_some_and(|w| w.refused),
+            "hiddenMessages": self.facts.hidden_messages(),
+        })
+    }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_says(&self, text: &str, cx: &App) -> bool {
+        let rows = &self.content.read(cx).rows;
+        rows.iter().any(|row| row.spoken().contains(text))
+    }
+
+    /// Select the first row whose spoken text has `text`.
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_select(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let rows = &self.content.read(cx).rows;
+        let key = rows
+            .iter()
+            .find(|row| row.spoken().contains(text))
+            .and_then(Row::key);
+        let found = key.is_some();
+        if let Some(key) = key {
+            self.select(key, cx);
+            self.scroll_to_selected(cx);
+        }
+        found
+    }
+}
+
+/// The row to select in `rows` when the one at `was` is gone, or at first.
+fn selection_after(rows: &[Row], was: Option<usize>) -> Option<RowKey> {
+    let row = |row: &Row| {
+        (!matches!(row, Row::Section { .. }))
+            .then(|| row.key())
+            .flatten()
+    };
+    let from = was.unwrap_or(0).min(rows.len());
+    rows[from..]
+        .iter()
+        .find_map(row)
+        .or_else(|| rows[..from].iter().rev().find_map(row))
+        .or_else(|| rows.iter().find_map(Row::key))
+}
+
+fn copy(text: String, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
+impl Render for AgentActivityView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.pass_palette(cx);
+        // Hidden until now, or something changed: read outside the frame.
+        if !self.was_visible
+            || self.dirty
+            || agent_messages::activity_view_revision() != self.last_revision
+        {
+            self.was_visible = true;
+            self.dirty = true;
+            let _ = self.wake_tx.try_send(());
+        }
+        self.ensure_spinner(window, cx);
+
+        let full = || StyleRefinement::default().size_full();
+        let wide = self.is_wide();
+        let detail_shown = self.shows_detail(cx);
+        let (narrow, active) = (!wide, self.in_detail);
+        if detail_shown {
+            self.detail
+                .update(cx, |detail, cx| detail.set_place(narrow, active, cx));
+        }
+        let list = (!detail_shown || wide).then(|| self.list_pane(window, cx));
+        let p = self.palette.clone();
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .children(list.map(|list| {
+                if detail_shown {
+                    list.w(gpui_kit::relative(0.44)).max_w(px(560.)).flex_none()
+                } else {
+                    list.flex_1()
+                }
+            }))
+            .when(detail_shown, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .when(wide, |d| d.border_l_1().border_color(hsla(p.hairline)))
+                        .child(kept(&self.detail, full(), window)),
+                )
+            });
+
+        // Its size, known only once it's laid out: across the threshold it
+        // is drawn again.
+        let measure = {
+            let (width, bottom) = (self.width.clone(), self.header_bottom.clone());
+            let view = cx.weak_entity();
+            canvas(
+                move |bounds, window, cx| {
+                    let now = f32::from(bounds.size.width);
+                    let before = width.replace(now);
+                    bottom.set(f32::from(bounds.origin.y) + HEADER_HEIGHT);
+                    if (before >= WIDE) != (now >= WIDE) {
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
+        let is_menu = self.mode == Mode::Menu;
         div()
             .id("agent-activity-view")
+            .role(Role::Region)
+            .aria_label(if is_menu { "Agents" } else { "Agent Activity" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(content_el)
-                    .child(self.scrollbar.clone())
-                    .child(self.rings.clone()),
-            )
-            .when_some(steer_bar, |d, bar| d.child(bar))
+            .overflow_hidden()
+            .bg(hsla(if is_menu { p.raised } else { p.content }))
+            .child(measure)
+            .child(div().flex_none().w_full().h(px(HEADER_HEIGHT)).child(kept(
+                &self.header,
+                full(),
+                window,
+            )))
+            .child(body)
+            .children(self.writing_bar(cx))
+            .when(is_menu, |d| {
+                d.child(div().flex_none().w_full().h(px(FOOTER_HEIGHT)).child(kept(
+                    &self.footer,
+                    full(),
+                    window,
+                )))
+            })
     }
 }
 
-// MARK: Cross-worktree overlap inspection dialog (mirrors `task_sidebar.rs`)
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-struct ActivityOverlapDialog {
-    palette: ChromePalette,
-    workbench: WeakEntity<Workbench>,
-    workspace_id: u64,
-    path: String,
-    main: String,
-    pairs: Vec<Pair>,
-    conflicts: HashMap<String, Option<Vec<String>>>,
-    scroll: ScrollHandle,
-}
-
-impl ActivityOverlapDialog {
-    fn check(&mut self, pair: Pair, window: &mut Window, cx: &mut Context<Self>) {
-        let key = pair.key();
-        self.conflicts.insert(key.clone(), None);
-        let work = cx
-            .background_executor()
-            .spawn(async move { tasks::conflicts(&pair).unwrap_or_default() });
-        cx.spawn_in(window, async move |list, cx| {
-            let found = work.await;
-            let _ = list.update(cx, |list, cx| {
-                list.conflicts.insert(key, Some(found));
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-}
-
-impl Render for ActivityOverlapDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette.clone();
-        let mut column = div()
-            .id("activity-overlaps")
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .max_h(px(420.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll);
-
-        for (n, pair) in self.pairs.clone().into_iter().enumerate() {
-            let other = pair.other(&self.path).clone();
-            let found = self.conflicts.get(&pair.key()).cloned();
-            let mut files = div().flex().flex_col().gap(px(2.));
-            for (f, file) in pair.files.iter().take(20).enumerate() {
-                let conflicting = found
-                    .as_ref()
-                    .and_then(|res| res.as_ref())
-                    .is_some_and(|c| c.contains(file));
-                let target = Path::new(&self.path).join(file);
-                let (workbench, id) = (self.workbench.clone(), self.workspace_id);
-                files = files.child(
-                    div()
-                        .id(("act-overlap-file", n * 100 + f))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            let target = target.clone();
-                            let _ = workbench.update(cx, |w, cx| {
-                                if let Some(index) = w.workspaces.iter().position(|ws| ws.id == id)
-                                {
-                                    w.activate_workspace(index, window, cx);
-                                }
-                                w.open_file(&target, window, cx);
-                            });
-                        })
-                        .when(conflicting, |d| {
-                            d.child(icon("triangle-alert", 10., p.danger))
-                        })
-                        .child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(11.))
-                                .text_color(hsla(if conflicting {
-                                    p.danger
-                                } else {
-                                    p.text_secondary
-                                }))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .child(file.clone()),
-                        ),
-                );
-            }
-            if pair.files.len() > 20 {
-                files = files.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(hsla(p.text_tertiary))
-                        .child(format!("…and {} more", pair.files.len() - 20)),
-                );
-            }
-
-            let status: AnyElement = match found {
-                None => chrome_button(
-                    ("act-overlap-check", n),
-                    "Check for Conflicts",
-                    None,
-                    ButtonKind::Secondary,
-                    false,
-                    &p,
-                )
-                .on_click(
-                    cx.listener(move |list, _, window, cx| list.check(pair.clone(), window, cx)),
-                )
-                .into_any_element(),
-                Some(None) => div()
-                    .text_size(px(11.))
-                    .text_color(hsla(p.text_tertiary))
-                    .child("Checking…")
-                    .into_any_element(),
-                Some(Some(files)) => div()
-                    .text_size(px(11.))
-                    .text_color(hsla(if files.is_empty() {
-                        p.success
-                    } else {
-                        p.danger
-                    }))
-                    .child(if files.is_empty() {
-                        "These would merge without conflicts.".to_string()
-                    } else {
-                        format!("{} would conflict.", files.len())
-                    })
-                    .into_any_element(),
-            };
-
-            let offers_move = other.path == self.main || self.path == self.main;
-            let (workbench, id) = (self.workbench.clone(), self.workspace_id);
-            column = column.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Also changed in {}", other.name)),
-                    )
-                    .child(files)
-                    .child(div().flex().items_center().gap(px(8.)).child(status).when(
-                        offers_move,
-                        |d| {
-                            d.child(
-                                chrome_button(
-                                    ("act-overlap-move", n),
-                                    "Move to New Task…",
-                                    None,
-                                    ButtonKind::Ghost,
-                                    false,
-                                    &p,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let _ = workbench.update(cx, |w, cx| {
-                                        let index = w.workspaces.iter().position(|ws| ws.id == id);
-                                        w.present_new_task(index, true, window, cx);
-                                    });
-                                }),
-                            )
-                        },
-                    )),
-            );
+    fn wait(id: u64) -> Row {
+        Row::Wait {
+            wait: agent_messages::ActivityWait {
+                wait_id: id,
+                waiter_pane: String::new(),
+                waiter_label: String::new(),
+                target_pane: String::new(),
+                target_label: String::new(),
+            },
+            terminal: None,
+            alone: true,
+            indent: 0,
+            selected: false,
         }
-
-        div()
-            .relative()
-            .text_color(hsla(p.text))
-            .rounded(px(metrics::RADIUS))
-            .child(column)
-            .vertical_scrollbar(&self.scroll)
     }
-}
 
-impl Workbench {
-    /// Open or reveal the workspace's Agent Activity tab (reusing an existing
-    /// tab like `ProblemsView`).
-    pub(crate) fn show_agent_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Surface::AgentActivity(view)) =
-            self.reveal_tool(|s| matches!(s, Surface::AgentActivity(_)), window, cx)
-        {
-            let view = view.clone();
-            gpui_kit::App::defer(cx, move |cx| {
-                view.update(cx, |view, cx| {
-                    view.refresh_now(cx);
-                    let _ = view.wake_tx.try_send(());
-                });
-            });
-            return;
+    fn heading() -> Row {
+        Row::Section {
+            key: SectionKey::NeedsYou,
+            title: "Needs You".into(),
+            count: 1,
+            collapsed: false,
+            clearable: false,
+            selected: false,
         }
-        let palette = self.palette.clone();
-        let workbench = cx.entity().downgrade();
-        let view = cx.new(|cx| AgentActivityView::new(palette, workbench, cx));
-        let index = self.active;
-        self.add_tab(index, Surface::AgentActivity(view), window, cx);
+    }
+
+    #[test]
+    fn the_selection_goes_to_what_took_the_rows_place() {
+        let rows = [heading(), wait(1), wait(2), Row::End];
+        assert_eq!(selection_after(&rows, None), Some(RowKey::Wait(1)));
+        assert_eq!(selection_after(&rows, Some(2)), Some(RowKey::Wait(2)));
+        // The last one went: the one before it.
+        assert_eq!(selection_after(&rows, Some(3)), Some(RowKey::Wait(2)));
+        assert_eq!(selection_after(&rows, Some(9)), Some(RowKey::Wait(2)));
+        // Everything is collapsed: the heading.
+        assert_eq!(
+            selection_after(&[heading(), Row::End], Some(1)),
+            Some(RowKey::Section(SectionKey::NeedsYou))
+        );
+        assert_eq!(selection_after(&[Row::Empty], None), None);
     }
 }

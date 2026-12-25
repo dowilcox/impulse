@@ -364,6 +364,7 @@ impl Workbench {
 
     /// Show the tab holding `surface` and focus its pane.
     pub(crate) fn reveal_surface(&mut self, surface: &Surface, cx: &mut Context<Self>) {
+        self.leave_agent_activity(cx);
         let id = crate::workbench::surface_id(surface);
         for (w, workspace) in self.workspaces.iter_mut().enumerate() {
             for (t, tab) in workspace.tabs.iter_mut().enumerate() {

@@ -223,14 +223,8 @@ pub struct Workbench {
     pub(crate) parts: crate::workbench_chrome::parts::ChromeParts,
     /// Turning the working rings (`start_spinner`).
     pub(crate) spinner: Option<gpui_kit::Task<()>>,
-    /// The titlebar's agents inbox is open, as last drawn.
-    pub(crate) inbox_shown: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Focus handle for the open Agents Inbox popover (keyboard navigation).
-    pub(crate) inbox_focus: FocusHandle,
-    /// Currently selected row index in the Agents Inbox popover.
-    pub(crate) inbox_selected: std::rc::Rc<std::cell::Cell<usize>>,
-    /// Drawing the open inbox's ages again (`age_inbox`).
-    pub(crate) inbox_ages: Option<gpui_kit::Task<()>>,
+    /// Agent Activity and the titlebar's Agents menu: where they are.
+    pub(crate) activity: crate::agent_activity::ActivityPlace,
     /// Queued non-modal agent approval requests (`agent_requests.rs`).
     pub(crate) agent_requests: crate::agent_requests::AgentRequestQueue,
     /// Background pruner clearing requests whose callers disconnected.
@@ -406,10 +400,7 @@ impl Workbench {
             file_tree: Default::default(),
             parts: crate::workbench_chrome::parts::ChromeParts::new(cx),
             spinner: None,
-            inbox_shown: Default::default(),
-            inbox_focus: cx.focus_handle(),
-            inbox_selected: Default::default(),
-            inbox_ages: None,
+            activity: Default::default(),
             agent_requests: Default::default(),
             agent_request_pruner: None,
             known_overlaps: Default::default(),
@@ -495,9 +486,11 @@ impl Workbench {
         &mut self.workspaces[self.active]
     }
 
-    /// The focused surface of the active tab.
+    /// The focused surface of the active tab, or Agent Activity while it's
+    /// shown over it: commands then don't reach what it covers.
     pub(crate) fn focused_surface(&self) -> Option<&Surface> {
-        self.workspace().active_tab().map(Tab::focused_surface)
+        self.activity_surface()
+            .or_else(|| self.workspace().active_tab().map(Tab::focused_surface))
     }
 
     pub(crate) fn active_editor(&self) -> Option<&Entity<EditorTab>> {
@@ -656,11 +649,15 @@ impl Workbench {
                     view.palette = self.palette.clone();
                     cx.notify();
                 }),
-                Surface::AgentActivity(view) => view.update(cx, |view, cx| {
-                    view.palette = self.palette.clone();
-                    cx.notify();
-                }),
+                // Below: it may be in no pane.
+                Surface::AgentActivity(_) => {}
             }
+        }
+        for view in self.activity_views() {
+            view.update(cx, |view, cx| {
+                view.palette = self.palette.clone();
+                cx.notify();
+            });
         }
         cx.notify();
     }
@@ -812,6 +809,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_agent_activity(cx);
         let at = self.insert_tab(index, surface);
         self.workspaces[index].active = at;
         self.active = index;
@@ -865,6 +863,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.leave_agent_activity(cx);
         let workspace = self.workspace_mut();
         if workspace.tabs.is_empty() {
             return;
@@ -901,6 +900,7 @@ impl Workbench {
         if index >= self.workspaces.len() {
             return;
         }
+        self.leave_agent_activity(cx);
         self.active = index;
         self.follow_active_repository();
         let id = self.workspaces[index].id;
@@ -943,6 +943,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if let Some((w, t, pane)) = self.find_editor(path, cx) {
+            self.leave_agent_activity(cx);
             self.active = w;
             self.workspaces[w].active = t;
             let tab = &mut self.workspaces[w].tabs[t];
@@ -1238,6 +1239,9 @@ impl Workbench {
     /// Close the focused pane (the tab with it when it's the only one),
     /// asking first about unsaved changes and running commands.
     pub(crate) fn close_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.activity_surface().is_some() {
+            return self.close_agent_activity(window, cx);
+        }
         let Some(tab) = self.workspace().active_tab() else {
             return;
         };
@@ -1436,6 +1440,7 @@ impl Workbench {
                     workspace.tabs.insert(at, restored);
                     workspace.active = at;
                 }
+                self.leave_agent_activity(cx);
                 self.active = w;
                 self.focus_active(window, cx);
                 cx.notify();
@@ -1554,7 +1559,19 @@ impl Workbench {
     /// The tab at `index` is gone: the active one becomes the tab that
     /// opened it (`back_to`, when it was active and that tab is still
     /// there), else its right neighbour, else its left (Swift's).
-    fn after_tab_removed(
+    pub(crate) fn after_tab_removed(
+        &mut self,
+        index: usize,
+        back_to: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.under_activity(window, cx, |w, window, cx| {
+            w.show_after_removed(index, back_to, window, cx)
+        });
+    }
+
+    fn show_after_removed(
         &mut self,
         index: usize,
         back_to: Option<u64>,
@@ -2046,7 +2063,9 @@ impl Workbench {
         let active = last_used
             .unwrap_or(self.active)
             .min(self.workspaces.len() - 1);
-        self.activate_workspace(active, window, cx);
+        self.under_activity(window, cx, |w, window, cx| {
+            w.activate_workspace(active, window, cx)
+        });
     }
 
     fn format_document(&mut self, _: &FormatDocument, window: &mut Window, cx: &mut Context<Self>) {
@@ -2095,6 +2114,7 @@ impl Render for Workbench {
         self.sync_tree_watch(cx);
         self.follow_active_repository();
         self.note_viewed_editor();
+        self.check_activity(window, cx);
         self.sync_chrome(window, cx);
         let sidebar = self.sidebar_shown;
         let banner = self.settings_banner(cx);
@@ -2140,9 +2160,11 @@ impl Render for Workbench {
             .children(crate::toasts::layer(
                 &self.palette,
                 banner_shown,
+                self.activity_controls_bottom(cx),
                 window,
                 cx,
             ))
+            .children(self.agents_menu(window, cx))
             .children(crate::window_frame::resize_edges(window))
     }
 }

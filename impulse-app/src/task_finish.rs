@@ -1124,7 +1124,8 @@ impl Workbench {
             });
             note = note.action(one_click, land_action);
         }
-        crate::toasts::show(window, cx, note);
+        let row = crate::agent_activity::RowKey::Finish(view.entity_id());
+        self.toast_unless_listed(row, note, window, cx);
     }
 
     fn load_finish(
@@ -1739,6 +1740,7 @@ impl Workbench {
                 })
             });
         if let Some((w, t, pane)) = found {
+            self.leave_agent_activity(cx);
             self.active = w;
             self.workspaces[w].active = t;
             self.workspaces[w].tabs[t].focused = pane;

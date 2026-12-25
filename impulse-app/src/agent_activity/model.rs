@@ -1,356 +1,15 @@
-//! Pure data models, multi-hunk `ListState` diffing, relative-age scheduling,
-//! `SavedReply` hydration, and hierarchical fleet topology ordering for the
-//! Mission Control Agent Activity view.
+//! Agent Activity's pure helpers: messages with their saved replies, the
+//! order of a repository's agents, what changed between two lists of rows,
+//! and when the ages shown change next.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::{EntityId, SharedString, WeakEntity};
-use impulse_kit::agents::state_machine::AgentState;
+use impulse_kit::agents::cleared_replies;
 use impulse_kit::agents::task_messages::SavedReply;
 
-use crate::agent_messages::{ActivityMessage, ActivityWait, MessageDeliveryStatus};
-use crate::agent_requests::{FinishReadyItem, PendingRequestSummary};
-use crate::task_finish::TaskFinishView;
-use crate::terminal_view::TerminalView;
-
-/// Logical sections in Mission Control, in top-to-bottom display order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SectionKind {
-    NeedsYou,
-    Agents,
-    Waits,
-    Subagents,
-    Messages,
-}
-
-/// Interactive header filter pill selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum ActivityFilter {
-    #[default]
-    All,
-    NeedsYou,
-    Agents,
-    Waits,
-    Subagents,
-    Messages,
-}
-
-impl ActivityFilter {
-    pub(crate) fn includes(self, section: SectionKind) -> bool {
-        match self {
-            Self::All => true,
-            Self::NeedsYou => section == SectionKind::NeedsYou,
-            Self::Agents => section == SectionKind::Agents,
-            Self::Waits => section == SectionKind::Waits,
-            Self::Subagents => section == SectionKind::Subagents,
-            Self::Messages => section == SectionKind::Messages,
-        }
-    }
-
-    /// Clicking an already-active section pill returns to `All`.
-    pub(crate) fn toggle(self, clicked: Self) -> Self {
-        if clicked == Self::All || self == clicked {
-            Self::All
-        } else {
-            clicked
-        }
-    }
-
-    /// Quick keyboard filter mapping (`1`..=`5`, and `0` for `All`).
-    pub(crate) fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "0" => Some(Self::All),
-            "1" => Some(Self::NeedsYou),
-            "2" => Some(Self::Agents),
-            "3" => Some(Self::Waits),
-            "4" => Some(Self::Subagents),
-            "5" => Some(Self::Messages),
-            _ => None,
-        }
-    }
-}
-
-/// Scope filter when workspaces from multiple repositories are open.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum RepoScope {
-    #[default]
-    AllWorkspaces,
-    CurrentRepo,
-}
-
-impl RepoScope {
-    pub(crate) fn toggle(self) -> Self {
-        match self {
-            Self::AllWorkspaces => Self::CurrentRepo,
-            Self::CurrentRepo => Self::AllWorkspaces,
-        }
-    }
-}
-
-/// Stable domain identity of an actionable row (used both for GPUI element IDs
-/// without positional `idx: usize` cache-busting and for keyboard selection).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RowKey {
-    PendingRequest(u64),
-    PendingFinish(EntityId),
-    NeedsInput(EntityId),
-    HeldDraft(EntityId),
-    FleetAgent(EntityId),
-    Wait(u64),
-    Subagent(EntityId, String),
-    Message(String),
-}
-
-impl RowKey {
-    pub(crate) fn element_id(&self, prefix: &str) -> SharedString {
-        let s = match self {
-            Self::PendingRequest(id) => format!("{prefix}-req-{id}"),
-            Self::PendingFinish(id) => format!("{prefix}-fin-{id:?}"),
-            Self::NeedsInput(id) => format!("{prefix}-inp-{id:?}"),
-            Self::HeldDraft(id) => format!("{prefix}-held-{id:?}"),
-            Self::FleetAgent(id) => format!("{prefix}-agt-{id:?}"),
-            Self::Wait(id) => format!("{prefix}-wait-{id}"),
-            Self::Subagent(parent, sub) => format!("{prefix}-sub-{parent:?}-{sub}"),
-            Self::Message(key) => format!("{prefix}-msg-{key}"),
-        };
-        SharedString::from(s)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HeaderCounts {
-    pub needs_you: usize,
-    pub agents: usize,
-    pub working_agents: usize,
-    pub waits: usize,
-    pub running_subagents: usize,
-    pub finished_subagents: usize,
-    pub messages: usize,
-    pub repo_count: usize,
-    pub current_repo_label: Option<SharedString>,
-}
-
-#[derive(Clone)]
-pub(crate) struct CachedFinishItem {
-    pub view: WeakEntity<TaskFinishView>,
-    pub view_id: EntityId,
-    pub workspace_id: u64,
-    pub task_name: String,
-    pub repository: String,
-    pub requester: Option<String>,
-    pub one_click_label: Option<&'static str>,
-    pub detail: String,
-    pub needs_landing_choice: bool,
-    pub failed: bool,
-}
-
-impl From<FinishReadyItem> for CachedFinishItem {
-    fn from(item: FinishReadyItem) -> Self {
-        let view_id = item.view.entity_id();
-        Self {
-            view: item.view.downgrade(),
-            view_id,
-            workspace_id: item.info.workspace_id,
-            task_name: item.info.task_name,
-            repository: item.info.repository,
-            requester: item.info.requester,
-            one_click_label: item.info.one_click_label,
-            detail: item.info.detail,
-            needs_landing_choice: item.info.needs_landing_choice,
-            failed: item.info.failed,
-        }
-    }
-}
-
-impl PartialEq for CachedFinishItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.view_id == other.view_id
-            && self.workspace_id == other.workspace_id
-            && self.task_name == other.task_name
-            && self.repository == other.repository
-            && self.requester == other.requester
-            && self.one_click_label == other.one_click_label
-            && self.detail == other.detail
-            && self.needs_landing_choice == other.needs_landing_choice
-            && self.failed == other.failed
-    }
-}
-
-/// Top-level agent blocked on user input in its TUI (`AgentState::NeedsInput`).
-#[derive(Clone)]
-pub(crate) struct NeedsInputEntry {
-    pub terminal: WeakEntity<TerminalView>,
-    pub terminal_id: EntityId,
-    pub pane_id: String,
-    pub workspace_root: PathBuf,
-    pub trusted: bool,
-    pub workspace_name: String,
-    pub agent_name: String,
-    pub requested_tool: Option<String>,
-    pub status_message: Option<String>,
-    pub turn_count: usize,
-    pub since: Instant,
-}
-
-impl PartialEq for NeedsInputEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.terminal_id == other.terminal_id
-            && self.pane_id == other.pane_id
-            && self.workspace_root == other.workspace_root
-            && self.trusted == other.trusted
-            && self.workspace_name == other.workspace_name
-            && self.agent_name == other.agent_name
-            && self.requested_tool == other.requested_tool
-            && self.status_message == other.status_message
-            && self.turn_count == other.turn_count
-            && self.since == other.since
-    }
-}
-
-/// Target terminal holding queued inter-agent message(s) while a user draft is open.
-#[derive(Clone)]
-pub(crate) struct HeldDraftEntry {
-    pub terminal: WeakEntity<TerminalView>,
-    pub terminal_id: EntityId,
-    pub pane_id: String,
-    pub workspace_root: PathBuf,
-    pub trusted: bool,
-    pub workspace_name: String,
-    pub agent_name: String,
-    pub sender_label: String,
-}
-
-impl PartialEq for HeldDraftEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.terminal_id == other.terminal_id
-            && self.pane_id == other.pane_id
-            && self.workspace_root == other.workspace_root
-            && self.trusted == other.trusted
-            && self.workspace_name == other.workspace_name
-            && self.agent_name == other.agent_name
-            && self.sender_label == other.sender_label
-    }
-}
-
-/// Live top-level agent in the "Active Agents & Tasks" fleet topology.
-#[derive(Clone)]
-pub(crate) struct FleetAgentEntry {
-    pub terminal: WeakEntity<TerminalView>,
-    pub terminal_id: EntityId,
-    pub pane_id: String,
-    pub workspace_id: u64,
-    pub workspace_root: PathBuf,
-    pub trusted: bool,
-    pub workspace_name: String,
-    pub branch: String,
-    pub is_task: bool,
-    pub is_coordinator: bool,
-    pub depth: usize,
-    pub parent_label: Option<String>,
-    pub agent_name: String,
-    pub state: AgentState,
-    pub since: Instant,
-    pub status_message: Option<String>,
-    pub last_tool: Option<String>,
-    pub requested_tool: Option<String>,
-    pub last_turn_message: Option<String>,
-    pub turn_ended: Option<&'static str>,
-    pub running_subagents: usize,
-    pub total_subagents: usize,
-    pub turn_count: usize,
-    pub diff_stat: Option<(usize, usize)>,
-    pub task_brief: Option<String>,
-    pub overlap_files_count: usize,
-    pub overlap_tooltip: SharedString,
-    pub ports_chip: Option<String>,
-    pub ports_tooltip: SharedString,
-    pub lsp_errors: usize,
-}
-
-impl PartialEq for FleetAgentEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.terminal_id == other.terminal_id
-            && self.pane_id == other.pane_id
-            && self.workspace_id == other.workspace_id
-            && self.workspace_root == other.workspace_root
-            && self.trusted == other.trusted
-            && self.workspace_name == other.workspace_name
-            && self.branch == other.branch
-            && self.is_task == other.is_task
-            && self.is_coordinator == other.is_coordinator
-            && self.depth == other.depth
-            && self.parent_label == other.parent_label
-            && self.agent_name == other.agent_name
-            && self.state == other.state
-            && self.since == other.since
-            && self.status_message == other.status_message
-            && self.last_tool == other.last_tool
-            && self.requested_tool == other.requested_tool
-            && self.last_turn_message == other.last_turn_message
-            && self.turn_ended == other.turn_ended
-            && self.running_subagents == other.running_subagents
-            && self.total_subagents == other.total_subagents
-            && self.turn_count == other.turn_count
-            && self.diff_stat == other.diff_stat
-            && self.task_brief == other.task_brief
-            && self.overlap_files_count == other.overlap_files_count
-            && self.overlap_tooltip == other.overlap_tooltip
-            && self.ports_chip == other.ports_chip
-            && self.ports_tooltip == other.ports_tooltip
-            && self.lsp_errors == other.lsp_errors
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct SubagentEntry {
-    pub parent_terminal: WeakEntity<TerminalView>,
-    pub parent_id: EntityId,
-    pub parent_pane_id: String,
-    pub parent_workspace_root: PathBuf,
-    pub parent_trusted: bool,
-    pub subagent_id: String,
-    pub parent_agent: String,
-    pub workspace_name: String,
-    pub label: String,
-    pub role: String,
-    pub last_tool: Option<String>,
-    pub running: bool,
-    pub started: Instant,
-    pub finished: Option<Instant>,
-    pub worktree: Option<String>,
-    pub worktree_exists: bool,
-    pub isolated: bool,
-    pub awaits_report: bool,
-    pub edits_shared_checkout: bool,
-    pub result: Option<String>,
-}
-
-impl PartialEq for SubagentEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.parent_id == other.parent_id
-            && self.parent_pane_id == other.parent_pane_id
-            && self.parent_workspace_root == other.parent_workspace_root
-            && self.parent_trusted == other.parent_trusted
-            && self.subagent_id == other.subagent_id
-            && self.parent_agent == other.parent_agent
-            && self.workspace_name == other.workspace_name
-            && self.label == other.label
-            && self.role == other.role
-            && self.last_tool == other.last_tool
-            && self.running == other.running
-            && self.started == other.started
-            && self.finished == other.finished
-            && self.worktree == other.worktree
-            && self.worktree_exists == other.worktree_exists
-            && self.isolated == other.isolated
-            && self.awaits_report == other.awaits_report
-            && self.edits_shared_checkout == other.edits_shared_checkout
-            && self.result == other.result
-    }
-}
+use crate::agent_messages::{ActivityMessage, MessageDeliveryStatus};
 
 /// Live or hydrated (`SavedReply`) inter-agent message card entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,124 +32,15 @@ pub(crate) struct MessageEntry {
     pub waiting_for: Option<String>,
     pub is_note: bool,
     pub is_historical: bool,
+    /// The saved reply it was answered with, by
+    /// `impulse_kit::agents::cleared_replies::key`.
+    pub saved_key: Option<String>,
+    /// The repository it belongs to, when that's known.
+    pub repo_key: Option<String>,
+    /// Cleared, or a saved reply of a task that's archived: listed only on
+    /// request.
+    pub hidden: bool,
     pub sent: SystemTime,
-}
-
-/// Virtualized row in `ActivityContent::list`.
-///
-/// Crucially, NO variant stores a positional `idx: usize`! Prepending a new
-/// message or subagent leaves all historical rows bit-for-bit equal under
-/// `PartialEq`, allowing `ListState::splice` to preserve their measured heights.
-#[derive(Clone, PartialEq)]
-pub(crate) enum ActivityRow {
-    TopSpacer,
-    SectionHeader {
-        section: SectionKind,
-        title: &'static str,
-        glyph: &'static str,
-        badge_text: SharedString,
-        collapsed: bool,
-        is_last_section: bool,
-    },
-    Empty {
-        section: SectionKind,
-        message: &'static str,
-        is_last_section: bool,
-    },
-    PendingRequest {
-        req: PendingRequestSummary,
-        age: SharedString,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    PendingFinish {
-        finish: CachedFinishItem,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    NeedsInput {
-        entry: NeedsInputEntry,
-        age: SharedString,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    HeldDraft {
-        entry: HeldDraftEntry,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    FleetRepoHeader {
-        repo_key: String,
-        repo_name: String,
-        agent_count: usize,
-        task_count: usize,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    FleetAgent {
-        entry: FleetAgentEntry,
-        state_age: SharedString,
-        selected: bool,
-        steering: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    Wait {
-        wait: ActivityWait,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    Subagent {
-        entry: SubagentEntry,
-        duration_label: SharedString,
-        expanded: bool,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-    Message {
-        msg: MessageEntry,
-        age: SharedString,
-        expanded: bool,
-        selected: bool,
-        is_first: bool,
-        is_last: bool,
-        is_last_section: bool,
-    },
-}
-
-impl ActivityRow {
-    pub(crate) fn row_key(&self) -> Option<RowKey> {
-        match self {
-            Self::PendingRequest { req, .. } => Some(RowKey::PendingRequest(req.id)),
-            Self::PendingFinish { finish, .. } => Some(RowKey::PendingFinish(finish.view_id)),
-            Self::NeedsInput { entry, .. } => Some(RowKey::NeedsInput(entry.terminal_id)),
-            Self::HeldDraft { entry, .. } => Some(RowKey::HeldDraft(entry.terminal_id)),
-            Self::FleetAgent { entry, .. } => Some(RowKey::FleetAgent(entry.terminal_id)),
-            Self::Wait { wait, .. } => Some(RowKey::Wait(wait.wait_id)),
-            Self::Subagent { entry, .. } => {
-                Some(RowKey::Subagent(entry.parent_id, entry.subagent_id.clone()))
-            }
-            Self::Message { msg, .. } => Some(RowKey::Message(msg.key.clone())),
-            Self::TopSpacer
-            | Self::SectionHeader { .. }
-            | Self::Empty { .. }
-            | Self::FleetRepoHeader { .. } => None,
-        }
-    }
 }
 
 // MARK: Pure fleet topology ordering
@@ -506,12 +56,11 @@ pub(crate) struct TopologyNode {
     pub requested_from: Option<String>,
 }
 
-/// Placed node in a repository's fleet tree: `(input_index, depth, is_coordinator, parent_label)`.
+/// Placed node in a repository's fleet tree: `(input_index, depth, parent_label)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlacedTopologyNode {
     pub index: usize,
     pub depth: usize,
-    pub is_coordinator: bool,
     pub parent_label: Option<String>,
 }
 
@@ -604,8 +153,6 @@ pub(crate) fn order_repo_topology(
         }
         visited[idx] = true;
         let node = &nodes[idx];
-        let has_children = !children_of[idx].is_empty();
-        let is_coordinator = !node.is_task && has_children;
         let parent_label = if depth == 0 {
             node.requested_from.as_deref().and_then(|req| {
                 if req == node.canonical_root {
@@ -624,7 +171,6 @@ pub(crate) fn order_repo_topology(
         out.push(PlacedTopologyNode {
             index: idx,
             depth,
-            is_coordinator,
             parent_label,
         });
         for &child in &children_of[idx] {
@@ -750,6 +296,9 @@ pub(crate) fn hydrate_messages(
             waiting_for: m.waiting_for.clone(),
             is_note: m.is_note,
             is_historical: false,
+            saved_key: None,
+            repo_key: None,
+            hidden: false,
             sent: m.sent,
         })
         .collect();
@@ -787,6 +336,7 @@ pub(crate) fn hydrate_messages(
                     == reply.sent
                 && e.body_preview == preview
         }) {
+            live_entry.saved_key = Some(cleared_replies::key(reply));
             live_entry.full_body = reply.body.clone();
             if full_reply.is_some() {
                 live_entry.full_reply = full_reply;
@@ -853,6 +403,9 @@ pub(crate) fn hydrate_messages(
             waiting_for: None,
             is_note: false,
             is_historical: true,
+            saved_key: Some(cleared_replies::key(reply)),
+            repo_key: None,
+            hidden: false,
             sent,
         });
     }
@@ -1325,66 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn idx_free_message_rows_preserve_suffix_equality_on_prepend() {
-        let make_msg = |id: &str, body: &str| MessageEntry {
-            key: format!("live:{id}"),
-            id: id.into(),
-            sender_pane: "p1".into(),
-            sender_folder: None,
-            sender_label: "main".into(),
-            target_pane: "p2".into(),
-            target_folder: None,
-            target_label: "task-a".into(),
-            target_agent: "Claude Code".into(),
-            body_preview: body.into(),
-            full_body: body.into(),
-            reply_preview: None,
-            full_reply: None,
-            status: MessageDeliveryStatus::Delivered,
-            waiting_for: None,
-            is_note: false,
-            is_historical: false,
-            sent: UNIX_EPOCH + Duration::from_secs(1_700_000_000),
-        };
-
-        let to_rows = |msgs: &[MessageEntry]| -> Vec<ActivityRow> {
-            let len = msgs.len();
-            msgs.iter()
-                .enumerate()
-                .map(|(i, m)| ActivityRow::Message {
-                    msg: m.clone(),
-                    age: "5m ago".into(),
-                    expanded: false,
-                    selected: false,
-                    is_first: i == 0,
-                    is_last: i + 1 == len,
-                    is_last_section: true,
-                })
-                .collect()
-        };
-
-        let old_msgs = vec![
-            make_msg("m3", "third"),
-            make_msg("m2", "second"),
-            make_msg("m1", "first"),
-        ];
-        let mut new_msgs = vec![make_msg("m4", "fourth")];
-        new_msgs.extend(old_msgs.clone());
-
-        let old_rows = to_rows(&old_msgs);
-        let new_rows = to_rows(&new_msgs);
-
-        // `m2` and `m1` must remain strictly equal (`PartialEq`) despite shifting index!
-        assert!(old_rows[1] == new_rows[2]);
-        assert!(old_rows[2] == new_rows[3]);
-
-        // Only `m4` (new is_first=true) and `m3` (is_first: true -> false) are spliced;
-        // the trailing suffix (`m2`, `m1`) is untouched!
-        let hunks = diff_hunks(&old_rows, &new_rows);
-        assert_eq!(hunks, vec![(0..1, 2)]);
-    }
-
-    #[test]
     fn seconds_until_age_changes_matches_every_boundary() {
         for s in 0..7_500 {
             let cur = format_elapsed(s);
@@ -1481,25 +974,14 @@ mod tests {
             },
         ];
         let placed = order_repo_topology(&nodes, &HashMap::new());
-        let summary: Vec<(&str, usize, bool)> = placed
+        let summary: Vec<(&str, usize)> = placed
             .iter()
-            .map(|p| {
-                (
-                    nodes[p.index].workspace_name.as_str(),
-                    p.depth,
-                    p.is_coordinator,
-                )
-            })
+            .map(|p| (nodes[p.index].workspace_name.as_str(), p.depth))
             .collect();
 
         assert_eq!(
             summary,
-            vec![
-                ("repo", 0, true),
-                ("task-b", 1, false),
-                ("subtask-b1", 2, false),
-                ("task-a", 1, false),
-            ]
+            vec![("repo", 0), ("task-b", 1), ("subtask-b1", 2), ("task-a", 1),]
         );
     }
 
@@ -1642,32 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn filter_keys_and_clean_task_brief_behave_consistently() {
-        assert_eq!(
-            ActivityFilter::from_key("1"),
-            Some(ActivityFilter::NeedsYou)
-        );
-        assert_eq!(ActivityFilter::from_key("2"), Some(ActivityFilter::Agents));
-        assert_eq!(ActivityFilter::from_key("3"), Some(ActivityFilter::Waits));
-        assert_eq!(
-            ActivityFilter::from_key("4"),
-            Some(ActivityFilter::Subagents)
-        );
-        assert_eq!(
-            ActivityFilter::from_key("5"),
-            Some(ActivityFilter::Messages)
-        );
-        assert_eq!(ActivityFilter::from_key("0"), Some(ActivityFilter::All));
-        assert_eq!(ActivityFilter::from_key("9"), None);
-
-        let f = ActivityFilter::All.toggle(ActivityFilter::Agents);
-        assert_eq!(f, ActivityFilter::Agents);
-        assert!(f.includes(SectionKind::Agents));
-        assert!(!f.includes(SectionKind::Messages));
-        // Clicking the active filter toggles back to All.
-        assert_eq!(f.toggle(ActivityFilter::Agents), ActivityFilter::All);
-        assert_eq!(RepoScope::AllWorkspaces.toggle(), RepoScope::CurrentRepo);
-
+    fn a_brief_goes_without_its_goal_prefix() {
         assert_eq!(
             clean_task_brief("  Goal: Fix GPU scrollbar busting  "),
             Some("Fix GPU scrollbar busting")

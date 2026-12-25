@@ -1,5 +1,6 @@
-//! The app icon's badge (the Swift `DesktopNotifier.setBadge`): how many
-//! terminals, in every window, need attention. On macOS it's the Dock
+//! The app icon's badge (the Swift `DesktopNotifier.setBadge`): how much in
+//! every window needs the user (`Workbench::agent_counts`), with the
+//! terminals that want attention besides. On macOS it's the Dock
 //! tile's badge label; on Linux the Unity LauncherEntry signal that docks
 //! and task managers read (KDE's, Dash to Dock, Plank), sent with `gdbus`
 //! for the desktop entry `impulse.desktop`. Without `gdbus` nothing shows,
@@ -14,7 +15,7 @@ thread_local! {
     static SHOWN: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Count the terminals that need attention and show it, when it changed.
+/// Count what needs attention and show it, when it changed.
 pub fn update(cx: &mut App) {
     // Not a window that closed but whose workbench hasn't been dropped yet.
     let open = cx.windows();
@@ -22,15 +23,8 @@ pub fn update(cx: &mut App) {
         .iter()
         .filter(|(_, handle)| open.contains(handle))
         .map(|(workbench, _)| {
-            let w = workbench.read(cx);
-            let terminals = w
-                .workspaces
-                .iter()
-                .flat_map(|ws| ws.all_surfaces())
-                .filter_map(|s| s.terminal())
-                .filter(|t| t.read(cx).agent.needs_attention)
-                .count();
-            terminals + w.pending_request_count(cx)
+            let (counts, others) = workbench.read(cx).attention(cx);
+            counts.needs_you() + others
         })
         .sum::<usize>();
     if SHOWN.with(|shown| shown.replace(count)) != count {

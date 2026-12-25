@@ -4,8 +4,9 @@
 //!
 //! When `agent_request_prompts` is `"inbox"` (the default), agent requests
 //! enqueue here without stealing focus or popping modal dialogs, announce
-//! themselves with a non-blocking top-right toast, and surface in the titlebar
-//! Agents Inbox, `AgentActivityView`, sidebar chips, and the Dock badge.
+//! themselves with a toast unless Agent Activity or the Agents menu shows
+//! them already, and are listed in both, and counted on the titlebar's
+//! Agents button, a collapsed repository's heading and the Dock badge.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{App, Context, Entity, Window};
 use impulse_kit::git::task_registry;
 
+use crate::agent_activity::RowKey;
 use crate::settings_store::SettingsStore;
 use crate::task_finish::{FinishPendingInfo, TaskFinishView};
 use crate::workbench::Workbench;
@@ -76,8 +78,8 @@ pub(crate) struct FinishReadyItem {
     pub info: FinishPendingInfo,
 }
 
-/// One pending item shown in the Agents Inbox "Needs Approval" section and
-/// `AgentActivityView`.
+/// A queued request or a Finish-ready task, for the headless snapshots.
+#[cfg(debug_assertions)]
 #[derive(Clone)]
 pub(crate) enum InboxPendingItem {
     Request(PendingRequestSummary),
@@ -325,7 +327,7 @@ impl AgentRequestQueue {
     }
 }
 
-/// Whether agent approval prompts queue in the Agents Inbox (`"inbox"`,
+/// Whether agent approval prompts queue in the Agents menu (`"inbox"`,
 /// default) rather than popping modal dialogs immediately (`"modal"`).
 pub(crate) fn uses_inbox_prompts(cx: &App) -> bool {
     SettingsStore::get(cx).agent_request_prompts != "modal"
@@ -364,15 +366,30 @@ impl Workbench {
                 w.decline_agent_request(id, window, cx);
             });
         });
-        crate::toasts::show(
-            window,
-            cx,
-            crate::toasts::Toast::info(detail)
-                .title(title)
-                .action("Review", review_run)
-                .action(decline_label, decline_run),
-        );
+        let toast = crate::toasts::Toast::info(detail)
+            .title(title)
+            .action("Review", review_run)
+            .action(decline_label, decline_run);
+        self.toast_unless_listed(RowKey::Request(id), toast, window, cx);
         id
+    }
+
+    /// Show `toast` unless the user already sees what it's about as a row of
+    /// Agent Activity or the Agents menu. Looked at once this window's
+    /// state is free to be read.
+    pub(crate) fn toast_unless_listed(
+        &mut self,
+        row: RowKey,
+        toast: crate::toasts::Toast,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workbench = cx.entity();
+        window.defer(cx, move |window, cx| {
+            if !Self::activity_shows_row(&workbench, &row, window, cx) {
+                crate::toasts::show(window, cx, toast.about(row));
+            }
+        });
     }
 
     fn ensure_request_pruner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -411,6 +428,7 @@ impl Workbench {
         let Some(action) = self.agent_requests.take_review(id) else {
             return false;
         };
+        crate::toasts::dismiss_about(&RowKey::Request(id), window, cx);
         crate::agent_messages::bump_activity();
         gpui_kit::App::defer(cx, crate::badge::update);
         cx.notify();
@@ -429,6 +447,7 @@ impl Workbench {
         let Some(action) = self.agent_requests.take_approve(id) else {
             return false;
         };
+        crate::toasts::dismiss_about(&RowKey::Request(id), window, cx);
         crate::agent_messages::bump_activity();
         gpui_kit::App::defer(cx, crate::badge::update);
         cx.notify();
@@ -447,6 +466,7 @@ impl Workbench {
         let Some(action) = self.agent_requests.take_decline(id) else {
             return false;
         };
+        crate::toasts::dismiss_about(&RowKey::Request(id), window, cx);
         crate::agent_messages::bump_activity();
         gpui_kit::App::defer(cx, crate::badge::update);
         cx.notify();
@@ -500,8 +520,9 @@ impl Workbench {
         items
     }
 
-    /// Combined list of pending queued requests and live Finish-ready items
-    /// for the Agents Inbox and `AgentActivityView`.
+    /// The queued requests and Finish-ready items together, for the headless
+    /// snapshots' actions.
+    #[cfg(debug_assertions)]
     pub(crate) fn pending_inbox_items(&self, cx: &App) -> Vec<InboxPendingItem> {
         let mut items: Vec<InboxPendingItem> = self
             .agent_requests
@@ -513,12 +534,6 @@ impl Workbench {
             items.push(InboxPendingItem::FinishReady(finish));
         }
         items
-    }
-
-    /// Total count of pending approval requests and Finish-ready tasks in this
-    /// window (for the Dock badge and titlebar pill).
-    pub(crate) fn pending_request_count(&self, cx: &App) -> usize {
-        self.agent_requests.len() + self.finish_ready_items(cx).len()
     }
 
     /// Command: `review_next_agent_request` ("Review Next Agent Request").

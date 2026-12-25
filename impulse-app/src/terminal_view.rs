@@ -1222,6 +1222,18 @@ impl TerminalView {
         self.backend.transcript(max_rows, true)
     }
 
+    /// The last lines of output as plain text, for reading elsewhere (Agent
+    /// Activity): neither the terminal's size nor its program is touched.
+    pub(crate) fn tail(&self, max_lines: usize) -> String {
+        let text = self.backend.transcript(max_lines, false);
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        let end = lines
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map_or(0, |i| i + 1);
+        lines[end.saturating_sub(max_lines)..end].join("\n")
+    }
+
     /// Title shown in window chrome: strips leading/trailing animated TUI
     /// spinner glyphs when a recognized coding agent owns the terminal.
     pub(crate) fn chrome_title(&self) -> &str {
@@ -1646,11 +1658,21 @@ impl TerminalView {
             }
             return;
         }
+        if self.send_key(k, event.is_held, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Send a pressed key to the program as it reads keys, and tell the
+    /// agent's tracker; false for one that isn't a key of its own here
+    /// (text, which comes through text input, and the app's shortcuts).
+    fn send_key(&mut self, k: &gpui_kit::Keystroke, held: bool, cx: &mut Context<Self>) -> bool {
+        let m = &k.modifiers;
         let meta = alt_meta(cx);
         // A program that asked for the kitty keyboard protocol gets keys it
         // can tell apart (Ctrl-I vs Tab, Esc vs Alt); plain typing still goes
         // through text input.
-        let event_kind = if event.is_held {
+        let event_kind = if held {
             kitty_keyboard::Event::Repeat
         } else {
             kitty_keyboard::Event::Press
@@ -1662,9 +1684,8 @@ impl TerminalView {
                 self.typed();
                 self.agent_key(k.key == "enter", cx);
             }
-            cx.stop_propagation();
             cx.notify();
-            return;
+            return true;
         }
         let press = KeyPress {
             key: &k.key,
@@ -1675,14 +1696,38 @@ impl TerminalView {
             platform: m.platform,
         };
         let app_cursor = self.backend.mode().contains(TerminalMode::APP_CURSOR);
-        if let Some(bytes) = key_encoder::encode(&press, app_cursor, meta) {
-            self.backend.clear_selection();
-            self.backend.write(&bytes);
-            self.typed();
-            self.agent_key(k.key == "enter", cx);
-            cx.stop_propagation();
-            cx.notify();
+        let Some(bytes) = key_encoder::encode(&press, app_cursor, meta) else {
+            return false;
+        };
+        self.backend.clear_selection();
+        self.backend.write(&bytes);
+        self.typed();
+        self.agent_key(k.key == "enter", cx);
+        cx.notify();
+        true
+    }
+
+    /// A key pressed in Agent Activity's answer box: this agent's, while it
+    /// waits for an answer and no longer. One key at a time and never a
+    /// paste, whose Return could accept a choice nobody looked at. False
+    /// when nothing was sent.
+    pub(crate) fn answer_key(&mut self, k: &gpui_kit::Keystroke, cx: &mut Context<Self>) -> bool {
+        if self.agent.state() != Some(impulse_kit::agents::state_machine::AgentState::NeedsInput) {
+            return false;
         }
+        if self.send_key(k, false, cx) {
+            return true;
+        }
+        let m = &k.modifiers;
+        let text = k.key_char.as_deref().filter(|t| !t.is_empty());
+        let Some(text) = text.filter(|_| !m.platform && !m.control) else {
+            return false;
+        };
+        self.backend.write(text.as_bytes());
+        self.typed();
+        self.agent_key(false, cx);
+        cx.notify();
+        true
     }
 
     /// The kitty keyboard protocol's bytes for a key, when the program asked

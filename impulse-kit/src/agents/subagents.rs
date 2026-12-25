@@ -726,7 +726,7 @@ impl Subagents {
         }
     }
 
-    /// "3 subagents running" for the inbox; `None` when none run.
+    /// "3 subagents running" for the agents' rows; `None` when none run.
     pub fn summary(&self) -> Option<String> {
         match self.running_count() {
             0 => None,

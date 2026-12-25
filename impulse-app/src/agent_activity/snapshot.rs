@@ -1,140 +1,144 @@
-//! Coalesced snapshot builder and `ActivitySnapshot` / `SavedReply` /
-//! `TaskRegistry` caches for `AgentActivityView`.
+//! Reads one window's agents, requests, waits and messages into `Facts`,
+//! with what's read from files cached by when they were written.
 //!
-//! Runs strictly outside `render()` so reading `TerminalView`, `Workbench`,
-//! `RepositoryStore`, and `ProblemStore` never registers them in GPUI's
-//! `accessed_entities` for `ActivityContent`.
+//! Always outside `render()`, so that reading terminals, the workbench and
+//! the stores never makes a view depend on them.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
-use gpui_kit::{App, EntityId, SharedString, WeakEntity};
+use gpui_kit::App;
+use impulse_kit::agents::cleared_replies;
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::task_messages::{self, SavedReply};
+use impulse_kit::git::ended_tasks::{self, EndedTask};
 use impulse_kit::git::task_registry::{self, TaskRegistry};
 use impulse_kit::problems::Severity;
 
-use super::model::{
-    clean_task_brief, format_elapsed, format_finished_subagent_duration,
-    format_running_subagent_duration, format_state_duration, hydrate_messages, order_repo_topology,
-    ActivityFilter, ActivityRow, CachedFinishItem, FleetAgentEntry, HeaderCounts, HeldDraftEntry,
-    MessageEntry, NeedsInputEntry, RepoScope, RowKey, SectionKind, SubagentEntry, TopologyNode,
-};
+use super::model::{clean_task_brief, compact_preview, hydrate_messages, MessageEntry};
+use super::rows::{AgentEntry, Facts, FinishEntry, SubagentEntry, WorkspaceEntry};
 use crate::agent_messages::{self, ActivitySnapshot};
-use crate::agent_requests::InboxPendingItem;
 use crate::repository_state::RepositoryStore;
 use crate::workbench::Workbench;
-use crate::workspace::{Kind, Surface};
+use crate::workspace::{Kind, Surface, Workspace};
 
-/// Interactive view state owned by `AgentActivityView` and baked into rows so
-/// `ActivityContent::render` stays 100% pure and cacheable.
-#[derive(Clone, Default)]
-pub(crate) struct ViewUiState {
-    pub filter: ActivityFilter,
-    pub repo_scope: RepoScope,
-    pub collapsed_sections: HashSet<SectionKind>,
-    pub expanded_messages: HashSet<String>,
-    pub expanded_subagents: HashSet<(EntityId, String)>,
-    pub selected: Option<RowKey>,
-    pub steering_terminal: Option<EntityId>,
+/// A file read again only when it was written since.
+struct ByTime<T> {
+    kept: HashMap<String, (Option<SystemTime>, Rc<T>)>,
 }
 
-/// Caches expensive cross-session/mailbox data across subagent-only (`20 Hz`)
-/// and UI-only (`j`/`k` selection, expand, filter) refreshes.
+impl<T> Default for ByTime<T> {
+    fn default() -> Self {
+        Self {
+            kept: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Default> ByTime<T> {
+    fn get(&mut self, key: &str, path: &Path, load: impl FnOnce() -> T) -> Rc<T> {
+        let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if let Some((at, kept)) = self.kept.get(key) {
+            if *at == written {
+                return kept.clone();
+            }
+        }
+        let loaded = Rc::new(if written.is_some() {
+            load()
+        } else {
+            T::default()
+        });
+        self.kept.insert(key.to_string(), (written, loaded.clone()));
+        loaded
+    }
+}
+
+/// What's kept from one reading to the next: the messages by their
+/// revision (a subagent's tool use comes 20 times a second and changes
+/// none), and the repositories' files by when they were written.
 #[derive(Default)]
 pub(crate) struct ActivityCache {
-    /// Cached `(ACTIVITY_REV, Rc<ActivitySnapshot>)`. Reused whenever
-    /// `ACTIVITY_REV` is unchanged (e.g. during 20 Hz `SUBAGENT_ACTIVITY_REV`
-    /// tool hooks, relative-age ticks, or keyboard selection moves!).
     mailbox: Option<(u64, Rc<ActivitySnapshot>)>,
-    /// Cached `(mtime, Rc<Vec<SavedReply>>)` keyed by `common_git_directory`.
-    saved_replies: HashMap<String, (Option<SystemTime>, Rc<Vec<SavedReply>>)>,
-    /// Cached `(mtime, Rc<TaskRegistry>)` keyed by `common_git_directory`.
-    registries: HashMap<String, (Option<SystemTime>, Rc<TaskRegistry>)>,
+    replies: ByTime<Vec<SavedReply>>,
+    registries: ByTime<TaskRegistry>,
+    cleared: ByTime<HashSet<String>>,
+    ended: ByTime<Vec<EndedTask>>,
+    /// Finished messages cleared in this run that no saved reply stands
+    /// for (declined ones, notes), by id.
+    cleared_live: HashSet<String>,
 }
 
 impl ActivityCache {
-    fn mailbox_snapshot(&mut self, activity_rev: u64, cx: &App) -> Rc<ActivitySnapshot> {
-        if let Some((rev, snap)) = &self.mailbox {
-            if *rev == activity_rev {
-                return snap.clone();
+    fn mailbox(&mut self, revision: u64, cx: &App) -> Rc<ActivitySnapshot> {
+        if let Some((at, kept)) = &self.mailbox {
+            if *at == revision {
+                return kept.clone();
             }
         }
-        let snap = Rc::new(agent_messages::activity_snapshot(cx));
-        self.mailbox = Some((activity_rev, snap.clone()));
-        snap
+        let read = Rc::new(agent_messages::activity_snapshot(cx));
+        self.mailbox = Some((revision, read.clone()));
+        read
     }
 
-    fn saved_replies_for(&mut self, common_dir: &str) -> Rc<Vec<SavedReply>> {
-        let path = task_messages::saved_replies_path(common_dir);
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Some((cached_mtime, cached)) = self.saved_replies.get(common_dir) {
-            if *cached_mtime == mtime {
-                return cached.clone();
-            }
-        }
-        let loaded = Rc::new(if mtime.is_some() {
-            task_messages::saved_replies(common_dir)
-        } else {
-            Vec::new()
-        });
-        self.saved_replies
-            .insert(common_dir.to_string(), (mtime, loaded.clone()));
-        loaded
-    }
-
-    fn task_registry_for(&mut self, common_dir: &str) -> Rc<TaskRegistry> {
-        let path = Path::new(common_dir).join("impulse").join("tasks.json");
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Some((cached_mtime, cached)) = self.registries.get(common_dir) {
-            if *cached_mtime == mtime {
-                return cached.clone();
-            }
-        }
-        let loaded = Rc::new(if mtime.is_some() {
-            TaskRegistry::load(common_dir)
-        } else {
-            TaskRegistry::default()
-        });
+    fn registry(&mut self, common: &str) -> Rc<TaskRegistry> {
+        let path = Path::new(common).join("impulse").join("tasks.json");
         self.registries
-            .insert(common_dir.to_string(), (mtime, loaded.clone()));
-        loaded
+            .get(common, &path, || TaskRegistry::load(common))
     }
-}
 
-pub(crate) struct SnapshotState {
-    pub revision: (u64, u64),
-    pub counts: HeaderCounts,
-    pub rows: Vec<ActivityRow>,
-    /// `(row_index_in_rows, RowKey)` for every actionable row currently rendered.
-    pub actionable: Vec<(usize, RowKey)>,
-    pub has_spinners: bool,
-    pub running_subagent_instants: Vec<Instant>,
-    pub bucketed_instants: Vec<Instant>,
-    pub bucketed_systems: Vec<SystemTime>,
-}
+    /// The repository's saved replies, each with whether it's hidden.
+    fn replies(&mut self, common: &str) -> Vec<(SavedReply, bool)> {
+        let path = task_messages::saved_replies_path(common);
+        let replies = self.replies.get(common, Path::new(&path), || {
+            task_messages::saved_replies(common)
+        });
+        if replies.is_empty() {
+            return Vec::new();
+        }
+        let path = cleared_replies::path(common);
+        let cleared = self
+            .cleared
+            .get(common, Path::new(&path), || cleared_replies::load(common));
+        let path = Path::new(common).join("impulse").join("ended-tasks.json");
+        let ended = self.ended.get(common, &path, || ended_tasks::load(common));
+        replies
+            .iter()
+            .map(|reply| {
+                let hidden = cleared.contains(&cleared_replies::key(reply))
+                    || cleared_replies::is_from_archived_task(reply, &ended);
+                (reply.clone(), hidden)
+            })
+            .collect()
+    }
 
-struct WorkspaceMeta {
-    workspace_id: u64,
-    canonical_root: String,
-    root: PathBuf,
-    trusted: bool,
-    name: String,
-    branch: String,
-    repo_key: String,
-    repo_name: String,
-    common_dir: Option<String>,
-    is_task: bool,
-    task_brief: Option<String>,
-    diff_stat: Option<(usize, usize)>,
-    overlap_files_count: usize,
-    overlap_tooltip: SharedString,
-    ports_chip: Option<String>,
-    ports_tooltip: SharedString,
-    lsp_errors: usize,
-    terminals: Vec<gpui_kit::Entity<crate::terminal_view::TerminalView>>,
+    /// Hide these finished messages: saved replies for good, the rest for
+    /// this run, which is as long as they last. What couldn't be saved
+    /// comes back as the error.
+    pub(crate) fn clear(&mut self, messages: &[MessageEntry]) -> Result<(), std::io::Error> {
+        let mut saved: HashMap<&str, Vec<String>> = HashMap::new();
+        for message in messages {
+            match (&message.saved_key, &message.repo_key) {
+                (Some(key), Some(repo)) => {
+                    saved.entry(repo.as_str()).or_default().push(key.clone())
+                }
+                _ => {
+                    self.cleared_live.insert(message.id.clone());
+                }
+            }
+        }
+        let mut result = Ok(());
+        for (repo, keys) in saved {
+            if let Err(error) = cleared_replies::clear(repo, keys) {
+                result = Err(error);
+            }
+            // Written twice within the file system's clock tick, it would
+            // look unchanged.
+            self.cleared.kept.remove(repo);
+        }
+        result
+    }
 }
 
 /// Counts LSP error diagnostics owned by `root`:
@@ -172,903 +176,253 @@ fn should_count_workspace_repo(kind: Kind, has_live_agent: bool) -> bool {
     kind != Kind::Scratch || has_live_agent
 }
 
-pub(crate) fn build_snapshot_state(
-    workbench_weak: &WeakEntity<Workbench>,
-    cache: &mut ActivityCache,
-    ui: &ViewUiState,
-    cx: &App,
-) -> SnapshotState {
-    let revision = agent_messages::activity_view_revision();
-    let mailbox = cache.mailbox_snapshot(revision.0, cx);
-
-    let now_instant = Instant::now();
-    let now_system = SystemTime::now();
-
-    // Determine active workspace's repository key & label and collect workspace
-    // metadata scoped to our owning `Workbench` window (preventing per-window
-    // `ws.id` collisions and ensuring every row action targets `self.workbench`).
-    let mut current_repo_key: Option<String> = None;
-    let mut current_repo_name: Option<String> = None;
-    let mut workspaces_meta: Vec<WorkspaceMeta> = Vec::new();
-    let mut repo_keys_seen: Vec<String> = Vec::new();
-    let mut common_dirs: Vec<String> = Vec::new();
-    let mut pane_to_repo: HashMap<String, String> = HashMap::new();
-    let mut ws_id_to_repo: HashMap<u64, String> = HashMap::new();
-    let mut folder_labels: HashMap<String, String> = HashMap::new();
-    let mut known_workspace_names: HashMap<String, String> = HashMap::new();
-
-    if let Some(wb_entity) = workbench_weak.upgrade() {
-        let wb = wb_entity.read(cx);
-        if let Some(ws) = wb.workspaces.get(wb.active) {
-            let canon = task_registry::canonical(&ws.root.to_string_lossy());
-            let rkey = ws.task.common_dir.clone().unwrap_or_else(|| canon.clone());
-            let rname = ws.task.repository_name().unwrap_or_else(|| ws.name());
-            current_repo_key = Some(rkey);
-            current_repo_name = Some(rname);
-        }
-
-        // O(1) fast-path check for LSP errors; only traverse problems if errors > 0!
-        let problem_store = wb.problems.read(cx);
-        let all_error_paths: Vec<String> = if problem_store.counts().errors > 0 {
-            problem_store
-                .all()
-                .into_iter()
-                .filter(|p| p.severity == Severity::Error)
-                .map(|p| p.path)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let folder_roots: Vec<&Path> = wb
-            .workspaces
-            .iter()
-            .filter(|w| w.kind != Kind::Scratch)
-            .map(|w| w.root.as_path())
-            .collect();
-
-        for ws in &wb.workspaces {
-            let canon = task_registry::canonical(&ws.root.to_string_lossy());
-            let repo_key = ws.task.common_dir.clone().unwrap_or_else(|| canon.clone());
-            let repo_name = ws.task.repository_name().unwrap_or_else(|| ws.name());
-
-            let terminals: Vec<_> = ws
-                .all_surfaces()
-                .filter_map(Surface::terminal)
-                .cloned()
-                .collect();
-            let mut has_live_agent = false;
-            for term in &terminals {
-                let tracker = &term.read(cx).agent;
-                if tracker.agent.is_some() && tracker.machine.state() != AgentState::Exited {
-                    has_live_agent = true;
-                }
-                pane_to_repo.insert(tracker.id.clone(), repo_key.clone());
-            }
-
-            if should_count_workspace_repo(ws.kind, has_live_agent)
-                && !repo_keys_seen.contains(&repo_key)
-            {
-                repo_keys_seen.push(repo_key.clone());
-            }
-            if let Some(common) = &ws.task.common_dir {
-                if !common_dirs.contains(common) {
-                    common_dirs.push(common.clone());
-                }
-            }
-
-            let ws_name = ws.name();
-            if ws.kind != Kind::Scratch {
-                known_workspace_names.insert(canon.clone(), ws_name.clone());
-                folder_labels
-                    .entry(canon.clone())
-                    .or_insert_with(|| ws_name.clone());
-            }
-            ws_id_to_repo.insert(ws.id, repo_key.clone());
-
-            let trusted = wb.trust.is_trusted(&canon);
-            let task_brief = ws
-                .task
-                .brief
-                .as_deref()
-                .and_then(clean_task_brief)
-                .map(str::to_string);
-
-            let diff_stat = (ws.kind != Kind::Scratch)
-                .then(|| RepositoryStore::summary_existing(&ws.root, cx))
-                .flatten()
-                .filter(|s| s.changed > 0)
-                .map(|s| (s.added, s.removed));
-
-            let (overlap_files_count, overlap_tooltip) = if ws.task.overlaps.is_empty() {
-                (0, SharedString::default())
-            } else {
-                let mut shared: Vec<&String> =
-                    ws.task.overlaps.iter().flat_map(|p| &p.files).collect();
-                shared.sort();
-                shared.dedup();
-                let tip = ws
-                    .task
-                    .overlaps
-                    .iter()
-                    .map(|pair| {
-                        let other = pair.other(&canon);
-                        let n = pair.files.len();
-                        format!(
-                            "Shares {n} file{} with {}",
-                            if n == 1 { "" } else { "s" },
-                            other.name
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (shared.len(), SharedString::from(tip))
-            };
-
-            let ports_chip = impulse_kit::listening_ports::chip(&ws.ports);
-            let ports_tooltip = if ws.ports.is_empty() {
-                SharedString::default()
-            } else {
-                SharedString::from(
-                    ws.ports
-                        .iter()
-                        .map(|p| format!(":{} {}", p.port, p.process))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
-            };
-
-            let lsp_errors = count_lsp_errors_for_root(
-                &ws.root,
-                ws.kind == Kind::Scratch,
-                &folder_roots,
-                &all_error_paths,
-            );
-
-            workspaces_meta.push(WorkspaceMeta {
-                workspace_id: ws.id,
-                canonical_root: canon,
-                root: ws.root.clone(),
-                trusted,
-                name: ws_name,
-                branch: ws.branch.clone(),
-                repo_key,
-                repo_name,
-                common_dir: ws.task.common_dir.clone(),
-                is_task: ws.task.is_task,
-                task_brief,
-                diff_stat,
-                overlap_files_count,
-                overlap_tooltip,
-                ports_chip,
-                ports_tooltip,
-                lsp_errors,
-                terminals,
-            });
-        }
+/// The files with errors in the window's open workspaces.
+fn error_paths(workbench: &Workbench, cx: &App) -> Vec<String> {
+    let problems = workbench.problems.read(cx);
+    if problems.counts().errors == 0 {
+        return Vec::new();
     }
+    problems
+        .all()
+        .into_iter()
+        .filter(|p| p.severity == Severity::Error)
+        .map(|p| p.path)
+        .collect()
+}
 
-    let repo_count = repo_keys_seen.len();
-    let effective_scope = if repo_count > 1 {
-        ui.repo_scope
-    } else {
-        RepoScope::AllWorkspaces
-    };
-    let matches_repo = |rkey: &str| -> bool {
-        match effective_scope {
-            RepoScope::AllWorkspaces => true,
-            RepoScope::CurrentRepo => current_repo_key.as_deref() == Some(rkey),
-        }
-    };
-
-    // Load cached TaskRegistries for open common git dirs (for `requested_from` lineage).
-    let mut registries_by_common: HashMap<String, Rc<TaskRegistry>> = HashMap::new();
-    for common in &common_dirs {
-        registries_by_common.insert(common.clone(), cache.task_registry_for(common));
-    }
-
-    // Collect NeedsInput, HeldDraft, Subagents, and Fleet topology across open workspaces.
-    let mut needs_input_items: Vec<NeedsInputEntry> = Vec::new();
-    let mut held_draft_items: Vec<HeldDraftEntry> = Vec::new();
-    let mut subagents: Vec<SubagentEntry> = Vec::new();
-
-    // Group live top-level agents by `repo_key` preserving repo appearance order.
-    struct RawAgentInfo {
-        terminal: gpui_kit::Entity<crate::terminal_view::TerminalView>,
-        agent_name: String,
-        state: AgentState,
-        since: Instant,
-        status_message: Option<String>,
-        last_tool: Option<String>,
-        requested_tool: Option<String>,
-        last_turn_message: Option<String>,
-        turn_ended: Option<&'static str>,
-        running_subs: usize,
-        total_subs: usize,
-        turn_count: usize,
-    }
-    struct RawWsAgents<'a> {
-        ws: &'a WorkspaceMeta,
-        requested_from: Option<String>,
-        agents: Vec<RawAgentInfo>,
-    }
-    let mut repo_order: Vec<(String, String)> = Vec::new();
-    let mut by_repo: BTreeMap<String, Vec<RawWsAgents<'_>>> = BTreeMap::new();
-
-    for ws in &workspaces_meta {
-        if !matches_repo(&ws.repo_key) {
-            continue;
-        }
-        let requested_from = ws
+/// The repository a workspace belongs to: its key and its name.
+fn repository_of(workspace: &Workspace, canonical: &str) -> (String, String) {
+    (
+        workspace
+            .task
             .common_dir
-            .as_ref()
-            .and_then(|c| registries_by_common.get(c))
-            .and_then(|reg| reg.record_for_path(&ws.canonical_root))
-            .and_then(|rec| rec.requested_from.as_deref())
-            .map(task_registry::canonical);
+            .clone()
+            .unwrap_or_else(|| canonical.to_string()),
+        workspace
+            .task
+            .repository_name()
+            .unwrap_or_else(|| workspace.name()),
+    )
+}
 
-        let mut ws_live_agents = Vec::new();
+/// Which files are also changed elsewhere, how many and where.
+fn overlaps_of(workspace: &Workspace, canonical: &str) -> (usize, String) {
+    let pairs = &workspace.task.overlaps;
+    let files: HashSet<&String> = pairs.iter().flat_map(|p| &p.files).collect();
+    let others = pairs
+        .iter()
+        .map(|pair| {
+            let n = pair.files.len();
+            format!(
+                "{n} file{} also changed in {}",
+                if n == 1 { "" } else { "s" },
+                pair.other(canonical).name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (files.len(), others)
+}
 
-        for terminal in &ws.terminals {
+pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -> Facts {
+    let revision = agent_messages::activity_view_revision();
+    let mailbox = cache.mailbox(revision.0, cx);
+    let mut facts = Facts::default();
+
+    if let Some(active) = workbench.workspaces.get(workbench.active) {
+        let canonical = task_registry::canonical(&active.root.to_string_lossy());
+        let (key, name) = repository_of(active, &canonical);
+        facts.current_repo = Some(key);
+        facts.current_repo_name = Some(name);
+    }
+
+    let errors = error_paths(workbench, cx);
+    let folders: Vec<&Path> = workbench
+        .workspaces
+        .iter()
+        .filter(|w| w.kind != Kind::Scratch)
+        .map(|w| w.root.as_path())
+        .collect();
+    let mut repositories: HashSet<String> = HashSet::new();
+    let mut common_dirs: Vec<String> = Vec::new();
+    // Every terminal of the window, with an agent or without.
+    let mut panes: HashMap<String, String> = HashMap::new();
+
+    for workspace in &workbench.workspaces {
+        let canonical = task_registry::canonical(&workspace.root.to_string_lossy());
+        let (repo_key, repo_name) = repository_of(workspace, &canonical);
+        let is_folder = workspace.kind != Kind::Scratch;
+        if is_folder {
+            facts
+                .workspace_names
+                .entry(canonical.clone())
+                .or_insert_with(|| workspace.name());
+        }
+        let mut requested_from = None;
+        if let Some(common) = &workspace.task.common_dir {
+            if !common_dirs.contains(common) {
+                common_dirs.push(common.clone());
+            }
+            requested_from = cache
+                .registry(common)
+                .record_for_path(&canonical)
+                .and_then(|record| record.requested_from.as_deref())
+                .map(task_registry::canonical);
+        }
+        let mut entry: Option<WorkspaceEntry> = None;
+        for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
+            let id = terminal.entity_id();
             let view = terminal.read(cx);
             let tracker = &view.agent;
-            let parent_id = terminal.entity_id();
-            let parent_weak = terminal.downgrade();
-            let pane_id = tracker.id.clone();
-            let agent_display = tracker
+            panes.insert(tracker.id.clone(), repo_key.clone());
+            let Some(state) = tracker.state().filter(|s| *s != AgentState::Exited) else {
+                continue;
+            };
+            let agent_name = tracker
                 .agent
                 .as_ref()
                 .map(|a| a.display_name.clone())
-                .unwrap_or_else(|| "Terminal".into());
-
-            // Held inter-agent message (`WaitingOnDraft`) on this terminal.
-            if let Some(sender_label) = agent_messages::held_for_draft(&pane_id) {
-                held_draft_items.push(HeldDraftEntry {
-                    terminal: parent_weak.clone(),
-                    terminal_id: parent_id,
-                    pane_id: pane_id.clone(),
-                    workspace_root: ws.root.clone(),
-                    trusted: ws.trusted,
-                    workspace_name: ws.name.clone(),
-                    agent_name: agent_display.clone(),
-                    sender_label,
-                });
-            }
-
-            // Subagents launched by this terminal.
-            let subs = tracker.subagents.all();
-            let running_sub_count = tracker.subagents.running_count();
-            let total_sub_count = subs.len();
-            for sub in subs {
-                let worktree_exists = sub
-                    .worktree
-                    .as_ref()
-                    .is_some_and(|folder| Path::new(folder).is_dir());
-                subagents.push(SubagentEntry {
-                    parent_terminal: parent_weak.clone(),
-                    parent_id,
-                    parent_pane_id: pane_id.clone(),
-                    parent_workspace_root: ws.root.clone(),
-                    parent_trusted: ws.trusted,
-                    subagent_id: sub.id.clone(),
-                    parent_agent: agent_display.clone(),
-                    workspace_name: ws.name.clone(),
-                    label: sub.label(),
-                    role: sub.agent_type.clone(),
-                    last_tool: sub.last_tool.clone(),
-                    running: sub.is_running(),
-                    started: sub.started,
-                    finished: sub.finished,
-                    worktree: sub.worktree.clone(),
-                    worktree_exists,
-                    isolated: sub.isolated,
-                    awaits_report: sub.awaits_report(),
-                    edits_shared_checkout: sub.edits_shared_checkout(),
-                    result: sub.result.clone(),
-                });
-            }
-
-            // Live top-level agent check (`agent.is_some()` and `state != Exited`).
-            if tracker.agent.is_some() {
-                let state = tracker.machine.state();
-                if state != AgentState::Exited {
-                    let since = tracker.machine.since();
-                    let turn_count = crate::agent_checkpoints::turns(&pane_id).len();
-                    let status_msg = tracker.status_message.clone();
-                    let requested_tool = tracker.requested_tool().map(str::to_owned);
-                    let last_tool = tracker.last_tool.clone();
-                    let last_turn_message = tracker
-                        .last_turn_message
+                .unwrap_or_default();
+            let entry = entry.get_or_insert_with(|| {
+                let (overlaps, overlaps_with) = overlaps_of(workspace, &canonical);
+                WorkspaceEntry {
+                    id: workspace.id,
+                    name: workspace.name(),
+                    root: workspace.root.clone(),
+                    canonical_root: canonical.clone(),
+                    trusted: workbench.trust.is_trusted(&canonical),
+                    branch: workspace.branch.clone(),
+                    repo_key: repo_key.clone(),
+                    repo_name: repo_name.clone(),
+                    is_task: workspace.task.is_task,
+                    requested_from: requested_from.clone(),
+                    brief: workspace
+                        .task
+                        .brief
                         .as_deref()
-                        .map(|m| super::model::compact_preview(m, 160))
-                        .filter(|s| !s.is_empty());
-                    let turn_ended = tracker.turn_ended_label();
-
-                    if state == AgentState::NeedsInput {
-                        needs_input_items.push(NeedsInputEntry {
-                            terminal: parent_weak.clone(),
-                            terminal_id: parent_id,
-                            pane_id: pane_id.clone(),
-                            workspace_root: ws.root.clone(),
-                            trusted: ws.trusted,
-                            workspace_name: ws.name.clone(),
-                            agent_name: agent_display.clone(),
-                            requested_tool: requested_tool.clone(),
-                            status_message: status_msg.clone(),
-                            turn_count,
-                            since,
-                        });
-                    }
-
-                    ws_live_agents.push(RawAgentInfo {
-                        terminal: terminal.clone(),
-                        agent_name: agent_display,
-                        state,
-                        since,
-                        status_message: status_msg,
-                        last_tool,
-                        requested_tool,
-                        last_turn_message,
-                        turn_ended,
-                        running_subs: running_sub_count,
-                        total_subs: total_sub_count,
-                        turn_count,
-                    });
+                        .and_then(clean_task_brief)
+                        .map(str::to_string),
+                    diff_stat: is_folder
+                        .then(|| RepositoryStore::summary_existing(&workspace.root, cx))
+                        .flatten()
+                        .filter(|s| s.added > 0 || s.removed > 0)
+                        .map(|s| (s.added, s.removed)),
+                    overlaps,
+                    overlaps_with,
+                    ports: workspace
+                        .ports
+                        .iter()
+                        .map(|p| format!(":{} {}", p.port, p.process))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    errors: count_lsp_errors_for_root(
+                        &workspace.root,
+                        !is_folder,
+                        &folders,
+                        &errors,
+                    ),
                 }
+            });
+            facts.agents.push(AgentEntry {
+                terminal: id,
+                pane: tracker.id.clone(),
+                agent_name: agent_name.clone(),
+                state,
+                since: tracker.machine.since(),
+                held_from: agent_messages::held_for_draft(&tracker.id),
+                asks: tracker.last_permission_detail.clone(),
+                requested_tool: tracker.requested_tool().map(str::to_owned),
+                status_message: tracker
+                    .status_message
+                    .clone()
+                    .or_else(|| tracker.subagents.summary()),
+                last_tool: tracker.last_tool.clone(),
+                last_message: tracker
+                    .last_turn_message
+                    .as_deref()
+                    .map(|m| compact_preview(m, 300)),
+                turn_ended: tracker.turn_ended_label(),
+                turn_count: crate::agent_checkpoints::turns(&tracker.id).len(),
+                workspace: entry.clone(),
+            });
+            for subagent in tracker.subagents.all() {
+                facts.subagents.push(SubagentEntry {
+                    parent: id,
+                    id: subagent.id.clone(),
+                    parent_name: agent_name.clone(),
+                    label: subagent.label(),
+                    role: subagent.agent_type.clone(),
+                    last_tool: subagent.last_tool.clone(),
+                    running: subagent.is_running(),
+                    started: subagent.started,
+                    finished: subagent.finished,
+                    worktree: subagent
+                        .worktree
+                        .clone()
+                        .filter(|folder| Path::new(folder).is_dir()),
+                    edits_shared_checkout: subagent.edits_shared_checkout(),
+                    awaits_report: subagent.awaits_report(),
+                    result: subagent.result.clone(),
+                });
             }
         }
-
-        if !ws_live_agents.is_empty() {
-            if !repo_order.iter().any(|(k, _)| k == &ws.repo_key) {
-                repo_order.push((ws.repo_key.clone(), ws.repo_name.clone()));
-            }
-            by_repo
-                .entry(ws.repo_key.clone())
-                .or_default()
-                .push(RawWsAgents {
-                    ws,
-                    requested_from,
-                    agents: ws_live_agents,
-                });
+        if should_count_workspace_repo(workspace.kind, entry.is_some()) {
+            repositories.insert(repo_key);
         }
     }
+    facts.repositories = repositories.len();
+    facts
+        .subagents
+        .sort_by_key(|s| std::cmp::Reverse(s.started));
 
-    // Sort subagents: running first, then newest started first.
-    subagents.sort_by(|a, b| b.running.cmp(&a.running).then(b.started.cmp(&a.started)));
-    let running_subagents = subagents.iter().filter(|s| s.running).count();
-    let finished_subagents = subagents.len().saturating_sub(running_subagents);
-
-    // Pending approvals & Finish-ready tasks (filtered by RepoScope when active).
-    let raw_pending = workbench_weak
-        .upgrade()
-        .map(|w| w.read(cx).pending_inbox_items(cx))
-        .unwrap_or_default();
-    let pending: Vec<InboxPendingItem> = raw_pending
+    facts.requests = workbench.agent_requests.summaries();
+    facts.finishes = workbench
+        .finish_ready_items(cx)
         .into_iter()
-        .filter(|item| {
-            if effective_scope == RepoScope::AllWorkspaces {
-                return true;
-            }
-            match item {
-                InboxPendingItem::Request(req) => match &req.repository {
-                    Some(repo) => {
-                        current_repo_name.as_deref() == Some(repo.as_str())
-                            || current_repo_key.as_deref() == Some(repo.as_str())
-                    }
-                    None => true,
-                },
-                InboxPendingItem::FinishReady(fin) => {
-                    ws_id_to_repo
-                        .get(&fin.info.workspace_id)
-                        .is_some_and(|rk| matches_repo(rk))
-                        || current_repo_name.as_deref() == Some(fin.info.repository.as_str())
-                }
-            }
-        })
+        .map(FinishEntry::from)
         .collect();
 
-    // Filter waits by RepoScope.
-    let waits: Vec<_> = mailbox
+    facts.waits = mailbox
         .waits
         .iter()
-        .filter(|w| {
-            if effective_scope == RepoScope::AllWorkspaces {
-                return true;
-            }
-            pane_to_repo
-                .get(&w.waiter_pane)
-                .is_some_and(|rk| matches_repo(rk))
-                || pane_to_repo
-                    .get(&w.target_pane)
-                    .is_some_and(|rk| matches_repo(rk))
-        })
+        .filter(|w| panes.contains_key(&w.waiter_pane))
         .cloned()
         .collect();
 
-    // Filter live messages + collect cached `SavedReply`s for matching repos.
-    let filtered_live_msgs: Vec<_> = mailbox
+    // Messages to or from this window's terminals, and the replies its
+    // repositories saved.
+    let live: Vec<_> = mailbox
         .messages
         .iter()
-        .filter(|m| {
-            if effective_scope == RepoScope::AllWorkspaces {
-                return true;
-            }
-            pane_to_repo
-                .get(&m.sender_pane)
-                .is_some_and(|rk| matches_repo(rk))
-                || pane_to_repo
-                    .get(&m.target_pane)
-                    .is_some_and(|rk| matches_repo(rk))
-        })
+        .filter(|m| panes.contains_key(&m.sender_pane) || panes.contains_key(&m.target_pane))
         .cloned()
         .collect();
-
-    let mut all_saved_replies: Vec<SavedReply> = Vec::new();
+    let mut saved: Vec<SavedReply> = Vec::new();
+    // Each reply's repository, and whether it's hidden.
+    let mut places: HashMap<String, (String, bool)> = HashMap::new();
     for common in &common_dirs {
-        if !matches_repo(common) {
-            continue;
+        for (reply, hidden) in cache.replies(common) {
+            places.insert(cleared_replies::key(&reply), (common.clone(), hidden));
+            saved.push(reply);
         }
-        all_saved_replies.extend(cache.saved_replies_for(common).iter().cloned());
     }
-    let messages: Vec<MessageEntry> =
-        hydrate_messages(&filtered_live_msgs, &all_saved_replies, &folder_labels);
-
-    // Flatten fleet groups & count active/working agents.
-    struct BuiltRepoFleet {
-        repo_key: String,
-        repo_name: String,
-        task_count: usize,
-        entries: Vec<FleetAgentEntry>,
-    }
-    let mut fleet_groups: Vec<BuiltRepoFleet> = Vec::with_capacity(repo_order.len());
-    let mut total_agents = 0usize;
-    let mut working_agents = 0usize;
-
-    for (repo_key, repo_name) in &repo_order {
-        let Some(raw_nodes) = by_repo.get(repo_key) else {
-            continue;
-        };
-        let topo_inputs: Vec<TopologyNode> = raw_nodes
-            .iter()
-            .map(|r| TopologyNode {
-                canonical_root: r.ws.canonical_root.clone(),
-                workspace_name: r.ws.name.clone(),
-                is_task: r.ws.is_task,
-                requested_from: r.requested_from.clone(),
-            })
-            .collect();
-        let placed = order_repo_topology(&topo_inputs, &known_workspace_names);
-        let mut group_entries = Vec::new();
-        let mut task_count = 0usize;
-        for p in placed {
-            let raw = &raw_nodes[p.index];
-            if raw.ws.is_task {
-                task_count += 1;
+    facts.messages = hydrate_messages(&live, &saved, &facts.workspace_names);
+    for message in &mut facts.messages {
+        match message.saved_key.as_ref().and_then(|key| places.get(key)) {
+            Some((repo, hidden)) => {
+                message.repo_key = Some(repo.clone());
+                message.hidden = *hidden;
             }
-            for info in &raw.agents {
-                total_agents += 1;
-                if info.state == AgentState::Working {
-                    working_agents += 1;
-                }
-                group_entries.push(FleetAgentEntry {
-                    terminal: info.terminal.downgrade(),
-                    terminal_id: info.terminal.entity_id(),
-                    pane_id: info.terminal.read(cx).agent.id.clone(),
-                    workspace_id: raw.ws.workspace_id,
-                    workspace_root: raw.ws.root.clone(),
-                    trusted: raw.ws.trusted,
-                    workspace_name: raw.ws.name.clone(),
-                    branch: raw.ws.branch.clone(),
-                    is_task: raw.ws.is_task,
-                    is_coordinator: p.is_coordinator,
-                    depth: p.depth,
-                    parent_label: p.parent_label.clone(),
-                    agent_name: info.agent_name.clone(),
-                    state: info.state,
-                    since: info.since,
-                    status_message: info.status_message.clone(),
-                    last_tool: info.last_tool.clone(),
-                    requested_tool: info.requested_tool.clone(),
-                    last_turn_message: info.last_turn_message.clone(),
-                    turn_ended: info.turn_ended,
-                    running_subagents: info.running_subs,
-                    total_subagents: info.total_subs,
-                    turn_count: info.turn_count,
-                    diff_stat: raw.ws.diff_stat,
-                    task_brief: raw.ws.task_brief.clone(),
-                    overlap_files_count: raw.ws.overlap_files_count,
-                    overlap_tooltip: raw.ws.overlap_tooltip.clone(),
-                    ports_chip: raw.ws.ports_chip.clone(),
-                    ports_tooltip: raw.ws.ports_tooltip.clone(),
-                    lsp_errors: raw.ws.lsp_errors,
-                });
-            }
-        }
-        fleet_groups.push(BuiltRepoFleet {
-            repo_key: repo_key.clone(),
-            repo_name: repo_name.clone(),
-            task_count,
-            entries: group_entries,
-        });
-    }
-
-    let needs_you_total = pending.len() + needs_input_items.len() + held_draft_items.len();
-
-    let counts = HeaderCounts {
-        needs_you: needs_you_total,
-        agents: total_agents,
-        working_agents,
-        waits: waits.len(),
-        running_subagents,
-        finished_subagents,
-        messages: messages.len(),
-        repo_count,
-        current_repo_label: current_repo_name.map(SharedString::from),
-    };
-
-    // Determine which sections are visible under `ui.filter`.
-    let visible_sections: Vec<SectionKind> = [
-        SectionKind::NeedsYou,
-        SectionKind::Agents,
-        SectionKind::Waits,
-        SectionKind::Subagents,
-        SectionKind::Messages,
-    ]
-    .into_iter()
-    .filter(|&s| ui.filter.includes(s))
-    .collect();
-
-    let last_visible_section = visible_sections.last().copied();
-
-    let mut running_subagent_instants = Vec::new();
-    let mut bucketed_instants = Vec::new();
-    let mut bucketed_systems = Vec::new();
-    let mut has_spinners = false;
-
-    let mut rows = Vec::with_capacity(
-        1 + visible_sections.len() * 2
-            + needs_you_total
-            + total_agents
-            + fleet_groups.len()
-            + waits.len()
-            + subagents.len()
-            + messages.len(),
-    );
-    rows.push(ActivityRow::TopSpacer);
-
-    let is_selected = |key: &RowKey| ui.selected.as_ref() == Some(key);
-
-    // 1. Section 1: Needs You
-    if ui.filter.includes(SectionKind::NeedsYou) {
-        let is_last_section = last_visible_section == Some(SectionKind::NeedsYou);
-        let collapsed = ui.collapsed_sections.contains(&SectionKind::NeedsYou);
-        rows.push(ActivityRow::SectionHeader {
-            section: SectionKind::NeedsYou,
-            title: "Needs You",
-            glyph: "bell-dot",
-            badge_text: SharedString::from(needs_you_total.to_string()),
-            collapsed,
-            is_last_section,
-        });
-        if !collapsed {
-            if needs_you_total == 0 {
-                rows.push(ActivityRow::Empty {
-                    section: SectionKind::NeedsYou,
-                    message:
-                        "No pending approvals, terminal prompts, held drafts, or tasks ready to finish.",
-                    is_last_section,
-                });
-            } else {
-                let mut emitted = 0usize;
-                for item in pending {
-                    let is_first = emitted == 0;
-                    emitted += 1;
-                    let is_last = emitted == needs_you_total;
-                    match item {
-                        InboxPendingItem::Request(req) => {
-                            bucketed_instants.push(req.created_at);
-                            let age = SharedString::from(format_elapsed(
-                                now_instant
-                                    .saturating_duration_since(req.created_at)
-                                    .as_secs(),
-                            ));
-                            let selected = is_selected(&RowKey::PendingRequest(req.id));
-                            rows.push(ActivityRow::PendingRequest {
-                                req,
-                                age,
-                                selected,
-                                is_first,
-                                is_last,
-                                is_last_section,
-                            });
-                        }
-                        InboxPendingItem::FinishReady(fin) => {
-                            let finish = CachedFinishItem::from(fin);
-                            let selected = is_selected(&RowKey::PendingFinish(finish.view_id));
-                            rows.push(ActivityRow::PendingFinish {
-                                finish,
-                                selected,
-                                is_first,
-                                is_last,
-                                is_last_section,
-                            });
-                        }
-                    }
-                }
-                for entry in needs_input_items {
-                    let is_first = emitted == 0;
-                    emitted += 1;
-                    let is_last = emitted == needs_you_total;
-                    bucketed_instants.push(entry.since);
-                    let age = SharedString::from(format_state_duration(
-                        now_instant.saturating_duration_since(entry.since).as_secs(),
-                    ));
-                    let selected = is_selected(&RowKey::NeedsInput(entry.terminal_id));
-                    rows.push(ActivityRow::NeedsInput {
-                        entry,
-                        age,
-                        selected,
-                        is_first,
-                        is_last,
-                        is_last_section,
-                    });
-                }
-                for entry in held_draft_items {
-                    let is_first = emitted == 0;
-                    emitted += 1;
-                    let is_last = emitted == needs_you_total;
-                    let selected = is_selected(&RowKey::HeldDraft(entry.terminal_id));
-                    rows.push(ActivityRow::HeldDraft {
-                        entry,
-                        selected,
-                        is_first,
-                        is_last,
-                        is_last_section,
-                    });
-                }
+            None => {
+                message.repo_key = panes
+                    .get(&message.target_pane)
+                    .or_else(|| panes.get(&message.sender_pane))
+                    .cloned();
+                message.hidden = cache.cleared_live.contains(&message.id);
             }
         }
     }
-
-    // 2. Section 2: Active Agents & Tasks (Fleet Topology)
-    if ui.filter.includes(SectionKind::Agents) {
-        let is_last_section = last_visible_section == Some(SectionKind::Agents);
-        let collapsed = ui.collapsed_sections.contains(&SectionKind::Agents);
-        let badge_text = if total_agents == 0 {
-            SharedString::from("0")
-        } else if working_agents > 0 {
-            SharedString::from(format!("{working_agents} working · {total_agents} live"))
-        } else {
-            SharedString::from(format!("{total_agents} live"))
-        };
-        rows.push(ActivityRow::SectionHeader {
-            section: SectionKind::Agents,
-            title: "Active Agents & Tasks",
-            glyph: "git-branch",
-            badge_text,
-            collapsed,
-            is_last_section,
-        });
-        if !collapsed {
-            if fleet_groups.is_empty() {
-                rows.push(ActivityRow::Empty {
-                    section: SectionKind::Agents,
-                    message: "No active top-level coding agents in open workspaces.",
-                    is_last_section,
-                });
-            } else {
-                let show_repo_headers = fleet_groups.len() > 1
-                    || fleet_groups
-                        .first()
-                        .is_some_and(|g| g.entries.len() > 1 || g.task_count > 0);
-                let total_fleet_rows: usize = fleet_groups
-                    .iter()
-                    .map(|g| g.entries.len() + usize::from(show_repo_headers))
-                    .sum();
-                let mut emitted = 0usize;
-
-                for group in fleet_groups {
-                    if show_repo_headers {
-                        let is_first = emitted == 0;
-                        emitted += 1;
-                        let is_last = emitted == total_fleet_rows;
-                        rows.push(ActivityRow::FleetRepoHeader {
-                            repo_key: group.repo_key,
-                            repo_name: group.repo_name,
-                            agent_count: group.entries.len(),
-                            task_count: group.task_count,
-                            is_first,
-                            is_last,
-                            is_last_section,
-                        });
-                    }
-                    for entry in group.entries {
-                        let is_first = emitted == 0;
-                        emitted += 1;
-                        let is_last = emitted == total_fleet_rows;
-                        if entry.state == AgentState::Working {
-                            has_spinners = true;
-                        }
-                        bucketed_instants.push(entry.since);
-                        let state_age = SharedString::from(format_state_duration(
-                            now_instant.saturating_duration_since(entry.since).as_secs(),
-                        ));
-                        let selected = is_selected(&RowKey::FleetAgent(entry.terminal_id));
-                        let steering = ui.steering_terminal == Some(entry.terminal_id);
-                        rows.push(ActivityRow::FleetAgent {
-                            entry,
-                            state_age,
-                            selected,
-                            steering,
-                            is_first,
-                            is_last,
-                            is_last_section,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Section 3: Active Waits
-    if ui.filter.includes(SectionKind::Waits) {
-        let is_last_section = last_visible_section == Some(SectionKind::Waits);
-        let collapsed = ui.collapsed_sections.contains(&SectionKind::Waits);
-        rows.push(ActivityRow::SectionHeader {
-            section: SectionKind::Waits,
-            title: "Active Waits",
-            glyph: "clock",
-            badge_text: SharedString::from(waits.len().to_string()),
-            collapsed,
-            is_last_section,
-        });
-        if !collapsed {
-            if waits.is_empty() {
-                rows.push(ActivityRow::Empty {
-                    section: SectionKind::Waits,
-                    message: "No agents are currently waiting on another agent.",
-                    is_last_section,
-                });
-            } else {
-                has_spinners = true;
-                let len = waits.len();
-                for (i, wait) in waits.into_iter().enumerate() {
-                    let selected = is_selected(&RowKey::Wait(wait.wait_id));
-                    rows.push(ActivityRow::Wait {
-                        wait,
-                        selected,
-                        is_first: i == 0,
-                        is_last: i + 1 == len,
-                        is_last_section,
-                    });
-                }
-            }
-        }
-    }
-
-    // 4. Section 4: Subagents
-    if ui.filter.includes(SectionKind::Subagents) {
-        let is_last_section = last_visible_section == Some(SectionKind::Subagents);
-        let collapsed = ui.collapsed_sections.contains(&SectionKind::Subagents);
-        let badge_text = if subagents.is_empty() {
-            SharedString::from("0")
-        } else {
-            SharedString::from(format!(
-                "{running_subagents} running · {finished_subagents} finished"
-            ))
-        };
-        rows.push(ActivityRow::SectionHeader {
-            section: SectionKind::Subagents,
-            title: "Subagents",
-            glyph: "bot",
-            badge_text,
-            collapsed,
-            is_last_section,
-        });
-        if !collapsed {
-            if subagents.is_empty() {
-                rows.push(ActivityRow::Empty {
-                    section: SectionKind::Subagents,
-                    message: "No subagents have been launched in open workspaces.",
-                    is_last_section,
-                });
-            } else {
-                let len = subagents.len();
-                for (i, entry) in subagents.into_iter().enumerate() {
-                    let duration_label = if entry.running {
-                        has_spinners = true;
-                        running_subagent_instants.push(entry.started);
-                        SharedString::from(format_running_subagent_duration(
-                            now_instant
-                                .saturating_duration_since(entry.started)
-                                .as_secs(),
-                        ))
-                    } else {
-                        // Finished subagents show frozen actual run duration and
-                        // NEVER enter `running_subagent_instants` or `bucketed_instants`!
-                        let end = entry.finished.unwrap_or(now_instant);
-                        SharedString::from(format_finished_subagent_duration(
-                            end.saturating_duration_since(entry.started),
-                        ))
-                    };
-                    let key_pair = (entry.parent_id, entry.subagent_id.clone());
-                    let expanded = ui.expanded_subagents.contains(&key_pair);
-                    let selected = is_selected(&RowKey::Subagent(key_pair.0, key_pair.1));
-                    rows.push(ActivityRow::Subagent {
-                        entry,
-                        duration_label,
-                        expanded,
-                        selected,
-                        is_first: i == 0,
-                        is_last: i + 1 == len,
-                        is_last_section,
-                    });
-                }
-            }
-        }
-    }
-
-    // 5. Section 5: Inter-Agent Messages
-    if ui.filter.includes(SectionKind::Messages) {
-        let is_last_section = last_visible_section == Some(SectionKind::Messages);
-        let collapsed = ui.collapsed_sections.contains(&SectionKind::Messages);
-        rows.push(ActivityRow::SectionHeader {
-            section: SectionKind::Messages,
-            title: "Inter-Agent Messages",
-            glyph: "inbox",
-            badge_text: SharedString::from(messages.len().to_string()),
-            collapsed,
-            is_last_section,
-        });
-        if !collapsed {
-            if messages.is_empty() {
-                rows.push(ActivityRow::Empty {
-                    section: SectionKind::Messages,
-                    message: "No inter-agent messages in this session or saved repository history.",
-                    is_last_section,
-                });
-            } else {
-                let len = messages.len();
-                for (i, msg) in messages.into_iter().enumerate() {
-                    bucketed_systems.push(msg.sent);
-                    let age = SharedString::from(format_elapsed(
-                        now_system
-                            .duration_since(msg.sent)
-                            .unwrap_or_default()
-                            .as_secs(),
-                    ));
-                    let expanded = ui.expanded_messages.contains(&msg.key);
-                    let selected = is_selected(&RowKey::Message(msg.key.clone()));
-                    rows.push(ActivityRow::Message {
-                        msg,
-                        age,
-                        expanded,
-                        selected,
-                        is_first: i == 0,
-                        is_last: i + 1 == len,
-                        is_last_section,
-                    });
-                }
-            }
-        }
-    }
-
-    let actionable: Vec<(usize, RowKey)> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, row)| row.row_key().map(|k| (ix, k)))
-        .collect();
-
-    SnapshotState {
-        revision,
-        counts,
-        rows,
-        actionable,
-        has_spinners,
-        running_subagent_instants,
-        bucketed_instants,
-        bucketed_systems,
-    }
+    facts
 }
 
 #[cfg(test)]
