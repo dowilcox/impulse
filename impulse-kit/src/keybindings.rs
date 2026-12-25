@@ -150,6 +150,12 @@ pub const BUILTINS: &[Builtin] = &[
         "",
     ),
     b(
+        "agent_activity",
+        "Agent Activity",
+        "Navigation",
+        "Cmd+Shift+A",
+    ),
+    b(
         "switch_workspace",
         "Switch Workspace…",
         "Navigation",
@@ -278,6 +284,8 @@ const LINUX: &[(&str, &str)] = &[
     ("focus_pane_down", ""),
     // Ctrl+Shift+U is IBus's Unicode entry.
     ("next_agent", "Ctrl+Alt+U"),
+    // Ctrl+Shift+A is Select All in terminals and Toggle Block Comment in editors.
+    ("agent_activity", "Ctrl+Alt+A"),
     ("equalize_panes", "Ctrl+Alt+="),
     ("switch_workspace", "Ctrl+Alt+O"),
     // Ctrl+N is New File, Ctrl+Alt+N New Task.
@@ -714,6 +722,22 @@ mod tests {
             let c = conflicts(&none(), &[], platform);
             assert!(c.is_empty(), "{platform:?}: {c:?}");
         }
+    }
+
+    #[test]
+    fn agent_activity_shortcut_per_platform() {
+        assert_eq!(
+            effective("agent_activity", &none(), Platform::Mac)
+                .unwrap()
+                .display(Platform::Mac),
+            "⇧⌘A"
+        );
+        assert_eq!(
+            effective("agent_activity", &none(), Platform::Linux)
+                .unwrap()
+                .display(Platform::Linux),
+            "Ctrl+Alt+A"
+        );
     }
 
     #[test]
