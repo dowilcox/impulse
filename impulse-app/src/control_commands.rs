@@ -127,13 +127,15 @@ impl Workbench {
         // are for the pane's own processes, as a `cd` there would be.
         let elsewhere = request.command == "tasks"
             && (args.contains_key("repository")
-                || ["show", "reply", "wait"].iter().any(|k| {
-                    args.get(*k).is_some_and(|names| {
-                        names
-                            .lines()
-                            .any(|name| std::path::Path::new(name.trim()).is_absolute())
-                    })
-                }));
+                || ["show", "reply", "wait", "subscribe", "eventTasks"]
+                    .iter()
+                    .any(|k| {
+                        args.get(*k).is_some_and(|names| {
+                            names
+                                .lines()
+                                .any(|name| std::path::Path::new(name.trim()).is_absolute())
+                        })
+                    }));
         // Opening or closing a workspace or terminal changes what the user
         // has in front of them, and the editor's selection is their text.
         let changes_workspaces = request.command == "workspaces"

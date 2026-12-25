@@ -18,8 +18,9 @@ pub struct Details<'a> {
     /// Antigravity's `PreInvocation`: which call to the model this is in
     /// the turn (0: the user's prompt; more: after a tool ran).
     pub invocation: Option<u64>,
-    /// Antigravity's `Stop`: why the turn ended (`NO_TOOL_CALL`,
-    /// `USER_CANCELED`, `ERROR`, `MAX_INVOCATIONS`, …).
+    /// Antigravity's `Stop` (`NO_TOOL_CALL`, `USER_CANCELED`, `ERROR`,
+    /// `MAX_INVOCATIONS`, …) or Claude Code's `SessionEnd` (`clear`,
+    /// `logout`, `prompt_input_exit`, …): why the turn or session ended.
     pub termination: Option<&'a str>,
 }
 
@@ -50,7 +51,17 @@ pub fn hook_with(
     let message = || message.unwrap_or("").to_string();
     match event {
         "SessionStart" => return Some(AgentHook::SessionStarted),
+        "SessionEnd" => {
+            return Some(if details.termination == Some("clear") {
+                AgentHook::SessionStarted
+            } else {
+                AgentHook::SessionEnded
+            });
+        }
         "UserPromptSubmit" => return Some(AgentHook::PromptSubmitted),
+        "PermissionRequest" => {
+            return Some(AgentHook::PermissionRequested(tool.map(String::from)));
+        }
         "PostToolUse" => return Some(AgentHook::UsedTool(tool.map(String::from))),
         "Stop" | "agent-turn-complete" => return Some(AgentHook::Stopped),
         "StopFailure" => return Some(AgentHook::Failed(message())),
@@ -648,6 +659,45 @@ mod tests {
         assert_eq!(
             hook(None, "Notification", None, None),
             Some(AgentHook::Notification(String::new()))
+        );
+    }
+
+    #[test]
+    fn claude_permission_request_and_session_end_map_cleanly() {
+        assert_eq!(
+            hook(Some("claude"), "PermissionRequest", Some("Bash"), None),
+            Some(AgentHook::PermissionRequested(Some("Bash".into())))
+        );
+        assert_eq!(
+            hook(Some("claude"), "PermissionRequest", None, None),
+            Some(AgentHook::PermissionRequested(None))
+        );
+        assert_eq!(
+            hook_with(
+                Some("claude"),
+                "SessionEnd",
+                None,
+                None,
+                Details {
+                    invocation: None,
+                    termination: Some("prompt_input_exit"),
+                }
+            ),
+            Some(AgentHook::SessionEnded)
+        );
+        // `/clear` resets the session back to idle rather than exiting.
+        assert_eq!(
+            hook_with(
+                Some("claude"),
+                "SessionEnd",
+                None,
+                None,
+                Details {
+                    invocation: None,
+                    termination: Some("clear"),
+                }
+            ),
+            Some(AgentHook::SessionStarted)
         );
     }
 }

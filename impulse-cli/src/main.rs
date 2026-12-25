@@ -161,6 +161,10 @@ fn main() {
         }
     }
 
+    if request.arguments.remove("followEvents").is_some() {
+        follow_events(request, socket_path);
+    }
+
     // An `edit` (or a `tasks wait`) waits here until it completes.
     let reply = match ControlClient::new(socket_path.clone()).send(&request) {
         Ok(reply) => reply,
@@ -238,6 +242,72 @@ fn say(text: &str) {
 fn fail(message: &str, code: i32) -> ! {
     let _ = writeln!(io::stderr(), "{message}");
     exit(code);
+}
+
+/// Continuously long-polls `impulse tasks events --follow`, advancing `cursor`
+/// after each batch and streaming events to stdout (NDJSON when `--json`).
+fn follow_events(mut request: impulse_protocol::ControlRequest, socket_path: &str) -> ! {
+    use impulse_protocol::agent_tools::AgentEventsAnswer;
+    use std::time::Instant;
+
+    let json_mode = request.arguments.contains_key("json");
+    let total_timeout: Option<f64> = request
+        .arguments
+        .get("timeout")
+        .and_then(|t| t.parse::<f64>().ok())
+        .filter(|t| t.is_finite() && *t > 0.0);
+    let started = Instant::now();
+    request.wait = true;
+    request.arguments.insert("waitEvents".into(), "1".into());
+
+    loop {
+        if let Some(limit) = total_timeout {
+            let elapsed = started.elapsed().as_secs_f64();
+            if elapsed >= limit {
+                exit(0);
+            }
+            let remaining = (limit - elapsed).clamp(0.1, 30.0);
+            request
+                .arguments
+                .insert("timeout".into(), format!("{remaining:.3}"));
+        } else {
+            request.arguments.insert("timeout".into(), "30".into());
+        }
+
+        let reply = match ControlClient::new(socket_path).send(&request) {
+            Ok(reply) => reply,
+            Err(Failure::Unreachable) => {
+                fail("impulse: couldn't reach Impulse (is it still running?)", 1)
+            }
+            Err(Failure::NoAnswer) => fail("impulse: no answer from Impulse", 1),
+        };
+        if !reply.ok {
+            if let Some(msg) = reply.message.as_deref().filter(|m| !m.is_empty()) {
+                let _ = writeln!(io::stderr(), "{msg}");
+            }
+            exit(1);
+        }
+        if let Some(bytes) = &reply.data {
+            if let Some(answer) = AgentEventsAnswer::from_data(bytes) {
+                request
+                    .arguments
+                    .insert("cursor".into(), answer.cursor.to_string());
+                let mut out = io::stdout().lock();
+                for event in &answer.events {
+                    let line = if json_mode {
+                        event.compact_json()
+                    } else {
+                        event.line()
+                    };
+                    if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                        exit(0);
+                    }
+                }
+                continue;
+            }
+        }
+        exit(0);
+    }
 }
 
 fn serve_mcp(environment: &HashMap<String, String>, cwd: &str) {

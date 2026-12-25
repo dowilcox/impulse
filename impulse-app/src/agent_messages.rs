@@ -34,8 +34,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures::FutureExt as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{div, prelude::*, px, App, AsyncApp, Context, Entity, EntityId, WeakEntity, Window};
+use impulse_kit::agents::event_log::{
+    truncate_cleanly, would_create_follower_cycle, write_last_turn, AgentEventKind, AgentEventLog,
+    EventFilter, FollowerEdge, FollowerEventMask, NewLifecycleEvent, SavedLastTurn,
+};
 use impulse_kit::agents::state_machine::{AgentHook, AgentState};
 use impulse_kit::agents::task_messages::{
     self, typing, AgentActivity, Allowances, Mailbox, Message, Mode, NewMessage, Reply, SavedReply,
@@ -43,10 +48,13 @@ use impulse_kit::agents::task_messages::{
 };
 use impulse_kit::agents::task_requests::{self, MessageDecision, MessageRequest, MessageSetting};
 use impulse_kit::git::task_registry;
-use impulse_protocol::agent_tools::{hook_reply, AgentPane, TaskMessage};
+use impulse_protocol::agent_tools::{
+    hook_reply, AgentEventsAnswer, AgentPane, PolledAgentEvent, SubscribeTaskAnswer, TaskMessage,
+};
 use impulse_protocol::command::{Command, Target, Tasks};
 use impulse_protocol::control::{ControlRequest, ControlResponse, BRIEF_LIMIT};
 
+use crate::agent_tracker::TurnOrigin;
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
@@ -69,6 +77,42 @@ const TYPING_GAP: Duration = Duration::from_secs(2);
 /// How long a send waits for an extension to say it delivered what it was
 /// handed, before answering.
 const HANDOFF_WAIT: Duration = Duration::from_secs(2);
+/// Grace window during which a freshly launched agent task counts as busy
+/// before its process or first turn hook reports in (`create_task` -> `wait_for_task`).
+const TASK_STARTING_GRACE: Duration = Duration::from_secs(20);
+/// Maximum characters of a child's `last_turn_message` included in a lifecycle note.
+const LIFECYCLE_NOTE_MESSAGE_LIMIT: usize = 3_000;
+
+/// Per-follower subscription entry on a task workspace folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FollowerEntry {
+    pub pane: String,
+    /// Canonical workspace folder of the follower's terminal (used for DAG
+    /// cycle checks and per-turn message suppression).
+    pub folder: String,
+    pub mask: FollowerEventMask,
+}
+
+/// Result of `hook_event_full` on an incoming hook event.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HookMailboxOutcome {
+    pub delivered: Option<String>,
+    pub next_origin: Option<TurnOrigin>,
+    pub async_replies: Vec<AsyncReplyNotice>,
+    pub answered_senders: HashSet<String>,
+    pub ignored_duplicate: bool,
+}
+
+/// Async reply notice queued when a non-waited `send_to_task(wait: false)`
+/// message transitions to `State::Answered(reply)`.
+#[derive(Clone, Debug)]
+pub(crate) struct AsyncReplyNotice {
+    pub sender_pane: String,
+    pub target_folder: String,
+    pub target_name: String,
+    pub target_agent: String,
+    pub reply: Reply,
+}
 
 /// A message waiting for its question while another's is up in the same
 /// window: decided again when its turn comes, so what the user allowed for
@@ -115,13 +159,23 @@ struct Store {
     asking: HashSet<EntityId>,
     /// Messages whose question comes after the one up, per window.
     queued: HashMap<EntityId, VecDeque<Queued>>,
-    /// The panes told when a task is archived, by its folder (canonical):
-    /// those whose agent started it or asked to finish it.
-    followers: HashMap<String, Vec<String>>,
-    /// The panes that heard a task was archived, who hear if it's back.
-    told_archived: HashMap<String, Vec<String>>,
+    /// The panes subscribed to lifecycle notes for a task, by its canonical
+    /// folder: those whose agent started it, asked to finish it, or called
+    /// `subscribe_task`. Kept alive until the task is archived.
+    followers: HashMap<String, Vec<FollowerEntry>>,
+    /// The followers that heard a task was archived, who hear if it's restored.
+    told_archived: HashMap<String, Vec<FollowerEntry>>,
+    /// Explicit `(follower_folder, child_folder)` unsubscriptions so `TaskRecord::requested_from`
+    /// fallback doesn't re-subscribe an agent that unsubscribed.
+    unsubscribed: HashSet<(String, String)>,
     /// Tasks being archived for a pane's own request, whose answer tells it.
     answering_archive: HashMap<String, String>,
+    /// Startup grace deadlines for newly created agent tasks (`folder_busy`).
+    starting_until: HashMap<String, Instant>,
+    /// Task folders launched with an initial brief in this run.
+    briefed_folders: HashSet<String>,
+    /// Structured 500-event ring buffer for `poll_agent_events`.
+    event_log: AgentEventLog,
     /// Messages let through only because their repository was trusted
     /// (`agent_task_messages` set to trusted_projects), with that
     /// repository's main checkout: checked again before they go.
@@ -143,6 +197,37 @@ static SUBAGENT_ACTIVITY_REV: AtomicU64 = AtomicU64::new(1);
 /// bounded to 1 so rapid bursts of activity bumps coalesce into a single
 /// wakeup without unbounded queueing.
 static ACTIVITY_WATCHERS: OnceLock<Mutex<Vec<async_channel::Sender<()>>>> = OnceLock::new();
+
+/// Push-notification channels for event-driven `wait_for_task`,
+/// `poll_agent_events(wait: true)`, and `answer_when_replied`.
+static LIFECYCLE_WATCHERS: OnceLock<Mutex<Vec<async_channel::Sender<()>>>> = OnceLock::new();
+
+pub(crate) fn subscribe_lifecycle() -> async_channel::Receiver<()> {
+    let (tx, rx) = async_channel::bounded(1);
+    if let Ok(mut watchers) = LIFECYCLE_WATCHERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+    {
+        watchers.retain(|w| !w.is_closed());
+        watchers.push(tx);
+    }
+    rx
+}
+
+pub(crate) fn notify_lifecycle_watchers() {
+    let Some(lock) = LIFECYCLE_WATCHERS.get() else {
+        return;
+    };
+    if let Ok(mut watchers) = lock.lock() {
+        watchers.retain(|w| {
+            if w.is_closed() {
+                return false;
+            }
+            let _ = w.try_send(());
+            true
+        });
+    }
+}
 
 pub(crate) fn activity_revision() -> u64 {
     ACTIVITY_REV.load(Ordering::Relaxed)
@@ -188,6 +273,7 @@ fn notify_activity_watchers() {
 pub(crate) fn bump_activity() {
     ACTIVITY_REV.fetch_add(1, Ordering::Relaxed);
     notify_activity_watchers();
+    notify_lifecycle_watchers();
 }
 
 /// Notify open `AgentActivityView`s of a subagent state change without bumping
@@ -506,6 +592,10 @@ pub(crate) struct AgentTerminal {
     pub agent: String,
     pub agent_id: String,
     pub state: AgentState,
+    pub requested_tool: Option<String>,
+    pub last_tool: Option<String>,
+    pub turn_ended: Option<String>,
+    pub last_message: Option<String>,
 }
 
 /// The agents in folder workspaces at `folder`, in every window; `current`
@@ -540,6 +630,10 @@ pub(crate) fn agents_at(
                         agent: agent.display_name.clone(),
                         agent_id: agent.id.clone(),
                         state,
+                        requested_tool: tracker.requested_tool().map(String::from),
+                        last_tool: tracker.last_tool.clone(),
+                        turn_ended: tracker.turn_ended_label().map(String::from),
+                        last_message: tracker.last_turn_message.clone(),
                     });
                 }
             }
@@ -556,6 +650,11 @@ pub(crate) fn agent_panes(agents: &[AgentTerminal]) -> Vec<AgentPane> {
             pane: short(&a.pane),
             agent: a.agent.clone(),
             state: describe_state(a.state).to_string(),
+            needs_input: a.state == AgentState::NeedsInput,
+            requested_tool: a.requested_tool.clone(),
+            last_tool: a.last_tool.clone(),
+            turn_ended: a.turn_ended.clone(),
+            last_message: a.last_message.as_deref().map(|m| truncate_cleanly(m, 500)),
         })
         .collect()
 }
@@ -762,7 +861,7 @@ fn answer_when_replied(
     let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
         return failure(&reply, "That message is gone.");
     };
-    if !message.state.is_pending() {
+    if !message.is_pending() {
         return send(&reply, message_answer(&message, None, json));
     }
     let edge = match caller {
@@ -781,20 +880,29 @@ fn answer_when_replied(
         },
         None => Edge(None),
     };
+    let rx = subscribe_lifecycle();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let _edge = edge;
         let started = Instant::now();
         loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
+            let wait_slice = match timeout {
+                Some(limit) => {
+                    Duration::from_secs_f64((limit - started.elapsed().as_secs_f64()).max(0.01))
+                        .min(Duration::from_millis(250))
+                }
+                None => Duration::from_millis(250),
+            };
+            futures::select_biased! {
+                _ = rx.recv().fuse() => {}
+                _ = cx.background_executor().timer(wait_slice).fuse() => {}
+            }
             if reply.is_closed() {
                 return;
             }
             let Some(message) = with(|s| s.mailbox.get(&id).cloned()) else {
                 return failure(&reply, "That message is gone.");
             };
-            if !message.state.is_pending() {
+            if !message.is_pending() {
                 return send(&reply, message_answer(&message, None, json));
             }
             if let Some(timeout) = timeout {
@@ -823,7 +931,7 @@ fn answer_sent(id: String, extra: Option<String>, json: bool, reply: ReplyTo, cx
             };
             if message.state != State::HandedOut || started.elapsed() >= HANDOFF_WAIT {
                 let mut notes: Vec<String> = extra.clone().into_iter().collect();
-                if message.state.is_pending() {
+                if message.is_pending() {
                     notes.push(later(&message));
                 }
                 let note = (!notes.is_empty()).then(|| notes.join("\n"));
@@ -866,7 +974,23 @@ fn revoke_reason(
 /// delivered.
 pub(crate) fn drop_revoked(pane: &str, cx: &App) {
     let setting = MessageSetting::from_setting(&SettingsStore::get(cx).agent_task_messages);
+    let notes_on = notifications_enabled(cx);
     with(|s| {
+        if !notes_on {
+            let before = s.mailbox.all().len();
+            let drop_notes: Vec<String> = s
+                .mailbox
+                .queued_for(pane)
+                .into_iter()
+                .filter_map(|m| m.note_about.clone())
+                .collect();
+            for about in drop_notes {
+                s.mailbox.withdraw_notes(pane, &about);
+            }
+            if s.mailbox.all().len() != before {
+                bump_activity();
+            }
+        }
         let waiting: Vec<String> = s
             .mailbox
             .queued_for(pane)
@@ -933,11 +1057,34 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
         return;
     }
     let agent = message.agent.clone();
+    let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
     // An extension waiting for messages.
     if let Some(inbox) = with(|s| s.inbox.remove(pane)) {
         if !inbox.reply.is_closed() {
             if let Some(handed) = with(|s| s.mailbox.hand_out(pane)) {
                 bump_activity();
+                let incoming_origin = if handed.is_note() {
+                    TurnOrigin::SystemNote
+                } else {
+                    TurnOrigin::AgentMessage(handed.sender.clone())
+                };
+                let handed_mode = handed.mode;
+                let pi_like = matches!(agent_id.as_str(), "pi" | "omp");
+                terminal.update(cx, |t, _| {
+                    if !busy || (handed_mode == Mode::FollowUp && !pi_like) {
+                        // Either idle or queued by an extension that starts a distinct next turn;
+                        // never overwrite a currently running turn's origin.
+                        t.agent.next_turn_origin = Some(merge_turn_origin(
+                            t.agent.next_turn_origin.take(),
+                            incoming_origin,
+                        ));
+                    } else {
+                        // Mode::Steer (or Pi / Oh My Pi absorbing FollowUp while busy into the
+                        // current run before emitting a single Stop) folds into the running turn.
+                        t.agent.turn_origin =
+                            merge_turn_origin(Some(t.agent.turn_origin.clone()), incoming_origin);
+                    }
+                });
                 let line = hook_reply::inbox_message(
                     &handed.id,
                     &handed.text,
@@ -966,7 +1113,6 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             format!("Impulse's extension in {agent}'s terminal takes it next."),
         );
     }
-    let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
     let by_stop_hook = match agent_id.as_str() {
         "claude" | "agy" => reports_by_hook,
         "codex" => with(|s| s.stop_hooks.contains(pane)),
@@ -1003,6 +1149,7 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             // Everything waiting goes in as one prompt.
             let queued: Vec<Message> =
                 with(|s| s.mailbox.queued_for(pane).into_iter().cloned().collect());
+            let batch_origin = batch_turn_origin(&queued);
             let text = queued
                 .iter()
                 .map(|m| m.text.as_str())
@@ -1021,6 +1168,10 @@ pub(crate) fn pump(pane: &str, cx: &mut App) {
             // may be open, and the Return would answer it. Then it waits
             // in the prompt for the user to send.
             terminal.update(cx, |view, cx| {
+                view.agent.next_turn_origin = Some(batch_origin);
+                view.agent
+                    .pending_hook_notes
+                    .retain(|(conv, _)| conv.is_some());
                 view.paste_into_program(&text, ready_reported, cx);
                 cx.notify();
             });
@@ -1077,23 +1228,68 @@ fn ask_next(me: EntityId, workbench: WeakEntity<Workbench>, window: &mut Window,
     });
 }
 
+/// Compute the [`TurnOrigin`] for a batch of delivered `Mailbox` entries:
+/// if any entry is an inter-agent message (`!is_note()`), the turn is
+/// `AgentMessage`; only when *every* entry is a system note is it quieted as
+/// `SystemNote`.
+fn batch_turn_origin(messages: &[Message]) -> TurnOrigin {
+    if let Some(msg) = messages.iter().find(|m| !m.is_note()) {
+        TurnOrigin::AgentMessage(msg.sender.clone())
+    } else {
+        TurnOrigin::SystemNote
+    }
+}
+
+fn merge_turn_origin(existing: Option<TurnOrigin>, incoming: TurnOrigin) -> TurnOrigin {
+    match (existing, incoming) {
+        (
+            Some(existing @ (TurnOrigin::InitialBrief | TurnOrigin::AgentMessage(_))),
+            TurnOrigin::SystemNote,
+        ) => existing,
+        (_, incoming) => incoming,
+    }
+}
+
 /// A turn of `pane`'s agent ended: the messages delivered to it before
-/// now are answered with `reply`, and saved in their repository so the
-/// reply outlives this run.
-fn answer(s: &mut Store, pane: &str, reply: &Reply) {
+/// now are answered with `reply`, saved in their repository so the
+/// reply outlives this run, and any non-waited async `send_to_task(wait: false)`
+/// sender is queued for an async reply wakeup note.
+fn answer(s: &mut Store, pane: &str, reply: &Reply) -> (Vec<AsyncReplyNotice>, HashSet<String>) {
     let now = SystemTime::now();
     let answered = s.mailbox.turn_ended(pane, reply);
     if !answered.is_empty() {
         bump_activity();
     }
-    let saved: Vec<SavedReply> = answered
-        .iter()
-        .filter_map(|id| s.mailbox.get(id))
-        .filter_map(|message| SavedReply::from_message(message, now))
-        .collect();
+    let mut async_notices = Vec::new();
+    let mut answered_senders = HashSet::new();
+    let mut saved = Vec::new();
+    for id in &answered {
+        let Some(message) = s.mailbox.get(id) else {
+            continue;
+        };
+        if !message.sender.is_empty() {
+            answered_senders.insert(message.sender.clone());
+        }
+        if let Some(record) = SavedReply::from_message(message, now) {
+            saved.push(record);
+        }
+        // Trigger 6: Async reply wakeup (`send_to_task` with `wait: false`).
+        // If `message.sender` is not currently waiting on `pane` in `WaitGraph`,
+        // wake the sender with a one-way note delivering the reply!
+        if !message.sender.is_empty() && !s.graph.waits_on(&message.sender).contains(&pane) {
+            async_notices.push(AsyncReplyNotice {
+                sender_pane: message.sender.clone(),
+                target_folder: message.target_folder.clone(),
+                target_name: message.target_name.clone(),
+                target_agent: message.agent.clone(),
+                reply: reply.clone(),
+            });
+        }
+    }
     if !saved.is_empty() {
         std::thread::spawn(move || save_replies(saved));
     }
+    (async_notices, answered_senders)
 }
 
 /// Write replies to their repositories' files, one save at a time.
@@ -1184,9 +1380,12 @@ pub(crate) fn state_changed(
     turn_ended: bool,
     reports_by_hook: bool,
     cx: &mut App,
-) {
-    with(|s| {
-        if turn_ended && !reports_by_hook && before == AgentState::Working {
+) -> HashSet<String> {
+    let (async_notices, answered_senders) = with(|s| {
+        if turn_ended
+            && !reports_by_hook
+            && matches!(before, AgentState::Working | AgentState::NeedsInput)
+        {
             answer(
                 s,
                 pane,
@@ -1194,12 +1393,61 @@ pub(crate) fn state_changed(
                     text: None,
                     ended: TurnEnd::Finished,
                 },
-            );
+            )
+        } else {
+            (Vec::new(), HashSet::new())
         }
     });
+    if !async_notices.is_empty() {
+        deliver_async_reply_notices(async_notices, cx);
+    }
     let anything = with(|s| s.mailbox.next_for(pane).is_some());
     if anything {
         pump(pane, cx);
+    }
+    answered_senders
+}
+
+/// Complete a synthetic `Stopped` turn when `AwaitingSubagents` times out /
+/// finishes without a new hook (`TerminalView::schedule_report_wait`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn complete_synthetic_stop(
+    pane: String,
+    folder: String,
+    agent_name: String,
+    origin: TurnOrigin,
+    last_message: Option<String>,
+    last_tool: Option<String>,
+    messaged_folders: HashSet<String>,
+    called_finish: bool,
+    cx: &mut App,
+) {
+    let (async_notices, answered_senders) = with(|s| {
+        let reply = Reply {
+            text: last_message.clone(),
+            ended: TurnEnd::Finished,
+        };
+        s.prompted.remove(&pane);
+        answer(s, &pane, &reply)
+    });
+    if !async_notices.is_empty() {
+        deliver_async_reply_notices(async_notices, cx);
+    }
+    on_turn_completed(
+        pane.clone(),
+        folder,
+        agent_name,
+        origin,
+        TurnEnd::Finished,
+        last_message,
+        last_tool,
+        messaged_folders,
+        called_finish,
+        answered_senders,
+        cx,
+    );
+    if with(|s| s.mailbox.next_for(&pane).is_some()) {
+        pump(&pane, cx);
     }
 }
 
@@ -1252,6 +1500,7 @@ fn turn_reply(hook: &AgentHook, event: &str, message: Option<&str>) -> Option<Re
 /// Stop that Impulse's Stop hook can answer delivers what waits, keeping
 /// the agent going (`Some(reason)`, for `hook_reply::block`; the caller
 /// keeps the agent Working).
+#[cfg(test)]
 pub(crate) fn hook_event(
     pane: &str,
     agent: Option<&str>,
@@ -1259,7 +1508,19 @@ pub(crate) fn hook_event(
     hook: Option<&AgentHook>,
     message: Option<&str>,
 ) -> Option<String> {
+    hook_event_full(pane, agent, event, hook, message).delivered
+}
+
+pub(crate) fn hook_event_full(
+    pane: &str,
+    agent: Option<&str>,
+    event: &str,
+    hook: Option<&AgentHook>,
+    message: Option<&str>,
+) -> HookMailboxOutcome {
     with(|s| {
+        let mut async_replies = Vec::new();
+        let mut answered_senders = HashSet::new();
         if agent == Some("codex") && event == "Stop" {
             s.stop_hooks.insert(pane.to_string());
         }
@@ -1282,7 +1543,7 @@ pub(crate) fn hook_event(
                 // turn that had it was stopped (Claude Code reports no Stop
                 // when the user presses Esc).
                 if s.mailbox.answering(pane) && !s.prompted.insert(pane.to_string()) {
-                    answer(
+                    let (notices, senders) = answer(
                         s,
                         pane,
                         &Reply {
@@ -1290,6 +1551,8 @@ pub(crate) fn hook_event(
                             ended: TurnEnd::Interrupted,
                         },
                     );
+                    async_replies.extend(notices);
+                    answered_senders.extend(senders);
                     s.prompted.remove(pane);
                 }
             }
@@ -1299,44 +1562,69 @@ pub(crate) fn hook_event(
         // hook installed, the hook (which comes first) speaks for it.
         let from_notify =
             agent == Some("codex") && event == "agent-turn-complete" && s.stop_hooks.contains(pane);
+        if from_notify {
+            return HookMailboxOutcome {
+                ignored_duplicate: true,
+                ..Default::default()
+            };
+        }
         if let Some(reply) = hook.and_then(|hook| turn_reply(hook, event, message)) {
-            if !from_notify {
-                answer(s, pane, &reply);
-                s.prompted.remove(pane);
-            }
+            let (notices, senders) = answer(s, pane, &reply);
+            async_replies.extend(notices);
+            answered_senders.extend(senders);
+            s.prompted.remove(pane);
         }
         let stop_hook = matches!(agent, Some("claude" | "codex" | "agy")) && event == "Stop";
         if agent == Some("agy") && event == "Stop" {
             s.continued.remove(pane);
         }
         if !stop_hook || hook != Some(&AgentHook::Stopped) {
-            return None;
+            return HookMailboxOutcome {
+                delivered: None,
+                next_origin: None,
+                async_replies,
+                answered_senders,
+                ignored_duplicate: false,
+            };
         }
         let queued: Vec<Message> = s.mailbox.queued_for(pane).into_iter().cloned().collect();
         let blocks = s.stop_blocks.get(pane).copied().unwrap_or(0);
         if queued.is_empty() || blocks >= STOP_BLOCKS {
-            return None;
+            return HookMailboxOutcome {
+                delivered: None,
+                next_origin: None,
+                async_replies,
+                answered_senders,
+                ignored_duplicate: false,
+            };
         }
+        let origin = batch_turn_origin(&queued);
         s.stop_blocks.insert(pane.to_string(), blocks + 1);
         if agent == Some("agy") {
             s.continued.insert(pane.to_string());
         }
         // As a prompt would: stopped with Esc, no Stop comes, and the
         // next prompt says so. Impulse's notes have no answer to miss.
-        if queued.iter().any(|m| m.note_about.is_none()) {
+        if queued.iter().any(|m| !m.is_note()) {
             s.prompted.insert(pane.to_string());
         }
         for message in &queued {
             s.mailbox.delivered(&message.id);
         }
         bump_activity();
-        Some(
-            queued
-                .iter()
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n---\n\n"),
-        )
+        HookMailboxOutcome {
+            delivered: Some(
+                queued
+                    .iter()
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n---\n\n"),
+            ),
+            next_origin: Some(origin),
+            async_replies,
+            answered_senders,
+            ignored_duplicate: false,
+        }
     })
 }
 
@@ -1361,6 +1649,7 @@ pub(crate) fn inbox(
     }
     let pane = terminal.read(cx).agent.id.clone();
     remember(&pane, terminal);
+    let mut took_back = false;
     let serial = with(|s| {
         if let Some(id) = &ack {
             if s.mailbox.acknowledge(&pane, id) {
@@ -1368,6 +1657,7 @@ pub(crate) fn inbox(
             }
         }
         if s.mailbox.take_back(&pane) > 0 {
+            took_back = true;
             bump_activity();
         }
         s.inbox_seen.insert(pane.clone(), Instant::now());
@@ -1378,6 +1668,13 @@ pub(crate) fn inbox(
         }
         serial
     });
+    if took_back {
+        terminal.update(cx, |t, _| {
+            if t.agent.next_turn_origin == Some(TurnOrigin::SystemNote) {
+                t.agent.next_turn_origin = None;
+            }
+        });
+    }
     pump(&pane, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         cx.background_executor().timer(INBOX_POLL).await;
@@ -1394,23 +1691,175 @@ pub(crate) fn inbox(
 
 // MARK: Telling agents a task is archived
 
-/// Have the agent in `terminal` told when the task at `folder` is archived.
-/// False when no agent runs there.
-pub(crate) fn follow_task(folder: &str, terminal: &Entity<TerminalView>, cx: &App) -> bool {
+/// Have the agent in `terminal` subscribed to lifecycle notes for the task at
+/// `folder` (all events enabled by default). False when no agent runs there or
+/// when `terminal` is in `folder` itself (children never follow themselves or
+/// create cycles).
+pub(crate) fn follow_task(
+    folder: &str,
+    terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> bool {
+    follow_task_with_mask(folder, terminal, FollowerEventMask::all(), current, cx).is_ok()
+}
+
+/// Subscribe `terminal` for `finish_task` without clobbering an existing
+/// narrowed `FollowerEventMask` (merely ensuring `finish_ready` and `archived`
+/// are enabled).
+pub(crate) fn follow_task_for_finish(
+    folder: &str,
+    terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> bool {
+    let pane = terminal.read(cx).agent.id.clone();
+    let target = normalize_workspace_folder(folder);
+    let existing = with(|s| {
+        s.followers
+            .get(&target)
+            .and_then(|entries| entries.iter().find(|e| e.pane == pane).map(|e| e.mask))
+    });
+    let mut finish_mask = FollowerEventMask::none();
+    finish_mask.finish_ready = true;
+    finish_mask.archived = true;
+    let wanted = match existing {
+        Some(prev) => prev.union(finish_mask),
+        None => FollowerEventMask::all(),
+    };
+    follow_task_with_mask(&target, terminal, wanted, current, cx).is_ok()
+}
+
+/// Normalize a folder (which may be a subdirectory `cwd` inside a worktree or
+/// main checkout) to the canonical git worktree/repository root when possible.
+fn normalize_workspace_folder(folder: &str) -> String {
+    impulse_git::branches::repo_root(folder)
+        .map(|r| task_registry::canonical(r.trim_end_matches('/')))
+        .unwrap_or_else(|| task_registry::canonical(folder))
+}
+
+fn terminal_workspace_folder(
+    terminal: &Entity<TerminalView>,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> String {
+    let wanted = terminal.entity_id();
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = match current {
+            Some((id, current)) if id == workbench.entity_id() => current,
+            _ => workbench.read(cx),
+        };
+        for workspace in &workbench.workspaces {
+            if workspace.kind == Kind::Folder
+                && workspace
+                    .all_surfaces()
+                    .filter_map(Surface::terminal)
+                    .any(|t| t.entity_id() == wanted)
+            {
+                return task_registry::canonical(&workspace.root.to_string_lossy());
+            }
+        }
+    }
+    let cwd = terminal.read(cx).cwd.clone();
+    impulse_git::branches::repo_root(&cwd)
+        .map(|r| task_registry::canonical(r.trim_end_matches('/')))
+        .unwrap_or_else(|| task_registry::canonical(&cwd))
+}
+
+fn all_pane_folders(current: Option<(EntityId, &Workbench)>, cx: &App) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = match current {
+            Some((id, current)) if id == workbench.entity_id() => current,
+            _ => workbench.read(cx),
+        };
+        for workspace in &workbench.workspaces {
+            if workspace.kind != Kind::Folder {
+                continue;
+            }
+            let folder = task_registry::canonical(&workspace.root.to_string_lossy());
+            for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
+                map.insert(terminal.read(cx).agent.id.clone(), folder.clone());
+            }
+        }
+    }
+    map
+}
+
+pub(crate) fn follow_task_with_mask(
+    folder: &str,
+    terminal: &Entity<TerminalView>,
+    mask: FollowerEventMask,
+    current: Option<(EntityId, &Workbench)>,
+    cx: &App,
+) -> Result<FollowerEventMask, String> {
     let tracker = &terminal.read(cx).agent;
     if tracker.agent.is_none() {
-        return false;
+        return Err("No coding agent is running in this terminal.".into());
     }
     let pane = tracker.id.clone();
+    let follower_folder = terminal_workspace_folder(terminal, current, cx);
+    let target_folder = task_registry::canonical(folder);
+    let target_panes: Vec<String> = agents_at(&target_folder, current, cx)
+        .into_iter()
+        .map(|a| a.pane)
+        .collect();
+    let pane_folders = all_pane_folders(current, cx);
+
+    let cycle = with(|s| {
+        let existing: Vec<FollowerEdge> = s
+            .followers
+            .iter()
+            .flat_map(|(target, entries)| {
+                entries.iter().map(move |e| FollowerEdge {
+                    follower_pane: e.pane.clone(),
+                    follower_folder: e.folder.clone(),
+                    target_folder: target.clone(),
+                })
+            })
+            .collect();
+        let wait_edges: Vec<(String, String)> = s
+            .graph
+            .edges()
+            .iter()
+            .map(|(_, from, to)| (from.clone(), to.clone()))
+            .collect();
+        would_create_follower_cycle(
+            &pane,
+            &follower_folder,
+            &target_folder,
+            &target_panes,
+            &existing,
+            &wait_edges,
+            &pane_folders,
+        )
+    });
+    if cycle {
+        return Err(
+            "Refusing subscription: following that workspace would create a cycle in the follower/wait graph."
+                .into(),
+        );
+    }
+
     remember(&pane, terminal);
-    let folder = task_registry::canonical(folder);
-    with(|s| {
-        let panes = s.followers.entry(folder).or_default();
-        if !panes.contains(&pane) {
-            panes.push(pane);
+    let effective = with(|s| {
+        s.unsubscribed
+            .remove(&(follower_folder.clone(), target_folder.clone()));
+        let entries = s.followers.entry(target_folder).or_default();
+        if let Some(existing) = entries.iter_mut().find(|e| e.pane == pane) {
+            existing.folder = follower_folder;
+            existing.mask = mask;
+            existing.mask
+        } else {
+            entries.push(FollowerEntry {
+                pane,
+                folder: follower_folder,
+                mask,
+            });
+            mask
         }
     });
-    true
+    Ok(effective)
 }
 
 /// A pane's own request to archive a task, under way: its answer tells the
@@ -1479,26 +1928,32 @@ pub(crate) fn tell_task_restored(folder: &str, cx: &mut App) {
         s.followers.insert(folder.clone(), told.clone());
         told
     });
-    for pane in told {
-        let Some(agent) = running_agent(&pane, cx) else {
+    if !notifications_enabled(cx) {
+        return;
+    }
+    for entry in told {
+        if !entry.mask.archived {
+            continue;
+        }
+        let Some(agent) = running_agent(&entry.pane, cx) else {
             continue;
         };
-        if with(|s| s.mailbox.withdraw_notes(&pane, &folder)) {
+        if with(|s| s.mailbox.withdraw_notes(&entry.pane, &folder)) {
             continue;
         }
         let text = format!(
             "The user brought the task {} back after it was archived: its folder {folder} and its branch are there again, and what was merged stays merged. No answer is needed.",
             name_of(&folder)
         );
-        send_note(&pane, &agent, &folder, &text, cx);
+        send_note(&entry.pane, &agent, &folder, &text, cx);
     }
 }
 
 impl Workbench {
-    /// A task is archived: tell the agents that started it or asked to
-    /// finish it. After a restart, which forgets their terminals, that's
-    /// the agent in the workspace the task was asked for from, if only one
-    /// runs there.
+    /// A task is archived: tell the agents that started it, subscribed to it,
+    /// or asked to finish it. After a restart, which forgets their terminals,
+    /// that's the agent in the workspace the task was asked for from, if only
+    /// one runs there.
     pub(crate) fn tell_task_ended(
         &mut self,
         task: &crate::task_cleanup::ArchivedTask,
@@ -1506,40 +1961,71 @@ impl Workbench {
     ) {
         let Some(ended) = &task.ended else { return };
         let folder = ended.path.clone();
+        clear_task_starting(&folder);
+        let main_canonical = task_registry::canonical(&task.main_root);
+        let mut archived_ev = NewLifecycleEvent::new(
+            AgentEventKind::TaskArchived,
+            Some(main_canonical),
+            ended.name(),
+            folder.clone(),
+        );
+        archived_ev.detail = Some(ended.describe());
+        record_lifecycle_event(archived_ev);
         let (followers, answered) = with(|s| {
+            s.briefed_folders.remove(&folder);
             (
                 // Not for another task made at the same path later.
                 s.followers.remove(&folder).unwrap_or_default(),
                 s.answering_archive.remove(&folder),
             )
         });
-        let mut told: Vec<(String, String)> = followers
+        let mut told: Vec<(FollowerEntry, String)> = followers
             .into_iter()
-            .filter_map(|pane| running_agent(&pane, cx).map(|agent| (pane, agent)))
+            .filter_map(|entry| running_agent(&entry.pane, cx).map(|agent| (entry, agent)))
             .collect();
         if told.is_empty() {
             let from = task.record.as_ref().and_then(|r| r.requested_from.as_ref());
             if let Some(from) = from {
-                let agents = agents_at(from, Some((cx.entity_id(), self)), cx);
-                if let [only] = agents.as_slice() {
-                    remember(&only.pane, &only.terminal);
-                    told.push((only.pane.clone(), only.agent.clone()));
+                let parent_folder = task_registry::canonical(from);
+                let explicitly_unsubbed = with(|s| {
+                    s.unsubscribed
+                        .contains(&(parent_folder.clone(), folder.clone()))
+                });
+                if !explicitly_unsubbed && parent_folder != folder {
+                    let agents = agents_at(&parent_folder, Some((cx.entity_id(), self)), cx);
+                    if let [only] = agents.as_slice() {
+                        remember(&only.pane, &only.terminal);
+                        told.push((
+                            FollowerEntry {
+                                pane: only.pane.clone(),
+                                folder: parent_folder,
+                                mask: FollowerEventMask::all(),
+                            },
+                            only.agent.clone(),
+                        ));
+                    }
                 }
             }
         }
         with(|s| {
-            let panes = told.iter().map(|(pane, _)| pane.clone()).collect();
-            s.told_archived.insert(folder.clone(), panes);
+            let entries = told.iter().map(|(entry, _)| entry.clone()).collect();
+            s.told_archived.insert(folder.clone(), entries);
         });
+        if !notifications_enabled(cx) {
+            return;
+        }
         let text = format!(
-            "The task {} of {}, which you started or asked to finish, is done with. {} No answer is needed: go on with anything that waited for it.",
+            "The task {} of {}, which you started or subscribed to, is done with. {} No answer is needed: go on with anything that waited for it.",
             ended.name(),
             name_of(&task.main_root),
             ended.describe()
         );
-        for (pane, agent) in told {
-            if answered.as_ref() != Some(&pane) {
-                send_note(&pane, &agent, &folder, &text, cx);
+        for (entry, agent) in told {
+            if entry.mask.archived && answered.as_ref() != Some(&entry.pane) {
+                with(|s| {
+                    s.mailbox.withdraw_notes(&entry.pane, &folder);
+                });
+                send_note(&entry.pane, &agent, &folder, &text, cx);
             }
         }
     }
@@ -1547,11 +2033,69 @@ impl Workbench {
 
 // MARK: Waiting on a workspace
 
-/// `tasks wait`'s check: whether `folder` has an agent at work, or a
-/// message on its way or unanswered.
+pub(crate) fn mark_task_starting(folder: &str) {
+    let folder = normalize_workspace_folder(folder);
+    with(|s| {
+        s.starting_until
+            .insert(folder, Instant::now() + TASK_STARTING_GRACE);
+    });
+    notify_lifecycle_watchers();
+}
+
+pub(crate) fn clear_task_starting(folder: &str) {
+    let raw = task_registry::canonical(folder);
+    let norm = normalize_workspace_folder(folder);
+    let removed = with(|s| {
+        let a = s.starting_until.remove(&raw).is_some();
+        let b = s.starting_until.remove(&norm).is_some();
+        a || b
+    });
+    if removed {
+        notify_lifecycle_watchers();
+    }
+}
+
+pub(crate) fn is_task_starting(folder: &str) -> bool {
+    let raw = task_registry::canonical(folder);
+    let norm = normalize_workspace_folder(folder);
+    let now = Instant::now();
+    with(|s| {
+        s.starting_until.retain(|_, until| *until > now);
+        s.starting_until.contains_key(&raw) || s.starting_until.contains_key(&norm)
+    })
+}
+
+pub(crate) fn mark_task_briefed(folder: &str) {
+    let folder = normalize_workspace_folder(folder);
+    with(|s| {
+        s.briefed_folders.insert(folder);
+    });
+}
+
+pub(crate) fn folder_has_agent_brief(folder: &str) -> bool {
+    let folder = normalize_workspace_folder(folder);
+    if with(|s| s.briefed_folders.contains(&folder)) {
+        return true;
+    }
+    // Across restarts, check `.git/impulse/tasks/<task>/brief.md` if it's a worktree task.
+    let Some(common) = impulse_git::branches::common_git_directory(&folder) else {
+        return false;
+    };
+    let task_name = name_of(&folder);
+    impulse_kit::agents::task_requests::read_brief(&task_name, &common)
+        .is_some_and(|b| !b.trim().is_empty())
+}
+
+/// `tasks wait`'s check: whether `folder` has an agent at work (or booting
+/// within `create_task`'s 20 s startup grace window), or a message on its way
+/// or unanswered.
 pub(crate) fn folder_busy(folder: &str, cx: &App) -> bool {
     let folder = task_registry::canonical(folder);
+    if !std::path::Path::new(&folder).exists() {
+        return false;
+    }
     with(|s| s.mailbox.pending_for_folder(&folder))
+        || is_task_starting(&folder)
         || agents_at(&folder, None, cx)
             .iter()
             .any(|a| matches!(a.state, AgentState::Working | AgentState::NeedsInput))
@@ -1560,11 +2104,32 @@ pub(crate) fn folder_busy(folder: &str, cx: &App) -> bool {
 /// `tasks wait` from `caller` on the agents in `folder`: an edge of the
 /// wait graph while it waits, or the circle it would close.
 pub(crate) fn start_waiting(caller: &str, folder: &str, cx: &App) -> Result<Option<u64>, String> {
-    let targets: Vec<String> = agents_at(folder, None, cx)
+    let canonical = normalize_workspace_folder(folder);
+    let mut targets: Vec<String> = agents_at(&canonical, None, cx)
         .into_iter()
         .map(|a| a.pane)
         .filter(|p| p != caller)
         .collect();
+    // During the 20 s startup grace window before the child agent attaches,
+    // register the workspace's terminal pane IDs in `WaitGraph` immediately so
+    // `follower_is_waiting_on` and cycle checks work without a startup gap.
+    if targets.is_empty() && is_task_starting(&canonical) {
+        for (workbench, _) in crate::session::workbenches(cx) {
+            let workbench = workbench.read(cx);
+            for ws in &workbench.workspaces {
+                if ws.kind == Kind::Folder
+                    && task_registry::canonical(&ws.root.to_string_lossy()) == canonical
+                {
+                    for term in ws.all_surfaces().filter_map(Surface::terminal) {
+                        let pid = term.read(cx).agent.id.clone();
+                        if pid != caller && !targets.contains(&pid) {
+                            targets.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if targets.is_empty() {
         return Ok(None);
     }
@@ -1831,11 +2396,15 @@ impl Workbench {
         let by_trust = !allowed && setting == MessageSetting::TrustedProjects && repository_trusted;
         let main = resolved.main.clone();
         let sender_pane = sender.pane.clone();
+        let sender_terminal = sender.terminal.clone();
         let folder = resolved.folder.clone();
         let reply_for_deliver = reply.clone();
         let deliver = move |id: String, cx: &mut App| {
             let reply = reply_for_deliver;
             with(|s| s.allowances.count(&sender_pane, &folder));
+            sender_terminal.update(cx, |t, _| {
+                t.agent.messaged_folders_this_turn.insert(folder.clone());
+            });
             pump(&target.pane, cx);
             match wait {
                 Some(timeout) => {
@@ -2219,14 +2788,14 @@ impl Workbench {
                 };
             };
             match wait {
-                Some(timeout) if message.state.is_pending() => {
+                Some(timeout) if message.is_pending() => {
                     cx.update(|_, cx| {
                         answer_when_replied(message.id, Some(caller), timeout, json, reply, cx)
                     })
                     .ok();
                 }
                 _ => {
-                    let note = message.state.is_pending().then(|| {
+                    let note = message.is_pending().then(|| {
                         format!("{} hasn't answered yet. {}", message.agent, later(&message))
                     });
                     send(&reply, message_answer(&message, note.as_deref(), json));
@@ -2234,6 +2803,945 @@ impl Workbench {
             }
         })
         .detach();
+    }
+
+    // MARK: Task subscriptions and structured lifecycle event polling
+
+    /// `impulse tasks subscribe` / `subscribe_task`: dynamically subscribe or
+    /// unsubscribe the calling terminal's agent to a task's hook lifecycle notes
+    /// (enforcing strict acyclic DAG directionality across `followers ∪ WaitGraph`).
+    pub(crate) fn subscribe_task_control(
+        &mut self,
+        request: &ControlRequest,
+        place: String,
+        terminal: Option<Entity<TerminalView>>,
+        reply: ReplyTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(terminal) = terminal else {
+            return failure(&reply, "Run this inside an Impulse terminal.");
+        };
+        let Command::Tasks(Tasks::Subscribe {
+            task,
+            events,
+            unsubscribe,
+        }) = request.parsed()
+        else {
+            return failure(
+                &reply,
+                "usage: impulse tasks subscribe (<task>|<path>|--main) [--events <list>] [--unsubscribe]",
+            );
+        };
+        let json = request.wants_json();
+        let mask = match FollowerEventMask::parse_list(&events) {
+            Ok(mask) => mask,
+            Err(err) => return failure(&reply, err),
+        };
+        let explicit_events = !events.is_empty();
+        let work = cx.background_spawn(async move { resolve_anywhere(&place, &task) });
+        cx.spawn_in(window, async move |_, cx| {
+            let resolved = match work.await {
+                Ok(resolved) => resolved,
+                Err(message) => return failure(&reply, message),
+            };
+            let _ = cx.update(|_, cx| {
+                let (pane, has_agent) = {
+                    let tracker = &terminal.read(cx).agent;
+                    (tracker.id.clone(), tracker.agent.is_some())
+                };
+                if !has_agent && !unsubscribe {
+                    return failure(
+                        &reply,
+                        "No coding agent is running in this terminal to receive lifecycle notes.",
+                    );
+                }
+                let follower_folder = terminal_workspace_folder(&terminal, None, cx);
+                if unsubscribe {
+                    let remaining = with(|s| {
+                        let mut kept_mask = FollowerEventMask::none();
+                        if let Some(entries) = s.followers.get_mut(&resolved.folder) {
+                            if explicit_events {
+                                if let Some(entry) = entries.iter_mut().find(|e| e.pane == pane) {
+                                    entry.mask = entry.mask.without(mask);
+                                    kept_mask = entry.mask;
+                                }
+                                entries.retain(|e| !e.mask.is_empty());
+                            } else {
+                                entries.retain(|e| e.pane != pane);
+                            }
+                            if entries.is_empty() {
+                                s.followers.remove(&resolved.folder);
+                            }
+                        }
+                        if kept_mask.is_empty() {
+                            s.unsubscribed
+                                .insert((follower_folder, resolved.folder.clone()));
+                            s.mailbox.withdraw_notes(&pane, &resolved.folder);
+                        }
+                        kept_mask
+                    });
+                    let answer = SubscribeTaskAnswer {
+                        task: resolved.name,
+                        path: resolved.folder,
+                        subscribed: !remaining.is_empty(),
+                        events: remaining.names().into_iter().map(String::from).collect(),
+                        note: None,
+                    };
+                    return send(&reply, ControlResponse::answer(&answer, answer.text(), json));
+                }
+
+                match follow_task_with_mask(&resolved.folder, &terminal, mask, None, cx) {
+                    Ok(effective) => {
+                        let note = (!notifications_enabled(cx)).then(|| {
+                            "Note: agent_task_notifications is currently \"off\" in Settings, so automatic lifecycle notes are muted until re-enabled.".to_string()
+                        });
+                        let answer = SubscribeTaskAnswer {
+                            task: resolved.name,
+                            path: resolved.folder,
+                            subscribed: true,
+                            events: effective.names().into_iter().map(String::from).collect(),
+                            note,
+                        };
+                        send(&reply, ControlResponse::answer(&answer, answer.text(), json));
+                    }
+                    Err(err) => failure(&reply, err),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `impulse tasks events` / `poll_agent_events`: return structured lifecycle
+    /// events since `cursor` from the 500-event ring buffer, optionally long-polling
+    /// via channel wakeup when `wait` is true.
+    pub(crate) fn poll_agent_events_control(
+        &mut self,
+        request: &ControlRequest,
+        place: String,
+        reply: ReplyTo,
+        cx: &mut Context<Self>,
+    ) {
+        let Command::Tasks(Tasks::Events {
+            cursor,
+            tasks,
+            kinds,
+            wait,
+            timeout,
+        }) = request.parsed()
+        else {
+            return failure(&reply, "usage: impulse tasks events [--cursor <n>]");
+        };
+        let json = request.wants_json();
+        let parsed_kinds = match AgentEventKind::parse_set(&kinds) {
+            Ok(set) => set,
+            Err(err) => return failure(&reply, err),
+        };
+        let explicit_repo = request.arguments.contains_key("repository");
+        let work = cx.background_spawn(async move {
+            let repo_root = impulse_git::branches::repo_root(&place).map(|r| {
+                task_registry::canonical(&crate::tasks::main_checkout_root(r.trim_end_matches('/')))
+            });
+            if explicit_repo && repo_root.is_none() {
+                return Err(format!("{place} isn't in a git repository."));
+            }
+            let mut task_set = std::collections::BTreeSet::new();
+            for target in &tasks {
+                match resolve_anywhere(&place, target) {
+                    Ok(resolved) => {
+                        task_set.insert(resolved.folder);
+                    }
+                    Err(err) => {
+                        if let Target::Named(name) = target {
+                            if let Some(ended) = crate::tasks::ended_task(&place, name) {
+                                task_set.insert(task_registry::canonical(&ended.path));
+                                task_set.insert(ended.name().to_string());
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok::<_, String>(EventFilter {
+                // If specific cross-repo tasks were resolved by absolute path, let
+                // `task_set` govern unless `--repo` / `repository` was explicit.
+                repository: if task_set.is_empty() || explicit_repo {
+                    repo_root
+                } else {
+                    None
+                },
+                tasks: task_set,
+                kinds: parsed_kinds,
+            })
+        });
+        cx.spawn(async move |_, cx| {
+            let filter = match work.await {
+                Ok(filter) => filter,
+                Err(message) => return failure(&reply, message),
+            };
+            let to_answer =
+                |slice: impulse_kit::agents::event_log::EventPollSlice| AgentEventsAnswer {
+                    cursor: slice.cursor,
+                    dropped_older: slice.dropped_older,
+                    events: slice
+                        .events
+                        .into_iter()
+                        .map(|e| PolledAgentEvent {
+                            cursor: e.cursor,
+                            kind: e.kind.as_str().to_string(),
+                            repository: e.repository,
+                            task: e.task,
+                            path: e.path,
+                            pane: e.pane,
+                            agent: e.agent,
+                            detail: e.detail,
+                            tool: e.tool,
+                            files: e.files,
+                            timestamp: e.timestamp,
+                        })
+                        .collect(),
+                };
+
+            let rx = subscribe_lifecycle();
+            let initial = with(|s| s.event_log.poll(cursor, &filter));
+            if !initial.events.is_empty() || !wait {
+                let ans = to_answer(initial);
+                return send(&reply, ControlResponse::answer(&ans, ans.text(), json));
+            }
+            let limit = timeout.unwrap_or(50.0).clamp(0.1, 600.0);
+            let started = Instant::now();
+            loop {
+                let elapsed = started.elapsed().as_secs_f64();
+                if elapsed >= limit {
+                    let slice = with(|s| s.event_log.poll(cursor, &filter));
+                    let ans = to_answer(slice);
+                    return send(&reply, ControlResponse::answer(&ans, ans.text(), json));
+                }
+                let wait_slice = Duration::from_secs_f64((limit - elapsed).max(0.01))
+                    .min(Duration::from_millis(250));
+                futures::select_biased! {
+                    _ = rx.recv().fuse() => {}
+                    _ = cx.background_executor().timer(wait_slice).fuse() => {}
+                }
+                if reply.is_closed() {
+                    return;
+                }
+                let slice = with(|s| s.event_log.poll(cursor, &filter));
+                if !slice.events.is_empty() {
+                    let ans = to_answer(slice);
+                    return send(&reply, ControlResponse::answer(&ans, ans.text(), json));
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+// MARK: Hook-driven parent-agent lifecycle notifications & event log helpers
+
+fn notifications_enabled(cx: &App) -> bool {
+    cx.try_global::<SettingsStore>()
+        .map(|s| s.settings.agent_task_notifications != "off")
+        .unwrap_or(true)
+}
+
+/// Append a structured lifecycle event to `Store::event_log` and wake any
+/// waiting `poll_agent_events` / `wait_for_task` callers and open
+/// `AgentActivityView` tabs (without busting `Workbench::sync_chrome`).
+pub(crate) fn record_lifecycle_event(event: NewLifecycleEvent) -> u64 {
+    let cursor = with(|s| s.event_log.push(event));
+    bump_subagent_activity();
+    notify_lifecycle_watchers();
+    cursor
+}
+
+/// Snapshot of recent structured lifecycle events (newest last) for UI consumers
+/// such as `AgentActivityView`.
+#[allow(dead_code)]
+pub(crate) fn recent_lifecycle_events() -> Vec<impulse_kit::agents::event_log::AgentLifecycleEvent>
+{
+    with(|s| s.event_log.all().iter().cloned().collect())
+}
+
+/// Snapshot of active follower subscriptions `(child_folder, Vec<FollowerEntry>)`
+/// for UI consumers such as `AgentActivityView`.
+#[allow(dead_code)]
+pub(crate) fn active_follower_subscriptions() -> Vec<(String, Vec<FollowerEntry>)> {
+    with(|s| {
+        s.followers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    })
+}
+
+/// Build and record a lifecycle event for `folder`, inferring canonical
+/// workspace path and repository root without blocking on git subprocesses.
+pub(crate) fn emit_folder_event(
+    kind: AgentEventKind,
+    folder: &str,
+    pane: Option<&str>,
+    agent: Option<&str>,
+    tool: Option<&str>,
+    detail: Option<String>,
+    files: Vec<String>,
+) {
+    let canonical = normalize_workspace_folder(folder);
+    let repository = impulse_git::branches::repo_root(&canonical).map(|r| {
+        task_registry::canonical(&crate::tasks::main_checkout_root(r.trim_end_matches('/')))
+    });
+    let mut ev = NewLifecycleEvent::new(kind, repository, name_of(&canonical), canonical);
+    ev.pane = pane.map(short);
+    ev.agent = agent.map(String::from);
+    ev.tool = tool.map(String::from);
+    ev.detail = detail;
+    ev.files = files;
+    record_lifecycle_event(ev);
+}
+
+/// Persist `.git/impulse/tasks/<task>/last-turn.json` in the background when
+/// `folder` is a worktree task (and persistence is enabled).
+pub(crate) fn persist_last_turn_for_folder(folder: &str, saved: SavedLastTurn) {
+    if std::env::var_os("IMPULSE_NO_PERSISTENCE").is_some() {
+        return;
+    }
+    let folder = task_registry::canonical(folder);
+    std::thread::spawn(move || {
+        let Some(root) = impulse_git::branches::repo_root(&folder) else {
+            return;
+        };
+        let root = task_registry::canonical(root.trim_end_matches('/'));
+        let main = task_registry::canonical(&crate::tasks::main_checkout_root(&root));
+        if root == main {
+            return;
+        }
+        let Some(common) = impulse_git::branches::common_git_directory(&main) else {
+            return;
+        };
+        let task_name = name_of(&root);
+        if let Err(err) = write_last_turn(&common, &task_name, &saved) {
+            log::warn!("Couldn't save last-turn.json for {task_name}: {err}");
+        }
+    });
+}
+
+/// Pure loop-prevention predicate for silent turn-end notifications
+/// (Invariants 2 & 3).
+pub(crate) fn should_emit_turn_end_note(
+    origin: &TurnOrigin,
+    ended: &TurnEnd,
+    called_finish_this_turn: bool,
+    follower_mask: FollowerEventMask,
+    follower_folder: &str,
+    messaged_folders_this_turn: &HashSet<String>,
+    follower_waiting_on_child: bool,
+) -> bool {
+    if !matches!(
+        origin,
+        TurnOrigin::InitialBrief | TurnOrigin::AgentMessage(_)
+    ) {
+        return false;
+    }
+    if !matches!(ended, TurnEnd::Finished) {
+        return false;
+    }
+    if called_finish_this_turn || !follower_mask.turn_end || follower_waiting_on_child {
+        return false;
+    }
+    if !follower_folder.is_empty() && messaged_folders_this_turn.contains(follower_folder) {
+        return false;
+    }
+    true
+}
+
+/// Resolve live follower entries for `child_folder`, keeping `Store::followers`
+/// alive and falling back across restarts to `TaskRecord::requested_from` when
+/// exactly one live agent runs in that parent workspace.
+fn resolve_live_followers(child_folder: &str, cx: &App) -> Vec<(FollowerEntry, String)> {
+    let child_folder = normalize_workspace_folder(child_folder);
+    let stored = with(|s| s.followers.get(&child_folder).cloned().unwrap_or_default());
+    let mut live: Vec<(FollowerEntry, String)> = stored
+        .into_iter()
+        .filter(|e| e.folder != child_folder)
+        .filter_map(|e| running_agent(&e.pane, cx).map(|agent| (e, agent)))
+        .collect();
+    if !live.is_empty() {
+        return live;
+    }
+
+    // Rehydrate across restarts from `.git/impulse/tasks.json`'s `requested_from`.
+    let Some(root) = impulse_git::branches::repo_root(&child_folder) else {
+        return live;
+    };
+    let main = crate::tasks::main_checkout_root(root.trim_end_matches('/'));
+    let Some(record) =
+        crate::tasks::registry(&main).and_then(|r| r.record_for_path(&child_folder).cloned())
+    else {
+        return live;
+    };
+    let Some(from) = record.requested_from else {
+        return live;
+    };
+    let parent_folder = task_registry::canonical(&from);
+    if parent_folder == child_folder
+        || with(|s| {
+            s.unsubscribed
+                .contains(&(parent_folder.clone(), child_folder.clone()))
+        })
+    {
+        return live;
+    }
+    let agents = agents_at(&parent_folder, None, cx);
+    if let [only] = agents.as_slice() {
+        if follow_task_with_mask(
+            &child_folder,
+            &only.terminal,
+            FollowerEventMask::all(),
+            None,
+            cx,
+        )
+        .is_ok()
+        {
+            live.push((
+                FollowerEntry {
+                    pane: only.pane.clone(),
+                    folder: parent_folder,
+                    mask: FollowerEventMask::all(),
+                },
+                only.agent.clone(),
+            ));
+        }
+    }
+    live
+}
+
+fn follower_is_waiting_on(
+    follower_pane: &str,
+    child_folder: &str,
+    child_pane: Option<&str>,
+    cx: &App,
+) -> bool {
+    let mut child_panes: Vec<String> = agents_at(child_folder, None, cx)
+        .into_iter()
+        .map(|a| a.pane)
+        .collect();
+    if let Some(cp) = child_pane {
+        if !child_panes.iter().any(|p| p == cp) {
+            child_panes.push(cp.to_string());
+        }
+    }
+    with(|s| {
+        let waited = s.graph.waits_on(follower_pane);
+        child_panes.iter().any(|cp| waited.contains(&cp.as_str()))
+    })
+}
+
+/// Withdraw any still-queued lifecycle notes for `child_folder` across all
+/// followers (e.g. when a `NeedsInput` pause resolves before a busy parent's
+/// turn ends).
+pub(crate) fn withdraw_followers_queued_notes(child_folder: &str) {
+    let canonical = normalize_workspace_folder(child_folder);
+    let changed = with(|s| {
+        let panes: Vec<String> = s
+            .followers
+            .get(&canonical)
+            .map(|entries| entries.iter().map(|e| e.pane.clone()).collect())
+            .unwrap_or_default();
+        let mut any = false;
+        for pane in panes {
+            if s.mailbox.withdraw_notes(&pane, &canonical) {
+                any = true;
+            }
+        }
+        any
+    });
+    if changed {
+        bump_activity();
+    }
+}
+
+/// Coalesce any prior queued note for `(follower_pane, child_folder)` (Invariant 4)
+/// before queueing the latest note.
+fn deliver_note_coalesced(
+    follower_pane: &str,
+    follower_agent: &str,
+    child_folder: &str,
+    text: &str,
+    cx: &mut App,
+) {
+    with(|s| {
+        s.mailbox.withdraw_notes(follower_pane, child_folder);
+    });
+    send_note(follower_pane, follower_agent, child_folder, text, cx);
+}
+
+/// Queue a concise 1-line mid-turn heads-up in `pending_hook_notes` if
+/// `follower_pane` is currently `AgentState::Working`.
+fn queue_mid_turn_heads_up(follower_pane: &str, child_task: &str, line: String, cx: &mut App) {
+    let Some(terminal) = with(|s| s.terminals.get(follower_pane).and_then(|w| w.upgrade())) else {
+        return;
+    };
+    terminal.update(cx, |t, _| {
+        if t.agent.state() != Some(AgentState::Working) {
+            return;
+        }
+        let prefix = format!("Impulse [{child_task}]:");
+        t.agent
+            .pending_hook_notes
+            .retain(|(conv, note)| conv.is_some() || !note.starts_with(&prefix));
+        t.agent.pending_hook_notes.push((None, line));
+    });
+}
+
+/// Build a concise git branch / commits-ahead / uncommitted summary for `folder`
+/// (off the main thread).
+fn task_git_summary(folder: &str) -> (String, String) {
+    let canonical = task_registry::canonical(folder);
+    let task_name = name_of(&canonical);
+    let snapshot = impulse_git::snapshot(&canonical, false);
+    let uncommitted = snapshot.as_ref().map_or(0, |s| s.changed_file_count());
+    let branch_from_snap = snapshot.as_ref().and_then(|s| s.branch.clone());
+    let Some(root) = impulse_git::branches::repo_root(&canonical) else {
+        return (
+            task_name,
+            format!(
+                "{uncommitted} uncommitted file{}",
+                if uncommitted == 1 { "" } else { "s" }
+            ),
+        );
+    };
+    let main = crate::tasks::main_checkout_root(root.trim_end_matches('/'));
+    let record = crate::tasks::registry(&main).and_then(|r| r.record_for_path(&canonical).cloned());
+    let branch = record
+        .as_ref()
+        .map(|r| r.branch.clone())
+        .or(branch_from_snap)
+        .unwrap_or_else(|| "detached".into());
+    let commits_part = record.as_ref().and_then(|r| r.base_ref()).and_then(|base| {
+        let full_branch = format!("refs/heads/{branch}");
+        let (ahead, _) = impulse_git::operations::ahead_behind(&full_branch, &base, &main)?;
+        let latest = (ahead > 0)
+            .then(|| {
+                impulse_git::operations::commits_ahead(&full_branch, &base, &main, 1)
+                    .into_iter()
+                    .next()
+                    .map(|(_, subject)| subject)
+            })
+            .flatten();
+        Some(match (ahead, latest) {
+            (0, _) => format!("0 commits ahead of {base}"),
+            (1, Some(subj)) => format!("1 commit ahead of {base} (\"{subj}\")"),
+            (n, Some(subj)) => format!("{n} commits ahead of {base} (latest: \"{subj}\")"),
+            (n, None) => format!("{n} commits ahead of {base}"),
+        })
+    });
+    let dirty_part = if uncommitted == 0 {
+        "working tree clean".to_string()
+    } else {
+        format!(
+            "{uncommitted} uncommitted file{}",
+            if uncommitted == 1 { "" } else { "s" }
+        )
+    };
+    let summary = match commits_part {
+        Some(commits) => format!("branch {branch} ({commits}; {dirty_part})"),
+        None => format!("branch {branch} ({dirty_part})"),
+    };
+    (task_name, summary)
+}
+
+/// Trigger 6: Deliver one-way async reply wakeup notes for `send_to_task(wait: false)`.
+pub(crate) fn deliver_async_reply_notices(notices: Vec<AsyncReplyNotice>, cx: &mut App) {
+    if !notifications_enabled(cx) {
+        return;
+    }
+    for notice in notices {
+        let Some(sender_agent) = running_agent(&notice.sender_pane, cx) else {
+            continue;
+        };
+        let raw_reply = notice.reply.describe(&notice.target_agent);
+        let clipped = truncate_cleanly(&raw_reply, LIFECYCLE_NOTE_MESSAGE_LIMIT);
+        let truncated_hint = if raw_reply.trim().chars().count() > LIFECYCLE_NOTE_MESSAGE_LIMIT {
+            "\n\n(Truncated; call get_task_reply for the full reply.)"
+        } else {
+            ""
+        };
+        let body = format!(
+            "Task {} ({}) replied to your earlier send_to_task message:\n\n{}{}\n\nNo reply to this note is needed.",
+            notice.target_name, notice.target_agent, clipped, truncated_hint
+        );
+        deliver_note_coalesced(
+            &notice.sender_pane,
+            &sender_agent,
+            &notice.target_folder,
+            &body,
+            cx,
+        );
+    }
+}
+
+/// Triggers 1 & 2: Silent Turn Completion (`TurnEnd::Finished`) and Turn Failure (`TurnEnd::Failed`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn on_turn_completed(
+    pane: String,
+    folder: String,
+    agent_name: String,
+    origin: TurnOrigin,
+    ended: TurnEnd,
+    last_message: Option<String>,
+    last_tool: Option<String>,
+    messaged_folders: HashSet<String>,
+    called_finish: bool,
+    answered_senders: HashSet<String>,
+    cx: &mut App,
+) {
+    if !notifications_enabled(cx) {
+        return;
+    }
+    // Invariant 3: A turn initiated solely by a system note never emits lifecycle notes.
+    if origin == TurnOrigin::SystemNote {
+        return;
+    }
+    let canonical = normalize_workspace_folder(&folder);
+    let followers = resolve_live_followers(&canonical, cx);
+    if followers.is_empty() {
+        return;
+    }
+    match ended {
+        TurnEnd::Interrupted => {}
+        TurnEnd::Finished => {
+            let recipients: Vec<(FollowerEntry, String)> = followers
+                .into_iter()
+                .filter(|(entry, _)| {
+                    if answered_senders.contains(&entry.pane) {
+                        return false;
+                    }
+                    let waiting = follower_is_waiting_on(&entry.pane, &canonical, Some(&pane), cx);
+                    should_emit_turn_end_note(
+                        &origin,
+                        &TurnEnd::Finished,
+                        called_finish,
+                        entry.mask,
+                        &entry.folder,
+                        &messaged_folders,
+                        waiting,
+                    )
+                })
+                .collect();
+            if recipients.is_empty() {
+                return;
+            }
+            let folder_for_git = canonical.clone();
+            let work = cx.background_spawn(async move { task_git_summary(&folder_for_git) });
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let (task_name, git_summary) = work.await;
+                let msg_block = match last_message.as_deref().filter(|m| !m.trim().is_empty()) {
+                    Some(msg) => {
+                        let clipped = truncate_cleanly(msg, LIFECYCLE_NOTE_MESSAGE_LIMIT);
+                        format!("\n\nLast message from {agent_name}:\n{clipped}")
+                    }
+                    None => String::new(),
+                };
+                let body = format!(
+                    "Task {task_name} ({agent_name}) finished its turn on {git_summary} without calling finish_task or messaging you.{msg_block}\n\nInspect with get_task, send follow-up instructions with send_to_task, or call finish_task if ready. No reply to this note is needed."
+                );
+                cx.update(|cx| {
+                    if !notifications_enabled(cx) {
+                        return;
+                    }
+                    for (entry, _initial_agent) in recipients {
+                        if let Some(live_agent) = running_agent(&entry.pane, cx) {
+                            deliver_note_coalesced(&entry.pane, &live_agent, &canonical, &body, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        TurnEnd::Failed(error) => {
+            let recipients: Vec<(FollowerEntry, String)> = followers
+                .into_iter()
+                .filter(|(entry, _)| {
+                    entry.mask.failed
+                        && !answered_senders.contains(&entry.pane)
+                        && !follower_is_waiting_on(&entry.pane, &canonical, Some(&pane), cx)
+                })
+                .collect();
+            if recipients.is_empty() {
+                return;
+            }
+            let task_short = name_of(&canonical);
+            let err_short = if error.trim().is_empty() {
+                "an error".to_string()
+            } else {
+                truncate_cleanly(&error, 140)
+            };
+            for (entry, _) in &recipients {
+                queue_mid_turn_heads_up(
+                    &entry.pane,
+                    &task_short,
+                    format!(
+                        "Impulse [{task_short}]: {agent_name}'s turn failed ({err_short}); full note queued for turn end."
+                    ),
+                    cx,
+                );
+            }
+            let folder_for_git = canonical.clone();
+            let work = cx.background_spawn(async move { task_git_summary(&folder_for_git) });
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let (task_name, git_summary) = work.await;
+                let tool_part = last_tool
+                    .as_deref()
+                    .map(|t| format!(" (last tool: {t})"))
+                    .unwrap_or_default();
+                let err_detail = if error.trim().is_empty() {
+                    "an unspecified error".to_string()
+                } else {
+                    truncate_cleanly(&error, 1_500)
+                };
+                let body = format!(
+                    "Task {task_name} ({agent_name}) stopped on an error{tool_part}: {err_detail}\nState: {git_summary}.\n\nCheck on it with get_task or resume it with send_to_task. No reply to this note is needed."
+                );
+                cx.update(|cx| {
+                    if !notifications_enabled(cx) {
+                        return;
+                    }
+                    for (entry, _) in recipients {
+                        if let Some(live_agent) = running_agent(&entry.pane, cx) {
+                            deliver_note_coalesced(&entry.pane, &live_agent, &canonical, &body, cx);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+/// Trigger 3: Blocked on Permission / Input (`NeedsInput`, fired after 6 s debounce).
+pub(crate) fn notify_followers_needs_input(
+    pane: String,
+    folder: String,
+    agent_name: String,
+    requested_tool: Option<String>,
+    detail: Option<String>,
+    already_notified: HashSet<String>,
+    cx: &mut App,
+) {
+    if !notifications_enabled(cx) {
+        return;
+    }
+    let canonical = normalize_workspace_folder(&folder);
+    let followers = resolve_live_followers(&canonical, cx);
+    let recipients: Vec<(FollowerEntry, String)> = followers
+        .into_iter()
+        .filter(|(entry, _)| {
+            entry.mask.needs_input
+                && !already_notified.contains(&entry.pane)
+                && !follower_is_waiting_on(&entry.pane, &canonical, Some(&pane), cx)
+        })
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+    let task_name = name_of(&canonical);
+    let what = match requested_tool.as_deref().filter(|t| !t.is_empty()) {
+        Some(tool) => format!("permission to use {tool}"),
+        None => "user input".to_string(),
+    };
+    let detail_line = detail
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| format!("\nPrompt detail: {}", truncate_cleanly(d, 400)))
+        .unwrap_or_default();
+    let body = format!(
+        "Task {task_name} ({agent_name}) is paused waiting for {what} in Impulse.{detail_line}\n\nProgress in {task_name} will resume once the user answers. No reply to this note is needed."
+    );
+    for (entry, follower_agent) in recipients {
+        deliver_note_coalesced(&entry.pane, &follower_agent, &canonical, &body, cx);
+    }
+}
+
+/// Trigger 4: Child Process Exited (`end_agent` / `SessionEnd`) while task is
+/// active/unarchived and not already `"Ready to finish"`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn notify_followers_exited(
+    pane: String,
+    folder: String,
+    agent_name: String,
+    before: AgentState,
+    exit_code: Option<i32>,
+    last_message: Option<String>,
+    last_tool: Option<String>,
+    origin: TurnOrigin,
+    cx: &mut App,
+) {
+    if !notifications_enabled(cx) || origin == TurnOrigin::SystemNote {
+        return;
+    }
+    let canonical = normalize_workspace_folder(&folder);
+    if !std::path::Path::new(&canonical).exists() {
+        return;
+    }
+    if with(|s| {
+        s.answering_archive.contains_key(&canonical) || s.told_archived.contains_key(&canonical)
+    }) {
+        return;
+    }
+    if crate::task_finish::is_task_finish_ready(&canonical, cx) {
+        return;
+    }
+    // If another live agent is still running in that task folder, don't claim the task exited.
+    if !agents_at(&canonical, None, cx).is_empty() {
+        return;
+    }
+    // If the agent had already finished cleanly (`Done`/`Idle`) with exit code 0
+    // after a `UserInteractive` session, stay quiet; notify when it exited
+    // mid-turn (`Working`/`NeedsInput`), exited non-zero, or exited after an
+    // agent/brief turn while the task is still open and not Ready to finish.
+    let mid_turn = matches!(before, AgentState::Working | AgentState::NeedsInput);
+    let non_zero = exit_code.is_some_and(|c| c != 0);
+    if !mid_turn
+        && !non_zero
+        && !matches!(
+            origin,
+            TurnOrigin::InitialBrief | TurnOrigin::AgentMessage(_)
+        )
+    {
+        return;
+    }
+    let followers = resolve_live_followers(&canonical, cx);
+    let recipients: Vec<(FollowerEntry, String)> = followers
+        .into_iter()
+        .filter(|(entry, _)| {
+            entry.mask.exited && !follower_is_waiting_on(&entry.pane, &canonical, Some(&pane), cx)
+        })
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+    let task_short = name_of(&canonical);
+    let status_text = match exit_code {
+        Some(code) => format!("exit status {code}"),
+        None => "session ended".to_string(),
+    };
+    for (entry, _) in &recipients {
+        queue_mid_turn_heads_up(
+            &entry.pane,
+            &task_short,
+            format!(
+                "Impulse [{task_short}]: {agent_name} exited ({status_text}) while task is still open; full note queued for turn end."
+            ),
+            cx,
+        );
+    }
+    let folder_for_git = canonical.clone();
+    let work = cx.background_spawn(async move { task_git_summary(&folder_for_git) });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (task_name, git_summary) = work.await;
+        let tool_part = last_tool
+            .as_deref()
+            .map(|t| format!(", last tool: {t}"))
+            .unwrap_or_default();
+        let msg_part = last_message
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| {
+                format!(
+                    "\n\nLast message before exit:\n{}",
+                    truncate_cleanly(m, 1_500)
+                )
+            })
+            .unwrap_or_default();
+        let body = format!(
+            "Task {task_name}'s agent ({agent_name}) exited ({status_text}{tool_part}) while the task is still open on {git_summary}.{msg_part}\n\nInspect with get_task. No reply to this note is needed."
+        );
+        cx.update(|cx| {
+            if !notifications_enabled(cx)
+                || !std::path::Path::new(&canonical).exists()
+                || crate::task_finish::is_task_finish_ready(&canonical, cx)
+            {
+                return;
+            }
+            for (entry, _) in recipients {
+                if let Some(live_agent) = running_agent(&entry.pane, cx) {
+                    deliver_note_coalesced(&entry.pane, &live_agent, &canonical, &body, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Trigger 5: `TaskFinishView` reached `"Ready to finish"` (`Status::Waiting` /
+/// landing choice) or paused on a failed Finish step—even when `finish_task`
+/// was called from *inside* the child task!
+pub(crate) fn notify_followers_finish_outcome(
+    info: &crate::task_finish::FinishPendingInfo,
+    requester_terminal: Option<EntityId>,
+    cx: &mut App,
+) {
+    let canonical = task_registry::canonical(&info.root);
+    if !info.failed {
+        emit_folder_event(
+            AgentEventKind::TaskFinishReady,
+            &canonical,
+            None,
+            info.requester.as_deref(),
+            None,
+            Some(info.detail.clone()),
+            Vec::new(),
+        );
+    }
+    if !notifications_enabled(cx) {
+        return;
+    }
+    // Identify if an external follower called `finish_task` directly and is
+    // already receiving the synchronous RPC response for this Finish stop.
+    let direct_caller_pane = requester_terminal.and_then(|entity_id| {
+        for (workbench, _) in crate::session::workbenches(cx) {
+            let workbench = workbench.read(cx);
+            for ws in &workbench.workspaces {
+                for term in ws.all_surfaces().filter_map(Surface::terminal) {
+                    if term.entity_id() == entity_id {
+                        return Some(term.read(cx).agent.id.clone());
+                    }
+                }
+            }
+        }
+        None
+    });
+    let followers = resolve_live_followers(&canonical, cx);
+    let recipients: Vec<(FollowerEntry, String)> = followers
+        .into_iter()
+        .filter(|(entry, _)| {
+            if direct_caller_pane.as_deref() == Some(entry.pane.as_str()) {
+                return false;
+            }
+            if info.failed {
+                entry.mask.finish_ready || entry.mask.failed
+            } else {
+                entry.mask.finish_ready
+            }
+        })
+        .collect();
+    if recipients.is_empty() {
+        return;
+    }
+    let body = if info.failed {
+        format!(
+            "Finish Task for {} paused on a failing check or step: {}\n\nYou can inspect the task with get_task or message its agent with send_to_task. No reply to this note is needed.",
+            info.task_name, info.detail
+        )
+    } else {
+        format!(
+            "Task {} passed Finish checks and is ready to finish ({}). Impulse will send another note once the user lands and archives it. No reply to this note is needed.",
+            info.task_name, info.detail
+        )
+    };
+    for (entry, follower_agent) in recipients {
+        deliver_note_coalesced(&entry.pane, &follower_agent, &canonical, &body, cx);
     }
 }
 
@@ -2702,5 +4210,279 @@ mod tests {
             rx.try_recv().is_ok(),
             "subagent updates wake subscribed AgentActivityView"
         );
+    }
+
+    #[test]
+    fn turn_end_loop_prevention_invariants_hold() {
+        let all = FollowerEventMask::all();
+        let empty = HashSet::new();
+
+        // InitialBrief & AgentMessage emit when finished cleanly and not messaged/finished/waited.
+        assert!(should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+        assert!(should_emit_turn_end_note(
+            &TurnOrigin::AgentMessage("p-parent".into()),
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+
+        // Invariant 3: SystemNote turns never emit lifecycle notes on Stop.
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::SystemNote,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+
+        // Interactive user turns and interrupted turns stay quiet.
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::UserInteractive,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Interrupted,
+            false,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+
+        // Invariant 2: Suppressed if child called finish_task or already messaged follower's workspace.
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            true,
+            all,
+            "/repo",
+            &empty,
+            false,
+        ));
+        let messaged = HashSet::from(["/repo".to_string()]);
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &messaged,
+            false,
+        ));
+        // Another follower workspace that wasn't messaged still hears about it!
+        assert!(should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo.worktrees/coord",
+            &messaged,
+            false,
+        ));
+
+        // Active WaitGraph waiter or disabled `turn_end` mask suppresses note.
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            false,
+            all,
+            "/repo",
+            &empty,
+            true,
+        ));
+        let mut no_turn_end = all;
+        no_turn_end.turn_end = false;
+        assert!(!should_emit_turn_end_note(
+            &TurnOrigin::InitialBrief,
+            &TurnEnd::Finished,
+            false,
+            no_turn_end,
+            "/repo",
+            &empty,
+            false,
+        ));
+    }
+
+    #[test]
+    fn stop_hook_note_delivery_sets_system_note_origin_unless_mixed_with_agent_message() {
+        let now = SystemTime::now();
+        with(|s| {
+            s.mailbox.add_note(
+                "origin-pane",
+                "Claude Code",
+                "/repo.worktrees/child",
+                "child",
+                "Task finished.",
+                now,
+            );
+        });
+        let outcome = hook_event_full(
+            "origin-pane",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("ok"),
+        );
+        assert!(outcome.delivered.is_some());
+        assert_eq!(outcome.next_origin, Some(TurnOrigin::SystemNote));
+
+        // Delivered note remains visible in ActivitySnapshot with status Delivered!
+        let snap = activity_snapshot_raw();
+        let note_entry = snap
+            .messages
+            .iter()
+            .find(|m| m.target_pane == "origin-pane" && m.is_note)
+            .expect("delivered note preserved in activity snapshot");
+        assert_eq!(note_entry.status, MessageDeliveryStatus::Delivered);
+
+        // If both a system note and an inter-agent message are coalesced on Stop,
+        // AgentMessage wins so the agent's reply turn isn't misclassified as SystemNote.
+        with(|s| {
+            s.mailbox.add_note(
+                "origin-pane-2",
+                "Claude Code",
+                "/repo.worktrees/child",
+                "child",
+                "Heads up.",
+                now,
+            );
+        });
+        queue("origin-pane-2", "coord-pane");
+        let outcome2 = hook_event_full(
+            "origin-pane-2",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("ok"),
+        );
+        assert!(outcome2.delivered.is_some());
+        assert_eq!(
+            outcome2.next_origin,
+            Some(TurnOrigin::AgentMessage("coord-pane".into()))
+        );
+    }
+
+    #[test]
+    fn async_reply_wakeup_fires_only_when_sender_not_waiting_in_wait_graph() {
+        // Non-waited message (`send_to_task` with `wait: false`): produces AsyncReplyNotice
+        // and records `answered_senders` so Trigger 1 does not double-notify!
+        let async_id = queue("async-child", "async-parent");
+        with(|s| s.mailbox.delivered(&async_id));
+        let async_out = hook_event_full(
+            "async-child",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("Implemented feature X."),
+        );
+        assert_eq!(async_out.async_replies.len(), 1);
+        assert_eq!(async_out.async_replies[0].sender_pane, "async-parent");
+        assert!(async_out.answered_senders.contains("async-parent"));
+        assert_eq!(
+            async_out.async_replies[0].reply.text.as_deref(),
+            Some("Implemented feature X.")
+        );
+
+        // Waited message (`send_to_task` with `wait: true` in WaitGraph): NO AsyncReplyNotice,
+        // while `answered_senders` still suppresses duplicate Trigger 1 note.
+        let sync_id = queue("sync-child", "sync-parent");
+        let edge = with(|s| {
+            s.mailbox.delivered(&sync_id);
+            s.graph
+                .start("sync-parent", &["sync-child".to_string()])
+                .unwrap()
+        });
+        let sync_out = hook_event_full(
+            "sync-child",
+            Some("claude"),
+            "Stop",
+            Some(&AgentHook::Stopped),
+            Some("Sync answer."),
+        );
+        with(|s| s.graph.end(edge));
+        assert!(sync_out.async_replies.is_empty());
+        assert!(sync_out.answered_senders.contains("sync-parent"));
+
+        // Merge TurnOrigin helper preserves InitialBrief and AgentMessage over SystemNote.
+        assert_eq!(
+            merge_turn_origin(Some(TurnOrigin::InitialBrief), TurnOrigin::SystemNote),
+            TurnOrigin::InitialBrief
+        );
+        assert_eq!(
+            merge_turn_origin(
+                Some(TurnOrigin::AgentMessage("p1".into())),
+                TurnOrigin::SystemNote
+            ),
+            TurnOrigin::AgentMessage("p1".into())
+        );
+        assert_eq!(
+            merge_turn_origin(
+                Some(TurnOrigin::SystemNote),
+                TurnOrigin::AgentMessage("p2".into())
+            ),
+            TurnOrigin::AgentMessage("p2".into())
+        );
+    }
+
+    #[test]
+    fn startup_grace_window_and_lifecycle_event_channel_wake_waiters() {
+        let rx = subscribe_lifecycle();
+        assert!(!is_task_starting("/tmp/impulse-nonexistent-starting-task"));
+        mark_task_starting("/tmp/impulse-nonexistent-starting-task");
+        assert!(is_task_starting("/tmp/impulse-nonexistent-starting-task"));
+        assert!(
+            rx.try_recv().is_ok(),
+            "mark_task_starting wakes lifecycle watchers"
+        );
+
+        clear_task_starting("/tmp/impulse-nonexistent-starting-task");
+        assert!(!is_task_starting("/tmp/impulse-nonexistent-starting-task"));
+        assert!(
+            rx.try_recv().is_ok(),
+            "clear_task_starting wakes lifecycle watchers"
+        );
+
+        let activity_rx = subscribe_activity();
+        let (chrome_before, sub_before) = activity_view_revision();
+        let cursor = record_lifecycle_event(NewLifecycleEvent::new(
+            AgentEventKind::TurnFinished,
+            Some("/repo".into()),
+            "fix-auth",
+            "/repo.worktrees/fix-auth",
+        ));
+        assert!(cursor >= 1);
+        assert!(
+            rx.try_recv().is_ok(),
+            "record_lifecycle_event wakes lifecycle watchers"
+        );
+        assert!(
+            activity_rx.try_recv().is_ok(),
+            "record_lifecycle_event wakes open AgentActivityView subscribers"
+        );
+        let (chrome_after, sub_after) = activity_view_revision();
+        assert_eq!(
+            chrome_after, chrome_before,
+            "record_lifecycle_event must not bust Workbench::sync_chrome"
+        );
+        assert!(sub_after > sub_before);
     }
 }

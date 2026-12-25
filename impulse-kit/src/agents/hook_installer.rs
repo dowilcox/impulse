@@ -17,11 +17,15 @@ use serde_json::{json, Map, Value};
 /// about files other tasks change, and dependencies that changed), and
 /// around subagents (Agent, `Task` in older versions: which ones run, and
 /// notes when they share a checkout). StopFailure ends a turn an API error
-/// stopped, which sends no Stop.
-pub const CLAUDE_HOOKS: [(&str, Option<&str>); 9] = [
+/// stopped, which sends no Stop; PermissionRequest reports approval prompts
+/// immediately (before Claude Code's 6 s Notification); SessionEnd reports
+/// when a session exits or clears.
+pub const CLAUDE_HOOKS: [(&str, Option<&str>); 11] = [
     ("SessionStart", None),
+    ("SessionEnd", None),
     ("UserPromptSubmit", None),
     ("Notification", None),
+    ("PermissionRequest", None),
     ("Stop", None),
     ("StopFailure", None),
     (
@@ -1004,6 +1008,16 @@ mod tests {
             claude_hook_status(Some(&before_stop_failure)),
             Status::Outdated
         );
+        // Installs from before PermissionRequest and SessionEnd are out of date
+        // and brought up to date in place.
+        for added in ["PermissionRequest", "SessionEnd"] {
+            let mut settings = object(&updated);
+            settings["hooks"].as_object_mut().unwrap().remove(added);
+            let older_hooks = serde_json::to_vec(&settings).unwrap();
+            assert_eq!(claude_hook_status(Some(&older_hooks)), Status::Outdated);
+            let upgraded = installing_claude_hooks(Some(&older_hooks)).unwrap();
+            assert_eq!(claude_hook_status(Some(&upgraded)), Status::Installed);
+        }
         // Shell commands only, before subagents, and before edits too: the
         // matcher is brought up to date in place.
         let mut settings = object(&updated);

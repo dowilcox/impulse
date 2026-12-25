@@ -178,6 +178,8 @@ settings! {
     /// ask, trusted_projects, always or off: messages an agent sends another
     /// workspace's agent (`impulse tasks send`, send_to_task).
     agent_task_messages: String = "agent_task_messages" => "ask".into(),
+    /// auto or off: automatic lifecycle notes to parent/subscribed agents.
+    agent_task_notifications: String = "agent_task_notifications" => "auto".into(),
     /// workspace, window or off.
     agent_tool_terminal_output: String = "agent_tool_terminal_output" => "workspace".into(),
     /// allow, ask or off: agents opening and closing workspaces
@@ -343,6 +345,9 @@ impl Settings {
             .contains(&self.agent_task_messages.as_str())
         {
             self.agent_task_messages = "ask".into();
+        }
+        if !["auto", "off"].contains(&self.agent_task_notifications.as_str()) {
+            self.agent_task_notifications = "auto".into();
         }
         if !["workspace", "window", "off"].contains(&self.agent_tool_terminal_output.as_str()) {
             self.agent_tool_terminal_output = "workspace".into();
@@ -1152,6 +1157,9 @@ pub fn catalog() -> Vec<SettingItem> {
                 ("off", "Don't allow it"),
             ],
             Some("From impulse tasks send or the MCP server's send_to_task, to the agent in another task or the main checkout, of the sender's repository or another one. Asking shows the message, and can allow that agent's further messages to the same workspace until Impulse quits. Trusted projects: a trusted repository whose project settings you trusted, from an agent in that same repository, otherwise ask (past 5 messages in a turn, it asks again). Allow all: deliver across any task or project without asking (refuses silently past 50 messages in one turn).")),
+        choice("agent_task_notifications", "Task lifecycle notes to parent agents", Terminal, "Agents",
+            &[("auto", "Notify parent and subscribed agents"), ("off", "Off")],
+            Some("Send notes from Impulse to the agent that started or subscribed to a task when a turn finishes silently, fails, stalls on input, reaches Ready to finish, exits, or archives.")),
         choice("agent_tool_terminal_output", "Agents may read terminal output", Terminal, "Agents",
             &[("workspace", "In their own workspace"), ("window", "In the whole window"), ("off", "Never")],
             Some("The commands and output of other terminals, through the MCP server's list_command_blocks and get_block_output (and impulse blocks). Output can hold secrets.")),
@@ -1408,6 +1416,13 @@ mod tests {
         assert_eq!(settings.agent_task_creation, "ask");
         assert_eq!(settings.agent_request_prompts, "inbox");
         assert_eq!(settings.agent_task_messages, "ask");
+        assert_eq!(settings.agent_task_notifications, "auto");
+        let mut custom = Settings::from_json(&json!({"agent_task_notifications": "off"}));
+        custom.validate();
+        assert_eq!(custom.agent_task_notifications, "off");
+        let mut invalid = Settings::from_json(&json!({"agent_task_notifications": "loud"}));
+        invalid.validate();
+        assert_eq!(invalid.agent_task_notifications, "auto");
         assert_eq!(settings.agent_tool_terminal_output, "workspace");
         assert_eq!(settings.agent_workspaces, "allow");
         assert_eq!(settings.agent_terminal_commands, "type");

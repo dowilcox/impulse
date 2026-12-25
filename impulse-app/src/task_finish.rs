@@ -770,6 +770,7 @@ impl Render for TaskFinishView {
                             view.update(cx, |v, _| {
                                 v.background_run = false;
                                 v.notify_on_background_stop = false;
+                                v.requester_terminal = None;
                             });
                             w.start_finish(view, window, cx)
                         }))
@@ -907,6 +908,28 @@ fn load(root: &str, trusted_main: bool) -> Loaded {
     }
 }
 
+/// Whether any open `TaskFinishView` for canonical `folder` is currently
+/// paused in a non-failed "Ready to finish" state awaiting user action.
+pub(crate) fn is_task_finish_ready(folder: &str, cx: &gpui_kit::App) -> bool {
+    let wanted = impulse_kit::git::task_registry::canonical(folder);
+    for (workbench, _) in crate::session::workbenches(cx) {
+        let workbench = workbench.read(cx);
+        for workspace in &workbench.workspaces {
+            for surface in workspace.all_surfaces() {
+                if let Surface::TaskFinish(view) = surface {
+                    let v = view.read(cx);
+                    if impulse_kit::git::task_registry::canonical(&v.root) == wanted
+                        && v.is_ready_for_user()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Workbench {
     /// "Finish Task...": the Finish tab for the task workspace at `index`
     /// (else the active one), opened or shown.
@@ -943,6 +966,7 @@ impl Workbench {
                 view.update(cx, |v, _| {
                     v.background_run = false;
                     v.notify_on_background_stop = false;
+                    v.requester_terminal = None;
                 });
                 let wanted = view.entity_id();
                 self.reveal_tool(|s| surface_id(s) == wanted, window, cx);
@@ -1015,6 +1039,7 @@ impl Workbench {
             v.background_run = true;
             v.notify_on_background_stop = true;
             v.stops_before_landing = None;
+            v.requester_terminal = None;
         });
         self.start_finish(view, window, cx);
     }
@@ -1029,6 +1054,7 @@ impl Workbench {
         view.update(cx, |v, _| {
             v.background_run = false;
             v.notify_on_background_stop = false;
+            v.requester_terminal = None;
         });
         self.reveal_finish(view, window, cx);
     }
@@ -1042,12 +1068,23 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        view.update(cx, |v, _| v.notify_on_background_stop = false);
+        let requester_terminal = view.update(cx, |v, _| {
+            v.notify_on_background_stop = false;
+            v.requester_terminal.take()
+        });
         let Some(info) = view.read(cx).pending_info() else {
             return;
         };
         crate::agent_messages::bump_activity();
-        gpui_kit::App::defer(cx, crate::badge::update);
+        let info_for_followers = info.clone();
+        gpui_kit::App::defer(cx, move |cx| {
+            crate::agent_messages::notify_followers_finish_outcome(
+                &info_for_followers,
+                requester_terminal,
+                cx,
+            );
+            crate::badge::update(cx);
+        });
         cx.notify();
         let review_workbench = cx.entity().downgrade();
         let review_view = view.clone();
@@ -1371,7 +1408,7 @@ impl Workbench {
             cx,
         );
         // The agent that asked for this run is mid-turn: only others count.
-        let requester = view.update(cx, |v, _| v.requester_terminal.take());
+        let requester = view.read(cx).requester_terminal;
         if let Some(agent) = self.working_agents_in(&root, requester, cx).first() {
             return self.stop(
                 &view,
@@ -2317,6 +2354,7 @@ impl Workbench {
             })
             .collect();
         for view in views {
+            view.update(cx, |v, _| v.requester_terminal = None);
             match landing {
                 Some("merge") => view.update(cx, |v, _| v.chosen_landing = Landing::Merge),
                 Some("review") => view.update(cx, |v, _| v.chosen_landing = Landing::Review),

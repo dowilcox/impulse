@@ -106,6 +106,9 @@ pub struct Hook {
     pub tool: Option<String>,
     pub tool_command: Option<String>,
     pub tool_file: Option<String>,
+    pub tool_input: Option<String>,
+    /// Claude Code `SessionEnd` reason (`clear`, `logout`, `prompt_input_exit`, …).
+    pub reason: Option<String>,
     /// The folder the hook says the agent is in.
     pub hook_cwd: Option<String>,
     /// Claude Code: the subagent the event comes from, and its type.
@@ -153,6 +156,22 @@ pub enum Tasks {
         /// Wait for it when it hasn't come yet: `Some(None)` as long as it
         /// takes, `Some(Some(seconds))` at most that long.
         wait: Option<Option<f64>>,
+    },
+    /// Subscribe or unsubscribe the caller pane to a workspace's lifecycle
+    /// notes (`impulse tasks subscribe`, subscribe_task).
+    Subscribe {
+        task: Target,
+        events: Vec<String>,
+        unsubscribe: bool,
+    },
+    /// Read or long-poll structured agent lifecycle events (`impulse tasks
+    /// events`, poll_agent_events).
+    Events {
+        cursor: u64,
+        tasks: Vec<Target>,
+        kinds: Vec<String>,
+        wait: bool,
+        timeout: Option<f64>,
     },
 }
 
@@ -303,6 +322,8 @@ impl ControlRequest {
                 tool: arg("tool"),
                 tool_command: arg("toolCommand"),
                 tool_file: arg("toolFile"),
+                tool_input: arg("toolInput"),
+                reason: arg("reason"),
                 hook_cwd: arg("hookCwd"),
                 subagent: arg("subagent"),
                 subagent_type: arg("subagentType"),
@@ -357,6 +378,43 @@ impl ControlRequest {
                 Tasks::Finish(task)
             } else if let Some(task) = arg("archive") {
                 Tasks::Archive(task)
+            } else if let Some(task) = arg("subscribe") {
+                Tasks::Subscribe {
+                    task: self.target(task),
+                    events: arg("events")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    unsubscribe: has("unsubscribe"),
+                }
+            } else if has("events") {
+                Tasks::Events {
+                    cursor: arg("cursor").and_then(|c| c.parse().ok()).unwrap_or(0),
+                    tasks: arg("eventTasks")
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| Target::Named(name.to_string()))
+                        .chain(has("main").then_some(Target::MainCheckout))
+                        .collect(),
+                    kinds: arg("eventKinds")
+                        .map(|raw| {
+                            raw.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    wait: has("waitEvents"),
+                    timeout: self.argument("timeout").and_then(|t| t.parse().ok()),
+                }
             } else {
                 Tasks::List
             }),

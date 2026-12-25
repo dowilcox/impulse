@@ -300,6 +300,180 @@ fn tasks() -> Vec<McpTool> {
             let wait = values.iter().any(|(key, _)| *key == "waitReply");
             Ok(request("tasks", context, &values, wait))
         }),
+        Tool::new(
+            "subscribe_task",
+            "Subscribe to a task's lifecycle notes",
+            "Subscribe (or unsubscribe) your terminal's agent to automatic Impulse notes about a task (or the \
+             main checkout with `task: \"main\"`): when its turn finishes without messaging you, fails, pauses on \
+             a permission or input prompt, reaches Ready to finish, exits, or is archived. An agent that calls \
+             create_task is subscribed automatically to all events; use this to follow another task or narrow \
+             which events wake you. Subscriptions that would form a wait/follower cycle are refused.",
+        )
+        .property("task", string(TASK))
+        .property(
+            "events",
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["turn_end", "failed", "needs_input", "finish_ready", "exited", "archived"]
+                },
+                "description": "Which lifecycle events to receive notes for (default: all six).",
+            }),
+        )
+        .property(
+            "unsubscribe",
+            json!({
+                "type": "boolean",
+                "description": "Remove your subscription (or remove only the listed `events`).",
+            }),
+        )
+        .any_repository()
+        .required(&["task"])
+        .idempotent()
+        .build(|arguments, context| {
+            let task = required("task", arguments)?;
+            if task.contains('\n') {
+                return Err(McpToolError("A task's name can't hold a line break.".into()));
+            }
+            let mut values = if task == "main" {
+                vec![("subscribe", String::new()), ("main", "1".to_string())]
+            } else {
+                vec![("subscribe", task)]
+            };
+            if let Some(raw_events) = arguments.get("events") {
+                let Some(items) = raw_events.as_array() else {
+                    return Err(McpToolError("events must be an array of event names.".into()));
+                };
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(McpToolError("events holds non-empty event names.".into()));
+                    };
+                    if !valid_subscription_event(name) {
+                        return Err(McpToolError(format!(
+                            "Unknown subscription event '{name}' (expected turn_end, failed, needs_input, finish_ready, exited or archived)."
+                        )));
+                    }
+                    parsed.push(name.to_string());
+                }
+                if !parsed.is_empty() {
+                    values.push(("events", parsed.join(",")));
+                }
+            }
+            if json::bool(arguments.get("unsubscribe")) == Some(true) {
+                values.push(("unsubscribe", "1".to_string()));
+            }
+            Ok(request("tasks", context, &values, false))
+        }),
+        Tool::new(
+            "poll_agent_events",
+            "Poll structured agent lifecycle events",
+            "Read structured hook and task lifecycle events since `cursor` from Impulse's 500-event ring buffer \
+             (TurnStarted, TurnFinished, TurnFailed, NeedsInput, InputResolved, SubagentStarted, SubagentStopped, \
+             TaskCreated, TaskFinishReady, TaskArchived, FileOverlap, AgentExited), optionally filtered to \
+             specific `tasks` or `events`. With `wait: true`, waits up to `timeout_seconds` and returns as soon \
+             as a matching event arrives. Pass the returned `cursor` on the next call to continue without gaps.",
+        )
+        .property(
+            "cursor",
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Return events strictly after this cursor (0 or omitted returns retained events).",
+            }),
+        )
+        .property(
+            "tasks",
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional task names, `main`, or workspace paths to filter to.",
+            }),
+        )
+        .property(
+            "events",
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional event kinds to include (snake_case or PascalCase, e.g. turn_finished / TurnFinished, needs_input / NeedsInput).",
+            }),
+        )
+        .property(
+            "wait",
+            json!({
+                "type": "boolean",
+                "description": "Long-poll until at least one matching event arrives (up to timeout_seconds).",
+            }),
+        )
+        .property("timeout_seconds", timeout_property())
+        .any_repository()
+        .read_only()
+        .waits()
+        .build(|arguments, context| {
+            let mut values = vec![("events", "1".to_string())];
+            if let Some(cursor_val) = arguments.get("cursor") {
+                let Some(cursor) = json::int(Some(cursor_val)).filter(|c| *c >= 0) else {
+                    return Err(McpToolError("cursor must be a non-negative integer.".into()));
+                };
+                values.push(("cursor", cursor.to_string()));
+            }
+            if let Some(raw_tasks) = arguments.get("tasks") {
+                let Some(items) = raw_tasks.as_array() else {
+                    return Err(McpToolError("tasks must be an array of task names or paths.".into()));
+                };
+                let mut names = Vec::new();
+                let mut main = false;
+                for item in items {
+                    let Some(name) = item.as_str().map(str::trim) else {
+                        return Err(McpToolError("tasks holds task names or paths.".into()));
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if name.contains('\n') {
+                        return Err(McpToolError("A task's name can't hold a line break.".into()));
+                    }
+                    if name == "main" {
+                        main = true;
+                    } else {
+                        names.push(name.to_string());
+                    }
+                }
+                if !names.is_empty() {
+                    values.push(("eventTasks", names.join("\n")));
+                }
+                if main {
+                    values.push(("main", "1".to_string()));
+                }
+            }
+            if let Some(raw_events) = arguments.get("events") {
+                let Some(items) = raw_events.as_array() else {
+                    return Err(McpToolError("events must be an array of event kinds.".into()));
+                };
+                let mut kinds = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(kind) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(McpToolError("events holds non-empty event kind names.".into()));
+                    };
+                    if !valid_lifecycle_event_kind(kind) {
+                        return Err(McpToolError(format!(
+                            "Unknown event kind '{kind}' (expected TurnStarted, TurnFinished, TurnFailed, NeedsInput, InputResolved, SubagentStarted, SubagentStopped, TaskCreated, TaskFinishReady, TaskArchived, FileOverlap or AgentExited)."
+                        )));
+                    }
+                    kinds.push(kind.to_string());
+                }
+                if !kinds.is_empty() {
+                    values.push(("eventKinds", kinds.join(",")));
+                }
+            }
+            let wait = json::bool(arguments.get("wait")) == Some(true);
+            if wait {
+                values.push(("waitEvents", "1".to_string()));
+                values.push(("timeout", timeout(arguments).to_string()));
+            }
+            Ok(request("tasks", context, &values, wait))
+        }),
     ]
 }
 
@@ -986,5 +1160,148 @@ fn request(
         cwd: Some(context.cwd.clone()),
         arguments,
         wait,
+    }
+}
+
+fn normalize_event_token(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn valid_subscription_event(raw: &str) -> bool {
+    matches!(
+        normalize_event_token(raw).as_str(),
+        "all"
+            | "turnend"
+            | "turnfinished"
+            | "stopped"
+            | "failed"
+            | "turnfailed"
+            | "needsinput"
+            | "finishready"
+            | "taskfinishready"
+            | "exited"
+            | "agentexited"
+            | "archived"
+            | "taskarchived"
+    )
+}
+
+fn valid_lifecycle_event_kind(raw: &str) -> bool {
+    matches!(
+        normalize_event_token(raw).as_str(),
+        "all"
+            | "turnstarted"
+            | "turnfinished"
+            | "turnend"
+            | "turnfailed"
+            | "failed"
+            | "needsinput"
+            | "inputresolved"
+            | "subagentstarted"
+            | "subagentstopped"
+            | "taskcreated"
+            | "taskfinishready"
+            | "finishready"
+            | "taskarchived"
+            | "archived"
+            | "fileoverlap"
+            | "agentexited"
+            | "exited"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> McpContext {
+        McpContext {
+            token: Some("tok".into()),
+            cwd: "/repo".into(),
+        }
+    }
+
+    #[test]
+    fn subscribe_task_and_poll_agent_events_build_requests_and_validate() {
+        let sub = named("subscribe_task").expect("subscribe_task tool");
+        let req = sub
+            .request(
+                &serde_json::from_value(json!({
+                    "task": "fix-auth",
+                    "events": ["turn_end", "needs_input"],
+                    "repository": "/other/repo"
+                }))
+                .unwrap(),
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(req.command, "tasks");
+        assert!(!req.wait);
+        assert_eq!(req.argument("subscribe"), Some("fix-auth"));
+        assert_eq!(req.argument("events"), Some("turn_end,needs_input"));
+        assert_eq!(req.argument("repository"), Some("/other/repo"));
+
+        let unsub_main = sub
+            .request(
+                &serde_json::from_value(json!({
+                    "task": "main",
+                    "unsubscribe": true
+                }))
+                .unwrap(),
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(unsub_main.argument("subscribe"), Some(""));
+        assert_eq!(unsub_main.argument("main"), Some("1"));
+        assert_eq!(unsub_main.argument("unsubscribe"), Some("1"));
+
+        assert!(sub
+            .request(
+                &serde_json::from_value(json!({"task": "fix-auth", "events": ["bogus"]})).unwrap(),
+                &ctx(),
+            )
+            .is_err());
+
+        let poll = named("poll_agent_events").expect("poll_agent_events tool");
+        assert!(poll.read_only && poll.waits);
+        let req = poll
+            .request(
+                &serde_json::from_value(json!({
+                    "cursor": 42,
+                    "tasks": ["fix-auth", "main"],
+                    "events": ["TurnFinished", "needs_input"],
+                    "wait": true,
+                    "timeout_seconds": 30
+                }))
+                .unwrap(),
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(req.command, "tasks");
+        assert!(req.wait);
+        assert_eq!(req.argument("events"), Some("1"));
+        assert_eq!(req.argument("cursor"), Some("42"));
+        assert_eq!(req.argument("eventTasks"), Some("fix-auth"));
+        assert_eq!(req.argument("main"), Some("1"));
+        assert_eq!(req.argument("eventKinds"), Some("TurnFinished,needs_input"));
+        assert_eq!(req.argument("waitEvents"), Some("1"));
+        assert_eq!(req.argument("timeout"), Some("30"));
+
+        assert!(poll
+            .request(
+                &serde_json::from_value(json!({"cursor": -1})).unwrap(),
+                &ctx(),
+            )
+            .is_err());
+        assert!(poll
+            .request(
+                &serde_json::from_value(json!({"events": ["NotAnEvent"]})).unwrap(),
+                &ctx(),
+            )
+            .is_err());
     }
 }
