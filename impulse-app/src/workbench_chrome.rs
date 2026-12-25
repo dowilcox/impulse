@@ -986,18 +986,7 @@ impl Workbench {
         // every non-control pixel of the titlebar drags and double-click-zooms.
         let space = |width: f32| div().flex_none().w(px(width)).h_full();
         let workspace = self.workspace();
-        let tab_paths: Vec<Option<std::path::PathBuf>> = workspace
-            .tabs
-            .iter()
-            .map(|tab| {
-                tab.focused_surface()
-                    .editor()
-                    .map(|e| e.read(cx).path.clone())
-                    .filter(|p| !p.as_os_str().is_empty())
-            })
-            .collect();
-        let tab_path_refs: Vec<Option<&Path>> = tab_paths.iter().map(|p| p.as_deref()).collect();
-        let disambiguations = impulse_kit::path_labels::disambiguate_paths(&tab_path_refs);
+        let tabs_in_sidebar = self.tabs_in_sidebar(cx);
         let shortcut = impulse_kit::keybindings::display_for(
             "command_palette",
             &SettingsStore::get(cx).keybinding_overrides,
@@ -1005,199 +994,216 @@ impl Workbench {
         )
         .unwrap_or_default();
         // Tabs past the width scroll, the active one kept in view (Swift's
-        // tab strip).
-        let mut tabs = div()
-            .id("titlebar-tabs")
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .min_w_0()
-            .overflow_x_scroll()
-            .track_scroll(&self.tab_scroll);
-        if let Some(active) = workspace.tabs.get(workspace.active) {
-            if self.tab_scrolled_to.get() != Some(active.id) {
-                self.tab_scrolled_to.set(Some(active.id));
-                self.tab_scroll.scroll_to_item(workspace.active);
-            }
-        }
-        for (index, tab) in workspace.tabs.iter().enumerate() {
-            let active = index == workspace.active;
-            let surface = tab.focused_surface();
-            let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
-            let attention = !active && Self::tab_needs_attention(tab, cx);
-            let color = if active { p.text } else { p.text_secondary };
-            let compact = tab.pinned;
-            let drop_color = hsla(p.selection);
-            let title = surface_tab_title(surface, cx);
-            let disambig = disambiguations.get(index).cloned().flatten();
-            let full_label = match &disambig {
-                Some(dir) => format!("{dir}{title}"),
-                None => title.clone(),
-            };
-            // The title, the preview hint and a program's status.
-            let help = std::iter::once(full_label.clone())
-                .chain(
-                    tab.preview
-                        .then(|| "Preview: double-click to keep".to_string()),
-                )
-                .chain(
-                    surface
-                        .terminal()
-                        .and_then(|t| t.read(cx).session_status.summary()),
-                )
-                .collect::<Vec<_>>()
-                .join("\n");
-            // Read out as the title, then whether it's unsaved, waiting or
-            // a preview (Swift's tab accessibility label).
-            let spoken = [
-                Some(full_label),
-                dirty.then(|| "unsaved".to_string()),
-                attention.then(|| "needs attention".to_string()),
-                tab.preview.then(|| "preview".to_string()),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", ");
-            let mut t = div()
-                .id(("tab", tab.id))
-                .flex_none()
-                .block_mouse_except_scroll()
-                .role(gpui_kit::Role::Tab)
-                .aria_label(spoken)
-                .aria_selected(active)
-                .group("tab")
+        // tab strip). Built only when shown in the titlebar so `tab_icon`
+        // doesn't register phantom working rings into `RingLayer` (or build
+        // unused DOM) while tabs live in the sidebar.
+        let tabs = (!tabs_in_sidebar).then(|| {
+            let tab_paths: Vec<Option<std::path::PathBuf>> = workspace
+                .tabs
+                .iter()
+                .map(|tab| {
+                    tab.focused_surface()
+                        .editor()
+                        .map(|e| e.read(cx).path.clone())
+                        .filter(|p| !p.as_os_str().is_empty())
+                })
+                .collect();
+            let tab_path_refs: Vec<Option<&Path>> =
+                tab_paths.iter().map(|p| p.as_deref()).collect();
+            let disambiguations = impulse_kit::path_labels::disambiguate_paths(&tab_path_refs);
+            let mut tabs = div()
+                .id("titlebar-tabs")
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .h(px(metrics::TAB_HEIGHT))
-                .pl(px(if compact { 8. } else { 9. }))
-                .pr(px(if compact { 8. } else { 5. }))
-                .rounded(px(metrics::RADIUS))
-                .text_color(hsla(color))
-                // The active tab stays raised under the pointer (Swift's
-                // `selected ? raised : hovered ? hover : clear`).
-                .when(!active, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                .on_click(
-                    cx.listener(move |w, event: &gpui_kit::ClickEvent, window, cx| {
-                        if event.click_count() >= 2 {
-                            w.keep_tab(index, cx);
-                        }
-                        w.activate_tab(index, window, cx)
-                    }),
-                )
-                .on_drag(
-                    DraggedTab {
-                        index,
-                        title: title.clone(),
-                    },
-                    |dragged, _, _, cx| {
-                        cx.new(|_| crate::file_tree_actions::DragPreview(dragged.title.clone()))
-                    },
-                )
-                .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_color))
-                .on_drop(cx.listener(move |w, dragged: &DraggedTab, _, cx| {
-                    w.move_tab(dragged.index, index, cx)
-                }))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
-                })
-                .child(self.tab_icon(
-                    tab,
-                    surface.icon(),
-                    metrics::ICON,
-                    if active { p.text } else { p.text_tertiary },
-                    cx,
-                ));
-            if !compact {
-                let panes = tab.panes.len();
-                t = t
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .max_w(px(195.))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(12.))
-                            .when(active, |d| d.font_weight(gpui_kit::FontWeight::MEDIUM))
-                            .when(tab.preview, |d| d.italic())
-                            .when_some(disambig, |d, dir| {
-                                d.child(
-                                    div()
-                                        .flex_shrink(1.)
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis_start()
-                                        .font_weight(FontWeight::NORMAL)
-                                        .text_color(hsla(p.text_tertiary))
-                                        .child(dir),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink(0.)
-                                    .max_w(px(180.))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis_middle()
-                                    .child(title.clone()),
-                            ),
+                .gap(px(2.))
+                .min_w_0()
+                .overflow_x_scroll()
+                .track_scroll(&self.tab_scroll);
+            if let Some(active) = workspace.tabs.get(workspace.active) {
+                if self.tab_scrolled_to.get() != Some(active.id) {
+                    self.tab_scrolled_to.set(Some(active.id));
+                    self.tab_scroll.scroll_to_item(workspace.active);
+                }
+            }
+            for (index, tab) in workspace.tabs.iter().enumerate() {
+                let active = index == workspace.active;
+                let surface = tab.focused_surface();
+                let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
+                let attention = !active && Self::tab_needs_attention(tab, cx);
+                let color = if active { p.text } else { p.text_secondary };
+                let compact = tab.pinned;
+                let drop_color = hsla(p.selection);
+                let title = surface_tab_title(surface, cx);
+                let disambig = disambiguations.get(index).cloned().flatten();
+                let full_label = match &disambig {
+                    Some(dir) => format!("{dir}{title}"),
+                    None => title.clone(),
+                };
+                // The title, the preview hint and a program's status.
+                let help = std::iter::once(full_label.clone())
+                    .chain(
+                        tab.preview
+                            .then(|| "Preview: double-click to keep".to_string()),
                     )
-                    .when(panes > 1, |d| {
-                        d.child(
+                    .chain(
+                        surface
+                            .terminal()
+                            .and_then(|t| t.read(cx).session_status.summary()),
+                    )
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // Read out as the title, then whether it's unsaved, waiting or
+                // a preview (Swift's tab accessibility label).
+                let spoken = [
+                    Some(full_label),
+                    dirty.then(|| "unsaved".to_string()),
+                    attention.then(|| "needs attention".to_string()),
+                    tab.preview.then(|| "preview".to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+                let mut t = div()
+                    .id(("tab", tab.id))
+                    .flex_none()
+                    .block_mouse_except_scroll()
+                    .role(gpui_kit::Role::Tab)
+                    .aria_label(spoken)
+                    .aria_selected(active)
+                    .group("tab")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(metrics::TAB_HEIGHT))
+                    .pl(px(if compact { 8. } else { 9. }))
+                    .pr(px(if compact { 8. } else { 5. }))
+                    .rounded(px(metrics::RADIUS))
+                    .text_color(hsla(color))
+                    // The active tab stays raised under the pointer (Swift's
+                    // `selected ? raised : hovered ? hover : clear`).
+                    .when(!active, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .on_click(
+                        cx.listener(move |w, event: &gpui_kit::ClickEvent, window, cx| {
+                            if event.click_count() >= 2 {
+                                w.keep_tab(index, cx);
+                            }
+                            w.activate_tab(index, window, cx)
+                        }),
+                    )
+                    .on_drag(
+                        DraggedTab {
+                            index,
+                            title: title.clone(),
+                        },
+                        |dragged, _, _, cx| {
+                            cx.new(|_| crate::file_tree_actions::DragPreview(dragged.title.clone()))
+                        },
+                    )
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_color))
+                    .on_drop(cx.listener(move |w, dragged: &DraggedTab, _, cx| {
+                        w.move_tab(dragged.index, index, cx)
+                    }))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
+                    })
+                    .child(self.tab_icon(
+                        tab,
+                        surface.icon(),
+                        metrics::ICON,
+                        if active { p.text } else { p.text_tertiary },
+                        cx,
+                    ));
+                if !compact {
+                    let panes = tab.panes.len();
+                    t = t
+                        .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(2.))
-                                .child(icon(
-                                    if tab.zoomed.is_some() {
-                                        "maximize-2"
-                                    } else {
-                                        "columns-2"
-                                    },
-                                    10.,
-                                    p.text_tertiary,
-                                ))
+                                .max_w(px(195.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(12.))
+                                .when(active, |d| d.font_weight(gpui_kit::FontWeight::MEDIUM))
+                                .when(tab.preview, |d| d.italic())
+                                .when_some(disambig, |d, dir| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink(1.)
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis_start()
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(hsla(p.text_tertiary))
+                                            .child(dir),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
-                                        .text_size(px(10.))
-                                        .text_color(hsla(p.text_tertiary))
-                                        .child(panes.to_string()),
+                                        .flex_shrink(0.)
+                                        .max_w(px(180.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
+                                        .child(title.clone()),
                                 ),
                         )
-                    })
-                    .child(self.tab_close_slot(
-                        ("close", tab.id),
-                        "tab",
-                        &title,
-                        11.,
-                        7.,
-                        (attention, dirty, false),
-                        cx.listener(move |w, _, window, cx| {
-                            cx.stop_propagation();
-                            w.close_tab_at(index, window, cx)
-                        }),
-                    ));
+                        .when(panes > 1, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(icon(
+                                        if tab.zoomed.is_some() {
+                                            "maximize-2"
+                                        } else {
+                                            "columns-2"
+                                        },
+                                        10.,
+                                        p.text_tertiary,
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(10.))
+                                            .text_color(hsla(p.text_tertiary))
+                                            .child(panes.to_string()),
+                                    ),
+                            )
+                        })
+                        .child(self.tab_close_slot(
+                            ("close", tab.id),
+                            "tab",
+                            &title,
+                            11.,
+                            7.,
+                            (attention, dirty, false),
+                            cx.listener(move |w, _, window, cx| {
+                                cx.stop_propagation();
+                                w.close_tab_at(index, window, cx)
+                            }),
+                        ));
+                }
+                if active {
+                    t = t.bg(hsla(p.raised)).relative().child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(8.))
+                            .right(px(8.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(hsla(p.accent)),
+                    );
+                }
+                let t = t.right_click_menu(self.tab_menu(self.active, index, cx));
+                tabs = tabs.child(t);
             }
-            if active {
-                t = t.bg(hsla(p.raised)).relative().child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left(px(8.))
-                        .right(px(8.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(hsla(p.accent)),
-                );
-            }
-            let t = t.right_click_menu(self.tab_menu(self.active, index, cx));
-            tabs = tabs.child(t);
-        }
-        let tabs_in_sidebar = self.tabs_in_sidebar(cx);
+            tabs
+        });
         let sidebar_visible = self.sidebar_shown;
         // Over the sidebar the leading part fills its width, so tabs start
         // where the content column starts; without it, it hugs its content.
@@ -1576,7 +1582,7 @@ impl Workbench {
             .child(crate::window_frame::drag_region(window))
             .child(leading_part)
             // With `sidebar_tabs`, the sidebar lists the tabs while it's open.
-            .when(!tabs_in_sidebar, |d| {
+            .when_some(tabs, |d, tabs| {
                 let pane_drop_bg = hsla(p.accent.opacity(0.18));
                 let pane_drop_border = hsla(p.accent.opacity(0.65));
                 d.child(
