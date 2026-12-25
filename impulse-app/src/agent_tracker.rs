@@ -152,6 +152,14 @@ impl Default for AgentTracker {
     }
 }
 
+impl Drop for AgentTracker {
+    fn drop(&mut self) {
+        if !self.subagents.is_empty() {
+            crate::agent_messages::bump_subagent_activity();
+        }
+    }
+}
+
 impl AgentTracker {
     /// The agent's state, while there's an agent.
     /// At its prompt by its own report (`AgentStateMachine::ready_reported`):
@@ -548,7 +556,11 @@ impl TerminalView {
         tracker.reports_by_hook = false;
         tracker.session = None;
         tracker.status_message = None;
+        let had_subagents = !tracker.subagents.is_empty();
         tracker.subagents.clear();
+        if had_subagents {
+            crate::agent_messages::bump_subagent_activity();
+        }
         tracker.pending_hook_notes.clear();
         tracker.agy_subagents.clear();
         tracker.tick = None;

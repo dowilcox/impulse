@@ -480,7 +480,7 @@ impl Workbench {
                     agy_subagent(&mut request, terminal, cx);
                 }
                 let args = &request.arguments;
-                let (clash, delivered) = apply_hook(&request, terminal, cx);
+                let (clash, delivered, subagents_changed) = apply_hook(&request, terminal, cx);
                 // Impulse's Stop hook keeps the agent going with another
                 // agent's message.
                 if let Some(message) = delivered {
@@ -495,7 +495,14 @@ impl Workbench {
                 let event = args.get("event").map(String::as_str).unwrap_or("");
                 let subagent = args.contains_key("subagent");
                 if agent == Some("claude") {
-                    self.follow_subagent_worktrees(terminal, cx);
+                    if subagents_changed
+                        || matches!(
+                            event,
+                            "SubagentStart" | "SubagentStop" | "Stop" | "SessionStart"
+                        )
+                    {
+                        self.follow_subagent_worktrees(terminal, cx);
+                    }
                     if event == "SessionStart" {
                         let cwd = terminal.read(cx).cwd.clone();
                         self.check_claude_hooks(cwd, window, cx);
@@ -1293,13 +1300,14 @@ fn agy_subagent_event(event: &str, invocation: Option<u64>, subagent: bool) -> O
 /// What a hook says about the agent's state and its subagents. Returns the
 /// note for an edit made at the same time as another agent's edit of the
 /// same file in the checkout, or, before such an edit, why it's stopped.
-/// Returns the note for a clashing edit, and the messages a Stop hook's
-/// answer delivers (`agent_messages::hook_event`).
+/// Returns the note for a clashing edit, the messages a Stop hook's
+/// answer delivers (`agent_messages::hook_event`), and whether visible
+/// subagent state changed.
 fn apply_hook(
     request: &ControlRequest,
     terminal: &Entity<TerminalView>,
     cx: &mut App,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     let args = &request.arguments;
     let agent = args.get("agent").cloned();
     let event = args.get("event").map(String::as_str).unwrap_or("");
@@ -1324,7 +1332,12 @@ fn apply_hook(
         if let Some(id) = &subagent {
             // A subagent's conversation: its own events, which neither
             // change the agent's state or session nor end its turn.
-            let clash = terminal.update(cx, |t, cx| {
+            let (clash, subagents_changed) = terminal.update(cx, |t, cx| {
+                let rev_before = t.agent.subagents.revision();
+                let counts_before = (
+                    t.agent.subagents.running_count(),
+                    t.agent.subagents.all().len(),
+                );
                 if new {
                     t.agent.agy_subagents.insert(id.clone());
                     follow_subagents(
@@ -1358,11 +1371,24 @@ fn apply_hook(
                 // One finishing after the agent's turn ended: its report is
                 // waited for.
                 t.schedule_report_wait(cx);
-                cx.emit(crate::agent_tracker::AgentSignal::Changed);
-                cx.notify();
-                clash
+                let subagents_changed = t.agent.subagents.revision() != rev_before;
+                let counts_changed = (
+                    t.agent.subagents.running_count(),
+                    t.agent.subagents.all().len(),
+                ) != counts_before;
+                if subagents_changed {
+                    crate::agent_messages::bump_subagent_activity();
+                    // Only notify the workbench chrome when a subagent starts
+                    // or finishes; tool changes stay local to the terminal and
+                    // AgentActivityView.
+                    if counts_changed {
+                        cx.emit(crate::agent_tracker::AgentSignal::Changed);
+                    }
+                    cx.notify();
+                }
+                (clash, subagents_changed)
             });
-            return (clash, None);
+            return (clash, None, subagents_changed);
         }
         // A Stop that's fully idle ends every subagent; one that isn't
         // leaves them running in the background.
@@ -1375,6 +1401,10 @@ fn apply_hook(
         _ => Some(event),
     };
     terminal.update(cx, |t, cx| {
+        let rev_before = t.agent.subagents.revision();
+        let reports_before = t.agent.reports_by_hook;
+        let session_before = t.agent.session.clone();
+        let state_before = t.agent.state();
         let mut still_running = background.as_ref().is_some_and(|b| !b.is_empty());
         let clash = matches!(
             agent.as_deref(),
@@ -1393,6 +1423,10 @@ fn apply_hook(
                 &mut t.agent.subagents,
             )
         });
+        let subagents_changed = t.agent.subagents.revision() != rev_before;
+        if subagents_changed {
+            crate::agent_messages::bump_subagent_activity();
+        }
         if agent.as_deref() == Some("agy") && event == "SessionStart" {
             // A new session: its subagents and notes aren't this one's.
             t.agent.agy_subagents.clear();
@@ -1451,8 +1485,14 @@ fn apply_hook(
             }
             t.agent.session = Some((agent, session));
         }
-        cx.notify();
-        (clash, delivered)
+        if subagents_changed
+            || t.agent.reports_by_hook != reports_before
+            || t.agent.session != session_before
+            || t.agent.state() != state_before
+        {
+            cx.notify();
+        }
+        (clash, delivered, subagents_changed)
     })
 }
 
