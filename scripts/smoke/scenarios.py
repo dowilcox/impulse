@@ -17,12 +17,14 @@ Each scenario:
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import re
 import shutil
 import struct
 import subprocess
+import time
 import zlib
 from pathlib import Path
 
@@ -33,6 +35,8 @@ from make_demo import HOME, PROJECT, session
 
 SMOKE = PROJECT / "smoke"
 ONE = session([{"root": "trailhead", "tabs": [("terminal", "trailhead")]}])
+THREE = session([{"root": name, "tabs": [("terminal", name)]}
+                 for name in ("trailhead", "fix-elevation", "add-trail-photos")])
 
 
 def write(path: Path, content: str | bytes) -> None:
@@ -1993,7 +1997,7 @@ def setup_mcp() -> None:
 
 MCP_ACTIONS = [
     "until=prompt", "trust-project-settings",
-    # Standard input stays open while create_task waits in the Agents inbox.
+    # Standard input stays open while create_task waits in the Agents menu.
     f"run=(cat {MCP_DIR / 'in.jsonl'}; sleep 120) | impulse mcp > {MCP_DIR / 'out.jsonl'} &",
     "until=30:pending-request", "sleep=1", "dump=queued",
     "request-review=new_task", "until=10:sheet", "sleep=1", "dump=asks",
@@ -2030,7 +2034,7 @@ def check_mcp(run) -> None:
     run.expect(queued.get("sheets") == [] and any(
         r.get("kind") == "new_task" and "From the agent" in (r.get("title") or "")
         for r in queued.get("pendingRequests", [])
-    ), "create_task queues in the Agents inbox without opening a modal", (queued.get("sheets"), queued.get("pendingRequests")))
+    ), "create_task queues in the Agents menu without opening a modal", (queued.get("sheets"), queued.get("pendingRequests")))
 
     sheet = run.dump("asks").get("taskSheet") or {}
     run.expect(sheet.get("title") == "From the agent" and "smoke-repo" in (sheet.get("requestedBy") or ""),
@@ -2566,6 +2570,168 @@ def check_non_interruptive(run) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Agent Activity: one view per window over whichever workspace is on show, the
+# titlebar's menu over the same rows, pinning, answering a blocked agent with
+# one key, approving a request, and Clear, which holds after a restart.
+
+ANSWER = HOME / "mcp" / "answer.txt"
+ACTIVITY_MESSAGE = "Please add thumbUrl to the photo payload."
+
+
+def setup_agent_activity() -> None:
+    now = int(time.time())
+
+    def saved(number: int, name: str, body: str) -> dict:
+        return {"id": f"smoke-{number}", "senderRoot": str(PROJECT), "senderLabel": "trailhead (Claude Code)",
+                "targetFolder": str(make_demo.WORKTREES / name), "targetName": name, "targetIsMain": False,
+                "agent": "Claude Code", "body": body, "reply": {"text": f"Answer {number}.", "ended": "finished"},
+                "sent": now - 3600 * number, "answered": now - 3600 * number + 60}
+
+    write(PROJECT / ".git" / "impulse" / "replies.json", json.dumps({"replies": [
+        saved(1, "add-trail-photos", "Which shape does the photos endpoint return?"),
+        saved(2, "fix-elevation", "Does the fallback change the signature?")]}))
+
+
+ACTIVITY_ACTIONS = [
+    "until=prompt", "command=agent_activity", "sleep=1", "dump=idle", "command=agent_activity", "sleep=1",
+    # A subagent tree here, a blocked agent and a finished one beside it.
+    "run=claude subagents", "until=30:file:~/mcp/subagents-ready",
+    "select-workspace=add-trail-photos", "until=prompt", "run=claude done",
+    "select-workspace=fix-elevation", "until=prompt", "run=codex asks", "until=30:agent:needsInput",
+    "select-workspace=trailhead", "newtab", "until=prompt", "sleep=1", "dump=before",
+    # The menu, then the view: the same rows and counts.
+    "agents-menu", "until=10:activity:npm test", "dump=menu", "key=escape", "sleep=1", "dump=menu-closed",
+    "command=agent_activity", "until=10:activity:npm test", "sleep=1", "dump=full",
+    # A request that comes while it's listed raises no toast.
+    "command=agent_activity", "sleep=1",
+    f"run=(sleep 3; impulse tasks send add-trail-photos '{ACTIVITY_MESSAGE}' > ~/mcp/sent.txt 2>&1) &",
+    "command=agent_activity", "until=20:pending-requests:1", "sleep=1", "dump=requested",
+    "activity-select=add-trail-photos", "sleep=1", "dump=request-selected", "key=a", "until=20:no-pending-requests",
+    "sleep=1", "dump=approved",
+    # Another workspace shows its own content; the view there is the same one.
+    "activity-select=npm test", "sleep=1", "select-workspace=add-trail-photos", "sleep=1", "dump=other-workspace",
+    "command=agent_activity", "sleep=1", "dump=other-open", "command=agent_activity", "sleep=1",
+    "select-workspace=trailhead", "sleep=1",
+    # Pinned beside the terminal, reached from another workspace, unpinned.
+    "command=agent_activity", "sleep=1", "activity-pin=split", "sleep=1", "dump=pinned",
+    "select-workspace=add-trail-photos", "sleep=1", "command=agent_activity", "sleep=1", "dump=pinned-reached",
+    "activity-unpin", "sleep=1", "dump=unpinned",
+]
+
+
+ANSWER_ACTIONS = [
+    "until=prompt", "select-workspace=fix-elevation", "until=prompt", "run=codex asks", "until=30:agent:needsInput",
+    "select-workspace=trailhead", "command=agent_activity", "until=10:activity:npm test",
+    # The composer keeps what's written for a blocked agent.
+    "activity-select=npm test", "key=m", "sleep=1", "key=1", "key=ctrl-enter", "sleep=2", "dump=refused",
+    "key=escape", "sleep=1",
+    # Answered with one key, by the keyboard put there on purpose.
+    "activity-select=npm test", "sleep=1", "key=a", "sleep=1", "dump=answering", "key=1",
+    f"until=20:file:{ANSWER}", "sleep=2", "dump=answered",
+    # Clear hides what's finished.
+    "command=agent_activity", "sleep=1", "command=agent_activity", "sleep=1",
+    "activity-select=photos endpoint", "sleep=1", "key=x", "sleep=1", "dump=cleared",
+    "key=z", "sleep=1", "dump=shown-again",
+    # An agent still reads the reply.
+    "command=agent_activity", "sleep=1",
+    "run=impulse tasks reply add-trail-photos > ~/mcp/reply.txt 2>&1; touch ~/mcp/replied",
+    "until=20:file:~/mcp/replied",
+]
+
+
+def activity(run, name: str, launch: int = 1) -> dict:
+    return run.dump(name, launch=launch).get("agentActivity") or {"rows": [], "placement": None, "output": {}}
+
+
+def activity_rows(state: dict, text: str = "") -> list[dict]:
+    return [row for row in state["rows"] if text in row["says"]]
+
+
+def check_agent_activity(run) -> None:
+    view, listed = functools.partial(activity, run), activity_rows
+
+    def says(state: dict) -> list[str]:
+        return [row["says"] for row in state["rows"]]
+
+    def active(name: str) -> str | None:
+        return next((w["name"] for w in run.dump(name)["workspaces"] if w["active"]), None)
+
+    def tools(dump: dict) -> list[str]:
+        return [s["title"] for s in surfaces(dump, "tool")]
+
+    idle = run.dump("idle")
+    run.expect(idle.get("agentCounts") in ("", None), "nothing is counted while nothing runs", idle.get("agentCounts"))
+
+    before, menu, full = run.dump("before"), view("menu"), view("full")
+    run.expect(before["agentActivity"] is None, "toggling twice closes the view")
+    run.expect(menu["placement"] == "menu" and full["placement"] == "full", "the menu and the view open",
+               (menu["placement"], full["placement"]))
+    run.expect(menu["counts"] == full["counts"] == before["agentCounts"] == "1 needs you · 1 finished · 1 working",
+               "the titlebar, the menu and the view count the same", (menu["counts"], full["counts"], before["agentCounts"]))
+    run.expect(run.dump("menu-closed")["agentActivity"] is None, "Esc closes the menu")
+    agents = [t for t in says(full) if "message" not in t.lower()]
+    menu_rows = says(menu)
+    run.expect(bool(menu_rows) and all(any(m.split(",")[0] == f.split(",")[0] for f in agents) for m in menu_rows),
+               "the menu's rows are the view's", (menu_rows, agents))
+    run.expect(len(listed(full, "npm test")) == 1 and listed(full, "npm test")[0]["needsYou"],
+               "the blocked agent says what it asks, once", says(full))
+    run.expect(full["focused"], "opening the view puts the keyboard in its list", full)
+
+    requested = run.dump("requested")
+    run.expect(len(requested["pendingRequests"]) == 1 and view("requested")["counts"].startswith("2 need you"),
+               "a request counts as needing the user", (requested["pendingRequests"], view("requested")["counts"]))
+    run.expect(not [t for t in requested["toasts"] if "add-trail-photos" in json.dumps(t)],
+               "no toast for a request the view is showing", requested["toasts"])
+    run.expect(requested["sheets"] == [], "nor a dialog", requested["sheets"])
+    approved = run.dump("approved")
+    run.expect(approved["pendingRequests"] == [], "A approves the selected request", approved["pendingRequests"])
+
+    other = run.dump("other-workspace")
+    run.expect(active("other-workspace") == "add-trail-photos" and other["agentActivity"] is None,
+               "switching workspace shows that workspace", active("other-workspace"))
+    selected = [row["says"] for row in view("other-open")["rows"] if row["selected"]]
+    run.expect(len(selected) == 1 and "npm test" in selected[0], "the view opened there keeps its selection", selected)
+    run.expect(tools(run.dump("other-open")).count("Agent Activity") == 0, "without a tab of its own")
+
+    run.expect(view("pinned")["placement"] == "pinned" and tools(run.dump("pinned")).count("Agent Activity") == 1,
+               "it's pinned in a split", tools(run.dump("pinned")))
+    reached = run.dump("pinned-reached")
+    run.expect(active("pinned-reached") == "trailhead" and tools(reached).count("Agent Activity") == 1
+               and view("pinned-reached")["placement"] == "pinned",
+               "opening it elsewhere goes to the pinned one", (active("pinned-reached"), tools(reached)))
+    run.expect(tools(run.dump("unpinned")).count("Agent Activity") == 0 and view("unpinned")["placement"] == "full",
+               "unpinning puts it back over the content", (tools(run.dump("unpinned")), view("unpinned")["placement"]))
+
+
+def check_agent_answer(run) -> None:
+    view, listed = functools.partial(activity, run), activity_rows
+
+    def says(state: dict) -> list[str]:
+        return [row["says"] for row in state["rows"]]
+
+    refused = view("refused")
+    run.expect(refused.get("refused") and refused.get("writing"), "a message to a blocked agent isn't sent", refused)
+    run.expect(bool(listed(refused, "npm test")), "which goes on waiting", says(refused))
+    answer = dict(line.split("=", 1) for line in ANSWER.read_text().splitlines()) if ANSWER.exists() else {}
+    run.expect(answer.get("key") == "1", "the pressed key answers the agent", answer)
+    run.expect(bool(answer.get("before")) and answer.get("before") == answer.get("after"),
+               "showing its output leaves the terminal's size alone", answer)
+    run.expect(not listed(view("answered"), "npm test -- trails"), "and it's no longer blocked", says(view("answered")))
+
+    run.expect(not listed(view("cleared"), "photos endpoint") and view("cleared")["hiddenMessages"] >= 2,
+               "Clear hides the finished messages", (says(view("cleared")), view("cleared").get("hiddenMessages")))
+    run.expect(bool(listed(view("shown-again"), "photos endpoint")), "Z shows them again", says(view("shown-again")))
+    replies = json.loads((PROJECT / ".git" / "impulse" / "replies.json").read_text())["replies"]
+    run.expect({"smoke-1", "smoke-2"} <= {r["id"] for r in replies}, "Clear deletes no reply", replies)
+    reply = HOME / "mcp" / "reply.txt"
+    run.expect(reply.exists() and "Answer 1." in reply.read_text(), "an agent still reads a cleared reply",
+               reply.read_text() if reply.exists() else None)
+    after = view("after", launch=2)
+    run.expect(not listed(after, "photos endpoint") and after.get("hiddenMessages", 0) >= 2,
+               "what was cleared stays hidden after a restart", (says(after), after.get("hiddenMessages")))
+
+
+# ---------------------------------------------------------------------------
 
 SCENARIOS = [
     {"name": "editor", "about": "editing, saving, reloading and refusing files",
@@ -2650,6 +2816,15 @@ SCENARIOS = [
               "1-click approve/land/decline, and agent_task_messages=always across repos and past 5 turns",
      "session": folder_session(REPO_ROOT), "setup": setup_non_interruptive,
      "actions": NON_INTERRUPTIVE_ACTIONS, "check": check_non_interruptive, "timeout": 420},
+    {"name": "agent-activity", "about": "Agent Activity and the titlebar's menu: shared rows and counts, one view per "
+                                        "window, pinning, approving a request without a toast over it",
+     "session": THREE, "setup": setup_agent_activity, "actions": ACTIVITY_ACTIONS,
+     "check": check_agent_activity, "timeout": 300},
+    {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, one key answers it without "
+                                               "resizing its terminal, and Clear, which holds after a restart",
+     "session": THREE, "persist": True, "setup": setup_agent_activity, "actions": ANSWER_ACTIONS,
+     "relaunch": ["sleep=3", "command=agent_activity", "sleep=2", "dump=after"],
+     "check": check_agent_answer, "timeout": 300},
     {"name": "session", "about": "workspaces, tabs, splits, editors and output survive a relaunch",
      "session": ONE, "persist": True, "actions": SESSION_ACTIONS, "relaunch": ["sleep=4", "dump=after", "select-workspace=trailhead", "dump=switched"],
      "check": check_session},
