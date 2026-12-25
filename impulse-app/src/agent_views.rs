@@ -350,6 +350,17 @@ impl Workbench {
                 self.reveal_surface(&Surface::Terminal(terminal.clone()), cx);
                 self.toggle_agent_composer(window, cx)
             }
+            AgentSignal::ReturnHeld(agent) => {
+                let agent = if agent.is_empty() { "The agent" } else { agent };
+                crate::toasts::show(
+                    window,
+                    cx,
+                    crate::toasts::Toast::info(format!(
+                        "{agent} is waiting for an answer, so Return wasn't pressed: it could \
+                         have accepted the highlighted choice. Press it in the terminal to send."
+                    )),
+                );
+            }
             AgentSignal::OpenFolder(folder) => {
                 self.open_workspace(std::path::Path::new(folder), window, cx)
             }

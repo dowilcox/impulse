@@ -113,22 +113,47 @@ impl TerminalView {
     }
 
     /// Paste text into the program now, optionally pressing Return after
-    /// it (a moment later, so the program has taken the paste).
-    pub(crate) fn paste_into_program(&mut self, text: &str, submit: bool, cx: &mut Context<Self>) {
+    /// it (a moment later, so the program has taken the paste). Never Return
+    /// while the agent waits for an answer: it could accept the choice its
+    /// prompt has highlighted. The text then waits for the user's own
+    /// Return, and this is false.
+    pub(crate) fn paste_into_program(
+        &mut self,
+        text: &str,
+        submit: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.paste_to_program(text);
         if !submit {
-            return;
+            return true;
+        }
+        if self.asks_something() {
+            return false;
         }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
             let _ = this.update(cx, |view, cx| {
+                // It may have asked something in between.
+                if view.asks_something() {
+                    let agent = view.agent.agent.as_ref().map(|a| a.display_name.clone());
+                    cx.emit(crate::agent_tracker::AgentSignal::ReturnHeld(
+                        agent.unwrap_or_default(),
+                    ));
+                    return;
+                }
                 view.backend.write(b"\r");
                 view.agent_event(AgentEvent::Submit, cx);
             });
         })
         .detach();
+        true
+    }
+
+    /// The agent is blocked on a question in its terminal.
+    pub(crate) fn asks_something(&self) -> bool {
+        self.agent.state() == Some(AgentState::NeedsInput)
     }
 
     fn paste_to_program(&mut self, text: &str) {
