@@ -6,8 +6,8 @@
 #
 #   claude waiting   asks to approve an edit (the agent needs you)
 #   claude asks      asks to run a command and reads one key as the answer,
-#                    which goes to ~/mcp/answer.txt with the terminal's
-#                    size before and after; then goes on and ends its turn
+#                    which goes to ~/mcp/answer.txt; then goes on and ends
+#                    its turn
 #   claude working   keeps working on a prompt
 #   claude turn      makes one edit (a checkpointed turn), then waits
 #   claude done      finishes a turn without editing anything
@@ -100,10 +100,9 @@ case "$mode" in
     printf '%sRun npm test -- trails?%s\n' "$yellow" "$reset"
     printf '  %s❯ 1. Yes%s\n' "$bold" "$reset"
     printf '    2. No, and say what to do instead\n'
-    before=$(stty size)
     hook PermissionRequest "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
     IFS= read -rsn1 key
-    printf 'key=%s\nbefore=%s\nafter=%s\n' "$key" "$before" "$(stty size)" > "$HOME/mcp/answer.txt"
+    printf '%s' "$key" > "$HOME/mcp/answer.txt"
     hook PostToolUse "{$s,\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"npm test -- trails\"}}"
     echo; step "Bash" "npm test -- trails (12 passed)"
     hook Stop "{$s,\"last_assistant_message\":\"All 12 trail tests pass.\"}"

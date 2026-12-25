@@ -2571,8 +2571,9 @@ def check_non_interruptive(run) -> None:
 
 # ---------------------------------------------------------------------------
 # Agent Activity: one view per window over whichever workspace is on show, the
-# titlebar's menu over the same rows, pinning, answering a blocked agent with
-# one key, approving a request, and Clear, which holds after a restart.
+# titlebar's menu over the same rows, pinning, going to a blocked agent's
+# terminal to answer it, approving a request, and Clear, which holds after a
+# restart.
 
 ANSWER = HOME / "mcp" / "answer.txt"
 ACTIVITY_MESSAGE = "Please add thumbUrl to the photo payload."
@@ -2621,15 +2622,19 @@ ACTIVITY_ACTIONS = [
 
 ANSWER_ACTIONS = [
     "until=prompt", "select-workspace=fix-elevation", "until=prompt", "run=codex asks", "until=30:agent:needsInput",
+    # Answer in the menu goes straight to its terminal.
+    "select-workspace=trailhead", "agents-menu", "until=10:activity:npm test", "activity-select=npm test", "sleep=1",
+    "key=a", "sleep=1", "dump=menu-answer",
     "select-workspace=trailhead", "command=agent_activity", "until=10:activity:npm test",
     # The composer keeps what's written for a blocked agent.
     "activity-select=npm test", "key=m", "sleep=1", "key=1", "key=ctrl-enter", "sleep=2", "dump=refused",
     "key=escape", "sleep=1",
-    # Answered with one key, by the keyboard put there on purpose.
-    "activity-select=npm test", "sleep=1", "key=a", "sleep=1", "dump=answering", "key=1",
-    f"until=20:file:{ANSWER}", "sleep=2", "dump=answered",
+    # So does Answer in the view; the next key is the agent's.
+    "activity-select=npm test", "sleep=1", "dump=question", "key=a", "sleep=1", "dump=answering", "key=1",
+    f"until=20:file:{ANSWER}", "sleep=2",
+    "select-workspace=trailhead", "command=agent_activity", "until=10:activity:All 12 trail tests",
+    "activity-select=All 12 trail tests", "sleep=1", "dump=answered",
     # Clear hides what's finished.
-    "command=agent_activity", "sleep=1", "command=agent_activity", "sleep=1",
     "activity-select=photos endpoint", "sleep=1", "key=x", "sleep=1", "dump=cleared",
     "key=z", "sleep=1", "dump=shown-again",
     # An agent still reads the reply.
@@ -2640,7 +2645,7 @@ ANSWER_ACTIONS = [
 
 
 def activity(run, name: str, launch: int = 1) -> dict:
-    return run.dump(name, launch=launch).get("agentActivity") or {"rows": [], "placement": None, "output": {}}
+    return run.dump(name, launch=launch).get("agentActivity") or {"rows": [], "placement": None, "shown": {}}
 
 
 def activity_rows(state: dict, text: str = "") -> list[dict]:
@@ -2714,11 +2719,19 @@ def check_agent_answer(run) -> None:
     refused = view("refused")
     run.expect(refused.get("refused") and refused.get("writing"), "a message to a blocked agent isn't sent", refused)
     run.expect(bool(listed(refused, "npm test")), "which goes on waiting", says(refused))
-    answer = dict(line.split("=", 1) for line in ANSWER.read_text().splitlines()) if ANSWER.exists() else {}
-    run.expect(answer.get("key") == "1", "the pressed key answers the agent", answer)
-    run.expect(bool(answer.get("before")) and answer.get("before") == answer.get("after"),
-               "showing its output leaves the terminal's size alone", answer)
+    question = view("question")["shown"].get("says")
+    run.expect(question == "Question: Bash: npm test -- trails", "the detail says what the agent asks", question)
+    for name, where in (("menu-answer", "the menu"), ("answering", "the view")):
+        dump = run.dump(name)
+        active = next((w["name"] for w in dump["workspaces"] if w["active"]), None)
+        run.expect(active == "fix-elevation" and dump["agentActivity"] is None and dump["terminalFocused"],
+                   f"Answer in {where} goes to the agent's terminal, with the keyboard there",
+                   (active, dump["agentActivity"], dump["terminalFocused"]))
+    answer = ANSWER.read_text() if ANSWER.exists() else None
+    run.expect(answer == "1", "where the next key answers it, and none before it did", answer)
     run.expect(not listed(view("answered"), "npm test -- trails"), "and it's no longer blocked", says(view("answered")))
+    last = view("answered")["shown"].get("says")
+    run.expect(last == "Last message: All 12 trail tests pass.", "the detail then says its last message", last)
 
     run.expect(not listed(view("cleared"), "photos endpoint") and view("cleared")["hiddenMessages"] >= 2,
                "Clear hides the finished messages", (says(view("cleared")), view("cleared").get("hiddenMessages")))
@@ -2822,8 +2835,8 @@ SCENARIOS = [
                                         "window, pinning, approving a request without a toast over it",
      "session": THREE, "setup": setup_agent_activity, "actions": ACTIVITY_ACTIONS,
      "check": check_agent_activity, "timeout": 300},
-    {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, one key answers it without "
-                                               "resizing its terminal, and Clear, which holds after a restart",
+    {"name": "agent-activity-answer", "about": "Agent Activity: no message into a question, Answer goes to the "
+                                               "agent's terminal, and Clear, which holds after a restart",
      "session": THREE, "persist": True, "setup": setup_agent_activity, "actions": ANSWER_ACTIONS,
      "relaunch": ["sleep=3", "command=agent_activity", "sleep=2", "dump=after"],
      "check": check_agent_answer, "timeout": 300},

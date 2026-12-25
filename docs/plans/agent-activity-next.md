@@ -2,7 +2,9 @@
 
 Later ideas from the review of Agent Activity on 2026-12-25. None of this is started.
 
-The redesign itself is done: one titlebar entry point, a window-wide view, one tree of agents with their subagents and waits, answering an agent in place, and a list beside a detail pane. Everything here builds on it.
+The redesign itself is done: the Agents menu and a button for the view in the titlebar, a window-wide view, one tree of agents with their subagents and waits, and a list beside a detail pane. Everything here builds on it.
+
+The view shows no terminal output and answers no prompt: a copy of a terminal's last lines in the detail was tried and dropped, and without the terminal on show no key should reach an agent. **Answer** goes to the agent's terminal.
 
 Four pieces, in the order they're worth doing:
 
@@ -36,7 +38,7 @@ The message list is flat and newest first, so an exchange between two agents is 
 A mode for clearing a backlog: one item at a time, its detail filling the view, and one key for each answer.
 
 - **Order:** agents blocked on a prompt, then approval requests, Finish-ready tasks, messages held behind a draft (what `AgentCounts::needs_you` counts), and then finished turns not reviewed yet, which it doesn't. Oldest first within each.
-- **Keys:** the view's existing ones (`a`, `d`, `r`, `m`), plus skip and back. After an answer it moves on by itself.
+- **Keys:** the view's existing ones (`a`, `d`, `r`, `m`), plus skip and back. After an approval, a decline or a landing it moves on by itself. For a blocked agent `a` goes to its terminal, so coming back to the queue has to be one key, at the item after it.
 - **Skip** puts an item at the end of the queue. It's still counted as needing you.
 - An item answered elsewhere leaves the queue. The one on screen never changes under the user: it says it's been answered and waits for a key, so a key meant for one item can't land on the next.
 - `a` stays unavailable where approving needs the full sheet, such as a new task that moves uncommitted files.

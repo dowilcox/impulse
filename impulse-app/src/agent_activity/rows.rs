@@ -116,7 +116,8 @@ pub(crate) struct AgentEntry {
     pub requested_tool: Option<String>,
     pub status_message: Option<String>,
     pub last_tool: Option<String>,
-    pub last_message: Option<String>,
+    /// Whole, as the turn ended with it.
+    pub last_message: Option<SharedString>,
     /// The last turn ended "failed" or "interrupted".
     pub turn_ended: Option<&'static str>,
     pub turn_count: usize,
@@ -370,7 +371,7 @@ impl Facts {
 /// What can be done with a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Act {
-    /// Put the keyboard in the answer box of a blocked agent.
+    /// Go to a blocked agent's terminal, to answer it there.
     Answer,
     /// Type the held messages into the prompt, after the draft.
     InsertHeld,
@@ -1058,12 +1059,12 @@ impl Builder<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use super::*;
 
-    fn workspace(id: u64, name: &str, repo: &str, is_task: bool) -> WorkspaceEntry {
+    pub(crate) fn workspace(id: u64, name: &str, repo: &str, is_task: bool) -> WorkspaceEntry {
         WorkspaceEntry {
             id,
             name: name.into(),
@@ -1084,7 +1085,7 @@ mod tests {
         }
     }
 
-    fn agent(id: u64, state: AgentState, workspace: WorkspaceEntry) -> AgentEntry {
+    pub(crate) fn agent(id: u64, state: AgentState, workspace: WorkspaceEntry) -> AgentEntry {
         AgentEntry {
             terminal: EntityId::from(id),
             pane: format!("p{id}"),

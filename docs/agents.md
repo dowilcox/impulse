@@ -110,7 +110,7 @@ Click the Agents button to see what needs you and every agent in the window. It'
 
 ### Agent Activity
 
-![Agent Activity over a window: the list of agents on the left, with a blocked Codex selected, and on the right the question in its terminal, with the files its turn changed and its workspace below](images/agents-activity.png)
+![Agent Activity over a window: the list of agents on the left, with a blocked Codex selected, and on the right what it asks, with the files its turn changed and its workspace below](images/agents-activity.png)
 
 Press ⇧⌘A (Ctrl+Alt+A on Linux), or choose **Agent Activity** in the View menu or the command palette. It covers the window's content, whichever workspace is showing, and the same keys (or Esc) put back exactly what was there. There's one per window, and it keeps its selection and what you've collapsed when you close it or switch workspaces.
 
@@ -124,13 +124,13 @@ The list has:
 
 Each row leads with what the agent asks, does or last said, then names the agent and its workspace, with its uncommitted changes and how long it has been that way. A request also shows what it asks for, a message's text say, on up to three lines; one that ends in "…" goes on, and its detail, or **Review…** (Return), shows all of it. A row's main action is a button, and the others show when you hover or select it, or right-click it. Everything else about it is in the detail.
 
-**The detail** of the selected row is on the right: the last lines of the agent's terminal, the files its latest turn changed, its messages, and its task's brief, branch, servers, problems and files that other workspaces change too. In a narrow window it takes the list's place: press → to open it and ← to go back.
+**The detail** of the selected row is on the right: what the agent asks, or its last message in full, the files its latest turn changed, its messages, and its task's brief, branch, servers, problems and files that other workspaces change too. In a narrow window it takes the list's place: press → to open it and ← to go back.
 
 With several repositories open, the button at the top switches between all of them and the current workspace's.
 
-### Answer an agent in place
+### Answer or message an agent
 
-When an agent waits for your input, its detail shows the question as it is in its terminal. Press A, or click the output, and your keys go to that agent, one by one, as if you were in its terminal. Shift+Esc gives the keyboard back to the list. The output is text only and never resizes the agent's terminal; for a mouse or colors, use **Go to Terminal**.
+When an agent waits for your input, its row and its detail say what it asks. **Answer** (A), here or in the menu, goes to its terminal with the keyboard there, so you see the whole question and its choices before you press a key.
 
 **Message…** opens a composer in the view. While the agent waits for an answer nothing is sent: a message ends with Return, which could accept the choice highlighted in its prompt. What you wrote stays there until you've answered.
 

@@ -2150,6 +2150,10 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         "trustEnabled": workbench.trust.is_enabled(),
         "agentActivity": workbench.debug_activity().map(|v| v.read(cx).debug_state(window, cx)),
         "agentCounts": workbench.agent_counts(cx).summary(),
+        "terminalFocused": workbench
+            .focused_surface()
+            .and_then(Surface::terminal)
+            .is_some_and(|t| t.read(cx).focus_handle().contains_focused(window, cx)),
         "repository": workbench.git.active.as_ref().map(|r| r.read(cx).root.clone()),
         "tabs": tabs,
         "activeTabInView": active_tab_in_view(workbench),
