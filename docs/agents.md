@@ -45,7 +45,7 @@ Impulse stops tracking the agent when its command ends or another program takes 
 | **Needs your input** | A bot with an orange dot      | The agent stopped mid-turn to ask you something: a permission prompt, a question. |
 | **Finished**         | A bot with a green check mark | The agent finished a turn you haven't looked at yet.                              |
 | **Idle**             | A dim bot                     | The agent is running and nothing is asked of you (or you've seen its result).     |
-| **Exited**           | A dim bot                     | The agent's command ended. It leaves the agent list.                              |
+| **Exited**           | A dim bot                     | The agent's command ended. It leaves the Agents menu.                              |
 
 The dot and the check mark use your theme's attention and success colors. They also differ in shape, so you can tell **Needs your input** from **Finished** without relying on color. A screen reader reads "needs attention" with the tab's title while the agent wants you.
 
@@ -90,8 +90,8 @@ A turn you interrupt (Esc in Claude Code) sends no `Stop`, and neither does a qu
 ## Where the status shows
 
 - **The tab.** A terminal tab running an agent shows the agent's glyph instead of the terminal icon. Hover it for the agent's name and state.
-- **The workspace row.** In the sidebar, a workspace shows a spinner while any of its agents work, and a bot icon with a count when agents are waiting for you (needs input or finished). Rows also show a badge with the number of tabs that need attention.
-- **The Agents button.** While any agent runs in the window — or when an agent request or Finish-ready task is waiting for approval — the titlebar shows an Agents button with a spinner and count for working agents, pending request counts ("2 requests"), and "N waiting" when agents want you. Click it to open the agent list.
+- **The workspace row.** In the sidebar, a workspace shows a spinner while any of its agents work, and a bot icon with a count in the attention color when agents need your input, and a check mark with a count when agents have finished. Rows also show a badge with the number of tabs that need attention.
+- **The Agents button.** The titlebar always has one. It says what matters most: "2 need you" in your theme's attention color, else "1 finished", else a spinner with "3 working", else just a bot. Click it to open [the Agents menu](#the-agents-menu).
 - **The toolbelt.** A bar under the focused agent's terminal shows its state and how long it has been in it. See [The toolbelt](#the-toolbelt).
 - **Desktop notifications.** When Impulse is in the background and an agent needs input or finishes, you get a notification: "Claude Code needs your input" or "Claude Code finished", naming the workspace and tab. Clicking one brings the window forward and focuses that terminal, and they're removed once you look at the terminal. macOS asks for permission the first time. On Linux they're sent with `notify-send`; clicking one and removing it work where your `notify-send` supports that (libnotify 0.7.10 or later).
 - **The Dock.** The Dock icon bounces once when an agent wants you while Impulse is in the background, and its badge counts the terminals needing attention plus pending agent requests and Finish-ready tasks across all windows. On Linux the window is marked urgent instead, and docks and task managers that read Unity's launcher count (KDE's, Dash to Dock, Plank) show the badge.
@@ -100,33 +100,68 @@ Spinners turn only in the window in front; in a window behind it they stand stil
 
 ![The tab strip with three agent tabs: Claude Code working (spinner), Codex needing input (bot with an orange dot) and Gemini CLI finished (bot with a green check mark)](images/agents-tab-states.png)
 
-### The agent list
+**Needs you** means the same everywhere, in the button, the menu, Agent Activity and the counts: agents that need your input, requests waiting for your approval, tasks ready to finish, and messages held back because you have something typed in the agent's prompt. An agent that has **finished** isn't one of them. It's counted apart until you've looked at it.
 
-![The Agents popover listing Codex (Needs your input) in the trailhead workspace, Claude Code (Finished, with a Review button) in fix-elevation, and another Claude Code (Working) in trailhead, with the "Agent hooks give exact status…" link at the bottom](images/agents-inbox.png)
+### The Agents menu
 
-Click the Agents button in the titlebar to see pending requests and every agent in the window, most urgent first: needs input, then finished, then working, then idle. When agents have submitted requests that need approval (new tasks, archiving, messages, opening/closing workspaces) or a background Finish is ready to land, a pinned **Needs Approval** section appears at the top of the popover with inline **Review…**, 1-click **Approve** / **Send** / **Land** / **Clean Up**, and **Decline** buttons.
+![The Agents menu: Codex, which asks to edit a file, under Needs You with an Answer button, then the trailhead repository's other agents, one finished in fix-elevation and one working](images/agents-inbox.png)
 
-Each agent row leads with the workspace or task name (plus a concise task brief snippet when available) and an agent badge (`Claude Code`, `Antigravity`, etc.), followed by the state, status message, turn count, live diff stats (`+41 −9`) and elapsed time.
-
-- Click a pending request row to open its full Review sheet/dialog or Finish tab; click an agent row to go to that agent's pane (its workspace, tab and pane are brought forward).
-- Navigate from the keyboard while the popover is open: **↑** / **↓** move selection across pending requests and agents, **↩** reviews a selected request or jumps to a selected agent's pane, **A** 1-click approves/sends/lands a selected request when eligible, **D** declines a selected request, **R** reviews an agent's last turn, **M** jumps and opens its composer, and **Esc** closes the popover.
-- From anywhere in the window, run **Review Next Agent Request** in the command palette (you can bind a shortcut to `review_next_agent_request` in Keyboard Shortcuts) to open the next queued request or Finish-ready task on your schedule.
-- Inline hover actions on agent rows (also shown for selected or waiting agents): **Compose** (focus pane and open the composer), **Review** (when turns are recorded) and **Finish** (for task worktrees).
-- At the bottom, **Agent hooks give exact status…** opens the [hooks sheet](#agent-hooks), and **Activity…** opens the live [Agent Activity](#agent-activity) view.
+Click the Agents button to see what needs you and every agent in the window. It's a short form of Agent Activity, with the same rows, counts and keys. **Open Agent Activity** at the bottom opens the full view, and **Agent hooks…** the [hooks sheet](#agent-hooks). Esc, or a click anywhere else, closes the menu.
 
 ### Agent Activity
 
-Open **Agent Activity** (⇧⌘A on macOS, Ctrl+Alt+A on Linux) in one click from the always-visible **Agent Activity** (`git-fork`) button next to the **Agents** pill in the titlebar, from the **Activity…** link in the Agents popover, or from the command palette (**Agent Activity**). The titlebar icon shows an amber dot whenever approvals, Finish-ready tasks, terminal prompts, or draft-held messages need attention, and a subtle working dot while agents are waiting on each other or running subagents.
+![Agent Activity over a window: the list of agents on the left, with a blocked Codex selected, and on the right the question in its terminal, with the files its turn changed and its workspace below](images/agents-activity.png)
 
-Agent Activity opens a live Mission Control tab across your open workspaces, with interactive filter pills in the header (**All**, **Needs You**, **Agents**, **Waits**, **Subagents**, **Messages**), a **Current Repo** / **All Workspaces** scope toggle when multiple repositories are open, and collapsible section headers:
+Press ⇧⌘A (Ctrl+Alt+A on Linux), or choose **Agent Activity** in the View menu or the command palette. It covers the window's content, whichever workspace is showing, and the same keys (or Esc) put back exactly what was there. There's one per window, and it keeps its selection and what you've collapsed when you close it or switch workspaces.
 
-- **Needs You:** queued agent approval requests, background Finish tabs waiting for landing or setup, top-level agents paused in **Needs your input** (showing the requested tool such as `Bash` with **Steer**, **Review Turn** and **Go to Terminal**), and messages held behind an unsent terminal draft (**Insert Held Message**).
-- **Active Agents & Tasks:** hierarchical fleet topology grouping each repository's main-checkout coordinator above the task worktrees it spawned, with live state, current tool, latest turn summary or failure status, turn count, git diff stats (`+added −removed`), task brief, clickable cross-worktree file overlap warnings, listening dev-server ports, LSP error badges, and inline **Steer** (a docked composer that sends directly without leaving Agent Activity), **Review Turn**, and **Finish Task** actions.
-- **Active Waits:** live `WaitGraph` edges (`task-a waiting on task-b`) from blocking `tasks send --wait`, `tasks wait` or `tasks reply --wait` calls. Click either end to focus its pane.
-- **Subagents:** running and finished subagents with their parent agent, workspace, current tool or frozen run duration (`Ran 12s`), isolation/worktree/clash badges, inline expandable reports, **Open Worktree**, and **Copy Report**.
-- **Inter-Agent Messages:** chronological log (newest first) of live messages, preserved Impulse lifecycle notes, and saved replies hydrated from `.git/impulse/replies.json`, with click-to-expand full multi-line prompts and replies plus **Copy Message** and **Copy Reply**.
+To keep it on screen, pin it with the buttons at its top right: beside the current tab in a split, or in a tab of its own. While it's pinned, ⇧⌘A goes to it from any workspace, and the pin button puts it back over the window.
 
-Navigate from the keyboard with **j** / **k** or **↑** / **↓**, **↩** or **Space** to expand or focus, **a** to approve/land/insert, **d** to decline, **r** to review, **c** or **m** to open the docked Steer composer, **0**–**5** to filter sections, and **Esc** to clear filters or selection.
+The list has:
+
+- **Needs You**, whatever repository it's in: requests, tasks ready to finish, and agents that are blocked or have a message held back. Whatever is here isn't listed again below.
+- **Each repository's agents**, with the ones in the main checkout first and each task's under the agent that started it. An agent's running subagents and what it's waiting for sit under it, and finished subagents are folded into one line.
+- **Messages** [between agents](#messages-between-agents), newest first.
+
+Each row leads with what the agent asks, does or last said, then names the agent and its workspace, with its uncommitted changes and how long it has been that way. Its main action is a button, and the others show when you hover or select it, or right-click it. Everything else about it is in the detail.
+
+**The detail** of the selected row is on the right: the last lines of the agent's terminal, the files its latest turn changed, its messages, and its task's brief, branch, servers, problems and files that other workspaces change too. In a narrow window it takes the list's place: press → to open it and ← to go back.
+
+With several repositories open, the button at the top switches between all of them and the current workspace's.
+
+### Answer an agent in place
+
+When an agent waits for your input, its detail shows the question as it is in its terminal. Press A, or click the output, and your keys go to that agent, one by one, as if you were in its terminal. Shift+Esc gives the keyboard back to the list. The output is text only and never resizes the agent's terminal; for a mouse or colors, use **Go to Terminal**.
+
+**Message…** opens a composer in the view. While the agent waits for an answer nothing is sent: a message ends with Return, which could accept the choice highlighted in its prompt. What you wrote stays there until you've answered.
+
+### Keys in the menu and the view
+
+| Key                    | Action                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------- |
+| ↑ / ↓ or K / J         | Move the selection (Home, End, Page Up and Page Down too)                       |
+| → or L, Space          | Open a collapsed section, or go into the detail                               |
+| ← or H                 | Leave the detail, or collapse the section                                     |
+| Return                 | Go to the agent's terminal, or review the request                             |
+| A                      | The row's main action: answer, approve, send, land, insert the held message   |
+| D                      | Decline the request                                                           |
+| R                      | Review the agent's last turn                                                  |
+| M                      | Message the agent                                                             |
+| F                      | Finish the agent's task                                                       |
+| O                      | Show the files other workspaces change too                                    |
+| P                      | Show the workspace's problems                                                 |
+| W                      | Open the subagent's worktree                                                  |
+| G                      | Go to the other end of a wait or a message                                    |
+| Y                      | Copy the subagent's report or the message                                     |
+| S                      | All repositories, or only this one                                            |
+| X                      | Clear finished messages (Agent Activity only)                                 |
+| Z                      | Show or hide cleared messages (Agent Activity only)                           |
+| Esc                    | Leave the detail, then close                                                  |
+
+From anywhere in the window, **Review Next Agent Request** in the command palette opens the next request or Finish-ready task. You can bind a shortcut to `review_next_agent_request` in Keyboard Shortcuts.
+
+### Clear messages
+
+**Clear** beside **Messages** (or X) hides the messages that are finished: answered, failed or declined. Nothing is deleted, so agents can still read every reply, and what you cleared stays hidden after a restart. Saved replies of tasks you've archived are hidden by themselves. The eye button at the top (or Z) shows all of them again.
 
 ## Attention
 
@@ -140,7 +175,7 @@ The flag clears, and a **Finished** agent becomes **Idle**, when you:
 - focus its pane in a split;
 - click into the terminal;
 - click its input bar;
-- jump to it with ⇧⌘U or by clicking its notification or its row in the agent list.
+- jump to it with ⇧⌘U or by clicking its notification or its row in the Agents menu.
 
 ## Jump to the next agent that needs you
 
@@ -158,7 +193,7 @@ While an agent runs in the focused terminal, a bar under the terminal shows:
 - **Turns**: a menu of the agent's 12 most recent turns, each with **Review Turn 3 · 3:42 PM** and **Restore Files to Before Turn 3 · 3:42 PM…**. A turn still in progress is marked "(running)". See [Checkpoints and turns](#checkpoints-and-turns).
 - **Subagents** (Claude Code, opencode, Oh My Pi and Antigravity with [hooks](#agent-hooks)): once the agent starts subagents, "Subagents · 2 running", or "Subagents · 5 done" once none run. Its menu lists each one by what it was asked to do, with its state and the last tool Impulse heard it use ("Fix the parser — running, Edit"). A finished one has **Copy Report** (its last message), and one working in a worktree of its own (Claude Code's) has **Open Worktree**. The list starts over when the agent starts subagents again after all of them finished.
 
-While the agent waits for subagents it left running in the background, the status reads "Waiting on 2 subagents · 40s" instead of "Finished", and the agent list says "2 subagents running".
+While the agent waits for subagents it left running in the background, the status reads "Waiting on 2 subagents · 40s" instead of "Finished", and the Agents menu says "2 subagents running".
 
 ## The composer
 
@@ -170,7 +205,7 @@ Agent prompts in a terminal are awkward for long or multi-line messages. The com
 2. Type your message. Return starts a new line.
 3. Type `@` anywhere in your message (at the start of the text, or after whitespace, a new line, `(` or `[`) and part of a file name to mention a file from the workspace. Choose with ↑ and ↓, then press Tab (or click) to insert `@path ` at the cursor.
 4. Paste an image or copied files (⌘V / Ctrl+V) to insert their file paths at the cursor.
-5. Press ⌘↩ to send. Impulse pastes the message into the agent's prompt and presses Return, then closes the composer and puts focus back in the terminal.
+5. Press ⌘↩ to send. Impulse pastes the message into the agent's prompt and presses Return, then closes the composer and puts focus back in the terminal. While the agent [needs your input](#agent-states) it's pasted without Return, which could accept the choice highlighted in its prompt, and Impulse says so.
 
 | Key    | In the composer                                                              |
 | ------ | ---------------------------------------------------------------------------- |
@@ -217,7 +252,7 @@ At the start and end of every turn, Impulse records a checkpoint of the git repo
 Press ⇧⌘I (**File ▸ Review Last Agent Turn**, or **Review Last Agent Turn** in the palette) to open Review on what the agent changed in its last turn. It uses the agent in the focused terminal, or else the most recent turn of any agent in the window's repository. The same review opens from:
 
 - **Review Turn** on the toolbelt;
-- **Review** in the agent list;
+- **Review Turn** in the Agents menu or Agent Activity;
 - **Last agent turn (Claude Code)** in Review's scope menu;
 - `impulse review last-turn` in a terminal (see [Command-line tool](cli.md)).
 
@@ -264,7 +299,7 @@ The hooks call the `impulse` command-line tool through the `IMPULSE_CLI` environ
 
 ![The Agent Integration sheet on Hooks, with Claude Code and "All projects" selected, "Not installed ~/.claude/settings.json", and a preview of the lines that will be added](images/agents-hooks-sheet.png)
 
-1. Run **Install Agent Hooks…** from the command palette, or click **Agent hooks give exact status…** at the bottom of the agent list. The Agent Integration sheet opens with the list of agents on the left (each showing a live status dot and a **detected** badge when its CLI is found on `PATH`) and the **Hooks | MCP Server** switcher and preview on the right.
+1. Run **Install Agent Hooks…** from the command palette, or click **Agent hooks…** at the bottom of the Agents menu. The Agent Integration sheet opens with the list of agents on the left (each showing a live status dot and a **detected** badge when its CLI is found on `PATH`) and the **Hooks | MCP Server** switcher and preview on the right.
 2. Choose **Claude Code**, **Codex**, **opencode**, **Pi**, **Oh My Pi** or **Antigravity** (or **Other** at the bottom for a generic MCP snippet).
 3. For Claude Code, choose **All projects** or **This project only** (only available when the window is in a git repository). The others' are for all projects.
 4. Check the status line ("Installed", "Out of date", or "Not installed", and the file that will change) and the preview of the change: added lines are marked `+`, removed lines `-`.
@@ -506,7 +541,7 @@ The task tools (`list_tasks` to `archive_task` below) work in the agent's own re
 | `open_workspace`, `close_workspace` | Opens a folder as a workspace in the sidebar, without switching the window to it unless the agent asks; closes one, by folder or name. See [Workspaces and terminals agents open](#workspaces-and-terminals-agents-open).                             | `impulse workspaces open`, `close`    |
 | `open_terminal`, `close_terminal`   | Opens a terminal in the agent's workspace, as a tab or a split beside it, for a dev server or watcher you can see, with the command typed for you to run; closes one it opened.                                                                       | `impulse tab`, `impulse split`        |
 | `get_editor_context`                | The file you're looking at in the workspace's editor (or looked at last), its cursor and your selection, and the other open files.                                                                                                                    | `impulse editor`                      |
-| `set_status`, `notify`              | For agents without Impulse's hooks: their state in the tab and agent list, and a notification. Where hooks report the agent's state, `set_status` changes nothing.                                                                                    | `impulse status`, `impulse notify`    |
+| `set_status`, `notify`              | For agents without Impulse's hooks: their state in the tab and the Agents menu, and a notification. Where hooks report the agent's state, `set_status` changes nothing.                                                                                    | `impulse status`, `impulse notify`    |
 | `create_checkpoint`, `list_turns`   | A snapshot of the repository, and the agent's recorded turns with their checkpoint refs. Restoring stays in Impulse.                                                                                                                                  | `impulse checkpoint`, `impulse turns` |
 
 The tools that start or change something (`create_task`, `finish_task`, `archive_task`, `send_to_task`, `resolve_review_comment`, `create_checkpoint`, `open_workspace`, `close_workspace`, `open_terminal`, `close_terminal`), the two that read other terminals' output (`list_command_blocks`, `get_block_output`) and `get_editor_context`, only work when the server runs in the pane's own process tree, like `impulse split`; inside tmux the agent gets the rest. Tools that wait report progress every 15 seconds, and stop waiting when the agent cancels them.
@@ -597,7 +632,7 @@ impulse tasks reply fix-elevation
 
 ### Asking first
 
-A message makes another agent act, and run commands, so Impulse asks you first unless you opt in. By default (`agent_request_prompts = "inbox"`), requests queue in the **Agents** inbox with a non-blocking top-right toast instead of popping a modal dialog mid-keystroke; multiple concurrent messages queue cleanly, and you can 1-click **Send**, **Decline**, or click **Review…** to read the full message and optionally check **Allow further messages from … to … until Impulse quits** (valid until quit, or until that agent exits or starts a new session). Setting `agent_request_prompts` to `modal` shows immediate confirmation dialogs one at a time as before. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
+A message makes another agent act, and run commands, so Impulse asks you first unless you opt in. By default (`agent_request_prompts = "inbox"`), requests queue under **Needs You** in the [Agents menu](#the-agents-menu) with a non-blocking top-right toast (none if you're already looking at the request there) instead of popping a modal dialog mid-keystroke; multiple concurrent messages queue cleanly, and you can 1-click **Send**, **Decline**, or click **Review…** to read the full message and optionally check **Allow further messages from … to … until Impulse quits** (valid until quit, or until that agent exits or starts a new session). Setting `agent_request_prompts` to `modal` shows immediate confirmation dialogs one at a time as before. Settings ▸ Terminal ▸ Agents ▸ **When an agent sends another agent a message** (`agent_task_messages`):
 
 | Value              | What happens                                                                                                                                                                                              |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -626,7 +661,7 @@ A Pi started with a first prompt, as New Task starts it with the task's brief, g
 
 Typing is a paste and Return, and only into an agent that's idle or finished: never while it's working or waiting for you (a permission question, which the Return would answer), and never over text you've typed into its prompt and not sent. The Return is added only when the agent itself reported the end of its turn (through Impulse's hooks or `impulse status`); when Impulse only guessed it from silence, the message is pasted for you to send, since a question no hook announced may be open. Then the message waits, and the agent's toolbelt shows **Message waiting · Insert**: send or clear what you typed and it goes in, or click Insert to add it after your text, for you to send. Without hooks, Impulse tells a turn's end only as well as it can tell the agent's state.
 
-Impulse's own notes — [when a task finishes a turn silently, fails, pauses on a permission prompt, reaches Ready to finish, answers a non-blocking message, or is archived](tasks.md#the-agent-hears-when-a-task-is-archived) — arrive the same way. They start with "Note from Impulse", need no reply, and remain visible in [Agent Activity](#agent-activity). Turn automatic hook-driven lifecycle notes off with `agent_task_notifications = "off"`.
+Impulse's own notes — [when a task finishes a turn silently, fails, pauses on a permission prompt, reaches Ready to finish, answers a non-blocking message, or is archived](tasks.md#the-agent-hears-when-a-task-is-archived) — arrive the same way. They start with "Note from Impulse", need no reply, and remain visible in [Agent Activity](#agent-activity) until you [clear](#clear-messages) them. Turn automatic hook-driven lifecycle notes off with `agent_task_notifications = "off"`.
 
 ### The reply
 
@@ -634,7 +669,7 @@ The reply is what the agent says last in the first turn that ends after the mess
 
 While a message to a workspace waits for you, is queued, or is delivered but not answered, `impulse tasks wait` (wait_for_task) counts that workspace as busy.
 
-Messages and replies are kept in memory while Impulse runs: they don't survive quitting it, and only the last 500 finished messages are kept.
+Messages and replies are kept in memory while Impulse runs: they don't survive quitting it, and only the last 500 finished messages are kept. [Clearing them](#clear-messages) only hides them from you.
 
 ### Agents waiting on each other
 

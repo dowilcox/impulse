@@ -13,6 +13,8 @@ in Impulse:
    (`agent_task_messages`), causing repeated permission popups when coordinating
    work across repositories or sending more than 5 messages in a turn.
 
+> **Superseded in part:** the Agents inbox popover and the Agent Activity tab this plan describes are now one thing, the Agents menu and the window-wide view (see `docs/agents.md`).
+
 ---
 
 ## Root-Cause Audit (What Happens Today)

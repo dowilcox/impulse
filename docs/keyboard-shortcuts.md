@@ -352,6 +352,27 @@ See [History](history.md).
 
 The palette command **Send Selection to Agent** has no shortcut. In the terminal, ⇧⌘A sends selected command blocks to an agent (see [Selected command blocks](#selected-command-blocks)).
 
+### Agents menu and Agent Activity
+
+| Key                    | Action                                                                      |
+| ---------------------- | --------------------------------------------------------------------------- |
+| ↑ / ↓ or K / J         | Move the selection                                                          |
+| → or L, Space          | Open a collapsed section, or go into the detail                             |
+| ← or H                 | Leave the detail, or collapse the section                                   |
+| Return                 | Go to the agent's terminal, or review the request                           |
+| A                      | The row's main action: answer, approve, send, land, insert the held message |
+| D                      | Decline the request                                                         |
+| R, M, F                | Review the agent's last turn, message it, finish its task                   |
+| O, P, W                | Show shared files, show problems, open the subagent's worktree              |
+| G                      | Go to the other end of a wait or a message                                  |
+| Y                      | Copy the subagent's report or the message                                   |
+| S                      | All repositories, or only this one                                          |
+| X, Z                   | Clear finished messages, show cleared ones (Agent Activity only)            |
+| Shift+Esc              | Stop answering an agent and go back to the list                             |
+| Esc                    | Leave the detail, then close                                                |
+
+See [Agent Activity](agents.md#agent-activity).
+
 ### Composer
 
 In the composer (⌘I):

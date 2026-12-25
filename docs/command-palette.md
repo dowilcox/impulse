@@ -77,7 +77,7 @@ In a git repository the list is what git knows about: tracked files plus untrack
 
 ## Commands (`>`)
 
-`>` lists Impulse's commands: most of what's in the menus, and more that isn't, such as **Agent Activity**, **Install Web LSP Servers**, **Trust This Folder…**, **Toggle Quick Terminal** and **Import Shell History**.
+`>` lists Impulse's commands: most of what's in the menus, and more that isn't, such as **Agent Activity** (which opens [the full view of your agents](agents.md#agent-activity), or closes it), **Install Web LSP Servers**, **Trust This Folder…**, **Toggle Quick Terminal** and **Import Shell History**.
 
 - Each row shows the command's icon, its title, its category (Git, Editor, Panes, Workspaces…) and its shortcut, if it has one. Shortcuts you've changed in Keyboard Shortcuts show as you set them.
 - Before you type, the commands you ran most recently come first, then the rest in alphabetical order.
