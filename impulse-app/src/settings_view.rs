@@ -138,6 +138,48 @@ impl ThemeFilter {
     }
 }
 
+/// Which slot in Follow System mode the Appearance swatch grid edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceSlot {
+    Dark,
+    Light,
+}
+
+impl AppearanceSlot {
+    fn for_system(system_is_light: bool) -> Self {
+        if system_is_light {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+}
+
+/// Apply a swatch choice from the Appearance Studio:
+/// - In `system` mode, assigns the theme to the selected `Dark`/`Light` slot.
+/// - In `manual` mode, sets `color_scheme` and remembers the theme in the
+///   matching polarity slot so `Toggle Light/Dark Theme` recalls it.
+fn assign_studio_theme(
+    settings: &mut Settings,
+    slot: AppearanceSlot,
+    chosen_id: String,
+    chosen_is_light: bool,
+) {
+    if settings.appearance_mode == "system" {
+        match slot {
+            AppearanceSlot::Dark => settings.dark_color_scheme = chosen_id,
+            AppearanceSlot::Light => settings.light_color_scheme = chosen_id,
+        }
+    } else {
+        settings.color_scheme = chosen_id.clone();
+        if chosen_is_light {
+            settings.light_color_scheme = chosen_id;
+        } else {
+            settings.dark_color_scheme = chosen_id;
+        }
+    }
+}
+
 /// Cached resolved theme shown in the Appearance tab.
 #[derive(Clone, Debug)]
 struct ThemeEntry {
@@ -161,10 +203,12 @@ pub struct SettingsView {
     /// What the last install said, and whether it failed.
     install_message: Option<(String, bool)>,
     /// Appearance tab state: cached themes, active theme snapshot, filter
-    /// segment, search input, and hover preview.
+    /// segment, search input, hover preview, and Follow System slot selection.
     themes: Vec<ThemeEntry>,
     active_theme: ResolvedTheme,
     last_color_scheme: String,
+    last_appearance_mode: String,
+    selected_slot: AppearanceSlot,
     theme_filter: ThemeFilter,
     theme_search: Entity<InputState>,
     hovered_theme: Option<String>,
@@ -204,7 +248,11 @@ impl SettingsView {
                             filter_themes(&view.themes, view.theme_filter, &query).first()
                         {
                             let id = first.id.clone();
-                            SettingsStore::update(cx, |s| s.color_scheme = id);
+                            let is_light = first.resolved.is_light;
+                            let slot = view.selected_slot;
+                            SettingsStore::update(cx, |s| {
+                                assign_studio_theme(s, slot, id, is_light);
+                            });
                         }
                     }
                     _ => {}
@@ -214,6 +262,19 @@ impl SettingsView {
                 view.sync(window, cx);
                 cx.notify();
             }),
+            cx.observe_global_in::<crate::display_options::SystemAppearance>(
+                window,
+                |view, window, cx| {
+                    view.sync(window, cx);
+                    cx.notify();
+                },
+            ),
+            cx.observe_global_in::<crate::theme_watch::ThemeGeneration>(
+                window,
+                |view, window, cx| {
+                    view.reload_themes(window, cx);
+                },
+            ),
         ];
         let settings = SettingsStore::get(cx).clone();
         let items = catalog();
@@ -290,7 +351,10 @@ impl SettingsView {
             fields.insert(key, field);
         }
         let themes = load_theme_entries();
-        let last_color_scheme = settings.color_scheme.clone();
+        let system_is_light = crate::display_options::system_is_light(cx);
+        let last_color_scheme = settings.effective_color_scheme(system_is_light).to_string();
+        let last_appearance_mode = settings.appearance_mode.clone();
+        let selected_slot = AppearanceSlot::for_system(system_is_light);
         let active_theme = impulse_kit::theme::get_theme(&last_color_scheme);
         let mut view = SettingsView {
             palette,
@@ -308,6 +372,8 @@ impl SettingsView {
             themes,
             active_theme,
             last_color_scheme,
+            last_appearance_mode,
+            selected_slot,
             theme_filter: ThemeFilter::All,
             theme_search,
             hovered_theme: None,
@@ -396,8 +462,16 @@ impl SettingsView {
         }
         self.sync_commands(&settings.commands_on_save, window, cx);
         self.sync_file_types(&settings.file_type_overrides, window, cx);
-        if settings.color_scheme != self.last_color_scheme {
-            self.last_color_scheme = settings.color_scheme.clone();
+        let system_is_light = crate::display_options::system_is_light(cx);
+        if settings.appearance_mode != self.last_appearance_mode {
+            self.last_appearance_mode = settings.appearance_mode.clone();
+            if settings.appearance_mode == "system" {
+                self.selected_slot = AppearanceSlot::for_system(system_is_light);
+            }
+        }
+        let effective = settings.effective_color_scheme(system_is_light);
+        if effective != self.last_color_scheme {
+            self.last_color_scheme = effective.to_string();
             self.active_theme = impulse_kit::theme::get_theme(&self.last_color_scheme);
             if !self.themes.iter().any(|t| t.id == self.active_theme.id) {
                 self.themes = load_theme_entries();
@@ -405,33 +479,53 @@ impl SettingsView {
         }
     }
 
+    /// Look up a cached theme entry by id or alias without touching disk.
+    fn cached_theme(&self, id: &str) -> Option<&ThemeEntry> {
+        let normalized = impulse_kit::theme::normalize_theme_id(id);
+        self.themes.iter().find(|t| t.id == normalized)
+    }
+
+    /// Resolve a theme from the in-memory cache (`self.themes`), falling back
+    /// to cached Nord or `self.active_theme` with zero disk I/O during render.
+    fn resolve_cached(&self, id: &str) -> &ResolvedTheme {
+        self.cached_theme(id)
+            .or_else(|| self.cached_theme("nord"))
+            .map(|e| &e.resolved)
+            .unwrap_or(&self.active_theme)
+    }
+
     /// Reload built-in and user themes from disk, refreshing the cached list,
-    /// active theme snapshot, and the `color_scheme` dropdown choices.
+    /// active theme snapshot, and every theme dropdown's choices.
     fn reload_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.themes = load_theme_entries();
-        self.last_color_scheme = SettingsStore::get(cx).color_scheme.clone();
+        let system_is_light = crate::display_options::system_is_light(cx);
+        self.last_color_scheme = SettingsStore::get(cx)
+            .effective_color_scheme(system_is_light)
+            .to_string();
         self.active_theme = impulse_kit::theme::get_theme(&self.last_color_scheme);
         self.hovered_theme = None;
         if self.theme_filter == ThemeFilter::Custom && !self.themes.iter().any(|t| t.is_custom) {
             self.theme_filter = ThemeFilter::All;
         }
-        if let (Some(item), Some(Field::Choice(state))) = (
-            self.items.iter().find(|i| i.key == "color_scheme"),
-            self.fields.get("color_scheme"),
-        ) {
-            let current = field_text(item, SettingsStore::get(cx));
-            let (choices, selected) = choices_for(item, &current, cx);
-            state.update(cx, |state, cx| {
-                state.set_items(SearchableVec::new(choices), window, cx);
-                state.set_selected_value(&selected, window, cx);
-            });
+        for item in &self.items {
+            if !matches!(item.control, Control::Theme) {
+                continue;
+            }
+            if let Some(Field::Choice(state)) = self.fields.get(item.key) {
+                let current = field_text(item, SettingsStore::get(cx));
+                let (choices, selected) = choices_for(item, &current, cx);
+                state.update(cx, |state, cx| {
+                    state.set_items(SearchableVec::new(choices), window, cx);
+                    state.set_selected_value(&selected, window, cx);
+                });
+            }
         }
         cx.notify();
     }
 
     /// Create the user themes folder if needed and open it in the file manager.
     fn open_themes_folder(&self, cx: &mut App) {
-        if let Some(dir) = user_themes_dir() {
+        if let Some(dir) = impulse_kit::theme::user_themes_dir() {
             let _ = std::fs::create_dir_all(&dir);
             cx.open_with_system(&dir);
         }
@@ -1247,7 +1341,13 @@ impl SettingsView {
                     .get(key)
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default();
-                let title = choice_title(item, &current);
+                let title = if matches!(control, Control::Theme) {
+                    self.cached_theme(&current)
+                        .map(|e| e.resolved.name.clone())
+                        .unwrap_or_else(|| current.clone())
+                } else {
+                    choice_title(item, &current)
+                };
                 let run = gpui_kit::TextRun {
                     len: title.len(),
                     font: gpui_kit::font(crate::workbench::UI_FONT),
@@ -1261,11 +1361,12 @@ impl SettingsView {
                     .shape_line(title.into(), px(13.), &[run], None)
                     .width;
                 if matches!(control, Control::Theme) {
+                    let resolved = self.resolve_cached(&current);
                     return div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(swatch_chip(&self.active_theme))
+                        .child(swatch_chip(resolved))
                         .child(
                             popup_frame(p).w(width + px(40.)).max_w(px(180.)).child(
                                 popup(state)
@@ -1275,7 +1376,7 @@ impl SettingsView {
                         )
                         .child(
                             chrome_button(
-                                "browse-themes-from-search",
+                                named("browse-themes-from-search", key),
                                 "Browse\u{2026}",
                                 Some("palette"),
                                 ButtonKind::Secondary,
@@ -1310,8 +1411,9 @@ impl SettingsView {
         }
     }
 
-    /// Appearance page: live syntax-highlighted specimen preview card, ANSI
-    /// terminal & diff strip, filterable swatch pill grid, and user-theme tools.
+    /// Appearance page: appearance mode selector, live syntax-highlighted
+    /// specimen preview card, ANSI terminal & diff strip, filterable swatch
+    /// pill grid, and user-theme tools.
     fn appearance(
         &self,
         mut page: gpui_kit::Div,
@@ -1319,26 +1421,42 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let p = &self.palette;
-        let active_id = self.active_theme.id.as_str();
-        let default_theme = Settings::default().color_scheme;
-        let is_modified = active_id != default_theme || self.last_color_scheme != default_theme;
+        let settings = SettingsStore::get(cx).clone();
+        let defaults = Settings::default();
+        let system_is_light = crate::display_options::system_is_light(cx);
+        let is_system_mode = settings.appearance_mode == "system";
+        let is_modified = settings.appearance_mode != defaults.appearance_mode
+            || settings.color_scheme != defaults.color_scheme
+            || settings.dark_color_scheme != defaults.dark_color_scheme
+            || settings.light_color_scheme != defaults.light_color_scheme;
 
-        let active_entry = self.themes.iter().find(|t| t.id == active_id);
+        let target_setting = if is_system_mode {
+            match self.selected_slot {
+                AppearanceSlot::Dark => settings.dark_color_scheme.as_str(),
+                AppearanceSlot::Light => settings.light_color_scheme.as_str(),
+            }
+        } else {
+            settings.color_scheme.as_str()
+        };
+        let target_entry = self.cached_theme(target_setting);
+        let target_resolved = self.resolve_cached(target_setting);
+        let target_id = target_resolved.id.as_str();
+
         let hovered_entry = self
             .hovered_theme
             .as_deref()
             .and_then(|id| self.themes.iter().find(|t| t.id == id));
-        let is_hover_preview = hovered_entry.is_some_and(|h| h.id != active_id);
+        let is_hover_preview = hovered_entry.is_some_and(|h| h.id != target_id);
 
-        let (specimen_theme, specimen_custom) = match hovered_entry.or(active_entry) {
+        let (specimen_theme, specimen_custom) = match hovered_entry.or(target_entry) {
             Some(entry) => (&entry.resolved, entry.is_custom),
-            None => (&self.active_theme, false),
+            None => (target_resolved, false),
         };
 
         let has_custom = self.themes.iter().any(|t| t.is_custom);
         let query = self.theme_search.read(cx).value().to_string();
         let filtered = filter_themes(&self.themes, self.theme_filter, &query);
-        let folder_tip = user_themes_dir()
+        let folder_tip = impulse_kit::theme::user_themes_dir()
             .map(|d| format!("Open {}", abbreviate_home(&d.to_string_lossy())))
             .unwrap_or_else(|| "Open user themes folder".into());
 
@@ -1366,11 +1484,21 @@ impl SettingsView {
                 )
                 .when(is_modified, |d| {
                     d.child(
-                        icon_button("reset-theme", "rotate-ccw", "Reset to default theme", p)
-                            .on_click(move |_, _, cx| {
-                                let default = Settings::default().color_scheme;
-                                SettingsStore::update(cx, |s| s.color_scheme = default);
-                            }),
+                        icon_button(
+                            "reset-theme",
+                            "rotate-ccw",
+                            "Reset appearance settings to defaults",
+                            p,
+                        )
+                        .on_click(move |_, _, cx| {
+                            let d = Settings::default();
+                            SettingsStore::update(cx, |s| {
+                                s.appearance_mode = d.appearance_mode;
+                                s.color_scheme = d.color_scheme;
+                                s.dark_color_scheme = d.dark_color_scheme;
+                                s.light_color_scheme = d.light_color_scheme;
+                            });
+                        }),
                     )
                 })
                 .child(
@@ -1407,12 +1535,199 @@ impl SettingsView {
                                 false,
                                 p,
                             )
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.reload_themes(window, cx)),
-                            ),
+                            .on_click(|_, _, cx| {
+                                crate::theme_watch::bump(cx);
+                            }),
                         ),
                 ),
         );
+
+        // Appearance mode control (Manual | Follow System) + target slot cards.
+        let mode_group = segmented(p)
+            .child(
+                segment("appearance-mode-manual", "Manual", !is_system_mode, p)
+                    .cursor_pointer()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Manual appearance mode")
+                    .aria_selected(!is_system_mode)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.hovered_theme = None;
+                        SettingsStore::update(cx, |s| s.appearance_mode = "manual".into());
+                    })),
+            )
+            .child(
+                segment("appearance-mode-system", "Follow System", is_system_mode, p)
+                    .cursor_pointer()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Follow System appearance mode")
+                    .aria_selected(is_system_mode)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.hovered_theme = None;
+                        view.selected_slot =
+                            AppearanceSlot::for_system(crate::display_options::system_is_light(cx));
+                        SettingsStore::update(cx, |s| s.appearance_mode = "system".into());
+                    })),
+            );
+
+        let system_indicator = if system_is_light {
+            "System: Light"
+        } else {
+            "System: Dark"
+        };
+
+        let mut mode_section = div().flex().flex_col().gap(px(10.)).pb(px(14.)).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(p.text_secondary))
+                        .child("Appearance Mode"),
+                )
+                .child(mode_group)
+                .when(is_system_mode, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(hsla(p.hairline_strong))
+                            .bg(hsla(p.raised))
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_secondary))
+                            .child(system_indicator),
+                    )
+                }),
+        );
+
+        if is_system_mode {
+            let dark_theme = self.resolve_cached(&settings.dark_color_scheme);
+            let light_theme = self.resolve_cached(&settings.light_color_scheme);
+            let slot_card = |id: &'static str,
+                             label: &'static str,
+                             slot: AppearanceSlot,
+                             resolved: &ResolvedTheme,
+                             is_os_active: bool| {
+                let selected = self.selected_slot == slot;
+                let aria = if is_os_active {
+                    format!("{label}: {} (currently active)", resolved.name)
+                } else {
+                    format!("{label}: {}", resolved.name)
+                };
+                div()
+                    .id(id)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(aria)
+                    .aria_selected(selected)
+                    .flex()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.border_color(hsla(p.accent))
+                            .bg(hsla(p.selection))
+                            .shadow(vec![BoxShadow {
+                                color: hsla(p.accent.opacity(0.18)),
+                                offset: gpui_kit::point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(2.),
+                                inset: false,
+                            }])
+                    })
+                    .when(!selected, |d| {
+                        d.border_color(hsla(p.hairline_strong))
+                            .bg(hsla(p.raised))
+                            .hover(|s| s.border_color(hsla(p.text_tertiary)).bg(hsla(p.hover)))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.selected_slot = slot;
+                        view.hovered_theme = None;
+                        cx.notify();
+                    }))
+                    .child(swatch_chip(resolved))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(hsla(p.text_secondary))
+                                            .child(label),
+                                    )
+                                    .when(is_os_active, |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(hsla(p.accent.opacity(0.18)))
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(hsla(p.accent))
+                                                .child("Active"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(hsla(p.text))
+                                    .truncate()
+                                    .child(resolved.name.clone()),
+                            ),
+                    )
+            };
+
+            mode_section = mode_section.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(slot_card(
+                        "appearance-slot-dark",
+                        "Dark Theme",
+                        AppearanceSlot::Dark,
+                        dark_theme,
+                        !system_is_light,
+                    ))
+                    .child(slot_card(
+                        "appearance-slot-light",
+                        "Light Theme",
+                        AppearanceSlot::Light,
+                        light_theme,
+                        system_is_light,
+                    )),
+            );
+        }
+
+        page = page.child(mode_section);
 
         // Top live syntax specimen preview card.
         page = page.child(self.specimen_card(specimen_theme, specimen_custom, is_hover_preview));
@@ -1500,7 +1815,8 @@ impl SettingsView {
                 let pill_id: SharedString = format!("theme-pill-{}", entry.id).into();
                 let hover_id = id.clone();
                 let click_id = id.clone();
-                let active = entry.id == active_id;
+                let click_is_light = entry.resolved.is_light;
+                let active = entry.id == target_id;
                 let variant = if entry.resolved.is_light {
                     "light"
                 } else {
@@ -1555,7 +1871,10 @@ impl SettingsView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.hovered_theme = None;
                         let chosen = click_id.clone();
-                        SettingsStore::update(cx, |s| s.color_scheme = chosen);
+                        let slot = view.selected_slot;
+                        SettingsStore::update(cx, |s| {
+                            assign_studio_theme(s, slot, chosen, click_is_light);
+                        });
                     }))
                     .child(swatch_chip(&entry.resolved))
                     .child(
@@ -1584,12 +1903,21 @@ impl SettingsView {
             page = page.child(grid);
         }
 
-        // Render any other catalog settings in Appearance (excluding `color_scheme`,
-        // which is represented by the gallery above).
+        // Render any other catalog settings in Appearance (excluding the keys
+        // represented by the Appearance Studio above).
         let extra: Vec<&SettingItem> = self
             .items
             .iter()
-            .filter(|i| i.category == Category::Appearance && i.key != "color_scheme")
+            .filter(|i| {
+                i.category == Category::Appearance
+                    && !matches!(
+                        i.key,
+                        "color_scheme"
+                            | "appearance_mode"
+                            | "dark_color_scheme"
+                            | "light_color_scheme"
+                    )
+            })
             .collect();
         if !extra.is_empty() {
             let mut last_section = String::new();
@@ -2403,25 +2731,6 @@ fn swatch_chip(theme: &ResolvedTheme) -> impl IntoElement {
         )
 }
 
-/// Directory where user-installed `.toml` themes live (mirrors
-/// `impulse_kit::theme::user_themes_dir`).
-fn user_themes_dir() -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let home = crate::workspace::home();
-        (!home.as_os_str().is_empty())
-            .then(|| home.join("Library/Application Support/impulse/themes"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(xdg).join("impulse/themes"));
-        }
-        let home = crate::workspace::home();
-        (!home.as_os_str().is_empty()).then(|| home.join(".config/impulse/themes"))
-    }
-}
-
 /// Load all built-in and user themes with a single directory scan.
 pub(crate) fn load_all_themes() -> Vec<(String, ResolvedTheme, bool)> {
     let user_themes: HashMap<String, PathBuf> = impulse_kit::theme::discover_user_themes()
@@ -3103,5 +3412,36 @@ mod tests {
                 resolved.id
             );
         }
+    }
+
+    #[test]
+    fn studio_theme_assignment_updates_manual_and_system_slots() {
+        let mut s = Settings::default();
+        // Manual mode sets color_scheme and remembers matching polarity slot.
+        assign_studio_theme(&mut s, AppearanceSlot::Dark, "dracula".into(), false);
+        assert_eq!(s.color_scheme, "dracula");
+        assert_eq!(s.dark_color_scheme, "dracula");
+        assert_eq!(s.light_color_scheme, "harbor");
+
+        assign_studio_theme(&mut s, AppearanceSlot::Dark, "github-light".into(), true);
+        assert_eq!(s.color_scheme, "github-light");
+        assert_eq!(s.light_color_scheme, "github-light");
+        assert_eq!(s.dark_color_scheme, "dracula");
+
+        // Follow System mode edits only the selected target slot.
+        s.appearance_mode = "system".into();
+        assign_studio_theme(&mut s, AppearanceSlot::Dark, "tokyo-night".into(), false);
+        assert_eq!(s.dark_color_scheme, "tokyo-night");
+        assert_eq!(s.light_color_scheme, "github-light");
+        assert_eq!(s.color_scheme, "github-light");
+
+        assign_studio_theme(
+            &mut s,
+            AppearanceSlot::Light,
+            "catppuccin-latte".into(),
+            true,
+        );
+        assert_eq!(s.light_color_scheme, "catppuccin-latte");
+        assert_eq!(s.dark_color_scheme, "tokyo-night");
     }
 }

@@ -96,6 +96,9 @@ pub struct TerminalColors {
     pub cursor: RgbColor,
     /// 16-color ANSI palette (indices 0-15).
     pub palette: [RgbColor; 16],
+    /// Explicit light/dark polarity. When `None`, derived from `background`.
+    #[serde(default)]
+    pub is_light: Option<bool>,
 }
 
 fn default_cursor() -> RgbColor {
@@ -126,7 +129,23 @@ impl Default for TerminalColors {
                 RgbColor::new(41, 184, 219),
                 RgbColor::new(229, 229, 229),
             ],
+            is_light: None,
         }
+    }
+}
+
+impl TerminalColors {
+    /// Whether this palette is light-mode. Returns the explicit `is_light`
+    /// setting if present, otherwise computes perceptual luminance from
+    /// `background`.
+    pub fn is_light(&self) -> bool {
+        if let Some(is_light) = self.is_light {
+            return is_light;
+        }
+        let r = f32::from(self.background.r) / 255.0;
+        let g = f32::from(self.background.g) / 255.0;
+        let b = f32::from(self.background.b) / 255.0;
+        0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
     }
 }
 
@@ -224,5 +243,31 @@ mod tests {
                 args.iter().map(|arg| arg.to_string()).collect()
             ))
         );
+    }
+
+    #[test]
+    fn terminal_colors_is_light_uses_explicit_flag_or_background_luminance() {
+        let dark = TerminalColors::default();
+        assert_eq!(dark.is_light, None);
+        assert!(!dark.is_light());
+
+        let light = TerminalColors {
+            background: RgbColor::new(245, 245, 245),
+            ..TerminalColors::default()
+        };
+        assert!(light.is_light());
+
+        let forced_light = TerminalColors {
+            is_light: Some(true),
+            ..TerminalColors::default()
+        };
+        assert!(forced_light.is_light());
+
+        let forced_dark = TerminalColors {
+            background: RgbColor::new(250, 250, 250),
+            is_light: Some(false),
+            ..TerminalColors::default()
+        };
+        assert!(!forced_dark.is_light());
     }
 }

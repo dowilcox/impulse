@@ -312,7 +312,10 @@ impl TaskSheet {
         let title =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Fix the flaky login test"));
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("base branch"));
-        let theme = impulse_kit::theme::get_theme(&SettingsStore::get(cx).color_scheme);
+        let settings = SettingsStore::get(cx);
+        let theme = impulse_kit::theme::get_theme(
+            settings.effective_color_scheme(crate::display_options::system_is_light(cx)),
+        );
         let brief = cx.new(|cx| {
             let mut editor = CommandEditor::new(false, &theme, cx);
             editor.shell_syntax = false;

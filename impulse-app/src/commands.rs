@@ -485,6 +485,13 @@ const WORKBENCH: &[(&str, &str, &str, &[&str], &str)] = &[
         "palette",
     ),
     (
+        "toggle_light_dark",
+        "Toggle Light/Dark Theme",
+        "Appearance",
+        &["theme", "light", "dark", "appearance", "mode", "toggle"],
+        "palette",
+    ),
+    (
         "terminal_hints",
         "Show Hints",
         "Terminal",
@@ -1030,6 +1037,23 @@ mod tests {
             assert!(
                 cmd.keywords.iter().any(|k| k == kw),
                 "select_theme missing keyword '{kw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_includes_toggle_light_dark_command() {
+        let items = catalog(&Settings::default());
+        let cmd = items
+            .iter()
+            .find(|c| c.id == "toggle_light_dark")
+            .expect("toggle_light_dark command must be in catalog");
+        assert_eq!(cmd.title, "Toggle Light/Dark Theme");
+        assert_eq!(cmd.category, "Appearance");
+        for kw in ["theme", "light", "dark", "appearance", "mode", "toggle"] {
+            assert!(
+                cmd.keywords.iter().any(|k| k == kw),
+                "toggle_light_dark missing keyword '{kw}'"
             );
         }
     }

@@ -87,6 +87,14 @@ pub enum OscEvent {
     /// attributes). Reported only with a skip over the sequence, so the
     /// parser doesn't answer it too.
     DeviceAttributes,
+    /// CSI ? 2031 h or l: dark/light color-scheme change reporting enabled
+    /// (`true`) or disabled (`false`).
+    ColorSchemeReporting(bool),
+    /// CSI ? 996 n: DSR query for the current dark/light color scheme.
+    ColorSchemeQuery,
+    /// CSI ? 2031 $ p: DECRQM query for Mode 2031. Reported only with a skip
+    /// over the sequence, so the parser doesn't answer it too.
+    DecrqmColorScheme,
 }
 
 /// OSC event with byte offsets in the most recently scanned chunk.
@@ -161,12 +169,14 @@ pub struct OscScanner {
     osc_start_offset: Option<usize>,
     csi_start_offset: Option<usize>,
     /// The CSI sequence so far: its parameters, the one being read, its
-    /// private marker (`?`), and whether it has intermediates or anything
-    /// else that makes it none of the sequences watched for.
+    /// private marker (`?`), its single intermediate byte (e.g. `$` for
+    /// DECRQM), and whether anything else makes it none of the sequences
+    /// watched for.
     csi_params: [u16; MAX_CSI_PARAMS],
     csi_count: usize,
     csi_current: u16,
     csi_private: u8,
+    csi_intermediate: u8,
     csi_started: bool,
     csi_ignore: bool,
     /// The graphics command being collected, from its `G`.
@@ -212,6 +222,7 @@ impl OscScanner {
             csi_count: 0,
             csi_current: 0,
             csi_private: 0,
+            csi_intermediate: 0,
             csi_started: false,
             csi_ignore: false,
             apc: Vec::new(),
@@ -373,6 +384,7 @@ impl OscScanner {
                 self.csi_count = 0;
                 self.csi_current = 0;
                 self.csi_private = 0;
+                self.csi_intermediate = 0;
                 self.csi_started = false;
                 self.csi_ignore = false;
                 self.csi_start_offset = self.escape_start_offset.take();
@@ -425,20 +437,35 @@ impl OscScanner {
                 self.escape_start_offset = Some(offset);
                 self.csi_start_offset = None;
             }
-            0x20..=0x2F | b':' => self.csi_ignore = true,
+            0x20..=0x2F => {
+                if self.csi_intermediate == 0 {
+                    self.csi_intermediate = b;
+                } else {
+                    self.csi_ignore = true;
+                }
+            }
+            b':' => self.csi_ignore = true,
             b'0'..=b'9' => {
-                self.csi_started = true;
-                self.csi_current = self
-                    .csi_current
-                    .saturating_mul(10)
-                    .saturating_add(u16::from(b - b'0'));
+                if self.csi_intermediate != 0 {
+                    self.csi_ignore = true;
+                } else {
+                    self.csi_started = true;
+                    self.csi_current = self
+                        .csi_current
+                        .saturating_mul(10)
+                        .saturating_add(u16::from(b - b'0'));
+                }
             }
             b';' => {
-                self.csi_started = true;
-                self.csi_param_done();
+                if self.csi_intermediate != 0 {
+                    self.csi_ignore = true;
+                } else {
+                    self.csi_started = true;
+                    self.csi_param_done();
+                }
             }
             0x3C..=0x3F => {
-                if !self.csi_started && self.csi_private == 0 {
+                if !self.csi_started && self.csi_private == 0 && self.csi_intermediate == 0 {
                     self.csi_private = b;
                 } else {
                     self.csi_ignore = true;
@@ -448,23 +475,7 @@ impl OscScanner {
                 self.csi_param_done();
                 self.state = State::Normal;
                 let start = self.csi_start_offset.take();
-                match self.csi_event(b) {
-                    // Answered instead of alacritty, which then mustn't see
-                    // it; one begun in an earlier read it has partly seen,
-                    // so it answers that one.
-                    Some(OscEvent::DeviceAttributes) => {
-                        if let Some(start) = start {
-                            self.skips.push(OscSkip {
-                                start,
-                                end: offset + 1,
-                                abort: false,
-                            });
-                            self.emit(OscEvent::DeviceAttributes, Some(start), offset + 1);
-                        }
-                    }
-                    Some(event) => self.emit(event, start, offset + 1),
-                    None => {}
-                }
+                self.dispatch_csi(b, start, offset + 1);
             }
             // C0 controls run; DEL and bytes past ASCII are ignored.
             _ => {}
@@ -479,21 +490,61 @@ impl OscScanner {
         self.csi_current = 0;
     }
 
-    /// The event a finished CSI sequence with final byte `b` makes, if any.
-    fn csi_event(&self, b: u8) -> Option<OscEvent> {
+    /// Emit any events for a finished CSI sequence with final byte `b`.
+    fn dispatch_csi(&mut self, b: u8, start: Option<usize>, end: usize) {
         if self.csi_ignore {
-            return None;
+            return;
         }
-        let params = &self.csi_params[..self.csi_count];
+        let all_params = self.csi_params;
+        let params = &all_params[..self.csi_count];
         let first = params.first().copied().unwrap_or(0);
-        match (self.csi_private, b) {
-            (0, b'J') if first == 2 || first == 3 => Some(OscEvent::EraseDisplay(first)),
-            (b'?', b'h' | b'l') if params.iter().any(|p| matches!(p, 47 | 1047 | 1049)) => {
-                Some(OscEvent::AltScreen(b == b'h'))
+        match (self.csi_private, self.csi_intermediate, b) {
+            (0, 0, b'J') if first == 2 || first == 3 => {
+                self.emit(OscEvent::EraseDisplay(first), start, end);
             }
-            (0, b't') if first == 16 => Some(OscEvent::CellSizeRequest),
-            (0, b'c') if first == 0 && params.len() <= 1 => Some(OscEvent::DeviceAttributes),
-            _ => None,
+            (b'?', 0, b'h' | b'l') => {
+                let enable = b == b'h';
+                if params.iter().any(|p| matches!(p, 47 | 1047 | 1049)) {
+                    self.emit(OscEvent::AltScreen(enable), start, end);
+                }
+                if params.contains(&2031) {
+                    self.emit(OscEvent::ColorSchemeReporting(enable), start, end);
+                }
+            }
+            (b'?', 0, b'n') if params == [996] => {
+                self.emit(OscEvent::ColorSchemeQuery, start, end);
+            }
+            (b'?', b'$', b'p') if params == [2031] => {
+                // Answered instead of alacritty, which then mustn't see
+                // it (or it would also reply with `CSI ? 2031 ; 0 $ y`); one
+                // begun in an earlier read it has partly seen, so it answers
+                // that one.
+                if let Some(start) = start {
+                    self.skips.push(OscSkip {
+                        start,
+                        end,
+                        abort: false,
+                    });
+                    self.emit(OscEvent::DecrqmColorScheme, Some(start), end);
+                }
+            }
+            (0, 0, b't') if first == 16 => {
+                self.emit(OscEvent::CellSizeRequest, start, end);
+            }
+            (0, 0, b'c') if first == 0 && params.len() <= 1 => {
+                // Answered instead of alacritty, which then mustn't see
+                // it; one begun in an earlier read it has partly seen,
+                // so it answers that one.
+                if let Some(start) = start {
+                    self.skips.push(OscSkip {
+                        start,
+                        end,
+                        abort: false,
+                    });
+                    self.emit(OscEvent::DeviceAttributes, Some(start), end);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1709,5 +1760,50 @@ mod tests {
         scanner.scan(b"c");
         assert!(spans(&mut scanner).is_empty());
         assert!(scanner.drain_skips().is_empty());
+    }
+
+    #[test]
+    fn color_scheme_mode_and_queries() {
+        let mut scanner = OscScanner::new();
+        scanner.scan(
+            b"\x1b[?2031h\x1b[?2031l\x1b[?1049;2031h\x1b[?2031;1049l\x1b[?996n\x1b[996n\x1b[?996;1n\x1b[?996$n\x1b[?2031$h",
+        );
+        assert_eq!(
+            scanner.drain_events(),
+            vec![
+                OscEvent::ColorSchemeReporting(true),
+                OscEvent::ColorSchemeReporting(false),
+                OscEvent::AltScreen(true),
+                OscEvent::ColorSchemeReporting(true),
+                OscEvent::AltScreen(false),
+                OscEvent::ColorSchemeReporting(false),
+                OscEvent::ColorSchemeQuery,
+            ]
+        );
+
+        // DECRQM for Mode 2031 is skipped for the parser; malformed/other forms are ignored.
+        scanner.scan(
+            b"ab\x1b[?2031$pcd\x1b[2031$p\x1b[?1049$p\x1b[?2031$$p\x1b[?2031$1p\x1b[?2031:1$p",
+        );
+        assert_eq!(
+            spans(&mut scanner),
+            vec![(OscEvent::DecrqmColorScheme, Some(2), 11)]
+        );
+        let skips: Vec<_> = scanner
+            .drain_skips()
+            .iter()
+            .map(|s| (s.start, s.end))
+            .collect();
+        assert_eq!(skips, [(2, 11)]);
+
+        // Split across reads: DECRQM is left to the parser (no skip).
+        scanner.scan(b"\x1b[?2031");
+        scanner.scan(b"$p");
+        assert!(spans(&mut scanner).is_empty());
+        assert!(scanner.drain_skips().is_empty());
+
+        // Existing CSI sequences still reject an intermediate byte.
+        scanner.scan(b"\x1b[2$J\x1b[16$t\x1b[$c\x1b[?1049$h");
+        assert!(scanner.drain_events().is_empty());
     }
 }

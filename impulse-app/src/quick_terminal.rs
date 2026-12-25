@@ -244,7 +244,9 @@ impl QuickTerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = SettingsStore::get(cx).clone();
-        let theme = impulse_kit::theme::get_theme(&settings.color_scheme);
+        let system_is_light = crate::display_options::system_is_light(cx);
+        let theme = impulse_kit::theme::get_theme(settings.effective_color_scheme(system_is_light));
+        crate::display_options::sync_window_appearance(window, theme.is_light);
         let palette = ChromePalette::new(&theme, crate::display_options::increase_contrast(cx));
         // The shell exited (exit, Ctrl+D): start a fresh one rather than
         // show a dead terminal.
@@ -312,6 +314,18 @@ impl QuickTerminalView {
                     quick.apply_theme(window, cx);
                 },
             ),
+            cx.observe_global_in::<crate::display_options::SystemAppearance>(
+                window,
+                |quick, window, cx| {
+                    quick.apply_theme(window, cx);
+                },
+            ),
+            cx.observe_global_in::<crate::theme_watch::ThemeGeneration>(
+                window,
+                |quick, window, cx| {
+                    quick.apply_theme(window, cx);
+                },
+            ),
         ];
         QuickTerminalView {
             terminal,
@@ -321,7 +335,9 @@ impl QuickTerminalView {
 
     fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let settings = SettingsStore::get(cx).clone();
-        let theme = impulse_kit::theme::get_theme(&settings.color_scheme);
+        let system_is_light = crate::display_options::system_is_light(cx);
+        let theme = impulse_kit::theme::get_theme(settings.effective_color_scheme(system_is_light));
+        crate::display_options::sync_window_appearance(window, theme.is_light);
         let palette = ChromePalette::new(&theme, crate::display_options::increase_contrast(cx));
         self.terminal
             .update(cx, |t, cx| t.set_theme(theme, palette, window, cx));

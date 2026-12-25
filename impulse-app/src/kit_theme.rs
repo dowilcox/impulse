@@ -592,6 +592,47 @@ mod tests {
     }
 
     #[test]
+    fn applied_theme_key_detects_color_edits_on_same_custom_theme_id() {
+        let mut custom = impulse_kit::theme::builtin_theme("nord").unwrap();
+        custom.id = "my-custom-theme".into();
+        custom.name = "My Custom Theme".into();
+
+        let settings = Settings::default();
+        let palette = ChromePalette::new(&custom, false);
+        let baseline = AppliedThemeKey::new(&custom, &palette, &settings);
+
+        // Unchanged custom theme produces an equal key.
+        assert_eq!(
+            baseline,
+            AppliedThemeKey::new(
+                &custom.clone(),
+                &ChromePalette::new(&custom, false),
+                &settings
+            )
+        );
+
+        // Editing `bg` on the same custom theme ID produces a different key.
+        let mut edited_bg = custom.clone();
+        edited_bg.bg = "#123456".into();
+        let edited_bg_palette = ChromePalette::new(&edited_bg, false);
+        assert_eq!(edited_bg.id, custom.id);
+        assert_ne!(
+            baseline,
+            AppliedThemeKey::new(&edited_bg, &edited_bg_palette, &settings)
+        );
+
+        // Editing `accent` on the same custom theme ID produces a different key.
+        let mut edited_accent = custom.clone();
+        edited_accent.accent = "#ff5500".into();
+        let edited_accent_palette = ChromePalette::new(&edited_accent, false);
+        assert_eq!(edited_accent.id, custom.id);
+        assert_ne!(
+            baseline,
+            AppliedThemeKey::new(&edited_accent, &edited_accent_palette, &settings)
+        );
+    }
+
+    #[test]
     fn build_theme_color_populates_semantic_buttons_and_meets_wcag_aa() {
         for name in impulse_kit::theme::builtin_theme_names() {
             let theme = impulse_kit::theme::builtin_theme(name).unwrap();

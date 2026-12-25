@@ -287,9 +287,12 @@ See [Terminal](terminal.md) for command blocks, the input bar, history and compl
 
 ### Appearance
 
-| Setting | Key            | Values                                              | Default | What it does                                |
-| ------- | -------------- | --------------------------------------------------- | ------- | ------------------------------------------- |
-| Theme   | `color_scheme` | A theme id; see [Built-in themes](#built-in-themes) | `nord`  | Colors for the window, editor and terminal. |
+| Setting         | Key                  | Values                                                                  | Default  | What it does                                                                                                                           |
+| --------------- | -------------------- | ----------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Appearance mode | `appearance_mode`    | `manual`, `system` (Manual, Follow System)                              | `manual` | Use a single theme (`manual`), or switch automatically between your dark and light themes with the operating system (`system`).        |
+| Theme           | `color_scheme`       | A theme id; see [Built-in themes](#built-in-themes)                     | `nord`   | Colors for the window, editor and terminal in `manual` mode.                                                                           |
+| Dark theme      | `dark_color_scheme`  | A theme id; see [Built-in themes](#built-in-themes)                     | `nord`   | Theme used when `appearance_mode` is `system` and the OS is dark, and the dark side of **Toggle Light/Dark Theme**.                    |
+| Light theme     | `light_color_scheme` | A theme id; see [Built-in themes](#built-in-themes)                     | `harbor` | Theme used when `appearance_mode` is `system` and the OS is light, and the light side of **Toggle Light/Dark Theme**.                  |
 
 ### Git
 
@@ -426,12 +429,29 @@ A theme colors the whole window: the window chrome, the editor, the terminal (in
 
 ### Choose a theme
 
+You can switch themes from the **Appearance** studio in Settings, from the Command Palette with live preview, or automatically with your operating system's light/dark appearance.
+
+#### Appearance Studio
+
 1. Open Settings (⌘,) and select **Appearance**.
-2. Choose a theme from the **Theme** menu.
+2. Use the **Appearance Mode** control at the top to choose **Manual** (one active theme) or **Follow System** (automatic switching between a **Dark Theme** and a **Light Theme** based on OS appearance, showing `System: Dark` or `System: Light`).
+3. Hover over any theme pill in the swatch grid to preview its syntax, ANSI terminal palette, and diff colors in the **specimen card** above the grid without changing your active theme.
+4. Filter the grid by **All**, **Dark**, **Light**, or **Custom** (shown when you have user themes installed), or type in the **Filter themes…** box and press Return to apply the first match.
+5. Click a theme pill to apply it. In **Manual** mode, clicking a dark or light theme also remembers it in `dark_color_scheme` or `light_color_scheme` for **Toggle Light/Dark Theme**. In **Follow System** mode, click either the **Dark Theme** or **Light Theme** target card first, then click a pill to assign it to that slot.
 
-The theme applies at once to every window and to the quick terminal. **Reset to default** next to the menu goes back to Nord.
+**Reset appearance settings to defaults** (the circular arrow in the header) resets `appearance_mode`, `color_scheme`, `dark_color_scheme`, and `light_color_scheme` to their defaults. **Open Themes Folder** opens your user themes directory (creating it if needed), and **Reload Themes** rescans it on demand.
 
-You can also set `color_scheme` in `settings.json` to a theme's id. The theme changes as soon as you save the file.
+#### Command Palette (`Select Theme…` and `Toggle Light/Dark Theme`)
+
+- Run **Select Theme…** in the Command Palette (or type `theme:` directly) to browse themes with a **live preview** across the whole window as you move through the list with the arrow keys. Press Return to commit the theme, or Esc to revert to the previous theme. In **Follow System** mode, picking a theme matching the current OS polarity updates that slot (`dark_color_scheme` or `light_color_scheme`) and keeps following the system; picking the opposite polarity switches to **Manual** mode and applies the theme right away so you see what you selected.
+- Run **Toggle Light/Dark Theme** in the Command Palette to flip immediately between `dark_color_scheme` and `light_color_scheme`. If **Follow System** is active, toggling switches `appearance_mode` to `manual` so the flip stays in effect.
+
+#### Automatic OS appearance & terminal color-scheme reporting
+
+- When `appearance_mode` is `"system"`, Impulse tracks your OS light/dark preference live — via macOS system appearance and via XDG Desktop Portal (`org.freedesktop.appearance` `color-scheme`) with GNOME `gsettings` fallback on Linux — and updates every open window and the Quick Terminal automatically. On macOS, each window's `NSWindow.appearance` is also synced to the active theme's light/dark variant so native menus and titlebar chrome match even when you pick a theme opposite to the OS mode.
+- **Terminal Mode 2031 (`CSI ? 997`):** Terminals support DEC private mode `2031` color-scheme reporting, so TUI programs such as Neovim, Helix, and Claude Code can query the current polarity (`CSI ? 996 n` and `DECRQM` `CSI ? 2031 $ p`) and subscribe (`CSI ? 2031 h` / `CSI ? 2031 l`) to receive live `CSI ? 997 ; 1 n` (dark) or `CSI ? 997 ; 2 n` (light) notifications whenever Impulse switches between dark and light themes.
+
+You can also edit `appearance_mode`, `color_scheme`, `dark_color_scheme`, or `light_color_scheme` directly in `settings.json`; changes apply to every window as soon as you save the file.
 
 ### Built-in themes
 
@@ -479,7 +499,7 @@ You can also set `color_scheme` in `settings.json` to a theme's id. The theme ch
 | Flexoki Light        | `flexoki-light`        | light   |
 | Modus Operandi       | `modus-operandi`       | light   |
 
-The menu lists them in this order. A theme's variant also sets the window's light or dark appearance.
+The Appearance studio and `theme:` palette list them in this order. A theme's variant also sets the window's light or dark appearance.
 
 The 13 light themes switch the whole window, chrome included, to a light appearance. Here is Harbor:
 
@@ -491,17 +511,15 @@ In `settings.json`, a few alternate spellings of the ids also work, such as `ros
 
 Themes are TOML files. To add one:
 
-1. Create the folder `~/Library/Application Support/impulse/themes` on macOS, or `~/.config/impulse/themes` on Linux (`$XDG_CONFIG_HOME/impulse/themes` when that's set), if it doesn't exist. (A development build reads the same folder.)
+1. Click **Open Themes Folder** in **Settings › Appearance** (or create `~/Library/Application Support/impulse/themes` on macOS, or `~/.config/impulse/themes` on Linux — `$XDG_CONFIG_HOME/impulse/themes` when set). A development build reads the same folder.
 2. Save a theme file there, for example `campfire.toml`. The file name without `.toml`, in lowercase, is the theme's id: `Campfire.toml` is the theme `campfire`.
-3. In **Settings › Appearance**, choose it from the **Theme** menu. If the Settings tab was already open, close it and open it again so the menu picks up the new file.
+3. Impulse watches the user themes folder automatically: new, edited, or deleted `.toml` files hot-reload live across every open window, the **Appearance** studio, and the Quick Terminal without restarting or switching away and back. (You can also click **Reload Themes** in **Settings › Appearance** to rescan on demand.)
 
-The **Theme** menu lists your theme using the `name` field from the file (falling back to the capitalized id if the file can't be read). Your themes are listed after the built-in ones.
+The **Appearance** studio and `theme:` palette list your theme using the `name` field from the file (falling back to the capitalized id if the file can't be read), marked with a `custom` tag and listed after the built-in ones.
 
 A file with the same id as a built-in theme (for example `nord.toml`) replaces that built-in theme.
 
-Impulse reads the file each time the theme is applied. After editing it, choose another theme and then yours again, or restart Impulse.
-
-If the file can't be parsed (a TOML syntax error, a missing required key or a value of the wrong type), Impulse uses the built-in theme with the same id, or Nord, and a notice at the bottom of the window names the file and the problem, such as "palette.accent is missing or isn't a string" or a syntax error with its line and column. Click **Open File** in the notice to fix it, then choose the theme again. Write every color as a hex value; color names and other formats aren't understood.
+If an edited or newly selected theme file can't be parsed (a TOML syntax error, a missing required key or a value of the wrong type), Impulse falls back to the built-in theme with the same id, or Nord, and shows a toast naming the file and the problem, such as "palette.accent is missing or isn't a string" or a syntax error with its line and column. Click **Open File** in the toast to fix it; as soon as you save the fixed file, Impulse reloads it live. Write every color as a hex value; color names and other formats aren't understood.
 
 A complete theme needs only a name, a variant and ten colors. Everything else is worked out from them:
 
