@@ -20,7 +20,8 @@
 //! - **declined** or **failed**: the user said no, or the agent quit.
 //!
 //! Impulse's own notes ("the task you started is archived",
-//! [`Mailbox::add_note`]) go the same way, and are gone once delivered.
+//! [`Mailbox::add_note`]) go the same way, and stay in [`State::Delivered`]
+//! once delivered (never answered, and pruned with other finished messages).
 //!
 //! Panes are named by any string the app keeps stable for a terminal.
 //!
@@ -807,17 +808,33 @@ pub fn saved_replies_path(common_git_directory: &str) -> String {
     )
 }
 
+/// Read the replies saved in a repository, returning `Ok(None)` when
+/// `replies.json` is missing and `Err` on read, symlink, or parse failure.
+pub(crate) fn load_saved_replies(
+    common_git_directory: &str,
+) -> io::Result<Option<Vec<SavedReply>>> {
+    let common = Path::new(common_git_directory);
+    let data = match safe_fs::read_inside(
+        common,
+        Path::new("impulse/replies.json"),
+        SAVED_REPLIES_LIMIT,
+    ) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let saved: SavedReplies = serde_json::from_slice(&data)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(saved.replies))
+}
+
 /// The replies saved in a repository, oldest first; none when the file is
 /// missing or unreadable.
 pub fn saved_replies(common_git_directory: &str) -> Vec<SavedReply> {
-    safe_fs::read_limited(
-        Path::new(&saved_replies_path(common_git_directory)),
-        SAVED_REPLIES_LIMIT,
-    )
-    .ok()
-    .and_then(|data| serde_json::from_slice::<SavedReplies>(&data).ok())
-    .map(|saved| saved.replies)
-    .unwrap_or_default()
+    load_saved_replies(common_git_directory)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// The last reply the workspace at `folder` gave the sender's workspace at

@@ -10,8 +10,9 @@ use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// A character that hides or rearranges text: a control character other
 /// than a tab, a format character (category Cf), a line or paragraph
-/// separator (Zl, Zp), any other default-ignorable code point, or U+2800
-/// (a Braille pattern with no dots, drawn as a blank).
+/// separator (Zl, Zp), any other default-ignorable code point (including
+/// U+180E Mongolian Vowel Separator), or U+2800 (a Braille pattern with no
+/// dots, drawn as a blank).
 pub fn is_hidden(c: char) -> bool {
     c != '\t'
         && (c.is_control()
@@ -22,6 +23,7 @@ pub fn is_hidden(c: char) -> bool {
                     | GeneralCategory::ParagraphSeparator
             )
             || is_default_ignorable(c)
+            || c == '\u{180E}'
             || c == '\u{2800}')
 }
 
@@ -80,6 +82,11 @@ pub fn revealed(text: &str) -> String {
     shown
 }
 
+/// Whether `text` contains any letter of a right-to-left script.
+pub fn has_right_to_left(text: &str) -> bool {
+    text.chars().any(is_right_to_left)
+}
+
 /// `text` with what hides or reorders it written out, as [`revealed`] does,
 /// but for prose, whatever its language: line ends stay, and so do
 /// characters ordinary writing needs. Those are a joiner or non-joiner
@@ -87,10 +94,16 @@ pub fn revealed(text: &str) -> String {
 /// Hindi), and the direction marks of a text with right-to-left letters,
 /// which, unlike overrides, embeddings and isolates, reorder no letters.
 pub fn revealed_prose(text: &str) -> String {
+    revealed_prose_with_rtl(text, has_right_to_left(text))
+}
+
+/// [`revealed_prose`] with the right-to-left context supplied by the caller,
+/// e.g. from a surrounding paragraph or document so a styled span of Latin
+/// text inside Hebrew or Arabic prose keeps its direction marks.
+pub fn revealed_prose_with_rtl(text: &str, right_to_left: bool) -> String {
     if !text.chars().any(|c| c != '\n' && is_hidden(c)) {
         return text.to_string();
     }
-    let right_to_left = text.chars().any(is_right_to_left);
     let visible = |c: char| !c.is_ascii() && !c.is_whitespace() && !is_hidden(c);
     let mut shown = String::with_capacity(text.len() + 16);
     let mut chars = text.chars().peekable();
@@ -179,6 +192,8 @@ mod tests {
         assert_eq!(revealed("a\u{115F}\u{FFA0}b"), "a\\u{115F}\\u{FFA0}b");
         assert_eq!(revealed("a\u{034F}b"), "a\\u{34F}b");
         assert_eq!(revealed("a\u{2028}b\u{2029}c"), "a\\u{2028}b\\u{2029}c");
+        assert_eq!(revealed("a\u{180E}b"), "a\\u{180E}b");
+        assert_eq!(revealed_prose("a\u{180E}b"), "a\\u{180E}b");
         assert_eq!(revealed("a\u{2800}b"), "a\\u{2800}b");
         assert_eq!(revealed("a\u{E0041}b"), "a\\u{E0041}b");
         // A selector on its own, after ASCII, or in a run (data hidden in
@@ -194,6 +209,22 @@ mod tests {
             "❤\u{FE0F}\\u{FE0F}\\u{E0100}"
         );
         assert_eq!(revealed("葛\u{E0100}"), "葛\u{E0100}");
-        assert!(is_hidden('\u{FE0F}') && is_hidden('\u{3164}'));
+        assert!(is_hidden('\u{FE0F}') && is_hidden('\u{3164}') && is_hidden('\u{180E}'));
+    }
+
+    #[test]
+    fn prose_with_rtl_context_keeps_direction_marks_in_latin_spans() {
+        assert_eq!(revealed_prose_with_rtl("C++\u{200E}", true), "C++\u{200E}");
+        assert_eq!(
+            revealed_prose_with_rtl("C++\u{200E}", false),
+            "C++\\u{200E}"
+        );
+        // Overrides are still escaped even in RTL context.
+        assert_eq!(
+            revealed_prose_with_rtl("C++\u{202E}", true),
+            "C++\\u{202E}"
+        );
+        assert!(has_right_to_left("שלום"));
+        assert!(!has_right_to_left("C++"));
     }
 }

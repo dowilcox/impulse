@@ -803,6 +803,7 @@ impl AgentActivityView {
     /// The menu opens at the top, with the first row selected.
     fn open_afresh(&mut self, cx: &mut Context<Self>) {
         self.ui = Default::default();
+        self.set_in_detail(false, cx);
         self.moved_at = None;
         self.refresh_now(cx);
         self.content.update(cx, |content, _| {

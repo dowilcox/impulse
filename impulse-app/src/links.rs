@@ -75,14 +75,27 @@ pub(crate) fn init(cx: &mut App) {
 }
 
 /// Whether `url` names a scheme, so [`open`] can do something with it: not a
-/// path ("src/main.rs"), nor one with a line ("main.rs:12").
+/// path ("src/main.rs"), nor one with a line ("main.rs:12", "Makefile:12",
+/// "Dockerfile:5:2").
 pub(crate) fn is_url(url: &str) -> bool {
-    url.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+    url.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.len() >= 2
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-'))
+            && !rest.is_empty()
+            && !rest
+                .split(':')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
     })
+}
+
+/// The confirmation text for an unfamiliar link scheme, with hidden/bidi
+/// characters written out so the real target cannot be disguised.
+fn ask_message(source: &str, url: &str) -> String {
+    let shown = impulse_kit::hidden_text::revealed(url);
+    format!("{source} linked to:\n\n{shown}")
 }
 
 /// Open `url`, linked to by `source` ("An agent's text") in `window`.
@@ -117,7 +130,7 @@ pub(crate) fn open(url: &str, source: &'static str, window: &mut Window, cx: &mu
         LinkAction::Ask => {
             let open = url.to_string();
             crate::alert::Alert::new("Open this link?")
-                .message(format!("{source} linked to:\n\n{url}"))
+                .message(ask_message(source, url))
                 .button("Open", move |window, cx| {
                     window.close_dialog(cx);
                     cx.open_url(&open);
@@ -164,5 +177,34 @@ mod tests {
         ] {
             assert_eq!(action(other), LinkAction::Ask, "{other}");
         }
+    }
+
+    #[test]
+    fn is_url_rejects_dotless_file_line_references_and_ask_reveals_hidden_chars() {
+        for valid in [
+            "https://docs.rs/x",
+            "http://localhost:8080/api",
+            "mailto:x@example.com",
+            "file:///tmp/a.rs",
+            "vscode://open?x",
+            "custom+scheme:payload",
+        ] {
+            assert!(is_url(valid), "{valid}");
+        }
+        for not_url in [
+            "src/main.rs",
+            "main.rs:12",
+            "Makefile:12",
+            "Dockerfile:5",
+            "Makefile:12:4",
+            "Note:",
+            "C:/Windows/System32",
+        ] {
+            assert!(!is_url(not_url), "{not_url}");
+        }
+        assert_eq!(
+            ask_message("An agent's text", "custom://evil\u{202E}gpj.exe"),
+            "An agent's text linked to:\n\ncustom://evil\\u{202E}gpj.exe"
+        );
     }
 }

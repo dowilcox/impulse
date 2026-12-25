@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::{setup, RemoveOnDrop, TempRepo};
 use impulse_git::operations;
 use impulse_git::safety::{self, CHECKPOINT_PREFIX, DEFAULT_MAX_AGE, OPLOG_PREFIX};
-use impulse_git::scoped_diff::changed_files_in_scope;
+use impulse_git::scoped_diff::{
+    changed_files_in_scope, diffs_in_scope, file_diff, DiffOptions, ScopeDiff,
+};
 use impulse_git::{ChangeStatus, DiffScope};
 
 #[test]
@@ -85,6 +87,112 @@ fn a_snapshot_against_the_files_lists_only_what_changed_since() {
             (path("later.txt"), ChangeStatus::Untracked, Some(1), Some(0)),
             (path("new.txt"), ChangeStatus::Modified, Some(1), Some(0)),
             (path("staged.txt"), ChangeStatus::Deleted, Some(0), Some(1)),
+        ]
+    );
+}
+
+#[test]
+fn a_snapshot_diff_detects_renames_staged_additions_and_force_added_ignored_files() {
+    setup();
+    let repo = TempRepo::create();
+    repo.commit(
+        &[
+            (".gitignore", "*.ignored\n"),
+            ("rename_me.txt", "line one\nline two\nline three\n"),
+        ],
+        "commit",
+    );
+    // An untracked file before the snapshot must not appear as deleted.
+    repo.write("pre_untracked.txt", "stay\n");
+    let snapshot = safety::create("turn start", &repo.root, OPLOG_PREFIX).unwrap();
+    let scope = DiffScope::Snapshot {
+        from: snapshot.ref_name.clone(),
+        to: None,
+    };
+
+    // 1. Rename a tracked file via `git mv`.
+    repo.git(&["mv", "rename_me.txt", "renamed.txt"]).unwrap();
+    // 2. Stage a newly created non-ignored file (must classify as Added, not Untracked).
+    repo.write("staged_new.txt", "staged\n");
+    repo.git(&["add", "staged_new.txt"]).unwrap();
+    // 3. Leave a new file untracked (must remain Untracked).
+    repo.write("plain_untracked.txt", "untracked\n");
+    // 4. Force-add a `.gitignore`d file (must appear as Added, not dropped).
+    repo.write("forced.ignored", "force line 1\nforce line 2\n");
+    repo.git(&["add", "-f", "forced.ignored"]).unwrap();
+    // 5. Leave another `.gitignore`d file unadded (must stay ignored).
+    repo.write("skip.ignored", "ignored\n");
+
+    let mut files = changed_files_in_scope(&repo.root, &scope).unwrap();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let summary: Vec<_> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.old_path.as_deref(), f.status, f.added, f.removed))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("forced.ignored", None, ChangeStatus::Added, Some(2), Some(0)),
+            ("plain_untracked.txt", None, ChangeStatus::Untracked, Some(1), Some(0)),
+            ("renamed.txt", Some("rename_me.txt"), ChangeStatus::Renamed, Some(0), Some(0)),
+            ("staged_new.txt", None, ChangeStatus::Added, Some(1), Some(0)),
+        ]
+    );
+
+    // `file_diff` for each individual file agrees on status and hunks.
+    let forced = file_diff(
+        &repo.root,
+        "forced.ignored",
+        None,
+        &scope,
+        &DiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(forced.status, ChangeStatus::Added);
+    assert_eq!((forced.added, forced.removed), (2, 0));
+    assert!(!forced.hunks.is_empty());
+
+    let staged = file_diff(
+        &repo.root,
+        "staged_new.txt",
+        None,
+        &scope,
+        &DiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(staged.status, ChangeStatus::Added);
+    assert_eq!(staged.added, 1);
+
+    let renamed = file_diff(
+        &repo.root,
+        "renamed.txt",
+        Some("rename_me.txt"),
+        &scope,
+        &DiffOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(renamed.status, ChangeStatus::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("rename_me.txt"));
+
+    // `diffs_in_scope` reports the same statuses and diffs.
+    let mut streamed = Vec::new();
+    diffs_in_scope(&repo.root, &scope, &DiffOptions::default(), |item| {
+        if let ScopeDiff::Diff(res) = item {
+            if let Ok(diff) = *res {
+                streamed.push((diff.path, diff.old_path, diff.status, diff.added));
+            }
+        }
+        true
+    })
+    .unwrap();
+    streamed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        streamed,
+        vec![
+            ("forced.ignored".into(), None, ChangeStatus::Added, 2),
+            ("plain_untracked.txt".into(), None, ChangeStatus::Untracked, 1),
+            ("renamed.txt".into(), Some("rename_me.txt".into()), ChangeStatus::Renamed, 0),
+            ("staged_new.txt".into(), None, ChangeStatus::Added, 1),
         ]
     );
 }

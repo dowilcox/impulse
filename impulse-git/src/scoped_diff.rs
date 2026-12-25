@@ -102,7 +102,8 @@ pub fn changed_files_in_scope(
 ) -> Result<Vec<FileChange>, GitError> {
     let repo = open_repo(repo_path)?;
     let mut diff = make_diff(&repo, scope, &[], &DiffOptions::default())?;
-    let _ = diff.find_similar(None);
+    find_similar(&mut diff, scope);
+    let index = snapshot_index(&repo, scope);
 
     let count = diff.deltas().len();
     let stats = if count <= MAX_COUNTED_FILES {
@@ -110,7 +111,7 @@ pub fn changed_files_in_scope(
     } else {
         HashMap::new()
     };
-    Ok(file_changes(&diff)
+    Ok(file_changes(&diff, index.as_ref())
         .into_iter()
         .map(|(_, mut change)| {
             if let Some(stat) = stats.get(&change.path) {
@@ -126,22 +127,22 @@ pub fn changed_files_in_scope(
 /// The changed files of `diff`, without line counts, each with its delta's
 /// index. One whose type changed (a file that became a symlink) is two
 /// deltas, deleted and added: one file here, `TypeChanged`, with no index.
-fn file_changes(diff: &Diff) -> Vec<(Option<usize>, FileChange)> {
+fn file_changes(diff: &Diff, index: Option<&Index>) -> Vec<(Option<usize>, FileChange)> {
     let mut changes: Vec<(Option<usize>, FileChange)> = Vec::with_capacity(diff.deltas().len());
     let mut places: HashMap<String, usize> = HashMap::new();
-    for (index, delta) in diff.deltas().enumerate() {
-        let Some(change) = file_change(&delta) else {
+    for (idx, delta) in diff.deltas().enumerate() {
+        let Some(change) = file_change(&delta, index) else {
             continue;
         };
-        if let Some((index, listed)) = places.get(&change.path).map(|&at| &mut changes[at]) {
+        if let Some((slot, listed)) = places.get(&change.path).map(|&at| &mut changes[at]) {
             if is_replaced(listed.status, change.status) {
                 *listed = FileChange::new(change.path, ChangeStatus::TypeChanged);
-                *index = None;
+                *slot = None;
                 continue;
             }
         }
         places.insert(change.path.clone(), changes.len());
-        changes.push((Some(index), change));
+        changes.push((Some(idx), change));
     }
     changes
 }
@@ -153,14 +154,14 @@ fn is_replaced(one: ChangeStatus, other: ChangeStatus) -> bool {
 }
 
 /// `delta`'s file, without line counts.
-fn file_change(delta: &DiffDelta) -> Option<FileChange> {
+fn file_change(delta: &DiffDelta, index: Option<&Index>) -> Option<FileChange> {
     let old_path = delta.old_file().path_bytes().map(lossy);
     let path = delta
         .new_file()
         .path_bytes()
         .map(lossy)
         .or_else(|| old_path.clone())?;
-    let status = change_status(delta.status());
+    let status = status_for_delta(delta, index);
     Some(FileChange {
         old_path: old_path.filter(|_| status == ChangeStatus::Renamed),
         is_binary: delta.flags().is_binary(),
@@ -198,23 +199,32 @@ pub fn diffs_in_scope(
     // file is diffed by itself.
     let mut listed = HashSet::new();
     let mut twice = HashSet::new();
-    for path in diff.deltas().filter_map(|d| Some(file_change(&d)?.path)) {
+    for path in diff.deltas().filter_map(|d| Some(file_change(&d, None)?.path)) {
         if let Some(path) = listed.replace(path) {
             twice.insert(path);
         }
     }
-    let _ = diff.find_similar(None);
+    find_similar(&mut diff, scope);
+    let index = snapshot_index(&repo, scope);
 
-    let (indices, changes): (Vec<_>, Vec<_>) = file_changes(&diff)
+    let (indices, changes): (Vec<_>, Vec<_>) = file_changes(&diff, index.as_ref())
         .into_iter()
         .map(|(index, change)| (index.filter(|_| !twice.contains(&change.path)), change))
         .unzip();
     if !report(ScopeDiff::Files(changes.clone())) {
         return Ok(());
     }
-    for (change, index) in changes.iter().zip(indices) {
+    for (change, delta_index) in changes.iter().zip(indices) {
         let file = scope_file_diff(
-            &repo, &workdir, &diff, index, &sizes, change, scope, options,
+            &repo,
+            &workdir,
+            &diff,
+            delta_index,
+            &sizes,
+            change,
+            scope,
+            options,
+            index.as_ref(),
         );
         if !report(ScopeDiff::Diff(Box::new(file))) {
             return Ok(());
@@ -235,6 +245,7 @@ fn scope_file_diff(
     change: &FileChange,
     scope: &DiffScope,
     options: &DiffOptions,
+    git_index: Option<&Index>,
 ) -> Result<FileDiff, GitError> {
     validate_rel_path_lexically(workdir, &change.path)?;
     let alone = || {
@@ -255,7 +266,7 @@ fn scope_file_diff(
     if resized && largest > MAX_DIFF_CONTENT_SIZE {
         return alone();
     }
-    let file = delta_file_diff(diff, index, &delta, &change.path, workdir);
+    let file = delta_file_diff(diff, index, &delta, &change.path, workdir, git_index);
     if resized && !file.content_id.is_empty() {
         return alone();
     }
@@ -332,7 +343,8 @@ fn file_diff_in(
 ) -> Result<FileDiff, GitError> {
     let paths: Vec<&str> = std::iter::once(path).chain(old_path).collect();
     let mut diff = make_diff(repo, scope, &paths, options)?;
-    let _ = diff.find_similar(None);
+    find_similar(&mut diff, scope);
+    let git_index = snapshot_index(repo, scope);
 
     if let Some((gone, new)) = find_replaced(&diff, path) {
         return Ok(replaced_file_diff(&diff, gone, new, path, workdir));
@@ -355,7 +367,14 @@ fn file_diff_in(
             content_id: String::new(),
         });
     };
-    Ok(delta_file_diff(&diff, index, &delta, path, workdir))
+    Ok(delta_file_diff(
+        &diff,
+        index,
+        &delta,
+        path,
+        workdir,
+        git_index.as_ref(),
+    ))
 }
 
 /// The two deltas of a path whose file was replaced by one of another type.
@@ -363,7 +382,7 @@ fn find_replaced(diff: &Diff, path: &str) -> Option<(usize, usize)> {
     let find = |is: &dyn Fn(ChangeStatus) -> bool| {
         let mut deltas = diff.deltas().enumerate();
         deltas.find_map(|(index, delta)| {
-            let change = file_change(&delta)?;
+            let change = file_change(&delta, None)?;
             (change.path == path && is(change.status)).then_some((index, change.status))
         })
     };
@@ -377,7 +396,7 @@ fn find_replaced(diff: &Diff, path: &str) -> Option<(usize, usize)> {
 fn replaced_file_diff(diff: &Diff, gone: usize, new: usize, path: &str, workdir: &str) -> FileDiff {
     let side = |index| {
         let delta = diff.get_delta(index);
-        delta.map(|delta| delta_file_diff(diff, index, &delta, path, workdir))
+        delta.map(|delta| delta_file_diff(diff, index, &delta, path, workdir, None))
     };
     let (Some(gone), Some(mut file)) = (side(gone), side(new)) else {
         unreachable!("both were just found in the diff");
@@ -410,9 +429,10 @@ fn delta_file_diff(
     delta: &DiffDelta,
     path: &str,
     workdir: &str,
+    git_index: Option<&Index>,
 ) -> FileDiff {
     let language = language_for_path(&join_path(workdir, path));
-    let mut file = extract_file_diff(diff, index, delta, path, language);
+    let mut file = extract_file_diff(diff, index, delta, path, language, git_index);
     if file.is_binary || file.too_large || file.truncated {
         file.content_id = content_id(delta, workdir);
     }
@@ -459,7 +479,7 @@ pub fn patch_text(
     validate_rel_path_lexically(&workdir, path)?;
     let paths: Vec<&str> = std::iter::once(path).chain(old_path).collect();
     let mut diff = make_diff(&repo, scope, &paths, options)?;
-    let _ = diff.find_similar(None);
+    find_similar(&mut diff, scope);
     let Some((index, _)) = find_delta(&diff, path, old_path) else {
         return Ok(None);
     };
@@ -604,16 +624,39 @@ pub(crate) fn make_diff<'r>(
     }
     if with_working_tree {
         return left_out::diff(repo, &mut options, |options| {
-            scope_diff(repo, scope, Some(options))
+            scope_diff(repo, scope, Some(options), pathspec, diff_options)
         });
     }
-    scope_diff(repo, scope, Some(&mut options))
+    scope_diff(repo, scope, Some(&mut options), pathspec, diff_options)
+}
+
+/// Pair renames in `diff`. Working-tree snapshot diffs compare `from_tree`
+/// straight to disk so newly created or moved paths start as `Untracked`;
+/// enabling `for_untracked` lets `git mv` (and plain moves) pair up.
+fn find_similar(diff: &mut Diff, scope: &DiffScope) {
+    if matches!(scope, DiffScope::Snapshot { to: None, .. }) {
+        let mut options = git2::DiffFindOptions::new();
+        options.renames(true).for_untracked(true);
+        let _ = diff.find_similar(Some(&mut options));
+    } else {
+        let _ = diff.find_similar(None);
+    }
+}
+
+/// The real git index for working-tree snapshot diffs, used to tell staged
+/// additions (`Added`) apart from genuinely untracked files (`Untracked`).
+fn snapshot_index(repo: &Repository, scope: &DiffScope) -> Option<Index> {
+    matches!(scope, DiffScope::Snapshot { to: None, .. })
+        .then(|| repo.index().ok())
+        .flatten()
 }
 
 fn scope_diff<'r>(
     repo: &'r Repository,
     scope: &DiffScope,
     options: Option<&mut git2::DiffOptions>,
+    pathspec: &[&str],
+    diff_options: &DiffOptions,
 ) -> Result<Diff<'r>, GitError> {
     let diff = match scope {
         DiffScope::Uncommitted => {
@@ -669,11 +712,85 @@ fn scope_diff<'r>(
                 // snapshot holds but the index doesn't (an untracked file)
                 // would count as deleted, and what differs from the index
                 // only as it did then as changed.
-                None => repo.diff_tree_to_workdir(Some(&from_tree), options),
+                None => return snapshot_workdir_diff(repo, &from_tree, options, pathspec, diff_options),
             }
         }
     };
     Ok(diff?)
+}
+
+/// Diff `from_tree` against the working tree, also merging in any paths that
+/// were force-added (`git add -f`) into the real index since `from_tree`
+/// (which `diff_tree_to_workdir` would otherwise skip as `.gitignore`d).
+fn snapshot_workdir_diff<'r>(
+    repo: &'r Repository,
+    from_tree: &Tree<'r>,
+    options: Option<&mut git2::DiffOptions>,
+    pathspec: &[&str],
+    diff_options: &DiffOptions,
+) -> Result<Diff<'r>, GitError> {
+    let diff = repo.diff_tree_to_workdir(Some(from_tree), options)?;
+    let Ok(index) = repo.index() else {
+        return Ok(diff);
+    };
+    let mut idx_opts = git2::DiffOptions::new();
+    if !pathspec.is_empty() {
+        idx_opts.disable_pathspec_match(true);
+        for path in pathspec {
+            idx_opts.pathspec(path);
+        }
+    }
+    let Ok(idx_diff) = repo.diff_tree_to_index(Some(from_tree), Some(&index), Some(&mut idx_opts))
+    else {
+        return Ok(diff);
+    };
+    let in_diff: HashSet<Vec<u8>> = diff
+        .deltas()
+        .filter_map(|d| d.new_file().path_bytes().map(|p| p.to_vec()))
+        .collect();
+    let skip_flag = git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits();
+    let mut missing: Vec<Vec<u8>> = Vec::new();
+    for delta in idx_diff.deltas() {
+        if delta.status() != Delta::Added {
+            continue;
+        }
+        let Some(path) = delta.new_file().path_bytes() else {
+            continue;
+        };
+        if in_diff.contains(path) {
+            continue;
+        }
+        let skipped = std::str::from_utf8(path)
+            .ok()
+            .and_then(|p| crate::raw::index_entry(&index, p))
+            .is_some_and(|e| e.flags_extended & skip_flag != 0);
+        if !skipped {
+            missing.push(path.to_vec());
+        }
+    }
+    if !missing.is_empty() {
+        let mut extra_opts = git2::DiffOptions::new();
+        extra_opts
+            .context_lines(diff_options.context_lines.max(0) as u32)
+            .ignore_whitespace(diff_options.ignore_whitespace)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true)
+            .disable_pathspec_match(true);
+        for path in &missing {
+            extra_opts.pathspec(path.as_slice());
+        }
+        let mut extra =
+            repo.diff_tree_to_workdir_with_index(Some(from_tree), Some(&mut extra_opts))?;
+        // Merge `diff` onto `extra` (not the other way around): when a
+        // force-added file is unmodified on disk, libgit2 leaves `extra`'s
+        // `new_src` as the index, and `git_diff_merge` copies `from->new_src`
+        // onto `onto->new_src`. Merging `diff` (whose `new_src` is the
+        // working tree) last preserves working-tree reads for untracked files.
+        extra.merge(&diff)?;
+        return Ok(extra);
+    }
+    Ok(diff)
 }
 
 /// An in-memory index holding `tree`'s files plus `extra`'s.
@@ -774,14 +891,32 @@ pub(crate) fn change_status(status: Delta) -> ChangeStatus {
     }
 }
 
+fn status_for_delta(delta: &DiffDelta, index: Option<&Index>) -> ChangeStatus {
+    let status = change_status(delta.status());
+    if status == ChangeStatus::Untracked {
+        if let Some(index) = index {
+            let tracked = delta
+                .new_file()
+                .path_bytes()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .is_some_and(|path| crate::raw::index_entry(index, path).is_some());
+            if tracked {
+                return ChangeStatus::Added;
+            }
+        }
+    }
+    status
+}
+
 fn extract_file_diff(
     diff: &Diff,
     index: usize,
     delta: &DiffDelta,
     path: &str,
     language: String,
+    git_index: Option<&Index>,
 ) -> FileDiff {
-    let status = change_status(delta.status());
+    let status = status_for_delta(delta, git_index);
     let old_path = if status == ChangeStatus::Renamed {
         delta.old_file().path_bytes().map(lossy)
     } else {
