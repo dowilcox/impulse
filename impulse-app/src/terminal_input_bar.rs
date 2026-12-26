@@ -24,7 +24,7 @@ use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, Anchor, AnyElement, Context, Entity,
     FontWeight, Hsla, MouseButton, Pixels, SharedString, Window,
 };
-use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
+use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 use impulse_kit::completion::engine::{self, CompletionContext};
 use impulse_kit::completion::{
     input, shell_completions, CompletionCandidate, CompletionResult, TextSpan,
@@ -90,6 +90,38 @@ fn chip_visibility(
         }
     }
 }
+/// Minimum bar width (px) before the subtle `↵ run` hint hides to keep
+/// narrow split terminals uncluttered.
+const MIN_RUN_HINT_WIDTH: f32 = 220.0;
+
+/// Right-aligned run hint shown inside the terminal input box when ready to
+/// submit, hiding when a command is running, masked, syntax-checking, showing
+/// completions or a rejection banner, or in a very narrow pane.
+fn run_hint_text(
+    running: bool,
+    password: bool,
+    checking: bool,
+    has_completions: bool,
+    has_rejection: bool,
+    text_lines: usize,
+    bar_width: f32,
+) -> Option<String> {
+    if running
+        || password
+        || checking
+        || has_completions
+        || has_rejection
+        || (bar_width > 0.0 && bar_width < MIN_RUN_HINT_WIDTH)
+    {
+        return None;
+    }
+    if text_lines > 1 {
+        Some(format!("{text_lines} lines  \u{21B5} run"))
+    } else {
+        Some("\u{21B5} run".to_string())
+    }
+}
+
 /// The editor's tallest, in lines: 30% of the window within these.
 const MIN_EDITOR_LINES: usize = 8;
 const MAX_EDITOR_LINES: usize = 16;
@@ -1060,12 +1092,22 @@ impl TerminalView {
             });
         }
 
-        let (text_empty, text_lines) = {
+        let text_lines = {
             let text = self.editor.read(cx).text();
-            (text.is_empty(), text.trim_end().lines().count())
+            text.trim_end().lines().count()
         };
         let p = &self.palette;
         let width = self.bar.width.clone();
+        let bar_width = f32::from(self.bar.width.get());
+        let run_hint = run_hint_text(
+            running,
+            password,
+            self.bar.checking,
+            !self.bar.completions.is_empty(),
+            self.bar.rejection.is_some(),
+            text_lines,
+            bar_width,
+        );
         let chip_row = self.chip_row(cx);
         let inline_history = chip_row.is_none();
         div()
@@ -1092,14 +1134,10 @@ impl TerminalView {
                     .gap(px(8.))
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(8.))
-                    .bg(hsla(p.content))
+                    .rounded(px(metrics::RADIUS))
+                    .bg(hsla(p.chrome))
                     .border_1()
-                    .border_color(hsla(if focused {
-                        p.focus_ring
-                    } else {
-                        p.hairline_strong
-                    }))
+                    .border_color(hsla(if focused { p.accent } else { p.hairline_strong }))
                     .child(self.leading_glyph())
                     .child(
                         div()
@@ -1126,17 +1164,15 @@ impl TerminalView {
                                 ),
                         )
                     })
-                    .when(!running && !text_empty, |d| {
+                    .when_some(run_hint, |d, hint| {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_size(px(10.))
+                                .whitespace_nowrap()
+                                .font_family(crate::workbench::UI_FONT)
+                                .text_size(px(11.5))
                                 .text_color(hsla(p.text_tertiary))
-                                .child(if text_lines > 1 {
-                                    format!("{text_lines} lines  ⏎ run")
-                                } else {
-                                    "⏎ run".to_string()
-                                }),
+                                .child(hint),
                         )
                     })
                     .when(inline_history, |d| d.child(self.history_button(cx))),
@@ -1922,6 +1958,55 @@ mod tests {
                 &ctx
             ),
             (false, false, false, false, false)
+        );
+    }
+
+    #[test]
+    fn run_hint_visibility_handles_ready_multiline_and_collisions() {
+        // Ready empty or single-line input shows `↵ run`.
+        assert_eq!(
+            run_hint_text(false, false, false, false, false, 0, 600.0).as_deref(),
+            Some("↵ run")
+        );
+        assert_eq!(
+            run_hint_text(false, false, false, false, false, 1, 600.0).as_deref(),
+            Some("↵ run")
+        );
+        // Before first layout (width == 0), hint still renders cleanly.
+        assert_eq!(
+            run_hint_text(false, false, false, false, false, 1, 0.0).as_deref(),
+            Some("↵ run")
+        );
+        // Multi-line input keeps line count paired with `↵ run`.
+        assert_eq!(
+            run_hint_text(false, false, false, false, false, 3, 600.0).as_deref(),
+            Some("3 lines  ↵ run")
+        );
+        // Hidden when running, password-masked, checking, completions open,
+        // rejection banner open, or pane too narrow.
+        assert_eq!(
+            run_hint_text(true, false, false, false, false, 1, 600.0),
+            None
+        );
+        assert_eq!(
+            run_hint_text(false, true, false, false, false, 1, 600.0),
+            None
+        );
+        assert_eq!(
+            run_hint_text(false, false, true, false, false, 1, 600.0),
+            None
+        );
+        assert_eq!(
+            run_hint_text(false, false, false, true, false, 1, 600.0),
+            None
+        );
+        assert_eq!(
+            run_hint_text(false, false, false, false, true, 1, 600.0),
+            None
+        );
+        assert_eq!(
+            run_hint_text(false, false, false, false, false, 1, 180.0),
+            None
         );
     }
 }

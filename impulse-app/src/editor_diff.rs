@@ -11,8 +11,11 @@
 //! lines" view zone a click opens, on both sides (Monaco's
 //! `hideUnchangedRegions`, three lines of context).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::Button;
@@ -22,14 +25,17 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::{ActiveTheme as _, RopeExt as _, Sizable as _};
 use gpui_kit::{
-    canvas, div, fill, point, prelude::*, px, AnyElement, Bounds, Context, Entity, FontWeight,
-    Hsla, Pixels, Window,
+    canvas, div, fill, point, prelude::*, px, AnyElement, Bounds, Context, Entity, EntityId,
+    FontFeatures, FontWeight, Hsla, Pixels, Window,
 };
+use impulse_kit::chrome::metrics;
 use impulse_kit::git::diff_view;
 use impulse_kit::git::editor_marks::{line_hunks, LineHunk};
 use impulse_kit::text_file::LineEnding;
 
 use crate::editor_tab::EditorTab;
+use crate::repository_state::RepositoryStore;
+use crate::workbench_chrome::{abbreviate_home, hsla};
 
 /// How long typing rests before the Diff View marks again.
 pub(crate) const DIFF_DELAY: Duration = Duration::from_millis(200);
@@ -1065,70 +1071,311 @@ impl EditorTab {
 
     fn diff_bar(&self, hunks: &[LineHunk], inline: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        // The web page's .git-peek-button: transparent with a faint border.
         let button =
-            |id: &'static str, label: &'static str| Button::new(id).label(label).small().outline();
-        let widget = cx
-            .try_global::<crate::kit_theme::EditorBackdrop>()
-            .map_or(theme.secondary, |b| b.widget);
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.title.clone());
+            |id: &'static str, label: &'static str| Button::new(id).label(label).xsmall().outline();
+        let display_path = diff_display_path(&self.path, self.git.root.as_deref(), &self.title);
+        let (in_staged, in_unstaged, staged_counts) = self
+            .git
+            .root
+            .as_deref()
+            .and_then(|root| RepositoryStore::existing(root, cx))
+            .and_then(|state| {
+                state
+                    .read(cx)
+                    .snapshot
+                    .as_ref()
+                    .map(|snap| snapshot_file_diff_state(snap, &self.path))
+            })
+            .unwrap_or((false, false, None));
+        let badge = diff_mode_badge(in_staged, in_unstaged, self.dirty, !hunks.is_empty());
+        let (added, removed) = effective_diff_counts(badge, hunks, staged_counts);
+        let mono = crate::fonts::family(
+            &crate::settings_store::SettingsStore::get(cx).terminal_font_family,
+        );
+        let (bar_bg, border, path_color, badge_bg, badge_color, added_color, removed_color, muted) =
+            if let Some(chrome) = cx.try_global::<crate::find_bar::ChromeTheme>() {
+                let p = &chrome.palette;
+                let badge_fg = match badge {
+                    DiffHeaderBadge::Staged => p.success,
+                    DiffHeaderBadge::Unstaged => p.warning,
+                    DiffHeaderBadge::Diff => p.accent,
+                };
+                (
+                    hsla(p.panel.opacity(0.40)),
+                    hsla(p.hairline),
+                    hsla(p.text_secondary),
+                    hsla(p.raised),
+                    hsla(badge_fg),
+                    hsla(p.success),
+                    hsla(p.danger),
+                    hsla(p.text_tertiary),
+                )
+            } else {
+                let badge_fg = match badge {
+                    DiffHeaderBadge::Staged => theme.success,
+                    DiffHeaderBadge::Unstaged => theme.warning,
+                    DiffHeaderBadge::Diff => theme.accent,
+                };
+                (
+                    theme.secondary.opacity(0.40),
+                    theme.border,
+                    theme.muted_foreground,
+                    theme.secondary,
+                    badge_fg,
+                    theme.success,
+                    theme.danger,
+                    theme.muted_foreground,
+                )
+            };
+
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
+            .h(px(metrics::PANE_HEADER_HEIGHT))
             .px(px(10.))
-            // As tall as the Swift page's bar.
-            .py(px(3.5))
-            .text_size(px(12.))
-            .bg(widget)
+            .bg(bar_bg)
             .border_b_1()
-            .border_color(theme.border)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+            .border_color(border)
+            .font_family(crate::workbench::UI_FONT)
             .child(
                 div()
-                    .text_color(theme.muted_foreground)
-                    .child("Index \u{2194} Working copy"),
-            )
-            .child(
-                div()
-                    .flex_1()
                     .flex()
-                    .justify_end()
-                    .text_color(theme.foreground.opacity(0.8))
-                    .child(diff_view::summary(hunks)),
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(path_color)
+                            .child(display_path),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .h(px(18.))
+                            .px(px(6.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .bg(badge_bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_color)
+                            .child(badge.label()),
+                    )
+                    .child(if added > 0 || removed > 0 {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(5.))
+                            .font_family(mono)
+                            .font_features(tabular_nums())
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(div().text_color(added_color).child(format!("+{added}")))
+                            .child(div().text_color(removed_color).child(format!("-{removed}")))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child("No changes")
+                            .into_any_element()
+                    }),
             )
             .child(
-                button("diff-previous", "↑")
-                    .tooltip("Previous change")
-                    .on_click(cx.listener(|tab, _, window, cx| tab.diff_go(false, window, cx))),
-            )
-            .child(
-                button("diff-next", "↓")
-                    .tooltip("Next change")
-                    .on_click(cx.listener(|tab, _, window, cx| tab.diff_go(true, window, cx))),
-            )
-            .child(
-                button(
-                    "diff-layout",
-                    if inline { "Side by Side" } else { "Inline" },
-                )
-                .tooltip("Switch between side by side and inline")
-                .on_click(
-                    cx.listener(move |tab, _, window, cx| tab.set_diff_inline(!inline, window, cx)),
-                ),
-            )
-            .child(
-                button("diff-done", "Done")
-                    .tooltip("Back to the editor")
-                    .on_click(cx.listener(|tab, _, window, cx| tab.close_diff_view(window, cx))),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        button("diff-previous", "↑")
+                            .tooltip("Previous change")
+                            .on_click(
+                                cx.listener(|tab, _, window, cx| tab.diff_go(false, window, cx)),
+                            ),
+                    )
+                    .child(
+                        button("diff-next", "↓").tooltip("Next change").on_click(
+                            cx.listener(|tab, _, window, cx| tab.diff_go(true, window, cx)),
+                        ),
+                    )
+                    .child(
+                        button(
+                            "diff-layout",
+                            if inline { "Side by Side" } else { "Inline" },
+                        )
+                        .tooltip("Switch between side by side and inline")
+                        .on_click(cx.listener(
+                            move |tab, _, window, cx| tab.set_diff_inline(!inline, window, cx),
+                        )),
+                    )
+                    .child(
+                        button("diff-done", "Done")
+                            .tooltip("Back to the editor")
+                            .on_click(
+                                cx.listener(|tab, _, window, cx| tab.close_diff_view(window, cx)),
+                            ),
+                    ),
             )
             .into_any_element()
     }
+}
+
+/// Which mode badge the Diff View header displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiffHeaderBadge {
+    Staged,
+    Unstaged,
+    Diff,
+}
+
+impl DiffHeaderBadge {
+    fn label(self) -> &'static str {
+        match self {
+            DiffHeaderBadge::Staged => "Staged Diff",
+            DiffHeaderBadge::Unstaged => "Unstaged Diff",
+            DiffHeaderBadge::Diff => "Diff",
+        }
+    }
+}
+
+/// OpenType tabular numerals (`tnum`) for aligned counters and ports.
+fn tabular_nums() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Choose the Diff View header mode badge from git index/working-tree status
+/// and the live diff buffer state.
+fn diff_mode_badge(
+    in_staged: bool,
+    in_unstaged: bool,
+    dirty: bool,
+    has_hunks: bool,
+) -> DiffHeaderBadge {
+    if in_staged && !in_unstaged && !dirty && !has_hunks {
+        DiffHeaderBadge::Staged
+    } else if in_unstaged || dirty || has_hunks {
+        DiffHeaderBadge::Unstaged
+    } else {
+        DiffHeaderBadge::Diff
+    }
+}
+
+/// Total added and removed lines across `hunks`.
+fn diff_line_counts(hunks: &[LineHunk]) -> (usize, usize) {
+    let added: usize = hunks.iter().map(|h| h.new_count).sum();
+    let removed: usize = hunks.iter().map(|h| h.old_lines.len()).sum();
+    (added, removed)
+}
+
+/// Counts shown in the Diff View header: live hunk counts when present, or the
+/// file's staged line delta when viewing a clean staged file.
+fn effective_diff_counts(
+    badge: DiffHeaderBadge,
+    hunks: &[LineHunk],
+    staged_counts: Option<(usize, usize)>,
+) -> (usize, usize) {
+    let (added, removed) = diff_line_counts(hunks);
+    if added > 0 || removed > 0 {
+        (added, removed)
+    } else if badge == DiffHeaderBadge::Staged {
+        staged_counts.unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    }
+}
+
+/// Relative display path inside the repository root, falling back to a
+/// `~`-abbreviated path or the tab title for untitled buffers.
+fn diff_display_path(path: &Path, git_root: Option<&str>, title: &str) -> String {
+    if path.as_os_str().is_empty() {
+        return title.to_string();
+    }
+    if let Some(root) = git_root.filter(|r| !r.is_empty()) {
+        if let Ok(rel) = path.strip_prefix(Path::new(root)) {
+            let parts: Vec<String> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("/");
+            }
+        }
+    }
+    abbreviate_home(&path.to_string_lossy())
+}
+
+/// Inspect `snapshot` for `file_path`: whether it has staged changes, unstaged
+/// changes, and its staged `(added, removed)` line counts if known.
+fn snapshot_file_diff_state(
+    snapshot: &impulse_git::RepoSnapshot,
+    file_path: &Path,
+) -> (bool, bool, Option<(usize, usize)>) {
+    let Ok(rel) = file_path.strip_prefix(Path::new(&snapshot.root)) else {
+        return (false, false, None);
+    };
+    let rel: String = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel.is_empty() {
+        return (false, false, None);
+    }
+    let staged = snapshot.staged.iter().find(|c| c.path == rel);
+    let in_unstaged = snapshot.unstaged.iter().any(|c| c.path == rel)
+        || snapshot.untracked.iter().any(|c| c.path == rel)
+        || snapshot.conflicted.iter().any(|c| c.path == rel);
+    let staged_counts = staged.and_then(|c| c.added.zip(c.removed));
+    (staged.is_some(), in_unstaged, staged_counts)
+}
+
+thread_local! {
+    /// Last 1-based line jumped to via `center_at` per `EditorState`, used by
+    /// the editor breadcrumb bar to show a contextual `Line N` badge while the
+    /// cursor stays on that line.
+    static NAVIGATED_LINES: RefCell<HashMap<EntityId, u32>> = RefCell::new(HashMap::new());
+}
+
+fn record_navigated_line(id: EntityId, line_1based: u32) {
+    NAVIGATED_LINES.with(|map| {
+        let mut map = map.borrow_mut();
+        if map.len() > 128 && !map.contains_key(&id) {
+            map.clear();
+        }
+        map.insert(id, line_1based);
+    });
+}
+
+/// Returns the 1-based line if `id` was recently navigated to `cursor_line_1based`
+/// via `go_to`/`center_at` and the cursor hasn't moved off that line yet.
+pub(crate) fn navigated_line(id: EntityId, cursor_line_1based: u32) -> Option<u32> {
+    NAVIGATED_LINES.with(|map| {
+        let mut map = map.borrow_mut();
+        match map.get(&id).copied() {
+            Some(line) if line == cursor_line_1based => Some(line),
+            Some(_) => {
+                map.remove(&id);
+                None
+            }
+            None => None,
+        }
+    })
 }
 
 /// The cursor to the start of `row`, scrolled to the middle of the view
@@ -1153,6 +1400,7 @@ pub(crate) fn center_at(
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) -> bool {
+    record_navigated_line(state.entity_id(), position.line + 1);
     state.update(cx, |state, cx| {
         state.set_cursor_position(position, window, cx);
         let (Some(_), Some(lh)) = (state.visible_row_range(), state.line_height()) else {
@@ -2058,5 +2306,65 @@ mod tests {
         assert_eq!(symbol_name("}"), None);
         let lines = ["type A = {", "  x: number;", "  y: number;", "};"];
         assert_eq!(run_label(&lines, 2, 4), Some("A".into()));
+    }
+
+    #[test]
+    fn diff_header_badge_and_counts_reflect_staged_and_unstaged_state() {
+        assert_eq!(
+            diff_mode_badge(true, false, false, false),
+            DiffHeaderBadge::Staged
+        );
+        assert_eq!(DiffHeaderBadge::Staged.label(), "Staged Diff");
+        assert_eq!(
+            diff_mode_badge(false, true, false, true),
+            DiffHeaderBadge::Unstaged
+        );
+        assert_eq!(DiffHeaderBadge::Unstaged.label(), "Unstaged Diff");
+        // Unstaged edits on top of a staged file are still an unstaged diff.
+        assert_eq!(
+            diff_mode_badge(true, true, false, true),
+            DiffHeaderBadge::Unstaged
+        );
+        assert_eq!(
+            diff_mode_badge(true, false, true, false),
+            DiffHeaderBadge::Unstaged
+        );
+        // Clean file with no staged/unstaged diff falls back to generic Diff.
+        assert_eq!(
+            diff_mode_badge(false, false, false, false),
+            DiffHeaderBadge::Diff
+        );
+        assert_eq!(DiffHeaderBadge::Diff.label(), "Diff");
+
+        let hunks = line_hunks("a\nb\nc\n", "a\nB1\nB2\nc\n");
+        assert_eq!(diff_line_counts(&hunks), (2, 1));
+        assert_eq!(
+            effective_diff_counts(DiffHeaderBadge::Unstaged, &hunks, Some((10, 4))),
+            (2, 1)
+        );
+        assert_eq!(
+            effective_diff_counts(DiffHeaderBadge::Staged, &[], Some((11, 3))),
+            (11, 3)
+        );
+        assert_eq!(
+            effective_diff_counts(DiffHeaderBadge::Diff, &[], Some((11, 3))),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn diff_display_path_uses_repo_relative_path_when_under_root() {
+        assert_eq!(
+            diff_display_path(
+                Path::new("/repo/src/lib/cache.ts"),
+                Some("/repo"),
+                "cache.ts"
+            ),
+            "src/lib/cache.ts"
+        );
+        assert_eq!(
+            diff_display_path(Path::new(""), Some("/repo"), "Untitled"),
+            "Untitled"
+        );
     }
 }
