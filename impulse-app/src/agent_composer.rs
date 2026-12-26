@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use gpui_kit::{
-    div, prelude::*, px, Context, Entity, EventEmitter, FontWeight, SharedString, Subscription,
-    Task, Window,
+    div, prelude::*, px, Context, Entity, EventEmitter, FontWeight, Role, SharedString,
+    Subscription, Task, Window,
 };
 use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
 use impulse_kit::theme::ResolvedTheme;
@@ -19,7 +19,7 @@ use impulse_kit::theme::ResolvedTheme;
 use crate::command_editor::{CommandEditor, CommandEditorEvent, EditorKey};
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::TerminalView;
-use crate::workbench_chrome::{hsla, icon};
+use crate::workbench_chrome::{hsla, icon, tooltip};
 
 /// Messages kept for ↑/↓.
 const HISTORY_LIMIT: usize = 50;
@@ -414,11 +414,14 @@ impl AgentComposer {
         div()
             .flex()
             .flex_col()
+            .min_w_0()
+            .overflow_hidden()
             .p(px(4.))
             .rounded(px(6.))
             .bg(hsla(p.raised))
             .children(self.mentions.iter().enumerate().map(|(index, path)| {
                 let chosen = path.clone();
+                let selected = index == self.selected;
                 div()
                     .id(("mention", index))
                     .flex()
@@ -427,7 +430,8 @@ impl AgentComposer {
                     .h(px(22.))
                     .px(px(8.))
                     .rounded(px(4.))
-                    .when(index == self.selected, |d| d.bg(hsla(p.selection)))
+                    .when(selected, |d| d.bg(hsla(p.selection)))
+                    .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                     .cursor_pointer()
                     .on_click(cx.listener(move |composer, _, _, cx| composer.accept(&chosen, cx)))
                     .child(icon("file", 11., p.text_tertiary))
@@ -436,7 +440,7 @@ impl AgentComposer {
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
-                            .text_ellipsis()
+                            .text_ellipsis_start()
                             .whitespace_nowrap()
                             .font_family("JetBrains Mono")
                             .text_size(px(11.5))
@@ -491,10 +495,74 @@ impl Render for AgentComposer {
                 .text_color(hsla(p.text_tertiary))
                 .child(text)
         };
+        let has_text = !self.text(cx).trim().is_empty();
+        let hover_bg = hsla(p.hover);
+        let send_button = div()
+            .id("composer-send")
+            .role(Role::Button)
+            .aria_label("Send message")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .px(px(4.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .when(!has_text, |d| {
+                d.opacity(0.6).tooltip(tooltip("Type a message to send"))
+            })
+            .when(has_text, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(tooltip(format!("Send message ({send})")))
+                    .on_click(cx.listener(|composer, _, _, cx| composer.send(true, cx)))
+            })
+            .child(key_hint(send, &p))
+            .child(caption("send"));
+        let paste_button = div()
+            .id("composer-paste")
+            .role(Role::Button)
+            .aria_label("Paste without sending")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .px(px(4.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .when(!has_text, |d| {
+                d.opacity(0.6).tooltip(tooltip("Type a message to paste"))
+            })
+            .when(has_text, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .tooltip(tooltip(format!(
+                        "Paste into terminal without submitting ({paste})"
+                    )))
+                    .on_click(cx.listener(|composer, _, _, cx| composer.send(false, cx)))
+            })
+            .child(key_hint(paste, &p))
+            .child(caption("paste"));
+        let close_button = div()
+            .id("composer-close")
+            .role(Role::Button)
+            .aria_label("Close composer")
+            .flex()
+            .flex_none()
+            .items_center()
+            .px(px(3.))
+            .py(px(1.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(tooltip(format!("Close composer ({escape})")))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Close)))
+            .child(key_hint(escape, &p));
         div()
             .flex()
             .flex_col()
             .flex_none()
+            .min_w_0()
             .gap(px(6.))
             .px(px(12.))
             .py(px(8.))
@@ -510,20 +578,31 @@ impl Render for AgentComposer {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(icon("bot", 12., p.accent))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().flex_none().child(icon("bot", 12., p.accent)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(p.text_secondary))
                             .child(title),
                     )
-                    .child(div().flex_1())
-                    .child(key_hint(send, &p))
-                    .child(caption("send"))
-                    .child(key_hint(paste, &p))
-                    .child(caption("paste"))
-                    .child(key_hint(escape, &p)),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(send_button)
+                            .child(paste_button)
+                            .child(close_button),
+                    ),
             )
             .child(
                 div()

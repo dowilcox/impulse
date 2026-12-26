@@ -22,7 +22,7 @@ use super::render::{action_button, line, status_color, tabular_nums};
 use super::rows::{Act, AgentEntry, AppRunnerEntry, Row, RowKey, SubagentEntry};
 use super::{ActivityScrollbar, AgentActivityView};
 use crate::markdown_view::{MarkdownColors, MONO};
-use crate::workbench_chrome::{diff_stat, hsla, icon, icon_button};
+use crate::workbench_chrome::{diff_stat, hsla, icon, icon_button, tooltip};
 
 const FILES_SHOWN: usize = 8;
 
@@ -294,17 +294,19 @@ impl ActivityDetail {
     fn paragraph(&self, text: impl Into<SharedString>, color: KitRgba) -> Div {
         div()
             .min_w_0()
+            .overflow_hidden()
             .text_size(px(prose::TEXT))
             .line_height(relative(prose::LINE))
             .text_color(hsla(color))
             .child(text.into())
     }
 
-    fn framed_mono_box(&self, text: impl Into<SharedString>) -> Div {
+    fn framed_mono_box(&self, id: &'static str, text: impl Into<SharedString>) -> Div {
         let p = &self.palette;
         div()
             .min_w_0()
             .w_full()
+            .overflow_hidden()
             .p(px(12.))
             .rounded(px(metrics::RADIUS))
             .bg(hsla(p.chrome))
@@ -315,7 +317,14 @@ impl ActivityDetail {
             .text_size(px(12.))
             .line_height(relative(prose::LINE))
             .text_color(hsla(p.text))
-            .child(text.into())
+            .child(
+                div()
+                    .id(id)
+                    .min_w_0()
+                    .w_full()
+                    .overflow_x_scroll()
+                    .child(text.into()),
+            )
     }
 
     /// Row `n` of the list.
@@ -331,7 +340,9 @@ impl ActivityDetail {
             let last_part = *part + 1 == prose.parts();
             let top_pad = if first_part { 10. } else { prose.gap(*part) };
             let card_slice = div()
+                .min_w_0()
                 .w_full()
+                .overflow_hidden()
                 .px(px(12.))
                 .pt(px(top_pad))
                 .when(last_part, |d| d.pb(px(10.)))
@@ -555,6 +566,7 @@ impl ActivityDetail {
                     .gap(px(8.))
                     .child(
                         line(file.path.clone(), 11.5, p.text)
+                            .text_ellipsis_start()
                             .font_family(MONO)
                             .flex_1(),
                     )
@@ -619,6 +631,7 @@ impl ActivityDetail {
             .flex()
             .items_start()
             .gap(px(8.))
+            .min_w_0()
             .text_size(px(12.))
             .child(
                 div()
@@ -631,6 +644,7 @@ impl ActivityDetail {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .font_family(MONO)
                     .font_features(tabular_nums())
                     .child(value),
@@ -640,8 +654,30 @@ impl ActivityDetail {
     fn mono_value(&self, text: impl Into<SharedString>, color: KitRgba) -> AnyElement {
         div()
             .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
             .text_color(hsla(color))
             .child(text.into())
+            .into_any_element()
+    }
+
+    fn mono_path_value(
+        &self,
+        id: &'static str,
+        text: impl Into<SharedString>,
+        color: KitRgba,
+    ) -> AnyElement {
+        let text: SharedString = text.into();
+        div()
+            .id(id)
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_start()
+            .text_color(hsla(color))
+            .tooltip(tooltip(text.clone()))
+            .child(text)
             .into_any_element()
     }
 
@@ -651,11 +687,27 @@ impl ActivityDetail {
         let w = &agent.workspace;
         let mut rows: Vec<Div> = Vec::new();
         if !w.branch.is_empty() {
-            rows.push(self.meta_row("Branch", self.mono_value(w.branch.clone(), p.text)));
+            let branch: SharedString = w.branch.clone().into();
+            rows.push(
+                self.meta_row(
+                    "Branch",
+                    div()
+                        .id("act-detail-branch")
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(hsla(p.text))
+                        .tooltip(tooltip(branch.clone()))
+                        .child(branch)
+                        .into_any_element(),
+                ),
+            );
         }
         rows.push(self.meta_row(
             "Folder",
-            self.mono_value(
+            self.mono_path_value(
+                "act-detail-folder",
                 crate::workbench_chrome::abbreviate_home(&w.root.to_string_lossy()),
                 p.text,
             ),
@@ -744,6 +796,9 @@ impl ActivityDetail {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_family(MONO)
                     .text_size(px(12.))
                     .text_color(hsla(p.text))
@@ -780,7 +835,10 @@ impl ActivityDetail {
                 says(agent)
                     .filter(|said| matches!(said, Says::Question(_)))
                     .map(|said| {
-                        self.block(said.title(), self.framed_mono_box(said.text().clone()))
+                        self.block(
+                            said.title(),
+                            self.framed_mono_box("act-detail-question", said.text().clone()),
+                        )
                     }),
             )
             .children(self.changes(agent))
@@ -804,7 +862,10 @@ impl ActivityDetail {
             Row::Request { request, .. } => body()
                 .children(request.summary.clone().filter(|s| !s.is_empty()).map(|s| {
                     // Whole, with what would hide in it written out.
-                    self.block("Request", self.framed_mono_box(revealed_lines(&s)))
+                    self.block(
+                        "Request",
+                        self.framed_mono_box("act-detail-request", revealed_lines(&s)),
+                    )
                 }))
                 .children(request.repository.clone().map(|r| {
                     self.block(
@@ -952,39 +1013,51 @@ impl Render for ActivityDetail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let row = self.data.row.clone();
+        let focus_overlay = (self.active && !self.narrow).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .border_t_1()
+                .border_r_1()
+                .border_b_1()
+                .border_color(hsla(p.accent.opacity(0.6)))
+        });
         let base = div()
             .id("agent-activity-detail")
             .role(Role::Region)
             .aria_label("Details")
+            .relative()
             .flex()
             .flex_col()
             .size_full()
+            .overflow_hidden()
             .bg(hsla(p.panel.opacity(0.40)))
             .font_family(crate::workbench::UI_FONT)
-            .text_color(hsla(p.text))
-            .when(self.active && !self.narrow, |d| {
-                d.border_1().border_color(hsla(p.accent.opacity(0.6)))
-            });
+            .text_color(hsla(p.text));
         let Some(row) = row.filter(|r| r.key().is_some_and(|k| k.has_detail())) else {
-            return base.child(
-                div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.))
-                    .text_color(hsla(p.text_tertiary))
-                    .child("Select a row to see more"),
-            );
+            return base
+                .child(
+                    div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.))
+                        .text_color(hsla(p.text_tertiary))
+                        .child("Select a row to see more"),
+                )
+                .children(focus_overlay);
         };
         let head = self.head(&row, cx);
-        base.child(head).child(
-            div()
-                .id("agent-activity-detail-scroll")
-                .flex_1()
-                .min_h_0()
-                .child(list(self.list.clone(), cx.processor(Self::piece)).size_full()),
-        )
+        base.child(head)
+            .child(
+                div()
+                    .id("agent-activity-detail-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .child(list(self.list.clone(), cx.processor(Self::piece)).size_full()),
+            )
+            .children(focus_overlay)
     }
 }
 
