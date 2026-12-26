@@ -35,8 +35,8 @@ use futures::FutureExt as _;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::{
     canvas, div, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, ContentMask, Context,
-    Entity, EntityId, FocusHandle, KeyDownEvent, ListState, Pixels, Point, Role, Size,
-    StyleRefinement, Subscription, Task, WeakEntity, Window,
+    Entity, EntityId, FocusHandle, KeyDownEvent, ListState, Pixels, Point, Role, ScrollHandle,
+    Size, StyleRefinement, Subscription, Task, WeakEntity, Window,
 };
 use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
 
@@ -301,6 +301,8 @@ impl AgentActivityView {
             state: state.clone(),
             palette: palette.clone(),
             host: host.clone(),
+            filter_scroll: ScrollHandle::new(),
+            last_filter: Cell::new(None),
         };
         let header = cx.new(|_| bar(BarKind::Header));
         let footer = cx.new(|_| bar(BarKind::Footer));
@@ -1618,7 +1620,11 @@ impl AgentActivityView {
                 d.w(px(320.))
                     .flex_none()
                     .border_l_1()
-                    .border_color(hsla(self.palette.hairline))
+                    .border_color(hsla(if self.in_detail {
+                        self.palette.accent.opacity(0.6)
+                    } else {
+                        self.palette.hairline
+                    }))
             })
             .when(!wide, |d| d.flex_1().min_w_0())
             .child(detail)
