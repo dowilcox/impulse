@@ -159,6 +159,8 @@ pub struct Workbench {
     /// Language-server problems already told (each is said once).
     pub(crate) told_lsp: std::collections::HashSet<String>,
     pub(crate) drag: Option<crate::workbench_panes::DividerDrag>,
+    /// Locked resize cursor for an active pane divider drag.
+    drag_cursor: Option<gpui_kit::CursorStyle>,
     pub(crate) preview_drag: Option<Entity<crate::editor_tab::EditorTab>>,
     /// Active pane header drag-over target `(tab_id, target_pane_id, zone)`.
     pub(crate) pane_drop: Option<(u64, PaneId, impulse_kit::layout_tree::PaneDropZone)>,
@@ -428,6 +430,7 @@ impl Workbench {
             lsp_progress: Vec::new(),
             told_lsp: Default::default(),
             drag: None,
+            drag_cursor: None,
             preview_drag: None,
             pane_drop: None,
             sidebar_drag: None,
@@ -1220,29 +1223,54 @@ impl Workbench {
         }
     }
 
-    /// Pin or unpin tab `index` of workspace `ws`.
+    /// Pin or unpin tab `index` of workspace `ws`, keeping pinned tabs grouped
+    /// at the start of the strip while preserving the active tab.
     pub(crate) fn toggle_pin(&mut self, ws: usize, index: usize, cx: &mut Context<Self>) {
-        if let Some(tab) = self
-            .workspaces
-            .get_mut(ws)
-            .and_then(|w| w.tabs.get_mut(index))
-        {
-            tab.preview = false;
-            tab.pinned = !tab.pinned;
-            cx.notify();
-        }
-    }
-
-    /// Move the tab at `from` to `to` in the active workspace, keeping the
-    /// same tab active.
-    pub(crate) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        let workspace = self.workspace_mut();
-        if from == to || from >= workspace.tabs.len() || to >= workspace.tabs.len() {
+        let Some(workspace) = self.workspaces.get_mut(ws) else {
+            return;
+        };
+        if index >= workspace.tabs.len() {
             return;
         }
+        let active_id = workspace.tabs[workspace.active].id;
+        let mut tab = workspace.tabs.remove(index);
+        tab.preview = false;
+        tab.pinned = !tab.pinned;
+        let pinned_end = workspace.tabs.iter().take_while(|t| t.pinned).count();
+        workspace.tabs.insert(pinned_end, tab);
+        workspace.active = workspace
+            .tabs
+            .iter()
+            .position(|t| t.id == active_id)
+            .unwrap_or(0);
+        cx.notify();
+    }
+
+    /// Move the tab at `from` to `to` in the active workspace, clamped within
+    /// its pinned or unpinned partition and keeping the same tab active.
+    pub(crate) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        self.move_tab_in(self.active, from, to, cx);
+    }
+
+    /// Move the tab at `from` to `to` in workspace `ws`, clamped within its
+    /// pinned or unpinned partition and keeping the same tab active.
+    pub(crate) fn move_tab_in(
+        &mut self,
+        ws: usize,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspaces.get_mut(ws) else {
+            return;
+        };
+        let pinned: Vec<bool> = workspace.tabs.iter().map(|t| t.pinned).collect();
+        let Some(target) = clamped_tab_move(&pinned, from, to) else {
+            return;
+        };
         let active = workspace.tabs[workspace.active].id;
         let tab = workspace.tabs.remove(from);
-        workspace.tabs.insert(to, tab);
+        workspace.tabs.insert(target, tab);
         workspace.active = workspace
             .tabs
             .iter()
@@ -2273,12 +2301,114 @@ pub(crate) fn surface_id(surface: &Surface) -> gpui_kit::EntityId {
     }
 }
 
+impl Workbench {
+    /// Infer the resize cursor direction for an active pane divider drag from
+    /// the split divider nearest the pointer.
+    fn infer_drag_cursor(&self, window: &Window) -> gpui_kit::CursorStyle {
+        let Some(tab) = self.workspace().active_tab() else {
+            return gpui_kit::CursorStyle::ResizeLeftRight;
+        };
+        let mouse = window.mouse_position();
+        let bounds = self.split_bounds.borrow();
+        let mut best: Option<(f32, SplitAxis)> = None;
+        fn visit(
+            tab_id: u64,
+            node: &impulse_kit::layout_tree::LayoutTree<PaneId>,
+            path: &mut Vec<usize>,
+            bounds: &std::collections::HashMap<
+                (u64, Vec<usize>),
+                gpui_kit::Bounds<gpui_kit::Pixels>,
+            >,
+            mouse: gpui_kit::Point<gpui_kit::Pixels>,
+            best: &mut Option<(f32, SplitAxis)>,
+        ) {
+            let impulse_kit::layout_tree::LayoutTree::Split {
+                axis,
+                children,
+                ratios,
+            } = node
+            else {
+                return;
+            };
+            if let Some(rect) = bounds.get(&(tab_id, path.clone())) {
+                let gap = 1.0_f32;
+                let total_gap = gap * children.len().saturating_sub(1) as f32;
+                let mut sum = 0.0_f64;
+                for (i, ratio) in ratios
+                    .iter()
+                    .enumerate()
+                    .take(children.len().saturating_sub(1))
+                {
+                    sum += *ratio;
+                    let dist = match axis {
+                        SplitAxis::Horizontal => {
+                            let avail = (f32::from(rect.size.width) - total_gap).max(1.0);
+                            let line_x =
+                                f32::from(rect.origin.x) + sum as f32 * avail + i as f32 * gap;
+                            let dx = (f32::from(mouse.x) - line_x).abs();
+                            let dy = if mouse.y < rect.top() {
+                                f32::from(rect.top() - mouse.y)
+                            } else if mouse.y > rect.bottom() {
+                                f32::from(mouse.y - rect.bottom())
+                            } else {
+                                0.0
+                            };
+                            dx.hypot(dy)
+                        }
+                        SplitAxis::Vertical => {
+                            let avail = (f32::from(rect.size.height) - total_gap).max(1.0);
+                            let line_y =
+                                f32::from(rect.origin.y) + sum as f32 * avail + i as f32 * gap;
+                            let dy = (f32::from(mouse.y) - line_y).abs();
+                            let dx = if mouse.x < rect.left() {
+                                f32::from(rect.left() - mouse.x)
+                            } else if mouse.x > rect.right() {
+                                f32::from(mouse.x - rect.right())
+                            } else {
+                                0.0
+                            };
+                            dx.hypot(dy)
+                        }
+                    };
+                    if best.is_none_or(|(d, _)| dist < d) {
+                        *best = Some((dist, *axis));
+                    }
+                }
+            }
+            for (i, child) in children.iter().enumerate() {
+                path.push(i);
+                visit(tab_id, child, path, bounds, mouse, best);
+                path.pop();
+            }
+        }
+        let mut path = Vec::new();
+        visit(tab.id, &tab.layout, &mut path, &bounds, mouse, &mut best);
+        match best.map(|(_, axis)| axis) {
+            Some(SplitAxis::Vertical) => gpui_kit::CursorStyle::ResizeUpDown,
+            _ => gpui_kit::CursorStyle::ResizeLeftRight,
+        }
+    }
+}
+
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.input_shape.sync(window);
         if self.pane_drop.is_some() && !cx.has_active_drag() {
             self.pane_drop = None;
         }
+        let resize_cursor = if self.sidebar_drag.is_some() || self.preview_drag.is_some() {
+            self.drag_cursor = None;
+            Some(gpui_kit::CursorStyle::ResizeLeftRight)
+        } else if self.drag.is_some() {
+            let cursor = self
+                .drag_cursor
+                .unwrap_or_else(|| self.infer_drag_cursor(window));
+            self.drag_cursor = Some(cursor);
+            Some(cursor)
+        } else {
+            self.drag_cursor = None;
+            None
+        };
         self.sync_git(cx);
         self.sync_editor_watch(cx);
         self.sync_tree_watch(cx);
@@ -2337,7 +2467,41 @@ impl Render for Workbench {
             .child(self.measure_area())
             .children(self.agents_menu(cx))
             .children(crate::window_frame::resize_edges(window))
+            .when_some(resize_cursor, |d, cursor| {
+                d.child(
+                    gpui_kit::deferred(
+                        div()
+                            .id("resize-cursor-lock")
+                            .absolute()
+                            .inset_0()
+                            .cursor(cursor),
+                    )
+                    .with_priority(2),
+                )
+            })
     }
+}
+
+/// Clamp a tab move `(from -> to)` so pinned tabs stay within the pinned
+/// partition and unpinned tabs stay within the unpinned partition. Returns
+/// `None` when out of bounds or when clamping resolves to a no-op.
+pub(crate) fn clamped_tab_move(pinned: &[bool], from: usize, to: usize) -> Option<usize> {
+    let len = pinned.len();
+    if from >= len || len <= 1 {
+        return None;
+    }
+    let pinned_end = pinned.iter().take_while(|&&p| p).count();
+    let target = if pinned[from] {
+        let max_pinned = if from < pinned_end {
+            pinned_end.saturating_sub(1)
+        } else {
+            pinned_end
+        };
+        to.min(max_pinned)
+    } else {
+        to.clamp(pinned_end, len - 1)
+    };
+    (target != from).then_some(target)
 }
 
 /// Apply a theme picked from the Command Palette (`Select Theme…`):
@@ -2417,6 +2581,43 @@ fn should_report_theme_problem(
 mod theme_tests {
     use super::*;
     use impulse_kit::settings::Settings;
+
+    #[test]
+    fn move_tab_clamps_within_pinned_and_unpinned_partitions() {
+        let mixed = [true, true, false, false, false];
+        // Pinned tabs move freely among pinned slots, clamped at end of pinned partition.
+        assert_eq!(clamped_tab_move(&mixed, 0, 1), Some(1));
+        assert_eq!(clamped_tab_move(&mixed, 0, 4), Some(1));
+        assert_eq!(clamped_tab_move(&mixed, 1, 4), None);
+        assert_eq!(clamped_tab_move(&mixed, 1, 0), Some(0));
+        // Unpinned tabs move freely among unpinned slots, clamped at first unpinned slot.
+        assert_eq!(clamped_tab_move(&mixed, 3, 0), Some(2));
+        assert_eq!(clamped_tab_move(&mixed, 2, 0), None);
+        assert_eq!(clamped_tab_move(&mixed, 2, 4), Some(4));
+        // End-of-strip drop index past length clamps to partition end.
+        assert_eq!(clamped_tab_move(&mixed, 2, 99), Some(4));
+        assert_eq!(clamped_tab_move(&mixed, 0, 99), Some(1));
+
+        // Single pinned tab cannot move into unpinned partition.
+        let single_pin = [true, false, false];
+        assert_eq!(clamped_tab_move(&single_pin, 0, 2), None);
+        assert_eq!(clamped_tab_move(&single_pin, 2, 0), Some(1));
+        assert_eq!(clamped_tab_move(&single_pin, 1, 0), None);
+
+        // No pinned tabs or all pinned tabs allow full-strip reordering.
+        let none_pinned = [false, false, false];
+        assert_eq!(clamped_tab_move(&none_pinned, 0, 2), Some(2));
+        assert_eq!(clamped_tab_move(&none_pinned, 2, 0), Some(0));
+        assert_eq!(clamped_tab_move(&none_pinned, 1, 1), None);
+
+        let all_pinned = [true, true];
+        assert_eq!(clamped_tab_move(&all_pinned, 0, 1), Some(1));
+        assert_eq!(clamped_tab_move(&all_pinned, 1, 0), Some(0));
+
+        // Out-of-bounds or single-tab list is a no-op.
+        assert_eq!(clamped_tab_move(&[false], 0, 0), None);
+        assert_eq!(clamped_tab_move(&mixed, 9, 0), None);
+    }
 
     #[test]
     fn duplicate_theme_problem_suppressed_only_on_same_theme_reload() {

@@ -366,6 +366,7 @@ pub(crate) fn segment(
         .px(px(10.))
         .h(px(20.))
         .rounded(px(metrics::RADIUS_SMALL))
+        .cursor_pointer()
         .text_size(px(11.5))
         .font_weight(if selected {
             FontWeight::SEMIBOLD
@@ -374,6 +375,9 @@ pub(crate) fn segment(
         })
         .text_color(hsla(if selected { p.text } else { p.text_secondary }))
         .when(selected, |d| d.bg(hsla(p.raised)).shadow_xs())
+        .when(!selected, |d| {
+            d.hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+        })
         .whitespace_nowrap()
         .child(label.into())
 }
@@ -874,6 +878,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.focus_active(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let rows = self.filtered_tree_rows(cx);
         if rows.is_empty() {
             return;
@@ -1030,10 +1039,20 @@ impl Workbench {
         }
     }
 
-    /// `sidebar_tabs`: the sidebar lists the tabs (while it's shown) and the
+    /// `sidebar_tabs`: the sidebar lists the tabs (while it's shown on the
+    /// Workspaces drawer and the active workspace isn't collapsed) and the
     /// titlebar doesn't.
     pub(crate) fn tabs_in_sidebar(&self, cx: &gpui_kit::App) -> bool {
-        SettingsStore::get(cx).sidebar_tabs && self.sidebar_shown
+        let active_collapsed = self
+            .workspaces
+            .get(self.active)
+            .is_some_and(|ws| self.repository_collapsed(&crate::tasks::group_key(ws)));
+        tabs_in_sidebar_active(
+            SettingsStore::get(cx).sidebar_tabs,
+            self.sidebar_shown,
+            self.panel,
+            active_collapsed,
+        )
     }
 
     /// A tab's 16-point trailing slot (Swift's `trailingAccessory` and
@@ -1072,6 +1091,7 @@ impl Workbench {
             .when(!pinned, |d| {
                 d.role(gpui_kit::Role::Button)
                     .aria_label(format!("Close {title}"))
+                    .cursor_pointer()
                     .on_click(close)
                     .child(
                         div()
@@ -1149,6 +1169,10 @@ impl Workbench {
                     self.tab_scroll.scroll_to_item(workspace.active);
                 }
             }
+            let ws_index = self.active;
+            let dragging_id = dragging_tab_id(cx);
+            let workbench_weak = cx.entity().downgrade();
+            let drop_accent = hsla(p.accent);
             for (index, tab) in workspace.tabs.iter().enumerate() {
                 let active = index == workspace.active;
                 let surface = tab.focused_surface();
@@ -1156,7 +1180,10 @@ impl Workbench {
                 let attention = !active && Self::tab_needs_attention(tab, cx);
                 let color = if active { p.text } else { p.text_secondary };
                 let compact = tab.pinned;
+                let tab_pinned = tab.pinned;
                 let drop_color = hsla(p.selection);
+                let dragging_self = dragging_id == Some(tab.id);
+                let drag_wb = workbench_weak.clone();
                 let title = surface_tab_title(surface, cx);
                 let disambig = disambiguations.get(index).cloned().flatten();
                 let full_label = match &disambig {
@@ -1196,6 +1223,7 @@ impl Workbench {
                     .aria_label(spoken)
                     .aria_selected(active)
                     .group("tab")
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1204,6 +1232,7 @@ impl Workbench {
                     .pr(px(if compact { 8. } else { 5. }))
                     .rounded(px(metrics::RADIUS))
                     .text_color(hsla(color))
+                    .when(dragging_self, |d| d.opacity(0.35))
                     // The active tab stays raised under the pointer (Swift's
                     // `selected ? raised : hovered ? hover : clear`).
                     .when(!active, |d| d.hover(|s| s.bg(hsla(p.hover))))
@@ -1217,16 +1246,33 @@ impl Workbench {
                     )
                     .on_drag(
                         DraggedTab {
+                            ws: ws_index,
                             index,
+                            id: tab.id,
+                            pinned: tab_pinned,
                             title: title.clone(),
                         },
-                        |dragged, _, _, cx| {
-                            cx.new(|_| crate::file_tree_actions::DragPreview(dragged.title.clone()))
-                        },
+                        move |dragged, _, _, cx| spawn_tab_drag_preview(&drag_wb, dragged, cx),
                     )
-                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(drop_color))
+                    .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                        if dragged.ws != ws_index
+                            || dragged.index == index
+                            || dragged.pinned != tab_pinned
+                        {
+                            return style;
+                        }
+                        let style = style.bg(drop_color);
+                        if dragged.index < index {
+                            style.border_r_2().border_color(drop_accent)
+                        } else {
+                            style.border_l_2().border_color(drop_accent)
+                        }
+                    })
                     .on_drop(cx.listener(move |w, dragged: &DraggedTab, _, cx| {
-                        w.move_tab(dragged.index, index, cx)
+                        if dragged.ws == ws_index {
+                            cx.stop_propagation();
+                            w.move_tab(dragged.index, index, cx);
+                        }
                     }))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
@@ -1238,12 +1284,22 @@ impl Workbench {
                         if active { p.text } else { p.text_tertiary },
                         cx,
                     ));
-                if !compact {
+                if compact {
+                    if attention || dirty {
+                        let dot_color = if attention {
+                            p.attention
+                        } else {
+                            p.text_secondary
+                        };
+                        t = t.child(crate::agent_views::status_dot(6., dot_color));
+                    }
+                } else {
                     let panes = tab.panes.len();
                     t = t
                         .child(
                             div()
                                 .flex()
+                                .min_w_0()
                                 .items_center()
                                 .max_w(px(195.))
                                 .overflow_hidden()
@@ -1254,7 +1310,7 @@ impl Workbench {
                                 .when_some(disambig, |d, dir| {
                                     d.child(
                                         div()
-                                            .flex_shrink(1.)
+                                            .flex_shrink(3.)
                                             .min_w_0()
                                             .overflow_hidden()
                                             .whitespace_nowrap()
@@ -1266,8 +1322,8 @@ impl Workbench {
                                 })
                                 .child(
                                     div()
-                                        .flex_shrink(0.)
-                                        .max_w(px(180.))
+                                        .flex_shrink(1.)
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
                                         .text_ellipsis_middle()
@@ -1278,6 +1334,7 @@ impl Workbench {
                             d.child(
                                 div()
                                     .flex()
+                                    .flex_none()
                                     .items_center()
                                     .gap(px(2.))
                                     .child(icon(
@@ -1409,10 +1466,18 @@ impl Workbench {
                 let sync = sync.as_deref().map_or(0., |s| {
                     4. + shaped_width(s, "JetBrains Mono", FontWeight::NORMAL, 10.5, window).ceil()
                 });
-                // The inset and its 6, the toggle and its 6, the name and
-                // its 5, the branch icon and its 4, the port pill, and the fill's 8.
-                let budget =
-                    width - (leading + 6.) - 30. - name - 5. - 15. - sync - port_budget - 8.;
+                // The inset and its 6, the toggle and its 6, the name + pill
+                // padding and its 5, the branch icon + pill padding and its 4,
+                // the port pill, and the fill's 8.
+                let budget = width
+                    - (leading + 6.)
+                    - 30.
+                    - (name + 10.).min(160.)
+                    - 5.
+                    - 25.
+                    - sync
+                    - port_budget
+                    - 8.;
                 truncate_middle(&workspace.branch, budget.max(0.), |text| {
                     // Whole points, as the text's box rounds up.
                     shaped_width(
@@ -1431,12 +1496,19 @@ impl Workbench {
             div()
                 .id("titlebar-branch")
                 .block_mouse_except_scroll()
+                .role(gpui_kit::Role::Button)
+                .aria_label(format!("Switch branch: {}", workspace.branch))
+                .cursor_pointer()
                 .flex()
                 // The branch truncates before the workspace's name.
                 .flex_shrink(10.)
                 .min_w_0()
                 .items_center()
                 .gap(px(4.))
+                .h(px(22.))
+                .px(px(5.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .hover(|s| s.bg(hsla(p.hover)))
                 .tooltip(tooltip(with_shortcut("Switch branch", "switch_branch", cx)))
                 .on_click(
                     cx.listener(|w, _, window, cx| w.run_command("switch_branch", window, cx)),
@@ -1495,14 +1567,18 @@ impl Workbench {
                     div()
                         .id("titlebar-workspace")
                         .block_mouse_except_scroll()
-                        // Whole, as Swift's breadcrumb shows it: the branch
-                        // gives way instead, and only a very long name
-                        // truncates.
-                        .flex_none()
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(format!("Switch workspace: {}", workspace.name()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .flex_shrink(1.)
+                        .min_w(px(40.))
                         .max_w(px(160.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_middle()
+                        .h(px(22.))
+                        .px(px(5.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .hover(|s| s.bg(hsla(p.hover)))
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(hsla(p.text))
@@ -1514,7 +1590,14 @@ impl Workbench {
                         .on_click(cx.listener(|w, _, window, cx| {
                             w.run_command("switch_workspace", window, cx)
                         }))
-                        .child(workspace.name()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .child(workspace.name()),
+                        ),
                 )
                 .when_some(branch_part, |d, branch| {
                     // Swift's breadcrumb puts 5 between the name and the branch.
@@ -1536,6 +1619,7 @@ impl Workbench {
             div()
                 .id("diff-pill")
                 .block_mouse_except_scroll()
+                .cursor_pointer()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1572,6 +1656,7 @@ impl Workbench {
         let palette_button = div()
             .id("search-field")
             .block_mouse_except_scroll()
+            .cursor_pointer()
             .flex()
             .flex_none()
             .items_center()
@@ -1798,7 +1883,8 @@ impl Workbench {
                 .child(self.active_tab_keeper(cx))
             })
             // At least the trailing actions' 8 of padding (Swift's); also accepts
-            // pane drops to extract a split pane into a new tab.
+            // pane drops to extract a split pane into a new tab and tab drops to
+            // move a tab to the end of the strip.
             .child(
                 div()
                     .id("titlebar-extract-pane-drop")
@@ -1813,7 +1899,32 @@ impl Workbench {
                         |w, dragged: &crate::workbench_panes::DraggedPane, window, cx| {
                             w.extract_pane_to_tab(dragged.tab_id, dragged.pane_id, window, cx);
                         },
-                    )),
+                    ))
+                    .when(!tabs_in_sidebar && tab_count > 1, |d| {
+                        let active_ws = self.active;
+                        let last_index = tab_count.saturating_sub(1);
+                        let has_unpinned = workspace.tabs.iter().any(|t| !t.pinned);
+                        let drop_bg = hsla(p.selection);
+                        let drop_accent = hsla(p.accent);
+                        d.drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                            if dragged.ws != active_ws
+                                || (dragged.pinned && has_unpinned)
+                                || dragged.index >= last_index
+                            {
+                                return style;
+                            }
+                            style.bg(drop_bg).border_l_2().border_color(drop_accent)
+                        })
+                        .on_drop(cx.listener(
+                            move |w, dragged: &DraggedTab, _, cx| {
+                                if dragged.ws == active_ws {
+                                    cx.stop_propagation();
+                                    let end = w.workspace().tabs.len().saturating_sub(1);
+                                    w.move_tab(dragged.index, end, cx);
+                                }
+                            },
+                        ))
+                    }),
             )
             .child(trailing)
             .children(crate::window_frame::controls(window, p))
@@ -1890,6 +2001,10 @@ impl Workbench {
             .collect();
         let ws_refs: Vec<Option<&Path>> = ws_paths.iter().map(|p| p.as_deref()).collect();
         let ws_disambig = impulse_kit::path_labels::disambiguate_paths(&ws_refs);
+        let dragging_id = dragging_tab_id(cx);
+        let workbench_weak = cx.entity().downgrade();
+        let drop_color = hsla(p.selection);
+        let drop_accent = hsla(p.accent);
         let mut rows = Vec::new();
         for (t, tab) in workspace.tabs.iter().enumerate() {
             let surface = tab.focused_surface();
@@ -1913,6 +2028,30 @@ impl Workbench {
             let disambig = ws_disambig.get(t).cloned().flatten();
             let attention = !active_tab && tab_attention;
             let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
+            let panes = tab.panes.len();
+            let tab_pinned = tab.pinned;
+            let dragging_self = dragging_id == Some(tab.id);
+            let drag_wb = workbench_weak.clone();
+            let primary_help = ws_paths
+                .get(t)
+                .and_then(|p| p.as_ref())
+                .map(|p| abbreviate_home(&p.to_string_lossy()))
+                .unwrap_or_else(|| match &disambig {
+                    Some(dir) => format!("{dir}{title}"),
+                    None => title.clone(),
+                });
+            let help = std::iter::once(primary_help)
+                .chain(
+                    tab.preview
+                        .then(|| "Preview: double-click to keep".to_string()),
+                )
+                .chain(
+                    surface
+                        .terminal()
+                        .and_then(|term| term.read(cx).session_status.summary()),
+                )
+                .collect::<Vec<_>>()
+                .join("\n");
             rows.push(
                 div()
                     .id(("workspace-tab", tab.id))
@@ -1930,8 +2069,38 @@ impl Workbench {
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .text_color(hsla(if active_tab { p.text } else { p.text_secondary }))
+                    .when(dragging_self, |d| d.opacity(0.35))
                     .when(active_tab, |d| d.bg(hsla(p.selection)))
                     .when(!active_tab, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .tooltip(tooltip(help))
+                    .on_drag(
+                        DraggedTab {
+                            ws: index,
+                            index: t,
+                            id: tab.id,
+                            pinned: tab_pinned,
+                            title: title.clone(),
+                        },
+                        move |dragged, _, _, cx| spawn_tab_drag_preview(&drag_wb, dragged, cx),
+                    )
+                    .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                        if dragged.ws != index || dragged.index == t || dragged.pinned != tab_pinned
+                        {
+                            return style;
+                        }
+                        let style = style.bg(drop_color);
+                        if dragged.index < t {
+                            style.border_b_2().border_color(drop_accent)
+                        } else {
+                            style.border_t_2().border_color(drop_accent)
+                        }
+                    })
+                    .on_drop(cx.listener(move |w, dragged: &DraggedTab, _, cx| {
+                        if dragged.ws == index {
+                            cx.stop_propagation();
+                            w.move_tab_in(index, dragged.index, t, cx);
+                        }
+                    }))
                     .on_click(
                         cx.listener(move |w, event: &gpui_kit::ClickEvent, window, cx| {
                             if w.active != index {
@@ -1966,10 +2135,10 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .when(tab.preview, |d| d.italic())
-                            .when_some(disambig.clone(), |d, dir| {
+                            .when_some(disambig, |d, dir| {
                                 d.child(
                                     div()
-                                        .flex_shrink(1.)
+                                        .flex_shrink(3.)
                                         .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
@@ -1980,14 +2149,39 @@ impl Workbench {
                             })
                             .child(
                                 div()
-                                    .when(disambig.is_some(), |d| d.flex_shrink(0.))
-                                    .when(disambig.is_none(), |d| d.flex_1().min_w_0())
+                                    .flex_shrink(1.)
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis_middle()
                                     .child(title.clone()),
                             ),
                     )
+                    .when(panes > 1, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(2.))
+                                .child(icon(
+                                    if tab.zoomed.is_some() {
+                                        "maximize-2"
+                                    } else {
+                                        "columns-2"
+                                    },
+                                    10.,
+                                    p.text_tertiary,
+                                ))
+                                .child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(10.))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(panes.to_string()),
+                                ),
+                        )
+                    })
                     .child(self.tab_close_slot(
                         ("workspace-tab-close", tab.id),
                         "workspace-tab",
@@ -2058,6 +2252,7 @@ impl Workbench {
         };
         let path = row.path.clone();
         let is_dir = row.is_dir;
+        let dragging_self = crate::file_tree_actions::is_dragging_path(&row.path, cx);
         let status = self.git.tree_status(&row.path, p, ignored, cx);
         let menu = self.tree_menu(row.path.clone(), row.is_dir, cx);
         let row_element =
@@ -2069,6 +2264,7 @@ impl Workbench {
                 .aria_level(row.depth + 1)
                 .aria_selected(selected)
                 .when(row.is_dir, |d| d.aria_expanded(expanded))
+                .cursor_pointer()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -2078,7 +2274,10 @@ impl Workbench {
                 .pl(px(8. + 16. * row.depth as f32))
                 .pr(px(8.))
                 .rounded(px(5.))
+                .border_1()
+                .border_color(gpui_kit::transparent_black())
                 .text_size(px(13.))
+                .when(dragging_self, |d| d.opacity(0.35))
                 .map(|d| match (active, tree_selected) {
                     (true, _) => d.bg(hsla(p.raised)).child(
                         div()
@@ -2162,34 +2361,60 @@ impl Workbench {
                             .child(letter)
                     },
                 ));
-        let (drag_path, drop_target, external_target) =
-            (row.path.clone(), row.path.clone(), row.path.clone());
+        let (drag_path, hover_target, drop_target, external_target) = (
+            row.path.clone(),
+            row.path.clone(),
+            row.path.clone(),
+            row.path.clone(),
+        );
         let drag_name = row
             .path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let drag_wb = cx.entity().downgrade();
         let row_element = row_element
             .on_drag(
                 crate::file_tree_actions::DraggedPath(drag_path),
-                move |_, _, _, cx| {
-                    cx.new(|_| crate::file_tree_actions::DragPreview(drag_name.clone()))
+                move |dragged, _, _, cx| {
+                    crate::file_tree_actions::set_dragging_path(Some(dragged.0.clone()));
+                    let palette = drag_wb
+                        .upgrade()
+                        .map(|w| w.read(cx).palette.clone())
+                        .unwrap_or_else(|| crate::alert::palette(cx));
+                    cx.new(|_| {
+                        crate::file_tree_actions::TreeDragPreview::new(
+                            drag_name.clone(),
+                            is_dir,
+                            expanded,
+                            palette,
+                        )
+                    })
                 },
             )
-            // Only a folder lights up as a drop target (Swift's accent 0.3).
+            // Only a valid target folder lights up as a drop target.
             .when(is_dir, |d| {
-                let target = hsla(p.accent.opacity(0.3));
-                d.drag_over::<crate::file_tree_actions::DraggedPath>(move |style, _, _, _| {
-                    style.bg(target)
+                let target_bg = hsla(p.accent.opacity(0.24));
+                let target_border = hsla(p.accent.opacity(0.65));
+                d.drag_over::<crate::file_tree_actions::DraggedPath>(move |style, dragged, _, _| {
+                    if !crate::file_tree_actions::can_drop_path_on_dir(&dragged.0, &hover_target) {
+                        return style;
+                    }
+                    style.bg(target_bg).border_color(target_border)
+                })
+                .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+                    style.bg(target_bg).border_color(target_border)
                 })
             })
             .on_drop(cx.listener(
                 move |this, dragged: &crate::file_tree_actions::DraggedPath, window, cx| {
+                    cx.stop_propagation();
                     this.tree_drop(vec![dragged.0.clone()], &drop_target, window, cx)
                 },
             ))
             .on_drop(
                 cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
                     this.tree_drop(paths.paths().to_vec(), &external_target, window, cx)
                 }),
             );
@@ -2301,9 +2526,17 @@ impl Workbench {
     /// Far-left `40px` vertical Activity Rail (`p.chrome` bg, `1px` right `p.hairline`).
     pub(crate) fn activity_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let workspace = self.workspace();
-        let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
-            .map_or(0, |r| r.changed);
+        let changed = self
+            .git
+            .active
+            .as_ref()
+            .and_then(|repo| repo.read(cx).snapshot.as_ref())
+            .map(|snap| snap.changed_file_count())
+            .or_else(|| {
+                crate::repository_state::RepositoryStore::summary(&self.tree_root(cx), cx)
+                    .map(|r| r.changed)
+            })
+            .unwrap_or(0);
         let waiting = self.agent_counts(cx).needs_you();
 
         let rail_btn = |id: &'static str,
@@ -2360,9 +2593,32 @@ impl Workbench {
                 })
         };
 
-        let changes_badge = (changed > 0).then(|| (changed.to_string(), p.raised, p.text, true));
+        let changes_badge = format_rail_badge(changed).map(|text| (text, p.raised, p.text, true));
         let waiting_badge =
-            (waiting > 0).then(|| (waiting.to_string(), p.attention, p.text_on_accent, false));
+            format_rail_badge(waiting).map(|text| (text, p.attention, p.text_on_accent, false));
+        let changes_help = if changed > 0 {
+            rail_tooltip(
+                &format!(
+                    "Git Changes — {changed} changed file{}",
+                    if changed == 1 { "" } else { "s" }
+                ),
+                3,
+                "show_changes",
+                cx,
+            )
+        } else {
+            rail_tooltip("Git Changes", 3, "show_changes", cx)
+        };
+        let activity_help = if waiting > 0 {
+            rail_tooltip(
+                &format!("Agent Activity — {waiting} waiting"),
+                6,
+                "agent_activity",
+                cx,
+            )
+        } else {
+            rail_tooltip("Agent Activity", 6, "agent_activity", cx)
+        };
 
         div()
             .flex()
@@ -2408,7 +2664,7 @@ impl Workbench {
                         rail_btn(
                             "rail-changes",
                             "git-branch",
-                            rail_tooltip("Git Changes", 3, "show_changes", cx),
+                            changes_help,
                             self.panel == SidebarPanel::Changes,
                             changes_badge,
                         )
@@ -2444,7 +2700,7 @@ impl Workbench {
                         rail_btn(
                             "rail-activity",
                             "bot",
-                            rail_tooltip("Agent Activity", 6, "agent_activity", cx),
+                            activity_help,
                             self.panel == SidebarPanel::Activity,
                             waiting_badge,
                         )
@@ -2487,27 +2743,35 @@ impl Workbench {
         }
     }
 
-    /// Compact Agent & App Context Footer shown at the bottom of the Files and
-    /// Search drawers.
+    /// Compact Agent & App Context Footer shown at the bottom of the Files,
+    /// History, and Search drawers.
     fn context_footer(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
+        let mut all_ports: Vec<(String, u16, String, bool)> = Vec::new();
         let active_ws = self.workspace();
-        let port_info = active_ws
-            .ports
-            .first()
-            .map(|lp| {
-                (
+        let active_name = active_ws.name();
+        for lp in &active_ws.ports {
+            all_ports.push((
+                active_name.clone(),
+                lp.port,
+                lp.process.clone(),
+                active_ws.is_agent_port(lp.port),
+            ));
+        }
+        for (idx, ws) in self.workspaces.iter().enumerate() {
+            if idx == self.active {
+                continue;
+            }
+            let ws_name = ws.name();
+            for lp in &ws.ports {
+                all_ports.push((
+                    ws_name.clone(),
                     lp.port,
-                    active_ws.is_agent_port(lp.port),
                     lp.process.clone(),
-                )
-            })
-            .or_else(|| {
-                self.workspaces.iter().find_map(|ws| {
-                    let lp = ws.ports.first()?;
-                    Some((lp.port, ws.is_agent_port(lp.port), lp.process.clone()))
-                })
-            });
+                    ws.is_agent_port(lp.port),
+                ));
+            }
+        }
         let worktree_tasks = self.workspaces.iter().filter(|w| w.task.is_task).count();
         let counts = self.agent_counts(cx);
         let active_tasks = worktree_tasks.max(counts.working + counts.needs_you());
@@ -2524,13 +2788,24 @@ impl Workbench {
             .text_color(hsla(p.text_secondary));
 
         let mut has_left = false;
-        if let Some((port, by_agent, process)) = port_info {
+        if let Some((_, port, _, by_agent)) = all_ports.first() {
             has_left = true;
-            let help = if by_agent {
-                format!(":{port} {process} (by agent) — open in browser")
+            let port = *port;
+            let by_agent = *by_agent;
+            let extra = all_ports.len().saturating_sub(1);
+            let label = if extra > 0 {
+                format!(":{port} +{extra}")
             } else {
-                format!(":{port} {process} — open in browser")
+                format!(":{port}")
             };
+            let help = all_ports
+                .iter()
+                .map(|(ws_name, lp_port, process, is_agent)| {
+                    let agent_note = if *is_agent { " (by agent)" } else { "" };
+                    format!(":{lp_port} {process}{agent_note} · {ws_name} — open in browser")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             left = left.child(
                 div()
                     .id("context-footer-port")
@@ -2549,9 +2824,9 @@ impl Workbench {
                         div()
                             .font_family("JetBrains Mono")
                             .text_size(px(10.5))
-                            .child(format!(":{port}")),
+                            .child(label),
                     )
-                    .when(by_agent, |d| {
+                    .when(by_agent && extra == 0, |d| {
                         d.child(
                             div()
                                 .text_size(px(10.5))
@@ -2575,6 +2850,11 @@ impl Workbench {
                     .truncate()
                     .cursor_pointer()
                     .hover(|s| s.text_color(hsla(p.text)))
+                    .tooltip(tooltip(with_shortcut(
+                        "Show Workspaces & Tasks",
+                        "show_workspaces",
+                        cx,
+                    )))
                     .on_click(cx.listener(|w, _, window, cx| {
                         w.open_sidebar_panel(SidebarPanel::Workspaces, window, cx);
                     }))
@@ -2618,6 +2898,7 @@ impl Workbench {
                         .px(px(7.))
                         .rounded_full()
                         .bg(hsla(p.attention))
+                        .hover(|s| s.bg(hsla(p.attention.opacity(0.85))))
                         .cursor_pointer()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2718,7 +2999,6 @@ impl Workbench {
             .w(px(self.sidebar_width(cx)))
             .h_full()
             .bg(hsla(p.panel))
-            .overflow_hidden()
             .border_r_1()
             .border_color(hsla(p.hairline))
             .child(rail)
@@ -2762,12 +3042,15 @@ impl Workbench {
             .border_color(hsla(p.hairline))
             .child(
                 tracked("FILES")
+                    .flex_none()
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(p.text_tertiary)),
             )
             .child(
                 div()
+                    .min_w_0()
+                    .flex_shrink(1.)
                     .max_w(px(100.))
                     .px(px(5.))
                     .py(px(1.))
@@ -2809,6 +3092,20 @@ impl Workbench {
             .py(px(6.))
             .border_b_1()
             .border_color(hsla(p.hairline))
+            .capture_key_down(
+                cx.listener(|w, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        if !w.files_filter.read(cx).value().is_empty() {
+                            w.files_filter
+                                .update(cx, |state, cx| state.clean(window, cx));
+                        } else {
+                            w.focus_active(window, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(drawer_filter_input(
                 "files-filter-clear",
                 &self.files_filter,
@@ -2834,18 +3131,34 @@ impl Workbench {
         let has_query = !self.files_filter.read(cx).value().trim().is_empty();
         let root = self.tree_root(cx);
         let p = &self.palette;
-        let (root_drop, root_external) = (root.clone(), root);
+        let (root_hover, root_drop, root_external) = (root.clone(), root.clone(), root);
+        let root_drop_bg = hsla(p.accent.opacity(0.08));
+        let root_drop_border = hsla(p.accent.opacity(0.50));
         div()
             .id("files")
             .track_focus(&self.tree_focus)
             .on_key_down(cx.listener(Self::tree_key))
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .rounded(px(metrics::RADIUS_SMALL))
+            .drag_over::<crate::file_tree_actions::DraggedPath>(move |style, dragged, _, _| {
+                if !crate::file_tree_actions::can_drop_path_on_dir(&dragged.0, &root_hover) {
+                    return style;
+                }
+                style.bg(root_drop_bg).border_color(root_drop_border)
+            })
+            .drag_over::<gpui_kit::ExternalPaths>(move |style, _, _, _| {
+                style.bg(root_drop_bg).border_color(root_drop_border)
+            })
             .on_drop(cx.listener(
                 move |this, dragged: &crate::file_tree_actions::DraggedPath, window, cx| {
+                    cx.stop_propagation();
                     this.tree_drop(vec![dragged.0.clone()], &root_drop, window, cx)
                 },
             ))
             .on_drop(
                 cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
                     this.tree_drop(paths.paths().to_vec(), &root_external, window, cx)
                 }),
             )
@@ -2857,14 +3170,71 @@ impl Workbench {
             .when(empty && has_query, |d| {
                 d.child(
                     div()
-                        .px(px(12.))
-                        .py(px(14.))
-                        .text_size(px(11.5))
-                        .text_color(hsla(p.text_tertiary))
-                        .child("No matching files"),
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(hsla(p.text_secondary))
+                                .child("No matching files"),
+                        )
+                        .child(
+                            div()
+                                .id("files-drawer-clear-empty")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label("Clear Filter")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.raised))
+                                .border_1()
+                                .border_color(hsla(p.hairline))
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .on_click(cx.listener(|w, _, window, cx| {
+                                    w.files_filter
+                                        .update(cx, |state, cx| state.clean(window, cx));
+                                }))
+                                .child("Clear Filter"),
+                        ),
                 )
             })
-            .when(!(empty && has_query), |d| {
+            .when(empty && !has_query, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(4.))
+                        .px(px(16.))
+                        .child(icon("folder-open", 20., p.text_tertiary))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text_secondary))
+                                .child("Folder is empty"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text_tertiary))
+                                .child("Create a file or drag items here"),
+                        ),
+                )
+            })
+            .when(!empty, |d| {
                 d.child(
                     gpui_kit::uniform_list(
                         "file-rows",
@@ -2905,13 +3275,14 @@ impl Workbench {
                 None,
                 &p,
             )
-            .child(progress_ring(
-                status.fraction,
-                p.text_secondary,
-                10.,
-                1.4,
-                0.,
-            ))
+            .child(match status.fraction {
+                None => parts::ring_place(10., 1.4, p.text_secondary).unwrap_or_else(|| {
+                    progress_ring(None, p.text_secondary, 10., 1.4, 0.).into_any_element()
+                }),
+                Some(fraction) => {
+                    progress_ring(Some(fraction), p.text_secondary, 10., 1.4, 0.).into_any_element()
+                }
+            })
             .child(
                 div()
                     .whitespace_nowrap()
@@ -3303,6 +3674,11 @@ impl Workbench {
         if let Some(notice) = self.notice.clone() {
             left.push(
                 div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .px(px(6.))
                     .text_color(hsla(p.warning))
                     .child(notice)
@@ -3345,11 +3721,205 @@ impl Workbench {
     }
 }
 
-/// A titlebar tab being dragged to a new place.
+/// Pure decision logic for `Workbench::tabs_in_sidebar`: tabs live in the
+/// sidebar only when the setting is on, the sidebar is visible on the
+/// Workspaces drawer, and the active workspace isn't collapsed.
+pub(crate) fn tabs_in_sidebar_active(
+    sidebar_tabs_setting: bool,
+    sidebar_shown: bool,
+    panel: SidebarPanel,
+    active_workspace_collapsed: bool,
+) -> bool {
+    sidebar_tabs_setting
+        && sidebar_shown
+        && panel == SidebarPanel::Workspaces
+        && !active_workspace_collapsed
+}
+
+/// Format a numeric Activity Rail badge, capping counts above 99 at `"99+"`
+/// so the pill never overflows the 40px rail while the exact count stays in
+/// the button's tooltip.
+pub(crate) fn format_rail_badge(count: usize) -> Option<String> {
+    if count == 0 {
+        None
+    } else if count > 99 {
+        Some("99+".to_string())
+    } else {
+        Some(count.to_string())
+    }
+}
+
+thread_local! {
+    static DRAGGING_TAB_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn dragging_tab_id(cx: &gpui_kit::App) -> Option<u64> {
+    if cx.has_active_drag() {
+        DRAGGING_TAB_ID.with(std::cell::Cell::get)
+    } else {
+        DRAGGING_TAB_ID.with(|c| c.set(None));
+        None
+    }
+}
+
+/// A titlebar or sidebar tab being dragged to a new place.
 #[derive(Clone)]
 pub(crate) struct DraggedTab {
+    ws: usize,
     index: usize,
+    id: u64,
+    pinned: bool,
     title: String,
+}
+
+enum TabPreviewIcon {
+    File(String),
+    Svg(&'static str),
+}
+
+/// Lifted tab preview mirroring a real tab card (icon, title, raised surface,
+/// accent border, drop shadow).
+pub(crate) struct TabDragPreview {
+    icon: TabPreviewIcon,
+    title: String,
+    pinned: bool,
+    panes: usize,
+    zoomed: bool,
+    dirty: bool,
+    palette: impulse_kit::chrome::ChromePalette,
+}
+
+fn spawn_tab_drag_preview(
+    workbench: &gpui_kit::WeakEntity<Workbench>,
+    dragged: &DraggedTab,
+    cx: &mut gpui_kit::App,
+) -> gpui_kit::Entity<TabDragPreview> {
+    DRAGGING_TAB_ID.with(|c| c.set(Some(dragged.id)));
+    let preview = workbench
+        .upgrade()
+        .map(|w| {
+            let w = w.read(cx);
+            let palette = w.palette.clone();
+            if let Some(tab) = w
+                .workspaces
+                .get(dragged.ws)
+                .and_then(|ws| ws.tabs.iter().find(|t| t.id == dragged.id))
+            {
+                let surface = tab.focused_surface();
+                let preview_icon = if let Some(path) = surface.file_icon(cx) {
+                    TabPreviewIcon::File(path)
+                } else if let Some(terminal) = surface.terminal() {
+                    let t = terminal.read(cx);
+                    if t.agent.agent.is_some() {
+                        TabPreviewIcon::Svg("bot")
+                    } else if t.takes_grid() {
+                        TabPreviewIcon::Svg("square-terminal")
+                    } else {
+                        TabPreviewIcon::Svg("terminal")
+                    }
+                } else {
+                    TabPreviewIcon::Svg(surface.icon())
+                };
+                TabDragPreview {
+                    icon: preview_icon,
+                    title: surface_tab_title(surface, cx),
+                    pinned: tab.pinned,
+                    panes: tab.panes.len(),
+                    zoomed: tab.zoomed.is_some(),
+                    dirty: tab.panes.values().any(|s| s.is_dirty(cx)),
+                    palette,
+                }
+            } else {
+                TabDragPreview {
+                    icon: TabPreviewIcon::Svg("terminal"),
+                    title: dragged.title.clone(),
+                    pinned: dragged.pinned,
+                    panes: 1,
+                    zoomed: false,
+                    dirty: false,
+                    palette,
+                }
+            }
+        })
+        .unwrap_or_else(|| TabDragPreview {
+            icon: TabPreviewIcon::Svg("terminal"),
+            title: dragged.title.clone(),
+            pinned: dragged.pinned,
+            panes: 1,
+            zoomed: false,
+            dirty: false,
+            palette: crate::alert::palette(cx),
+        });
+    cx.new(|_| preview)
+}
+
+impl gpui_kit::Render for TabDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let leading_icon = match &self.icon {
+            TabPreviewIcon::File(path) => gpui_kit::img(path.clone())
+                .size(px(metrics::ICON + 1.))
+                .flex_none()
+                .into_any_element(),
+            TabPreviewIcon::Svg(name) => icon(name, metrics::ICON, p.text).into_any_element(),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(metrics::TAB_HEIGHT))
+            .px(px(9.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.raised))
+            .border_1()
+            .border_color(hsla(p.accent.opacity(0.65)))
+            .shadow_lg()
+            .opacity(0.94)
+            .font_family(crate::workbench::UI_FONT)
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(p.text))
+            .child(leading_icon)
+            .child(
+                div()
+                    .max_w(px(195.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(self.title.clone()),
+            )
+            .when(self.panes > 1, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(icon(
+                            if self.zoomed {
+                                "maximize-2"
+                            } else {
+                                "columns-2"
+                            },
+                            10.,
+                            p.text_tertiary,
+                        ))
+                        .child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(self.panes.to_string()),
+                        ),
+                )
+            })
+            .when(self.dirty, |d| {
+                d.child(crate::agent_views::status_dot(6., p.text_secondary))
+            })
+            .when(self.pinned && !self.dirty, |d| {
+                d.child(icon("pin", 10., p.text_tertiary))
+            })
+    }
 }
 
 /// The kinds of Swift's `ChromeButton`.
@@ -3540,7 +4110,6 @@ pub(crate) fn chrome_icon_button(
 
 /// `ChromeIconButton` with its size, icon size and `isActive`: while
 /// active it's filled with `pressed` and the icon takes the text color.
-/// The arrow cursor stays, as on AppKit's buttons.
 pub(crate) fn icon_button(
     id: impl Into<gpui_kit::ElementId>,
     icon_name: &str,
@@ -3553,6 +4122,7 @@ pub(crate) fn icon_button(
     let help = help.into();
     div()
         .id(id)
+        .cursor_pointer()
         .flex()
         .flex_none()
         .items_center()
@@ -4027,5 +4597,61 @@ mod tests {
         assert_eq!(multi_names, vec!["src", "main.rs"]);
 
         assert!(filter_tree_rows(&rows, "nonexistent").is_empty());
+    }
+
+    #[test]
+    fn tabs_in_sidebar_falls_back_when_panel_switched_or_workspace_collapsed() {
+        use super::tabs_in_sidebar_active;
+        use crate::workbench::SidebarPanel;
+
+        // Only true when setting on, sidebar shown, Workspaces panel active, and workspace expanded.
+        assert!(tabs_in_sidebar_active(
+            true,
+            true,
+            SidebarPanel::Workspaces,
+            false
+        ));
+        // Falls back to titlebar when setting is off or sidebar is hidden.
+        assert!(!tabs_in_sidebar_active(
+            false,
+            true,
+            SidebarPanel::Workspaces,
+            false
+        ));
+        assert!(!tabs_in_sidebar_active(
+            true,
+            false,
+            SidebarPanel::Workspaces,
+            false
+        ));
+        // Falls back to titlebar when active workspace is collapsed.
+        assert!(!tabs_in_sidebar_active(
+            true,
+            true,
+            SidebarPanel::Workspaces,
+            true
+        ));
+        // Falls back to titlebar for every non-Workspaces sidebar drawer.
+        for panel in [
+            SidebarPanel::Files,
+            SidebarPanel::Changes,
+            SidebarPanel::History,
+            SidebarPanel::Search,
+            SidebarPanel::Activity,
+        ] {
+            assert!(!tabs_in_sidebar_active(true, true, panel, false));
+        }
+    }
+
+    #[test]
+    fn rail_badge_caps_three_digit_counts_at_99_plus() {
+        use super::format_rail_badge;
+
+        assert_eq!(format_rail_badge(0), None);
+        assert_eq!(format_rail_badge(1), Some("1".into()));
+        assert_eq!(format_rail_badge(42), Some("42".into()));
+        assert_eq!(format_rail_badge(99), Some("99".into()));
+        assert_eq!(format_rail_badge(100), Some("99+".into()));
+        assert_eq!(format_rail_badge(1234), Some("99+".into()));
     }
 }

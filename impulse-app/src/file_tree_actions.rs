@@ -452,7 +452,8 @@ pub(crate) fn reveal(path: &Path, cx: &mut gpui_kit::App) {
 
 #[cfg(test)]
 mod tests {
-    use super::checked_name;
+    use super::{can_drop_path_on_dir, checked_name};
+    use std::path::Path;
 
     #[test]
     fn names_stay_in_their_folder() {
@@ -461,10 +462,65 @@ mod tests {
             assert_eq!(checked_name(bad), None, "{bad:?}");
         }
     }
+
+    #[test]
+    fn drop_validation_rejects_self_descendants_and_immediate_parent() {
+        let dir = Path::new("/repo/src");
+        // Reject self
+        assert!(!can_drop_path_on_dir(dir, Path::new("/repo/src")));
+        // Reject descendant
+        assert!(!can_drop_path_on_dir(dir, Path::new("/repo/src/nested")));
+        assert!(!can_drop_path_on_dir(
+            dir,
+            Path::new("/repo/src/nested/deep")
+        ));
+        // Reject immediate parent
+        assert!(!can_drop_path_on_dir(
+            Path::new("/repo/src/main.rs"),
+            Path::new("/repo/src")
+        ));
+        assert!(!can_drop_path_on_dir(dir, Path::new("/repo")));
+
+        // Allow sibling folder (including prefix-sharing name)
+        assert!(can_drop_path_on_dir(dir, Path::new("/repo/src-extra")));
+        assert!(can_drop_path_on_dir(
+            Path::new("/repo/src/main.rs"),
+            Path::new("/repo/src/sub")
+        ));
+        // Allow moving up to grandparent / root
+        assert!(can_drop_path_on_dir(
+            Path::new("/repo/src/main.rs"),
+            Path::new("/repo")
+        ));
+    }
 }
 
 /// A tree row being dragged.
 pub(crate) struct DraggedPath(pub PathBuf);
+
+thread_local! {
+    static DRAGGING_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_dragging_path(path: Option<PathBuf>) {
+    DRAGGING_PATH.with(|c| *c.borrow_mut() = path);
+}
+
+pub(crate) fn is_dragging_path(path: &Path, cx: &gpui_kit::App) -> bool {
+    if cx.has_active_drag() {
+        DRAGGING_PATH.with(|c| c.borrow().as_deref() == Some(path))
+    } else {
+        DRAGGING_PATH.with(|c| *c.borrow_mut() = None);
+        false
+    }
+}
+
+/// Whether `source` can meaningfully be dropped into `target_dir`: rejects
+/// dropping onto itself, into any of its descendants, or into its own
+/// immediate parent folder.
+pub(crate) fn can_drop_path_on_dir(source: &Path, target_dir: &Path) -> bool {
+    !target_dir.starts_with(source) && source.parent() != Some(target_dir)
+}
 
 /// What follows the pointer while a row is dragged: its name.
 pub(crate) struct DragPreview(pub String);
@@ -484,6 +540,63 @@ impl gpui_kit::Render for DragPreview {
             .text_size(px(12.))
             .text_color(theme.popover_foreground)
             .child(self.0.clone())
+    }
+}
+
+/// Lifted file-tree row preview: shows the row's Material icon and name
+/// styled with `ChromePalette`.
+pub(crate) struct TreeDragPreview {
+    name: String,
+    icon_path: String,
+    palette: impulse_kit::chrome::ChromePalette,
+}
+
+impl TreeDragPreview {
+    pub(crate) fn new(
+        name: String,
+        is_dir: bool,
+        expanded: bool,
+        palette: impulse_kit::chrome::ChromePalette,
+    ) -> Self {
+        let icon_path = crate::file_icons::icon_path(&name, is_dir, expanded);
+        Self {
+            name,
+            icon_path,
+            palette,
+        }
+    }
+}
+
+impl gpui_kit::Render for TreeDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        use crate::workbench_chrome::hsla;
+        use gpui_kit::{div, img, prelude::*, px};
+        use impulse_kit::chrome::metrics;
+        let p = &self.palette;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.overlay))
+            .border_1()
+            .border_color(hsla(p.accent.opacity(0.65)))
+            .shadow_lg()
+            .opacity(0.94)
+            .font_family(crate::workbench::UI_FONT)
+            .text_size(px(12.5))
+            .text_color(hsla(p.text))
+            .child(img(self.icon_path.clone()).size(px(16.)).flex_none())
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .child(self.name.clone()),
+            )
     }
 }
 
@@ -565,7 +678,12 @@ impl Workbench {
             impulse_kit::project::folder_clone::copy_item(source, destination)
         };
         match placed {
-            Ok(()) => self.reload_tree(cx),
+            Ok(()) => {
+                if let Some(dir) = destination.parent() {
+                    self.expand_to(dir, cx);
+                }
+                self.reload_tree(cx);
+            }
             Err(error) => self.toast(
                 Toast::warning(format!(
                     "{}: {error}",
