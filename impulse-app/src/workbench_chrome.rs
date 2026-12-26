@@ -3281,7 +3281,9 @@ pub(crate) fn chrome_button(
             d.border_1().border_color(hsla(p.hairline_strong))
         })
         .when(disabled, |d| d.opacity(0.45))
-        .when(!disabled, |d| d.hover(|s| s.bg(hsla(hover))))
+        .when(!disabled, |d| {
+            d.cursor_pointer().hover(|s| s.bg(hsla(hover)))
+        })
         .children(icon_name.map(|name| icon(name, metrics::ICON_SMALL, fg)))
         .role(gpui_kit::Role::Button)
         .aria_label(title.clone())

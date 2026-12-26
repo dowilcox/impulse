@@ -385,6 +385,8 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
         }])
         .font_family(crate::workbench::UI_FONT)
         .line_height(gpui_kit::relative(crate::workbench::UI_LINE_HEIGHT))
+        .occlude()
+        .cursor_default()
         // Clicks stay on the toast, not the pane under it.
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
             cx.stop_propagation()
