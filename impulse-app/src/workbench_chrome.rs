@@ -3156,6 +3156,30 @@ impl Workbench {
             None => {}
         }
         right.extend(progress);
+        let in_diff_or_changes = self.panel == SidebarPanel::Changes
+            || match self.focused_surface() {
+                Some(Surface::Review(_)) => true,
+                Some(Surface::Editor(e)) => e.read(cx).diff.is_some(),
+                _ => false,
+            };
+        if in_diff_or_changes {
+            if let Some((staged, unstaged)) = self
+                .changes_staged_unstaged_counts(cx)
+                .filter(|&(s, u)| s > 0 || u > 0)
+            {
+                right.push(
+                    status_item(
+                        "status-git-stage-summary",
+                        None,
+                        "Staged and unstaged files",
+                        None,
+                        &p,
+                    )
+                    .child(format!("{staged} staged · {unstaged} unstaged"))
+                    .into_any_element(),
+                );
+            }
+        }
         if let Some(notice) = self.notice.clone() {
             left.push(
                 div()

@@ -1591,11 +1591,17 @@ impl Workbench {
         let total_working = counts.working;
         let total_apps = self.total_running_ports();
         let activity_open = self.activity_shown().1;
+        let active_filter = self
+            .activity_views()
+            .first()
+            .and_then(|v| v.read(cx).workspace_filter());
 
         let mut ws_cards: Vec<AnyElement> = Vec::new();
         for (idx, ws) in self.workspaces.iter().enumerate() {
             let id = ws.id;
             let is_active = idx == self.active;
+            let is_filtered = activity_open && active_filter == Some(id);
+            let card_selected = is_filtered || (!activity_open && is_active);
             let repo = crate::repository_state::RepositoryStore::summary(&ws.root, cx);
             let ws_counts = self.workspace_counts(idx, cx);
             let waiting = ws_counts.needs_you();
@@ -1658,19 +1664,26 @@ impl Workbench {
                     .py(px(7.))
                     .rounded(px(metrics::RADIUS))
                     .border_1()
-                    .when(is_active && !activity_open, |d| {
-                        d.bg(hsla(p.accent.opacity(0.08)))
-                            .border_color(hsla(p.accent.opacity(0.35)))
+                    .when(card_selected, |d| {
+                        d.bg(hsla(p.accent.opacity(0.10)))
+                            .border_color(hsla(p.accent.opacity(0.40)))
                     })
-                    .when(!(is_active && !activity_open), |d| {
+                    .when(!card_selected, |d| {
                         d.bg(hsla(p.chrome.opacity(0.60)))
                             .border_color(hsla(p.hairline))
                     })
                     .hover(|s| s.bg(hsla(p.hover)))
                     .cursor_pointer()
-                    .on_click(
-                        cx.listener(move |w, _, window, cx| w.activate_workspace(idx, window, cx)),
-                    )
+                    .on_click(cx.listener(move |w, _, window, cx| {
+                        if w.activity_shown().1 {
+                            for view in w.activity_views() {
+                                view.update(cx, |v, cx| v.set_workspace_filter(Some(id), cx));
+                            }
+                            cx.notify();
+                        } else {
+                            w.activate_workspace(idx, window, cx);
+                        }
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1680,7 +1693,11 @@ impl Workbench {
                             .child(icon(
                                 ws_icon,
                                 13.,
-                                if is_active { p.accent } else { p.text_tertiary },
+                                if card_selected {
+                                    p.accent
+                                } else {
+                                    p.text_tertiary
+                                },
                             ))
                             .child(
                                 div()
@@ -1741,17 +1758,17 @@ impl Workbench {
                     .rounded(px(metrics::RADIUS))
                     .overflow_hidden()
                     .border_1()
-                    .when(activity_open, |d| {
+                    .when(activity_open && active_filter.is_none(), |d| {
                         d.bg(hsla(p.accent.opacity(0.10)))
                             .border_color(hsla(p.accent.opacity(0.40)))
                     })
-                    .when(!activity_open, |d| {
+                    .when(!(activity_open && active_filter.is_none()), |d| {
                         d.bg(hsla(p.chrome.opacity(0.60)))
                             .border_color(hsla(p.hairline))
                     })
                     .hover(|s| s.bg(hsla(p.hover)))
                     .cursor_pointer()
-                    .when(activity_open, |d| {
+                    .when(activity_open && active_filter.is_none(), |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -1764,6 +1781,10 @@ impl Workbench {
                     })
                     .on_click(cx.listener(|w, _, window, cx| {
                         w.open_agent_activity(window, cx);
+                        for view in w.activity_views() {
+                            view.update(cx, |v, cx| v.set_workspace_filter(None, cx));
+                        }
+                        cx.notify();
                     }))
                     .child(
                         div()

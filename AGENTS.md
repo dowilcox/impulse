@@ -148,9 +148,13 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           chrome refreshes to Titlebar/Workspaces and
                           paint_ring_in / spinner avoiding per-frame path
                           passes via PaintQuad + rotated SVG atlas sprites;
-                          the sidebar's edge dragged:
-                          SidebarDrag, the Workspaces section's handle:
-                          Workbench::workspaces_handle), listening ports (port_scan.rs over
+                          the 40px far-left Activity Rail
+                          (Workbench::activity_rail) switching dedicated
+                          272px drawers (Workspaces accordion + Activity
+                          Scope drawer in task_sidebar.rs, Files drawer with
+                          filter & context footer, Git Changes drawer,
+                          Project Search drawer with All-workspaces scope);
+                          the sidebar's edge dragged: SidebarDrag), listening ports (port_scan.rs over
                           impulse_kit::listening_ports: /proc on Linux,
                           libproc on macOS), the terminal (the login shell
                           with integration, shell_launch.rs: its startup

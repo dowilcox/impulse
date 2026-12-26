@@ -251,7 +251,6 @@ fn status_color(status: ChangeStatus, p: &impulse_kit::chrome::ChromePalette) ->
 }
 
 /// Staged count and unstaged + untracked count for a repository snapshot.
-#[allow(dead_code)]
 pub(crate) fn staged_unstaged_counts(snapshot: &RepoSnapshot) -> (usize, usize) {
     (
         snapshot.staged.len(),
@@ -393,7 +392,6 @@ impl Workbench {
 
     /// Staged and unstaged (including untracked) counts for the active
     /// repository, so the status bar can display `1 staged · 4 unstaged`.
-    #[allow(dead_code)]
     pub(crate) fn changes_staged_unstaged_counts(&self, cx: &App) -> Option<(usize, usize)> {
         let snapshot = self.git.active.as_ref()?.read(cx).snapshot.as_ref()?;
         Some(staged_unstaged_counts(snapshot))

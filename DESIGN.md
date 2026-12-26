@@ -88,7 +88,9 @@ spacing:
 layout:
   titlebarHeight: "40px"
   trafficLightInset: "78px"
-  leftDockDefaultWidth: "260px"
+  activityRailWidth: "40px"
+  leftDockDefaultWidth: "272px"
+  drawerHeaderHeight: "36px"
   paneHeaderHeight: "28px"
   tabHeight: "28px"
   rowHeight: "24px"
@@ -231,22 +233,21 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
 ```text
 +-----------------------------------------------------------------------------+
 | Titlebar (40px, chrome)                                                     |
-| [macOS 78px] [Sidebar] [Workspace · Branch ↑2] | [Tabs...] [+] | [Agent] [Search ⇧⌘P] [Diff 5 +41 -9] |
-+---------------------+-------------------------------------------------------+
-| Left Dock (260px,   | Main Workspace (flex-1, content)                      |
-| panel)              | +---------------------------------------------------+ |
-| - Workspaces tree   | | Optional Pane Header (28px, when split)           | |
-|   (26px rows)       | +---------------------------------------------------+ |
-| --- drag handle --- | | Active Surface:                                   | |
-| - Panel toolbar     | | Terminal (blocks + bottom input bar)              | |
-|   [Files|Changes|   | | Editor (breadcrumbs + code [+ preview])           | |
-|    Search] + icons  | | Review (sub-header + navigator + diff)            | |
-| - Panel content     | | History (graph + commit diff)                     | |
-|   (24px rows)       | | Agent Activity (master-detail)                    | |
-|                     | | Settings / Keybindings (nav + list)               | |
-+---------------------+-------------------------------------------------------+
+| [macOS 78px] [Sidebar] [Workspace · Branch ↑2 · :3000] | [Tabs...] [+] | [Agent] [Search ⇧⌘P] [Diff 5 +41 -9] |
++----+------------------+-----------------------------------------------------+
+|40px| Drawer (272px,   | Main Workspace (flex-1, content)                    |
+|Rail| panel)           | +-------------------------------------------------+ |
+|    | 36px Header      | | Pane/Breadcrumb Header (28px, • App :3000 ↗)    | |
+| ◫  | - Workspaces     | +-------------------------------------------------+ |
+| ▤  |   accordion OR   | | Active Surface:                                 | |
+| ⎇⁵ | - Files (filter  | | Terminal (blocks + bottom input bar w/ ↵ run)   | |
+| ⌕  |   + tree) OR     | | Editor (breadcrumbs + Modified/Line N + code)   | |
+| 🤖²| - Git Changes OR | | Review / Diff (Staged Diff +N -N)               | |
+|    | - Search (All ws)| | History (graph + commit diff)                   | |
+| ⚙  | - Context Footer | | Agent Activity (filter pills + App Runner)      | |
++----+------------------+-----------------------------------------------------+
 | Status Bar (24px, chrome)                                                   |
-| [Branch] [Diff] [Port] [Cwd]             [Ln/Col] [Spaces] [UTF-8] [Mode]  |
+| [Branch] [Diff] [Port] [Cwd]             [Ln/Col / staged·unstaged / apps] |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -255,12 +256,13 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
 - **Base spacing scale:** `2px`, `4px`, `6px`, `8px`, `12px`, `16px`, `24px`.
 - **Fixed chrome heights:**
   - Titlebar: `40px` (macOS reserves `78px` on the left for traffic lights; Linux puts a hamburger menu on the left and window controls on the right).
-  - Tab pill: `28px` height, `6px` corner radius.
-  - Split pane header: `28px` height (shown when a tab has split panes or `pane_headers: always`).
+  - Tab pill: `28px` height, `6px` corner radius, `2px` bottom `accent` border on active tab.
+  - Dedicated drawer header: `36px` height (`UPPERCASE` tracked label + workspace pill badge + contextual actions).
+  - Pane / breadcrumb header: `28px` height (`p.panel` subtle tint + `1px` bottom hairline + clickable `• App :PORT ↗` launcher pill + split icon).
   - Status bar: `24px` height, `1px` top hairline.
-- **Left dock:** `260px` default width (resizable by dragging its `1px` right hairline).
-  - Top **Workspaces** section uses `26px` workspace rows (`24px` nested tab rows when expanded) with `1px` gap and `6px` vertical padding. If overflowing, the container cuts cleanly halfway through the last visible row to signal scrollability.
-  - Bottom panel (**Files**, **Changes**, **Search**) starts with a `34px` toolbar strip (`PANE_HEADER_HEIGHT + 6px`) and `24px` list/tree rows.
+- **Left dock:** Far-left `40px` **Activity Rail** (`chrome` surface) + resizable `272px` default **Dedicated Drawer** (`panel` surface).
+  - Rail modes: **Workspaces & Agent Tasks** (`layers`), **Files** (`folder-tree`), **Git Changes** (`git-branch` + count badge), **Search** (`search`), **Agent Activity** (`bot` + `attention` waiting badge), and bottom **Settings** (`settings`).
+  - Files & Search drawers anchor a compact **Agent & App Context Footer** (`• :3000 by agent · N tasks` + clickable `N waiting` pill) at the bottom.
 - **Icons:** Lucide outline icons (`1.5px` stroke visual weight) at `12px` (`ICON_SMALL`), `14px` (`ICON` default), and `16px` (`ICON_LARGE`). File tree uses crisp `14px` Material file-type icons.
 - **Truncation priority:** Workspace and branch names gracefully truncate (`fea...che`) before sibling action pills, diff badges, or agent counters ever wrap or disappear.
 

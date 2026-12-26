@@ -704,6 +704,7 @@ impl AgentActivityView {
         if self.ui.workspace_filter != workspace_id {
             self.ui.workspace_filter = workspace_id;
             self.relist(cx);
+            let _ = self.workbench.update(cx, |_, cx| cx.notify());
         }
     }
 

@@ -421,7 +421,7 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                 port: port.port,
                 pid: port.pid,
                 process: port.process.clone(),
-                has_agent,
+                has_agent: workspace.is_agent_port(port.port),
                 started,
             });
         }
