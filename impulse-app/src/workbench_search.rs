@@ -36,9 +36,12 @@ impl Workbench {
             .filter(|w| w.kind == Kind::Folder)
             .map(|w| (w.name(), w.root.clone()))
             .collect();
-        self.search.update(cx, |search, cx| {
-            search.set_active_workspace_name(active_name, cx);
-            search.set_all_roots(roots, cx);
+        let search = self.search.clone();
+        gpui_kit::App::defer(cx, move |cx| {
+            search.update(cx, |search, cx| {
+                search.set_active_workspace_name(active_name, cx);
+                search.set_all_roots(roots, cx);
+            });
         });
     }
     pub(crate) fn search_event(

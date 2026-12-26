@@ -2170,8 +2170,11 @@ impl Workbench {
         if self.files_filter_workspace != name {
             self.files_filter_workspace = name.clone();
             let placeholder = format!("Filter files in {name}...");
-            self.files_filter.update(cx, |input, cx| {
-                input.set_placeholder(placeholder, window, cx)
+            let files_filter = self.files_filter.clone();
+            window.defer(cx, move |window, cx| {
+                files_filter.update(cx, |input, cx| {
+                    input.set_placeholder(placeholder, window, cx)
+                });
             });
         }
     }
