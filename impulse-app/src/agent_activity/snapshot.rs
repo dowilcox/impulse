@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use gpui_kit::App;
 use impulse_kit::agents::cleared_replies;
@@ -18,7 +18,10 @@ use impulse_kit::git::task_registry::{self, TaskRegistry};
 use impulse_kit::problems::Severity;
 
 use super::model::{clean_task_brief, hydrate_messages, MessageEntry};
-use super::rows::{AgentEntry, Facts, FinishEntry, SubagentEntry, WorkspaceEntry};
+use super::rows::{
+    AgentEntry, AppRunnerEntry, Facts, FinishEntry, SubagentEntry, WorkspaceEntry,
+    WorkspaceFilterOption,
+};
 use crate::agent_messages::{self, ActivitySnapshot};
 use crate::repository_state::RepositoryStore;
 use crate::workbench::Workbench;
@@ -68,6 +71,23 @@ pub(crate) struct ActivityCache {
     /// Finished messages cleared in this run that no saved reply stands
     /// for (declined ones, notes), by id.
     cleared_live: HashSet<String>,
+    /// First-seen timestamp for each live `(workspace_id, port)` so App Runner
+    /// entries display real elapsed uptime.
+    port_started: HashMap<(u64, u16), Instant>,
+}
+
+/// Records first-seen timestamps for every currently listening `(workspace_id, port)`
+/// and drops ports that are no longer listening.
+pub(crate) fn track_port_starts(
+    port_started: &mut HashMap<(u64, u16), Instant>,
+    live_ports: &[(u64, u16)],
+    now: Instant,
+) {
+    let live: HashSet<(u64, u16)> = live_ports.iter().copied().collect();
+    for &key in live_ports {
+        port_started.entry(key).or_insert(now);
+    }
+    port_started.retain(|key, _| live.contains(key));
 }
 
 impl ActivityCache {
@@ -247,16 +267,27 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
     let mut common_dirs: Vec<String> = Vec::new();
     // Every terminal of the window, with an agent or without.
     let mut panes: HashMap<String, String> = HashMap::new();
+    let mut finish_workspaces: HashMap<gpui_kit::EntityId, u64> = HashMap::new();
+    let mut live_ports: Vec<(u64, u16)> = Vec::new();
+    let now = Instant::now();
 
     for workspace in &workbench.workspaces {
         let canonical = task_registry::canonical(&workspace.root.to_string_lossy());
         let (repo_key, repo_name) = repository_of(workspace, &canonical);
         let is_folder = workspace.kind != Kind::Scratch;
+        let ws_name = workspace.name();
+        facts.open_workspaces.push(WorkspaceFilterOption {
+            id: workspace.id,
+            name: ws_name.clone(),
+        });
+        facts
+            .workspace_roots
+            .insert(workspace.id, canonical.clone());
         if is_folder {
             facts
                 .workspace_names
                 .entry(canonical.clone())
-                .or_insert_with(|| workspace.name());
+                .or_insert_with(|| ws_name.clone());
         }
         let mut requested_from = None;
         if let Some(common) = &workspace.task.common_dir {
@@ -269,12 +300,20 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                 .and_then(|record| record.requested_from.as_deref())
                 .map(task_registry::canonical);
         }
+        for surface in workspace.all_surfaces() {
+            if let Surface::TaskFinish(view) = surface {
+                finish_workspaces.insert(view.entity_id(), workspace.id);
+            }
+        }
         let mut entry: Option<WorkspaceEntry> = None;
         for terminal in workspace.all_surfaces().filter_map(Surface::terminal) {
             let id = terminal.entity_id();
             let view = terminal.read(cx);
             let tracker = &view.agent;
             panes.insert(tracker.id.clone(), repo_key.clone());
+            facts
+                .pane_workspaces
+                .insert(tracker.id.clone(), workspace.id);
             let Some(state) = tracker.state().filter(|s| *s != AgentState::Exited) else {
                 continue;
             };
@@ -287,7 +326,7 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                 let (overlaps, overlaps_with) = overlaps_of(workspace, &canonical);
                 WorkspaceEntry {
                     id: workspace.id,
-                    name: workspace.name(),
+                    name: ws_name.clone(),
                     root: workspace.root.clone(),
                     canonical_root: canonical.clone(),
                     trusted: workbench.trust.is_trusted(&canonical),
@@ -315,6 +354,7 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                         .map(|p| format!(":{} {}", p.port, p.process))
                         .collect::<Vec<_>>()
                         .join(", "),
+                    listening_ports: workspace.ports.clone(),
                     errors: count_lsp_errors_for_root(
                         &workspace.root,
                         !is_folder,
@@ -363,10 +403,33 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
                 });
             }
         }
-        if should_count_workspace_repo(workspace.kind, entry.is_some()) {
+        let has_agent = entry.is_some();
+        for port in &workspace.ports {
+            live_ports.push((workspace.id, port.port));
+            let started = *cache
+                .port_started
+                .entry((workspace.id, port.port))
+                .or_insert(now);
+            facts.app_runners.push(AppRunnerEntry {
+                workspace_id: workspace.id,
+                workspace_name: ws_name.clone(),
+                canonical_root: canonical.clone(),
+                repo_key: repo_key.clone(),
+                repo_name: repo_name.clone(),
+                is_task: workspace.task.is_task,
+                requested_from: requested_from.clone(),
+                port: port.port,
+                pid: port.pid,
+                process: port.process.clone(),
+                has_agent,
+                started,
+            });
+        }
+        if should_count_workspace_repo(workspace.kind, has_agent || !workspace.ports.is_empty()) {
             repositories.insert(repo_key);
         }
     }
+    track_port_starts(&mut cache.port_started, &live_ports, now);
     facts.repositories = repositories.len();
     facts
         .subagents
@@ -376,7 +439,12 @@ pub(crate) fn read(workbench: &Workbench, cache: &mut ActivityCache, cx: &App) -
     facts.finishes = workbench
         .finish_ready_items(cx)
         .into_iter()
-        .map(FinishEntry::from)
+        .map(|item| {
+            let workspace_id = finish_workspaces.get(&item.view.entity_id()).copied();
+            let mut finish = FinishEntry::from(item);
+            finish.workspace_id = workspace_id;
+            finish
+        })
         .collect();
 
     facts.waits = mailbox
@@ -469,5 +537,29 @@ mod tests {
             count_lsp_errors_for_root(worktree, false, &folder_roots, &errors),
             1
         );
+    }
+
+    #[test]
+    fn track_port_starts_keeps_first_seen_and_prunes_stopped_ports() {
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(30);
+        let t2 = t0 + std::time::Duration::from_secs(90);
+        let mut started = HashMap::new();
+
+        track_port_starts(&mut started, &[(1, 3000), (2, 5173)], t0);
+        assert_eq!(started.get(&(1, 3000)), Some(&t0));
+        assert_eq!(started.get(&(2, 5173)), Some(&t0));
+
+        // Port (1, 3000) stays alive (keeps t0), (2, 5173) stops, (2, 8080) starts at t1.
+        track_port_starts(&mut started, &[(1, 3000), (2, 8080)], t1);
+        assert_eq!(started.get(&(1, 3000)), Some(&t0));
+        assert_eq!(started.get(&(2, 5173)), None);
+        assert_eq!(started.get(&(2, 8080)), Some(&t1));
+
+        // If (2, 5173) restarts later at t2, it gets a fresh t2 timestamp.
+        track_port_starts(&mut started, &[(1, 3000), (2, 5173)], t2);
+        assert_eq!(started.get(&(1, 3000)), Some(&t0));
+        assert_eq!(started.get(&(2, 5173)), Some(&t2));
+        assert_eq!(started.get(&(2, 8080)), None);
     }
 }

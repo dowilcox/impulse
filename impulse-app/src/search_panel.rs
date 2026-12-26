@@ -50,7 +50,208 @@ pub fn bind_keys(cx: &mut App) {
 const LIMIT: usize = 500;
 
 /// Compact height shared by file header rows and match rows in `uniform_list`.
-const ROW_HEIGHT: f32 = 22.;
+const ROW_HEIGHT: f32 = 24.;
+
+fn tabular_figures() -> gpui_kit::FontFeatures {
+    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// A workspace root registered for multi-workspace search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceRoot {
+    pub name: String,
+    pub raw: String,
+    pub canonical: String,
+}
+
+/// Normalize, canonicalize, and deduplicate workspace roots (preserving order).
+pub(crate) fn normalize_workspace_roots(roots: Vec<(String, PathBuf)>) -> Vec<WorkspaceRoot> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (name, path) in roots {
+        let raw = path.to_string_lossy().into_owned();
+        if raw.is_empty() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&path)
+            .ok()
+            .and_then(|p| p.to_str().map(ToString::to_string))
+            .unwrap_or_else(|| raw.clone());
+        if seen.insert(canonical.clone()) {
+            out.push(WorkspaceRoot {
+                name,
+                raw,
+                canonical,
+            });
+        }
+    }
+    out
+}
+
+/// Resolve which directories should be searched for the current scope mode.
+pub(crate) fn resolve_search_targets(
+    all_workspaces: bool,
+    active_root: &str,
+    scope_roots: &[WorkspaceRoot],
+) -> Vec<String> {
+    if all_workspaces && !scope_roots.is_empty() {
+        scope_roots.iter().map(|r| r.raw.clone()).collect()
+    } else if !active_root.is_empty() {
+        vec![active_root.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn strip_root_parent(full_path: &str, root: &str) -> Option<String> {
+    if root.is_empty() {
+        return None;
+    }
+    let rel = Path::new(full_path).strip_prefix(Path::new(root)).ok()?;
+    let parent = rel.parent().and_then(Path::to_str).unwrap_or("");
+    Some(parent.to_string())
+}
+
+/// Determine the workspace badge (in `All workspaces` mode) and relative parent
+/// directory for a matched file path.
+pub(crate) fn workspace_and_relative_dir(
+    full_path: &str,
+    all_workspaces: bool,
+    active_root: &str,
+    active_canonical: &str,
+    scope_roots: &[WorkspaceRoot],
+) -> (Option<String>, String) {
+    if all_workspaces {
+        // Longest prefix wins so nested worktrees or sub-workspaces attribute
+        // to the most specific open workspace.
+        let best = scope_roots
+            .iter()
+            .filter_map(|root| {
+                let (matched_len, dir) = strip_root_parent(full_path, &root.canonical)
+                    .map(|dir| (root.canonical.len(), dir))
+                    .or_else(|| {
+                        strip_root_parent(full_path, &root.raw).map(|dir| (root.raw.len(), dir))
+                    })?;
+                Some((matched_len, root.name.clone(), dir))
+            })
+            .max_by_key(|(len, _, _)| *len);
+        if let Some((_, ws_name, dir)) = best {
+            return (Some(ws_name), dir);
+        }
+    }
+    let dir = strip_root_parent(full_path, active_canonical)
+        .or_else(|| strip_root_parent(full_path, active_root))
+        .unwrap_or_else(|| {
+            Path::new(full_path)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or("")
+                .to_string()
+        });
+    (None, dir)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TreeRow {
+    File {
+        path: String,
+        name: String,
+        workspace: Option<String>,
+        dir: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Match {
+        path: String,
+        line_number: Option<u32>,
+        column_start: Option<u32>,
+        line_content: String,
+    },
+}
+
+/// Build the flattened file-grouped tree rows, deduplicating identical match
+/// locations (e.g. when searching overlapping workspace roots) and applying
+/// collapse and dismissal filters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tree_rows(
+    results: &[SearchResult],
+    collapsed_files: &HashSet<String>,
+    dismissed_files: &HashSet<String>,
+    dismissed_matches: &HashSet<(String, u32, u32)>,
+    all_workspaces: bool,
+    active_root: &str,
+    active_canonical: &str,
+    scope_roots: &[WorkspaceRoot],
+) -> (Vec<TreeRow>, usize, usize) {
+    let mut groups: Vec<(String, String, Vec<&SearchResult>)> = Vec::new();
+    let mut by_path: HashMap<&str, usize> = HashMap::new();
+    let mut seen_matches: HashSet<(&str, Option<u32>, Option<u32>)> = HashSet::new();
+
+    for result in results {
+        if dismissed_files.contains(&result.path) {
+            continue;
+        }
+        if let (Some(line), Some(col)) = (result.line_number, result.column_start) {
+            if dismissed_matches.contains(&(result.path.clone(), line, col)) {
+                continue;
+            }
+        }
+        if !seen_matches.insert((
+            result.path.as_str(),
+            result.line_number,
+            result.column_start,
+        )) {
+            continue;
+        }
+        if let Some(&idx) = by_path.get(result.path.as_str()) {
+            groups[idx].2.push(result);
+        } else {
+            let idx = groups.len();
+            by_path.insert(result.path.as_str(), idx);
+            groups.push((result.path.clone(), result.name.clone(), vec![result]));
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut visible_matches = 0;
+    let visible_files = groups.len();
+    for (path, name, matches) in groups {
+        let collapsed = collapsed_files.contains(&path);
+        let (workspace, dir) = workspace_and_relative_dir(
+            &path,
+            all_workspaces,
+            active_root,
+            active_canonical,
+            scope_roots,
+        );
+        let count = matches.len();
+        visible_matches += count;
+        rows.push(TreeRow::File {
+            path: path.clone(),
+            name,
+            workspace,
+            dir,
+            count,
+            collapsed,
+        });
+        if !collapsed {
+            for m in matches {
+                rows.push(TreeRow::Match {
+                    path: m.path.clone(),
+                    line_number: m.line_number,
+                    column_start: m.column_start,
+                    line_content: m
+                        .line_content
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    (rows, visible_files, visible_matches)
+}
 
 pub enum SearchPanelEvent {
     Open(PathBuf, Option<u32>),
@@ -62,23 +263,6 @@ pub enum SearchPanelEvent {
         options: ReplaceOptions,
         files: BTreeSet<PathBuf>,
         excluded_matches: HashMap<PathBuf, HashSet<(u32, u32)>>,
-    },
-}
-
-#[derive(Clone, Debug)]
-enum TreeRow {
-    File {
-        path: String,
-        name: String,
-        dir: String,
-        count: usize,
-        collapsed: bool,
-    },
-    Match {
-        path: String,
-        line_number: Option<u32>,
-        column_start: Option<u32>,
-        line_content: String,
     },
 }
 
@@ -110,21 +294,42 @@ impl SearchResults {
         options: SearchOptions,
         cx: &gpui_kit::AsyncApp,
     ) -> (Self, StopOnDrop) {
+        Self::start_multi_with_options(vec![root], query, limit, options, cx)
+    }
+
+    /// Start a content search across one or more workspace roots, stopping
+    /// once `limit` results are sent or the guard is dropped.
+    pub(crate) fn start_multi_with_options(
+        roots: Vec<String>,
+        query: String,
+        limit: usize,
+        options: SearchOptions,
+        cx: &gpui_kit::AsyncApp,
+    ) -> (Self, StopOnDrop) {
         let guard = StopOnDrop::default();
         let stop = guard.0.clone();
         let (sender, receiver) = async_channel::unbounded();
         cx.background_executor()
             .spawn(async move {
-                let _ = impulse_git::search::search_contents_until_with_options(
-                    &root,
-                    &query,
-                    limit,
-                    &options,
-                    &stop,
-                    &mut |results| {
-                        let _ = sender.try_send(results);
-                    },
-                );
+                let mut remaining = limit;
+                for root in roots {
+                    if stop.is_stopped() || remaining == 0 {
+                        break;
+                    }
+                    let mut root_sent = 0usize;
+                    let _ = impulse_git::search::search_contents_until_with_options(
+                        &root,
+                        &query,
+                        remaining,
+                        &options,
+                        &stop,
+                        &mut |results| {
+                            root_sent += results.len();
+                            let _ = sender.try_send(results);
+                        },
+                    );
+                    remaining = remaining.saturating_sub(root_sent);
+                }
             })
             .detach();
         (Self(receiver), guard)
@@ -144,6 +349,10 @@ impl SearchResults {
 pub struct SearchPanel {
     pub root: String,
     canonical_root: String,
+    active_workspace_name: Option<String>,
+    all_roots: Vec<(String, PathBuf)>,
+    scope_roots: Vec<WorkspaceRoot>,
+    pub all_workspaces: bool,
     query: Entity<InputState>,
     replacement: Entity<InputState>,
     include_globs: Entity<InputState>,
@@ -186,14 +395,13 @@ impl SearchPanel {
             cx.subscribe(&query, |panel, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => panel.schedule(Duration::from_millis(250), cx),
                 InputEvent::PressEnter { .. } => panel.schedule(Duration::ZERO, cx),
-                _ => {}
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
             }),
             cx.subscribe(
                 &replacement,
                 |panel, _, event: &InputEvent, cx| match event {
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => panel.replace_all(cx),
-                    _ => {}
                 },
             ),
             cx.subscribe(
@@ -201,7 +409,7 @@ impl SearchPanel {
                 |panel, _, event: &InputEvent, cx| match event {
                     InputEvent::Change => panel.schedule(Duration::from_millis(300), cx),
                     InputEvent::PressEnter { .. } => panel.schedule(Duration::ZERO, cx),
-                    _ => {}
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
             cx.subscribe(
@@ -209,13 +417,17 @@ impl SearchPanel {
                 |panel, _, event: &InputEvent, cx| match event {
                     InputEvent::Change => panel.schedule(Duration::from_millis(300), cx),
                     InputEvent::PressEnter { .. } => panel.schedule(Duration::ZERO, cx),
-                    _ => {}
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
         ];
         SearchPanel {
             root: String::new(),
             canonical_root: String::new(),
+            active_workspace_name: None,
+            all_roots: Vec::new(),
+            scope_roots: Vec::new(),
+            all_workspaces: false,
             query,
             replacement,
             include_globs,
@@ -258,8 +470,57 @@ impl SearchPanel {
                 .and_then(|p| p.to_str().map(ToString::to_string))
                 .unwrap_or_else(|| root.clone());
             self.root = root;
-            self.schedule(Duration::ZERO, cx);
+            if self.all_workspaces {
+                cx.notify();
+            } else {
+                self.schedule(Duration::ZERO, cx);
+            }
         }
+    }
+
+    /// Provide all open folder workspace roots `(name, path)` for the
+    /// `All workspaces` scope toggle.
+    pub(crate) fn set_all_roots(&mut self, roots: Vec<(String, PathBuf)>, cx: &mut Context<Self>) {
+        if roots == self.all_roots {
+            return;
+        }
+        self.scope_roots = normalize_workspace_roots(roots.clone());
+        self.all_roots = roots;
+        if self.all_workspaces && !self.query_is_empty(cx) {
+            self.schedule(Duration::ZERO, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Update the active workspace's display name shown in the header badge.
+    pub(crate) fn set_active_workspace_name(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.active_workspace_name.as_deref() != Some(name.as_str()) {
+            self.active_workspace_name = Some(name);
+            cx.notify();
+        }
+    }
+
+    fn active_workspace_label(&self) -> String {
+        if let Some(name) = self
+            .active_workspace_name
+            .as_ref()
+            .filter(|n| !n.is_empty())
+        {
+            return name.clone();
+        }
+        if let Some(found) = self
+            .scope_roots
+            .iter()
+            .find(|r| r.canonical == self.canonical_root || r.raw == self.root)
+        {
+            return found.name.clone();
+        }
+        Path::new(&self.root)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Workspace".to_string())
     }
 
     /// Search for `text` now (the snapshot's `search=` action).
@@ -363,19 +624,6 @@ impl SearchPanel {
         }
     }
 
-    fn relative_dir(&self, full_path: &str) -> String {
-        let rel = full_path
-            .strip_prefix(&self.canonical_root)
-            .or_else(|| full_path.strip_prefix(&self.root))
-            .unwrap_or(full_path)
-            .trim_start_matches('/');
-        Path::new(rel)
-            .parent()
-            .and_then(Path::to_str)
-            .unwrap_or("")
-            .to_string()
-    }
-
     fn is_match_dismissed(&self, r: &SearchResult) -> bool {
         if self.dismissed_files.contains(&r.path) {
             return true;
@@ -391,52 +639,16 @@ impl SearchPanel {
     /// Rebuild the flattened file-grouped tree from `self.results`,
     /// `collapsed_files`, and dismissals.
     fn rebuild_rows(&mut self) {
-        let mut groups: Vec<(String, String, Vec<&SearchResult>)> = Vec::new();
-        let mut by_path: HashMap<&str, usize> = HashMap::new();
-        for result in &self.results {
-            if self.is_match_dismissed(result) {
-                continue;
-            }
-            if let Some(&idx) = by_path.get(result.path.as_str()) {
-                groups[idx].2.push(result);
-            } else {
-                let idx = groups.len();
-                by_path.insert(result.path.as_str(), idx);
-                groups.push((result.path.clone(), result.name.clone(), vec![result]));
-            }
-        }
-
-        let mut rows = Vec::new();
-        let mut visible_matches = 0;
-        let visible_files = groups.len();
-        for (path, name, matches) in groups {
-            let collapsed = self.collapsed_files.contains(&path);
-            let dir = self.relative_dir(&path);
-            let count = matches.len();
-            visible_matches += count;
-            rows.push(TreeRow::File {
-                path: path.clone(),
-                name,
-                dir,
-                count,
-                collapsed,
-            });
-            if !collapsed {
-                for m in matches {
-                    rows.push(TreeRow::Match {
-                        path: m.path.clone(),
-                        line_number: m.line_number,
-                        column_start: m.column_start,
-                        line_content: m
-                            .line_content
-                            .as_deref()
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_string(),
-                    });
-                }
-            }
-        }
+        let (rows, visible_files, visible_matches) = build_tree_rows(
+            &self.results,
+            &self.collapsed_files,
+            &self.dismissed_files,
+            &self.dismissed_matches,
+            self.all_workspaces,
+            &self.root,
+            &self.canonical_root,
+            &self.scope_roots,
+        );
         self.rows = rows;
         self.visible_files = visible_files;
         self.visible_matches = visible_matches;
@@ -470,7 +682,8 @@ impl SearchPanel {
     /// Search again after `delay` (typing coalesces).
     pub fn schedule(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let query = self.query_text(cx);
-        if query.trim().is_empty() || self.root.is_empty() {
+        let targets = resolve_search_targets(self.all_workspaces, &self.root, &self.scope_roots);
+        if query.trim().is_empty() || targets.is_empty() {
             self.results.clear();
             self.rows.clear();
             self.visible_files = 0;
@@ -500,7 +713,6 @@ impl SearchPanel {
             whole_word: options.whole_word,
             regex: options.regex,
         };
-        let root = self.root.clone();
         self.searching = true;
         cx.notify();
         self._search = Some(cx.spawn(async move |this, cx| {
@@ -510,7 +722,7 @@ impl SearchPanel {
             // The last search's results stay until this one has some. Typing
             // on drops this task, and the search with it.
             let (found, _search) =
-                SearchResults::start_with_options(root, query.clone(), LIMIT, options, cx);
+                SearchResults::start_multi_with_options(targets, query.clone(), LIMIT, options, cx);
             let mut first = true;
             while let Some(mut results) = found.next().await {
                 let updated = this.update(cx, |panel, cx| {
@@ -732,7 +944,7 @@ impl SearchPanel {
         }
         let mut runs = Vec::new();
         let mut cursor = 0;
-        let highlight_bg = hsla(p.accent.opacity(0.18));
+        let highlight_bg = hsla(p.accent.opacity(0.20));
         for (start, end) in ranges {
             if start > cursor {
                 runs.push(TextRun {
@@ -827,83 +1039,105 @@ impl SearchPanel {
             TreeRow::File {
                 path,
                 name,
+                workspace,
                 dir,
                 count,
                 collapsed,
             } => {
                 let toggle_path = path.clone();
                 let dismiss_path = path.clone();
-                let el = div()
-                    .id(("search-file", index))
-                    .group(group.clone())
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(8.))
-                    .when(is_selected, |d| d.bg(hsla(p.accent.opacity(0.16))))
-                    .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.selected = Some(index);
-                        panel.toggle_file_collapsed(&toggle_path, cx);
-                    }))
-                    .child(icon(
-                        if *collapsed {
-                            "chevron-right"
-                        } else {
-                            "chevron-down"
-                        },
-                        10.,
-                        secondary,
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(p.text))
-                            .child(name.clone()),
-                    )
-                    .when(!dir.is_empty(), |d| {
-                        d.child(
+                let el = div().w_full().h(px(ROW_HEIGHT)).px(px(4.)).child(
+                    div()
+                        .id(("search-file", index))
+                        .group(group.clone())
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(6.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .when(is_selected, |d| d.bg(hsla(p.raised)))
+                        .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.selected = Some(index);
+                            panel.toggle_file_collapsed(&toggle_path, cx);
+                        }))
+                        .child(icon(
+                            if *collapsed {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            },
+                            metrics::ICON_SMALL,
+                            secondary,
+                        ))
+                        .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(11.))
-                                .text_color(hsla(tertiary))
-                                .child(dir.clone()),
+                                .flex_none()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text))
+                                .child(name.clone()),
                         )
-                    })
-                    .when(dir.is_empty(), |d| d.child(div().flex_1()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(5.))
-                            .rounded(px(8.))
-                            .bg(hsla(p.hover))
-                            .text_size(px(10.))
-                            .text_color(hsla(secondary))
-                            .child(count.to_string()),
-                    )
-                    .child(
-                        div()
-                            .id(("dismiss-file", index))
-                            .flex_none()
-                            .p(px(2.))
-                            .rounded(px(3.))
-                            .invisible()
-                            .group_hover(group, |s| s.visible())
-                            .hover(|s| s.bg(hsla(p.hover)))
-                            .on_click(cx.listener(move |panel, _, _, cx| {
-                                cx.stop_propagation();
-                                panel.dismiss_file(dismiss_path.clone(), cx);
-                            }))
-                            .child(icon("x", 10., secondary)),
-                    );
+                        .when_some(workspace.clone(), |d, ws_name| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .bg(hsla(p.raised))
+                                    .border_1()
+                                    .border_color(hsla(p.hairline))
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.5))
+                                    .text_color(hsla(secondary))
+                                    .child(ws_name),
+                            )
+                        })
+                        .when(!dir.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(12.))
+                                    .text_color(hsla(tertiary))
+                                    .child(dir.clone()),
+                            )
+                        })
+                        .when(dir.is_empty(), |d| d.child(div().flex_1()))
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(9999.))
+                                .bg(hsla(p.raised))
+                                .font_features(tabular_figures())
+                                .text_size(px(11.))
+                                .text_color(hsla(secondary))
+                                .child(count.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(("dismiss-file", index))
+                                .flex_none()
+                                .p(px(2.))
+                                .rounded(px(3.))
+                                .invisible()
+                                .group_hover(group, |s| s.visible())
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    cx.stop_propagation();
+                                    panel.dismiss_file(dismiss_path.clone(), cx);
+                                }))
+                                .child(icon("x", 10., secondary)),
+                        ),
+                );
                 Some(el.into_any_element())
             }
             TreeRow::Match {
@@ -920,75 +1154,83 @@ impl SearchPanel {
                     column_start.unwrap_or(0),
                 );
                 let can_dismiss = line_number.is_some() && column_start.is_some();
-                let el = div()
-                    .id(("search-match", index))
-                    .group(group.clone())
-                    .w_full()
-                    .h(px(ROW_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .pl(px(22.))
-                    .pr(px(8.))
-                    .when(is_selected, |d| d.bg(hsla(p.accent.opacity(0.16))))
-                    .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.selected = Some(index);
-                        cx.emit(SearchPanelEvent::Open(open_path.clone(), line));
-                    }))
-                    .when_some(line, |d, line| {
-                        d.child(
+                let el = div().w_full().h(px(ROW_HEIGHT)).px(px(4.)).child(
+                    div()
+                        .id(("search-match", index))
+                        .group(group.clone())
+                        .w_full()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(18.))
+                        .pr(px(6.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .when(is_selected, |d| d.bg(hsla(p.raised)))
+                        .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                        .on_click(cx.listener(move |panel, _, _, cx| {
+                            panel.selected = Some(index);
+                            cx.emit(SearchPanelEvent::Open(open_path.clone(), line));
+                        }))
+                        .when_some(line, |d, line| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .min_w(px(26.))
+                                    .text_right()
+                                    .font_family("JetBrains Mono")
+                                    .font_features(tabular_figures())
+                                    .text_size(px(11.))
+                                    .text_color(hsla(if is_selected {
+                                        secondary
+                                    } else {
+                                        tertiary
+                                    }))
+                                    .child(line.to_string()),
+                            )
+                        })
+                        .child(
                             div()
-                                .flex_none()
-                                .min_w(px(24.))
-                                .text_right()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .font_family("JetBrains Mono")
-                                .text_size(px(10.5))
-                                .text_color(hsla(tertiary))
-                                .child(line.to_string()),
+                                .font_features(gpui_kit::FontFeatures::disable_ligatures())
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(hsla(secondary))
+                                .child(match replacement {
+                                    Some(replacement) => {
+                                        self.preview(line_content, replacement).into_any_element()
+                                    }
+                                    None => self.highlighted(line_content).into_any_element(),
+                                }),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_family("JetBrains Mono")
-                            .font_features(gpui_kit::FontFeatures::disable_ligatures())
-                            .text_size(px(11.))
-                            .line_height(px(14.))
-                            .text_color(hsla(secondary))
-                            .child(match replacement {
-                                Some(replacement) => {
-                                    self.preview(line_content, replacement).into_any_element()
-                                }
-                                None => self.highlighted(line_content).into_any_element(),
-                            }),
-                    )
-                    .when(can_dismiss, |d| {
-                        d.child(
-                            div()
-                                .id(("dismiss-match", index))
-                                .flex_none()
-                                .p(px(2.))
-                                .rounded(px(3.))
-                                .invisible()
-                                .group_hover(group, |s| s.visible())
-                                .hover(|s| s.bg(hsla(p.hover)))
-                                .on_click(cx.listener(move |panel, _, _, cx| {
-                                    cx.stop_propagation();
-                                    panel.dismiss_match(
-                                        dismiss_key.0.clone(),
-                                        dismiss_key.1,
-                                        dismiss_key.2,
-                                        cx,
-                                    );
-                                }))
-                                .child(icon("x", 10., secondary)),
-                        )
-                    });
+                        .when(can_dismiss, |d| {
+                            d.child(
+                                div()
+                                    .id(("dismiss-match", index))
+                                    .flex_none()
+                                    .p(px(2.))
+                                    .rounded(px(3.))
+                                    .invisible()
+                                    .group_hover(group, |s| s.visible())
+                                    .hover(|s| s.bg(hsla(p.hover)))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        cx.stop_propagation();
+                                        panel.dismiss_match(
+                                            dismiss_key.0.clone(),
+                                            dismiss_key.1,
+                                            dismiss_key.2,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon("x", 10., secondary)),
+                            )
+                        }),
+                );
                 Some(el.into_any_element())
             }
         }
@@ -996,28 +1238,80 @@ impl SearchPanel {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let (secondary, tertiary) = (p.text_secondary, p.text_tertiary);
         let replacing = self.replace_visible;
         let has_globs = !self.include_globs.read(cx).value().trim().is_empty()
             || !self.exclude_globs.read(cx).value().trim().is_empty();
         let can_replace = !self.searching && self.regex_error.is_none() && self.visible_matches > 0;
-        let toggle = |id: &'static str, on: bool| {
+        let query_focused = self
+            .query
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let replace_focused = self
+            .replacement
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let include_focused = self
+            .include_globs
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let exclude_focused = self
+            .exclude_globs
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let workspace_label = self.active_workspace_label();
+        let all_ws = self.all_workspaces;
+        let toggle_pill = |id: &'static str, on: bool| {
             div()
                 .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
                 .px(px(4.))
-                .py(px(2.))
-                .rounded(px(4.))
+                .py(px(1.))
+                .rounded(px(metrics::RADIUS_SMALL))
                 .font_family("JetBrains Mono")
-                .text_size(px(10.5))
+                .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(hsla(if on { p.accent } else { secondary }))
-                .when(on, |d| d.bg(hsla(p.accent.opacity(0.15))))
-                .hover(|s| s.bg(hsla(p.hover)))
+                .when(on, |d| d.bg(hsla(p.raised)).text_color(hsla(p.accent)))
+                .when(!on, |d| {
+                    d.text_color(hsla(tertiary))
+                        .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                })
         };
         let empty = self.query_is_empty(cx);
-        let mut count = None;
+        let summary_text: Option<String> = if empty || self.regex_error.is_some() {
+            None
+        } else if self.searching && self.rows.is_empty() {
+            Some("Searching…".to_string())
+        } else if self.rows.is_empty() && !self.searched.is_empty() {
+            Some("No results".to_string())
+        } else if !self.rows.is_empty() {
+            Some(format!(
+                "{} {} in {} {}",
+                self.visible_matches,
+                if self.visible_matches == 1 {
+                    "result"
+                } else {
+                    "results"
+                },
+                self.visible_files,
+                if self.visible_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                }
+            ))
+        } else {
+            None
+        };
         let mut list = div().into_any_element();
         if self.regex_error.is_some() {
             list = div().into_any_element();
@@ -1038,30 +1332,6 @@ impl Render for SearchPanel {
                 .child("No results")
                 .into_any_element();
         } else if !self.rows.is_empty() {
-            let summary = format!(
-                "{} {} in {} {}",
-                self.visible_matches,
-                if self.visible_matches == 1 {
-                    "result"
-                } else {
-                    "results"
-                },
-                self.visible_files,
-                if self.visible_files == 1 {
-                    "file"
-                } else {
-                    "files"
-                }
-            );
-            count = Some(
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .text_size(px(11.))
-                    .text_color(hsla(tertiary))
-                    .child(summary),
-            );
             // Only the rows on screen are built.
             list = div()
                 .key_context("SearchPanelList")
@@ -1070,6 +1340,7 @@ impl Render for SearchPanel {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .py(px(4.))
                 .child(
                     uniform_list(
                         "search-results",
@@ -1089,8 +1360,8 @@ impl Render for SearchPanel {
                 .vertical_scrollbar(&self.scroll)
                 .into_any_element();
         }
-        // With nothing typed the panel is its field and hairline, and the
-        // sidebar puts the file tree under it.
+        // With nothing typed the panel is its header, search box, and hairline,
+        // and the sidebar puts the file tree under it.
         div()
             .key_context("SearchPanel")
             .on_action(cx.listener(Self::on_move_down))
@@ -1103,243 +1374,636 @@ impl Render for SearchPanel {
             .flex_col()
             .when(!empty, |d| d.flex_1().min_h_0())
             .when(empty, |d| d.flex_none())
+            // 1. Workspace-Scoped Search Header (36px, 1px bottom hairline)
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(px(4.))
-                    .px(px(8.))
-                    .py(px(6.))
+                    .gap(px(6.))
+                    .h(px(36.))
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(hsla(p.hairline))
                     .child(
                         div()
-                            .id("toggle-replace")
-                            .w(px(10.))
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.replace_visible = !panel.replace_visible;
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                if replacing {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                metrics::ICON_SMALL,
-                                secondary,
-                            )),
+                            .flex_none()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(tertiary))
+                            .child(crate::workbench_chrome::tracked("SEARCH")),
                     )
-                    .child(icon("search", 11., secondary))
-                    // Borderless fields, as Swift's plain text fields.
                     .child(
                         div()
-                            .key_context("SearchPanelQuery")
-                            .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.query).small().appearance(false).px_0()),
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .bg(hsla(p.raised))
+                            .border_1()
+                            .border_color(hsla(p.hairline))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.))
+                            .text_color(hsla(secondary))
+                            .child(workspace_label),
                     )
-                    .child(
-                        toggle("match-case", self.case_sensitive)
-                            .child("Aa")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.case_sensitive = !panel.case_sensitive;
-                                panel.schedule(Duration::ZERO, cx);
-                            })),
-                    )
-                    .child(
-                        toggle("whole-word", self.whole_word)
-                            .child("ab")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.whole_word = !panel.whole_word;
-                                panel.schedule(Duration::ZERO, cx);
-                            })),
-                    )
-                    .child(
-                        toggle("use-regex", self.regex)
-                            .child(".*")
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.regex = !panel.regex;
-                                panel.schedule(Duration::ZERO, cx);
-                            })),
-                    )
+                    .child(div().flex_1().min_w(px(4.)))
                     .child(
                         div()
-                            .id("toggle-filters")
-                            .px(px(4.))
-                            .py(px(3.))
-                            .rounded(px(4.))
-                            .when(self.filters_visible || has_globs, |d| {
-                                d.bg(hsla(p.accent.opacity(0.15)))
+                            .id("search-scope-all")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .whitespace_nowrap()
+                            .when(all_ws, |d| {
+                                d.bg(hsla(p.raised))
+                                    .border_1()
+                                    .border_color(hsla(p.accent.opacity(0.45)))
+                                    .text_color(hsla(p.accent))
                             })
-                            .hover(|s| s.bg(hsla(p.hover)))
+                            .when(!all_ws, |d| {
+                                d.border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_color(hsla(tertiary))
+                                    .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                            })
                             .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.filters_visible = !panel.filters_visible;
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                "ellipsis",
-                                11.,
-                                if self.filters_visible || has_globs {
-                                    p.accent
+                                panel.all_workspaces = !panel.all_workspaces;
+                                if panel.query_is_empty(cx) {
+                                    cx.notify();
                                 } else {
-                                    secondary
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("close-search")
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.query.update(cx, |q, cx| q.set_value("", window, cx));
-                                panel.schedule(Duration::ZERO, cx);
-                                cx.emit(SearchPanelEvent::Close);
+                                    panel.schedule(Duration::ZERO, cx);
+                                }
                             }))
-                            .child(filled_circle_x(12., tertiary)),
+                            .child("All workspaces"),
                     ),
             )
-            .when(replacing, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(10.))
-                        .pb(px(6.))
-                        .child(icon("repeat-2", 10., secondary))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.replacement)
-                                    .small()
-                                    .appearance(false)
-                                    .px_0(),
-                            ),
-                        )
-                        .child(
+            // 2. Unified Search Input Box + Inline Toggle Pills + Summary Row
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .border_b_1()
+                    .border_color(hsla(p.hairline))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(metrics::RADIUS))
+                            .bg(hsla(p.chrome))
+                            .border_1()
+                            .border_color(hsla(if query_focused {
+                                p.accent
+                            } else {
+                                p.hairline_strong
+                            }))
+                            .child(icon("search", metrics::ICON, tertiary))
+                            .child(
+                                div()
+                                    .key_context("SearchPanelQuery")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(12.))
+                                    .text_color(hsla(p.text))
+                                    .child(
+                                        Input::new(&self.query).small().appearance(false).px_0(),
+                                    ),
+                            )
+                            .when(!empty, |d| {
+                                d.child(
+                                    div()
+                                        .id("clear-search")
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .p(px(2.))
+                                        .rounded(px(metrics::RADIUS_SMALL))
+                                        .hover(|s| s.bg(hsla(p.hover)))
+                                        .on_click(cx.listener(|panel, _, window, cx| {
+                                            panel
+                                                .query
+                                                .update(cx, |q, cx| q.set_value("", window, cx));
+                                            panel.schedule(Duration::ZERO, cx);
+                                        }))
+                                        .child(icon("x", 11., tertiary)),
+                                )
+                            })
+                            .child(
+                                toggle_pill("match-case", self.case_sensitive)
+                                    .child("Aa")
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.case_sensitive = !panel.case_sensitive;
+                                        panel.schedule(Duration::ZERO, cx);
+                                    })),
+                            )
+                            .child(
+                                toggle_pill("whole-word", self.whole_word)
+                                    .child("ab")
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.whole_word = !panel.whole_word;
+                                        panel.schedule(Duration::ZERO, cx);
+                                    })),
+                            )
+                            .child(toggle_pill("use-regex", self.regex).child(".*").on_click(
+                                cx.listener(|panel, _, _, cx| {
+                                    panel.regex = !panel.regex;
+                                    panel.schedule(Duration::ZERO, cx);
+                                }),
+                            )),
+                    )
+                    .when(replacing, |d| {
+                        d.child(
                             div()
-                                .id("replace-all")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(metrics::RADIUS))
+                                        .bg(hsla(p.chrome))
+                                        .border_1()
+                                        .border_color(hsla(if replace_focused {
+                                            p.accent
+                                        } else {
+                                            p.hairline_strong
+                                        }))
+                                        .child(icon("repeat-2", metrics::ICON_SMALL, tertiary))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(12.))
+                                                .text_color(hsla(p.text))
+                                                .child(
+                                                    Input::new(&self.replacement)
+                                                        .small()
+                                                        .appearance(false)
+                                                        .px_0(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("replace-all")
+                                        .flex_none()
+                                        .px(px(7.))
+                                        .py(px(3.))
+                                        .rounded(px(metrics::RADIUS_SMALL))
+                                        .bg(hsla(if can_replace { p.raised } else { p.chrome }))
+                                        .border_1()
+                                        .border_color(hsla(p.hairline))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hsla(if can_replace {
+                                            p.accent
+                                        } else {
+                                            tertiary
+                                        }))
+                                        .when(can_replace, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                                        .on_click(
+                                            cx.listener(|panel, _, _, cx| panel.replace_all(cx)),
+                                        )
+                                        .child("Replace All"),
+                                ),
+                        )
+                    })
+                    .when(self.filters_visible, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(46.))
+                                                .flex_none()
+                                                .text_size(px(11.))
+                                                .text_color(hsla(tertiary))
+                                                .child("Include"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(metrics::RADIUS_SMALL))
+                                                .bg(hsla(p.chrome))
+                                                .border_1()
+                                                .border_color(hsla(if include_focused {
+                                                    p.accent
+                                                } else {
+                                                    p.hairline_strong
+                                                }))
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(11.5))
+                                                .text_color(hsla(p.text))
+                                                .child(
+                                                    Input::new(&self.include_globs)
+                                                        .small()
+                                                        .appearance(false)
+                                                        .px_0(),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(46.))
+                                                .flex_none()
+                                                .text_size(px(11.))
+                                                .text_color(hsla(tertiary))
+                                                .child("Exclude"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(metrics::RADIUS_SMALL))
+                                                .bg(hsla(p.chrome))
+                                                .border_1()
+                                                .border_color(hsla(if exclude_focused {
+                                                    p.accent
+                                                } else {
+                                                    p.hairline_strong
+                                                }))
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(11.5))
+                                                .text_color(hsla(p.text))
+                                                .child(
+                                                    Input::new(&self.exclude_globs)
+                                                        .small()
+                                                        .appearance(false)
+                                                        .px_0(),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(self.regex_error.clone(), |d, err| {
+                        d.child(
+                            div()
                                 .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hsla(if can_replace { p.accent } else { tertiary }))
-                                .on_click(cx.listener(|panel, _, _, cx| panel.replace_all(cx)))
-                                .child("Replace All"),
-                        ),
-                )
-            })
-            .when(self.filters_visible, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .px(px(10.))
-                        .pb(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .w(px(48.))
-                                        .flex_none()
-                                        .text_size(px(10.5))
-                                        .text_color(hsla(tertiary))
-                                        .child("Include"),
-                                )
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.include_globs)
-                                            .small()
-                                            .appearance(false)
-                                            .px_0(),
-                                    ),
-                                ),
+                                .text_color(hsla(p.danger))
+                                .child(format!("Invalid regex: {err}")),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .w(px(48.))
-                                        .flex_none()
-                                        .text_size(px(10.5))
-                                        .text_color(hsla(tertiary))
-                                        .child("Exclude"),
-                                )
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.exclude_globs)
-                                            .small()
-                                            .appearance(false)
-                                            .px_0(),
-                                    ),
-                                ),
-                        ),
-                )
-            })
-            .when_some(self.regex_error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(6.))
-                        .text_size(px(11.))
-                        .text_color(hsla(p.danger))
-                        .child(format!("Invalid regex: {err}")),
-                )
-            })
-            .child(div().flex_none().h(px(1.)).bg(hsla(p.hairline)))
-            .when(!empty, |d| d.children(count).child(list))
+                    })
+                    // Summary + compact Replace / Globs toggles row
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_features(tabular_figures())
+                                    .text_size(px(12.))
+                                    .text_color(hsla(tertiary))
+                                    .children(summary_text),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-replace")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(replacing, |d| {
+                                        d.bg(hsla(p.raised)).text_color(hsla(p.accent))
+                                    })
+                                    .when(!replacing, |d| {
+                                        d.text_color(hsla(tertiary))
+                                            .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                                    })
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.replace_visible = !panel.replace_visible;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        if replacing {
+                                            "chevron-down"
+                                        } else {
+                                            "chevron-right"
+                                        },
+                                        10.,
+                                        if replacing { p.accent } else { tertiary },
+                                    ))
+                                    .child("Replace"),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-filters")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(self.filters_visible || has_globs, |d| {
+                                        d.bg(hsla(p.raised)).text_color(hsla(p.accent))
+                                    })
+                                    .when(!(self.filters_visible || has_globs), |d| {
+                                        d.text_color(hsla(tertiary))
+                                            .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                                    })
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.filters_visible = !panel.filters_visible;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        "sliders-horizontal",
+                                        11.,
+                                        if self.filters_visible || has_globs {
+                                            p.accent
+                                        } else {
+                                            tertiary
+                                        },
+                                    )),
+                            ),
+                    ),
+            )
+            // 3. Grouped Results List
+            .when(!empty, |d| d.child(list))
     }
 }
 
-/// SF Symbols' xmark.circle.fill (Lucide has no filled icons): a disc with
-/// the cross cut out, so whatever is behind shows through it.
-fn filled_circle_x(size: f32, color: impulse_kit::chrome::Rgba) -> impl IntoElement {
-    use gpui_kit::{point, FillOptions, PathBuilder, PathStyle, Pixels};
-    gpui_kit::canvas(
-        |_, _, _| {},
-        move |bounds: gpui_kit::Bounds<Pixels>, _, window, _| {
-            let center = bounds.center();
-            let radius = f32::from(bounds.size.width) / 2.;
-            let at = |x: f32, y: f32| point(center.x + px(x), center.y + px(y));
-            let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::even_odd()));
-            let steps = 48;
-            let disc: Vec<_> = (0..steps)
-                .map(|i| {
-                    let angle = i as f32 / steps as f32 * std::f32::consts::TAU;
-                    at(radius * angle.cos(), radius * angle.sin())
-                })
-                .collect();
-            path.add_polygon(&disc, true);
-            // A plus turned 45 degrees: arms 0.21 of the size from the
-            // center, 1.3pt thick at 12 points.
-            let (half, arm) = (size * 0.054, size * 0.21);
-            let plus = [
-                (-half, -arm),
-                (half, -arm),
-                (half, -half),
-                (arm, -half),
-                (arm, half),
-                (half, half),
-                (half, arm),
-                (-half, arm),
-                (-half, half),
-                (-arm, half),
-                (-arm, -half),
-                (-half, -half),
-            ];
-            let turn = std::f32::consts::FRAC_1_SQRT_2;
-            let cross: Vec<_> = plus
-                .iter()
-                .map(|&(x, y)| at((x - y) * turn, (x + y) * turn))
-                .collect();
-            path.add_polygon(&cross, true);
-            if let Ok(path) = path.build() {
-                window.paint_path(path, hsla(color));
-            }
-        },
-    )
-    .size(px(size))
-    .flex_none()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_result(path: &str, name: &str, line: u32, col: u32, content: &str) -> SearchResult {
+        SearchResult {
+            path: path.to_string(),
+            name: name.to_string(),
+            line_number: Some(line),
+            line_content: Some(content.to_string()),
+            column_start: Some(col),
+            column_end: Some(col + 4),
+            match_type: "content".to_string(),
+        }
+    }
+
+    #[test]
+    fn normalize_workspace_roots_deduplicates_and_skips_empty() {
+        let roots = vec![
+            ("empty".into(), PathBuf::from("")),
+            ("alpha".into(), PathBuf::from("/workspaces/alpha")),
+            ("beta".into(), PathBuf::from("/workspaces/beta")),
+            ("alpha-dup".into(), PathBuf::from("/workspaces/alpha")),
+        ];
+        let normalized = normalize_workspace_roots(roots);
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].name, "alpha");
+        assert_eq!(normalized[1].name, "beta");
+    }
+
+    #[test]
+    fn resolve_search_targets_switches_between_single_and_all_workspaces() {
+        let scope = vec![
+            WorkspaceRoot {
+                name: "alpha".into(),
+                raw: "/ws/alpha".into(),
+                canonical: "/ws/alpha".into(),
+            },
+            WorkspaceRoot {
+                name: "beta".into(),
+                raw: "/ws/beta".into(),
+                canonical: "/ws/beta".into(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_search_targets(false, "/ws/alpha", &scope),
+            vec!["/ws/alpha".to_string()]
+        );
+        assert_eq!(
+            resolve_search_targets(true, "/ws/alpha", &scope),
+            vec!["/ws/alpha".to_string(), "/ws/beta".to_string()]
+        );
+        assert_eq!(
+            resolve_search_targets(true, "/ws/only", &[]),
+            vec!["/ws/only".to_string()]
+        );
+        assert!(resolve_search_targets(false, "", &scope).is_empty());
+    }
+
+    #[test]
+    fn workspace_and_relative_dir_resolves_longest_matching_workspace() {
+        let scope = vec![
+            WorkspaceRoot {
+                name: "mono".into(),
+                raw: "/repo".into(),
+                canonical: "/repo".into(),
+            },
+            WorkspaceRoot {
+                name: "app".into(),
+                raw: "/repo/packages/app".into(),
+                canonical: "/repo/packages/app".into(),
+            },
+        ];
+
+        assert_eq!(
+            workspace_and_relative_dir(
+                "/repo/packages/app/src/lib.rs",
+                true,
+                "/repo",
+                "/repo",
+                &scope
+            ),
+            (Some("app".into()), "src".into())
+        );
+        assert_eq!(
+            workspace_and_relative_dir("/repo/src/main.rs", true, "/repo", "/repo", &scope),
+            (Some("mono".into()), "src".into())
+        );
+        // Component boundary: `/repo2` must not falsely match `/repo`.
+        assert_eq!(
+            workspace_and_relative_dir("/repo2/file.rs", true, "/repo", "/repo", &scope),
+            (None, "/repo2".into())
+        );
+        // Single-workspace mode omits workspace prefix.
+        assert_eq!(
+            workspace_and_relative_dir("/repo/src/main.rs", false, "/repo", "/repo", &scope),
+            (None, "src".into())
+        );
+    }
+
+    #[test]
+    fn build_tree_rows_aggregates_multi_workspace_and_filters_dismissals_and_collapse() {
+        let scope = vec![
+            WorkspaceRoot {
+                name: "alpha".into(),
+                raw: "/ws/alpha".into(),
+                canonical: "/ws/alpha".into(),
+            },
+            WorkspaceRoot {
+                name: "beta".into(),
+                raw: "/ws/beta".into(),
+                canonical: "/ws/beta".into(),
+            },
+        ];
+        let results = vec![
+            make_result("/ws/alpha/src/lib.rs", "lib.rs", 10, 4, "  fn alpha()  "),
+            // Exact duplicate from overlapping search root should be deduplicated.
+            make_result("/ws/alpha/src/lib.rs", "lib.rs", 10, 4, "  fn alpha()  "),
+            make_result("/ws/alpha/src/lib.rs", "lib.rs", 20, 8, "  alpha()  "),
+            make_result("/ws/beta/pkg/mod.rs", "mod.rs", 5, 2, "  use alpha;  "),
+            make_result("/ws/beta/dismissed.rs", "dismissed.rs", 1, 0, "  alpha  "),
+        ];
+
+        let mut collapsed = HashSet::new();
+        collapsed.insert("/ws/beta/pkg/mod.rs".to_string());
+        let mut dismissed_files = HashSet::new();
+        dismissed_files.insert("/ws/beta/dismissed.rs".to_string());
+        let mut dismissed_matches = HashSet::new();
+        dismissed_matches.insert(("/ws/alpha/src/lib.rs".to_string(), 20, 8));
+
+        let (rows, visible_files, visible_matches) = build_tree_rows(
+            &results,
+            &collapsed,
+            &dismissed_files,
+            &dismissed_matches,
+            true,
+            "/ws/alpha",
+            "/ws/alpha",
+            &scope,
+        );
+
+        assert_eq!(visible_files, 2);
+        assert_eq!(visible_matches, 2);
+        assert_eq!(
+            rows,
+            vec![
+                TreeRow::File {
+                    path: "/ws/alpha/src/lib.rs".into(),
+                    name: "lib.rs".into(),
+                    workspace: Some("alpha".into()),
+                    dir: "src".into(),
+                    count: 1,
+                    collapsed: false,
+                },
+                TreeRow::Match {
+                    path: "/ws/alpha/src/lib.rs".into(),
+                    line_number: Some(10),
+                    column_start: Some(4),
+                    line_content: "fn alpha()".into(),
+                },
+                TreeRow::File {
+                    path: "/ws/beta/pkg/mod.rs".into(),
+                    name: "mod.rs".into(),
+                    workspace: Some("beta".into()),
+                    dir: "pkg".into(),
+                    count: 1,
+                    collapsed: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_workspace_real_fs_search_aggregates_across_roots() {
+        let base =
+            std::env::temp_dir().join(format!("impulse-multi-ws-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_a = base.join("ws-a");
+        let ws_b = base.join("ws-b");
+        std::fs::create_dir_all(ws_a.join("src")).unwrap();
+        std::fs::create_dir_all(ws_b.join("lib")).unwrap();
+        std::fs::write(ws_a.join("src/a.rs"), "pub fn needle_token() {}\n").unwrap();
+        std::fs::write(ws_b.join("lib/b.rs"), "// calls needle_token()\n").unwrap();
+
+        let scope = normalize_workspace_roots(vec![
+            ("ws-a".into(), ws_a.clone()),
+            ("ws-b".into(), ws_b.clone()),
+        ]);
+        let targets = resolve_search_targets(true, &ws_a.to_string_lossy(), &scope);
+        let stop = impulse_git::search::Stop::default();
+        let options = SearchOptions::default();
+        let mut found = Vec::new();
+        for root in &targets {
+            let _ = impulse_git::search::search_contents_until_with_options(
+                root,
+                "needle_token",
+                LIMIT,
+                &options,
+                &stop,
+                &mut |mut batch| found.append(&mut batch),
+            );
+        }
+
+        let (rows, files, matches) = build_tree_rows(
+            &found,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            &ws_a.to_string_lossy(),
+            &scope[0].canonical,
+            &scope,
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert_eq!(files, 2);
+        assert_eq!(matches, 2);
+        let workspaces: Vec<Option<String>> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TreeRow::File { workspace, .. } => Some(workspace.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            workspaces,
+            vec![Some("ws-a".to_string()), Some("ws-b".to_string())]
+        );
+    }
 }

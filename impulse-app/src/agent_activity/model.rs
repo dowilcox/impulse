@@ -669,6 +669,11 @@ pub(crate) fn format_running_subagent_duration(elapsed_secs: u64) -> String {
     }
 }
 
+/// Live elapsed uptime label for an App Runner dev server (`"45s"`, `"12m"`, `"2h"`).
+pub(crate) fn format_app_uptime(elapsed_secs: u64) -> String {
+    format_running_subagent_duration(elapsed_secs)
+}
+
 /// Seconds until `format_running_subagent_duration(elapsed_secs)` rolls over.
 pub(crate) fn seconds_until_running_duration_changes(elapsed_secs: u64) -> u64 {
     match elapsed_secs {
@@ -1102,5 +1107,15 @@ mod tests {
             clean_task_brief("Implement fleet tree"),
             Some("Implement fleet tree")
         );
+    }
+
+    #[test]
+    fn format_app_uptime_covers_seconds_minutes_hours_and_days() {
+        assert_eq!(format_app_uptime(0), "0s");
+        assert_eq!(format_app_uptime(45), "45s");
+        assert_eq!(format_app_uptime(60), "1m");
+        assert_eq!(format_app_uptime(720), "12m");
+        assert_eq!(format_app_uptime(3600), "1h");
+        assert_eq!(format_app_uptime(86_400), "1d");
     }
 }
