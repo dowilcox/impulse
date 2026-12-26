@@ -171,6 +171,7 @@ pub fn main_menu(platform: Platform) -> Vec<Menu> {
         title: "View",
         items: vec![
             command("Toggle Sidebar", "toggle_sidebar"),
+            command("Show Workspaces", "show_workspaces"),
             command("Show Files", "show_files"),
             Separator,
             command("Command Palette", "command_palette"),

@@ -224,6 +224,12 @@ pub const BUILTINS: &[Builtin] = &[
         "Alt+Cmd+,",
     ),
     b("manage_branches", "Manage Branches…", "Git", ""),
+    b(
+        "show_workspaces",
+        "Show Workspaces",
+        "Navigation",
+        "Ctrl+Cmd+W",
+    ),
     b("show_changes", "Show Changes", "Navigation", "Ctrl+Shift+G"),
     b(
         "go_to_symbol",
@@ -297,6 +303,7 @@ const LINUX: &[(&str, &str)] = &[
     ("go_to_project_symbol", "Ctrl+Alt+Shift+O"),
     // The Mac's Ctrl+Shift+G is Review Changes' Ctrl+Shift+G here.
     ("show_changes", "Ctrl+Alt+Shift+G"),
+    ("show_workspaces", "Ctrl+Alt+W"),
 ];
 
 /// The value of `keybinding_overrides` that removes a shortcut.
@@ -737,6 +744,18 @@ mod tests {
                 .unwrap()
                 .display(Platform::Linux),
             "Ctrl+Alt+A"
+        );
+        assert_eq!(
+            effective("show_workspaces", &none(), Platform::Mac)
+                .unwrap()
+                .display(Platform::Mac),
+            "⌃⌘W"
+        );
+        assert_eq!(
+            effective("show_workspaces", &none(), Platform::Linux)
+                .unwrap()
+                .display(Platform::Linux),
+            "Ctrl+Alt+W"
         );
     }
 

@@ -111,11 +111,12 @@ All of these are in **View › Panes**.
 
 ## Sidebar panels
 
-| Shortcut | Command         | Menu | ID               |
-| -------- | --------------- | ---- | ---------------- |
-| ⇧⌘E      | Show Files      | View | `show_files`     |
-| ⇧⌘F      | Find in Project | View | `project_search` |
-| ⌃⇧G      | Show Changes    | Git  | `show_changes`   |
+| Shortcut | Command         | Menu | ID                |
+| -------- | --------------- | ---- | ----------------- |
+| ⌃⌘W      | Show Workspaces | View | `show_workspaces` |
+| ⇧⌘E      | Show Files      | View | `show_files`      |
+| ⇧⌘F      | Find in Project | View | `project_search`  |
+| ⌃⇧G      | Show Changes    | Git  | `show_changes`    |
 
 Each of these opens the sidebar on that panel and gives it the keyboard. Press the same shortcut again while the panel has the keyboard to go back to the tab you were working in.
 
