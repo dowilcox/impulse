@@ -300,12 +300,14 @@ impl ReviewView {
                     .pr(px(6.))
                     .size_full()
                     .rounded(px(5.))
+                    .cursor_pointer()
                     .when(selected, |d| d.bg(hsla(p.accent_soft)))
                     .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                     .on_click(cx.listener(move |view, _, _, cx| view.reveal_file(index, cx)))
                     .child(
                         viewed_checkbox(is_viewed, &p)
                             .id(("nav-viewed", index))
+                            .cursor_pointer()
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 cx.stop_propagation();
                                 view.set_viewed(index, !is_viewed, cx);
