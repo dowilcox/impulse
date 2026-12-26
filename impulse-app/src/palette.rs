@@ -24,9 +24,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    actions, div, prelude::*, px, uniform_list, AnyElement, App, Context, Entity, Focusable,
-    FontWeight, HighlightStyle, KeyBinding, ScrollStrategy, StyledText, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window,
+    actions, div, prelude::*, px, relative, uniform_list, AnyElement, App, Context, Entity,
+    Focusable, FontWeight, HighlightStyle, KeyBinding, Role, ScrollStrategy, StyledText,
+    Subscription, Task, UniformListScrollHandle, WeakEntity, Window,
 };
 use impulse_git::search::SearchResult;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
@@ -161,6 +161,12 @@ impl Mode {
             Mode::Themes => "apply",
             _ => "open",
         }
+    }
+
+    /// Whether row titles represent files/paths where middle ellipsis keeps
+    /// both the beginning and extension/basename legible.
+    fn middle_ellipsis_title(self) -> bool {
+        matches!(self, Mode::Files | Mode::Tabs | Mode::Workspaces)
     }
 }
 
@@ -489,6 +495,8 @@ pub struct Palette {
     symbols: Option<Vec<OutlineSymbol>>,
     themes: Option<Vec<ThemeRowInfo>>,
     theme_preview: ThemePreviewState,
+    hovered_theme: Option<String>,
+    preview_epoch: u64,
     generation: usize,
     /// The newest refresh's generation, readable from the background: a
     /// file ranking still running for an older one stops early.
@@ -553,6 +561,8 @@ impl Palette {
             symbols: None,
             themes: None,
             theme_preview: ThemePreviewState::default(),
+            hovered_theme: None,
+            preview_epoch: 0,
             generation: 0,
             latest: Arc::default(),
             work: None,
@@ -577,6 +587,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         self.theme_preview = ThemePreviewState::new(host.current_theme.clone());
+        self.hovered_theme = None;
         self.host = host;
         self.colors = colors;
         self.visible = true;
@@ -635,6 +646,10 @@ impl Palette {
         if !self.visible {
             return;
         }
+        self.hovered_theme = None;
+        if commit_theme {
+            self.preview_epoch += 1;
+        }
         let preview_action = self.theme_preview.dismiss(commit_theme);
         self.dispatch_preview_action(preview_action, window, cx);
         self.visible = false;
@@ -651,19 +666,21 @@ impl Palette {
     }
 
     fn sync_theme_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected_theme = (self.mode == Mode::Themes)
+        let target_theme = (self.mode == Mode::Themes)
             .then(|| {
-                self.rows
-                    .get(self.selected)
-                    .and_then(|row| row.theme_id.as_deref())
+                self.hovered_theme.as_deref().or_else(|| {
+                    self.rows
+                        .get(self.selected)
+                        .and_then(|row| row.theme_id.as_deref())
+                })
             })
             .flatten();
-        let action = self.theme_preview.select(selected_theme);
+        let action = self.theme_preview.select(target_theme);
         self.dispatch_preview_action(action, window, cx);
     }
 
     fn dispatch_preview_action(
-        &self,
+        &mut self,
         action: PreviewAction,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -673,11 +690,19 @@ impl Palette {
             PreviewAction::Preview(id) => Some(id),
             PreviewAction::Revert => None,
         };
+        self.preview_epoch += 1;
+        let epoch = self.preview_epoch;
+        let this = cx.entity().downgrade();
         let workbench = self.workbench.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workbench.update(cx, |workbench, cx| {
-                workbench.preview_theme(target, window, cx)
-            });
+            if this
+                .read_with(cx, |palette, _| palette.preview_epoch == epoch)
+                .unwrap_or(false)
+            {
+                let _ = workbench.update(cx, |workbench, cx| {
+                    workbench.preview_theme(target, window, cx)
+                });
+            }
         });
     }
 
@@ -689,6 +714,7 @@ impl Palette {
         }
         let count = self.rows.len() as isize;
         self.selected = ((self.selected as isize + delta + count) % count) as usize;
+        self.hovered_theme = None;
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         self.sync_theme_preview(window, cx);
@@ -763,6 +789,7 @@ impl Palette {
         }
         self.mode = mode;
         self.selected = 0;
+        self.hovered_theme = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         match mode {
             Mode::Files => self.refresh_files(term, false, window, cx),
@@ -1853,13 +1880,35 @@ impl Palette {
     fn row(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.colors;
         let selected = index == self.selected;
+        let middle_ellipsis = self.mode.middle_ellipsis_title();
+        let hover_theme_id = (self.mode == Mode::Themes)
+            .then(|| row.theme_id.clone())
+            .flatten();
         div()
             .id(("palette-row", index))
+            .role(Role::ListItem)
+            .aria_selected(selected)
             .group("palette-row")
             .flex_none()
             .h(px(ROW_HEIGHT))
             .px(px(6.))
             .cursor_pointer()
+            .when_some(hover_theme_id, |d, theme_id| {
+                d.on_hover(cx.listener(move |palette, hovered: &bool, window, cx| {
+                    if !palette.visible || palette.mode != Mode::Themes {
+                        return;
+                    }
+                    if *hovered {
+                        if palette.hovered_theme.as_deref() != Some(theme_id.as_str()) {
+                            palette.hovered_theme = Some(theme_id.clone());
+                            palette.sync_theme_preview(window, cx);
+                        }
+                    } else if palette.hovered_theme.as_deref() == Some(theme_id.as_str()) {
+                        palette.hovered_theme = None;
+                        palette.sync_theme_preview(window, cx);
+                    }
+                }))
+            })
             .on_click(
                 cx.listener(move |palette, _, window, cx| palette.activate(index, window, cx)),
             )
@@ -1913,7 +1962,8 @@ impl Palette {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_ellipsis_middle()
+                            .when(middle_ellipsis, |d| d.text_ellipsis_middle())
+                            .when(!middle_ellipsis, |d| d.text_ellipsis())
                             .text_size(px(13.))
                             .text_color(hsla(p.text))
                             .child(highlighted(&row.title, &row.highlights, p)),
@@ -1991,6 +2041,7 @@ impl Render for Palette {
             .top(px(metrics::TITLEBAR_HEIGHT + 56.))
             .left_0()
             .w_full()
+            .px(px(16.))
             .flex()
             .justify_center()
             .child(
@@ -2008,6 +2059,8 @@ impl Render for Palette {
                     .flex()
                     .flex_col()
                     .w(px(WIDTH))
+                    .max_w(relative(1.))
+                    .min_w_0()
                     .bg(hsla(p.overlay))
                     .rounded(px(metrics::RADIUS_LARGE + 2.))
                     .border_1()
@@ -2462,5 +2515,25 @@ mod tests {
         assert_eq!(state.dismiss(true), PreviewAction::Noop);
         assert_eq!(state.active_preview, None);
         assert_eq!(state.dismiss(false), PreviewAction::Noop);
+    }
+
+    #[test]
+    fn middle_ellipsis_only_for_file_and_path_modes() {
+        assert!(Mode::Files.middle_ellipsis_title());
+        assert!(Mode::Tabs.middle_ellipsis_title());
+        assert!(Mode::Workspaces.middle_ellipsis_title());
+
+        assert!(!Mode::Commands.middle_ellipsis_title());
+        assert!(!Mode::History.middle_ellipsis_title());
+        assert!(!Mode::Text.middle_ellipsis_title());
+        assert!(!Mode::Branches.middle_ellipsis_title());
+        assert!(!Mode::TaskBranches.middle_ellipsis_title());
+        assert!(!Mode::Settings.middle_ellipsis_title());
+        assert!(!Mode::Themes.middle_ellipsis_title());
+        assert!(!Mode::Symbols.middle_ellipsis_title());
+        assert!(!Mode::WorkspaceSymbols.middle_ellipsis_title());
+        assert!(!Mode::Actions.middle_ellipsis_title());
+        assert!(!Mode::GoToLine.middle_ellipsis_title());
+        assert!(!Mode::Help.middle_ellipsis_title());
     }
 }

@@ -33,8 +33,8 @@ use crate::commands::RunCommand;
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
 use crate::workbench_chrome::{
-    abbreviate_home, chrome_button, chrome_text_field, hsla, icon, segment, segmented, ButtonKind,
-    ChromeCheckbox,
+    abbreviate_home, chrome_button, chrome_text_field, hsla, icon, segment, segmented, tooltip,
+    ButtonKind, ChromeCheckbox,
 };
 use crate::workspace::Surface;
 
@@ -866,47 +866,12 @@ impl SettingsView {
     fn sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
         let searching = self.is_searching(cx);
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .w(px(210.))
-            .flex_none()
-            .h_full()
-            .p(px(12.))
-            .bg(hsla(p.panel))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .h(px(28.))
-                    .pl(px(8.))
-                    .mb(px(8.))
-                    .rounded(px(metrics::RADIUS))
-                    .bg(hsla(p.raised))
-                    // The focus ring, as `chrome_text_field` draws it.
-                    .border_1()
-                    .border_color(hsla(
-                        if self.search.read(cx).focus_handle(cx).is_focused(window) {
-                            p.focus_ring
-                        } else {
-                            p.hairline
-                        },
-                    ))
-                    .child(icon("search", 12., p.text_tertiary))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .child(Input::new(&self.search).appearance(false).small()),
-                    ),
-            );
+        let has_query = !self.search.read(cx).value().is_empty();
+        let mut categories = div().flex().flex_col().gap(px(2.));
         for (index, category) in Category::ALL.into_iter().enumerate() {
             let selected = !searching && self.category == category;
             let modified = self.modified_count(category, cx);
-            column = column.child(
+            categories = categories.child(
                 div()
                     .id(("category", index))
                     .flex()
@@ -929,6 +894,10 @@ impl SettingsView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .text_size(px(12.5))
                             .text_color(hsla(p.text))
                             .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
@@ -950,36 +919,116 @@ impl SettingsView {
                     }),
             );
         }
-        column
-            .child(div().flex_1())
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(210.))
+            .flex_none()
+            .h_full()
+            .p(px(12.))
+            .bg(hsla(p.panel))
             .child(
-                ChromeCheckbox::new("only-modified")
-                    .checked(self.only_modified)
-                    .label("Only changed settings")
-                    .small()
-                    .label_style(11.5, self.palette.text_secondary)
-                    .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                        view.only_modified = *checked;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .h(px(28.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .mb(px(8.))
+                    .rounded(px(metrics::RADIUS))
+                    .bg(hsla(p.raised))
+                    // The focus ring, as `chrome_text_field` draws it.
+                    .border_1()
+                    .border_color(hsla(
+                        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                            p.focus_ring
+                        } else {
+                            p.hairline
+                        },
+                    ))
+                    .child(icon("search", 12., p.text_tertiary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .child(Input::new(&self.search).appearance(false).small()),
+                    )
+                    .when(has_query, |d| {
+                        d.child(
+                            div()
+                                .id("clear-settings-search")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label("Clear search")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .tooltip(tooltip("Clear search"))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.search
+                                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 10., p.text_tertiary)),
+                        )
+                    }),
             )
             .child(
                 div()
-                    .id("open-settings-json")
+                    .id("settings-categories")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(categories),
+            )
+            .child(
+                div()
                     .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .pt(px(4.))
-                    .text_size(px(11.5))
-                    .text_color(hsla(p.accent))
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|view, _, window, cx| {
-                            view.run("open_settings_json", window, cx)
-                        }),
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(4.))
+                    .pt(px(6.))
+                    .child(
+                        ChromeCheckbox::new("only-modified")
+                            .checked(self.only_modified)
+                            .label("Only changed settings")
+                            .small()
+                            .label_style(11.5, self.palette.text_secondary)
+                            .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                view.only_modified = *checked;
+                                cx.notify();
+                            })),
                     )
-                    .child(icon("file-code", 11., p.accent))
-                    .child("Open settings.json"),
+                    .child(
+                        div()
+                            .id("open-settings-json")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label("Open settings.json")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .mx(px(-6.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .text_size(px(11.5))
+                            .text_color(hsla(p.accent))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(p.hover)))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.run("open_settings_json", window, cx)
+                            }))
+                            .child(icon("file-code", 11., p.accent))
+                            .child("Open settings.json"),
+                    ),
             )
     }
 
@@ -1141,16 +1190,18 @@ impl SettingsView {
                     })),
             )
             .child(div().flex_none().child(self.control(item, window, cx)))
-            .child(
+            .child(if modified {
                 icon_button(named("reset", key), "rotate-ccw", "Reset to default", p)
-                    .when(!modified, |d| d.invisible())
                     .on_click(cx.listener(move |view, _, _, cx| {
                         if let Some(item) = view.items.iter().find(|i| i.key == key) {
                             let item = item.clone();
                             SettingsStore::update(cx, |s| item.reset(s));
                         }
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            } else {
+                div().size(px(22.)).flex_none().into_any_element()
+            })
     }
 
     /// Up and down arrows, one above the other (`NSStepper`).
@@ -3080,6 +3131,8 @@ pub(crate) fn icon_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(help)
         .flex()
         .flex_none()
         .items_center()

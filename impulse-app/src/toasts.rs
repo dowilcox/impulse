@@ -24,7 +24,7 @@ use impulse_kit::chrome::{metrics, ChromePalette, Rgba};
 use crate::agent_activity::RowKey;
 use crate::settings_store::SettingsStore;
 use crate::tasks::Run;
-use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
+use crate::workbench_chrome::{chrome_button, hsla, icon, tooltip, ButtonKind};
 
 /// How long a toast stays when nothing says otherwise.
 const LIFETIME: Duration = Duration::from_secs(6);
@@ -369,6 +369,7 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(10.))
+        .min_w(px(260.))
         .pl(px(12.))
         .pr(px(6.))
         .py(px(8.))
@@ -398,11 +399,15 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
                 .gap(px(2.))
-                .min_w(px(200.))
+                .min_w_0()
                 .max_w(px(380.))
+                .overflow_hidden()
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(p.text))
@@ -411,6 +416,8 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
                 )
                 .children(detail.map(|detail| {
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
                         .text_size(px(11.))
                         .text_color(hsla(p.text_secondary))
                         .line_clamp(3)
@@ -439,6 +446,8 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
     row.child(
         div()
             .id(SharedString::from(format!("toast-{id}-close")))
+            .role(gpui_kit::Role::Button)
+            .aria_label("Dismiss")
             .size(px(20.))
             .flex()
             .flex_none()
@@ -447,6 +456,7 @@ fn view(shown: &Shown, p: &ChromePalette) -> AnyElement {
             .rounded(px(metrics::RADIUS_SMALL))
             .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
+            .tooltip(tooltip("Dismiss"))
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 close(window, cx)
