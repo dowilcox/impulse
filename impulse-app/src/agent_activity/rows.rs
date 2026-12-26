@@ -12,12 +12,14 @@ use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use gpui_kit::{EntityId, SharedString};
-use impulse_kit::agents::counts::{agent_need, AgentCounts, AgentNeed};
+use impulse_kit::agents::counts::{agent_need, needs_you_label, AgentCounts, AgentNeed};
 use impulse_kit::agents::state_machine::AgentState;
+use impulse_kit::listening_ports::ListeningPort;
 
 use super::model::{
-    format_elapsed, format_finished_subagent_duration, format_running_subagent_duration,
-    format_state_duration, order_repo_topology, MessageEntry, TopologyNode,
+    format_app_uptime, format_elapsed, format_finished_subagent_duration,
+    format_running_subagent_duration, format_state_duration, order_repo_topology, MessageEntry,
+    TopologyNode,
 };
 use crate::agent_messages::{
     compact_preview, markdown_preview, ActivityWait, MessageDeliveryStatus,
@@ -42,6 +44,8 @@ pub(crate) enum RowKey {
     Finish(EntityId),
     /// An agent, by its terminal.
     Agent(EntityId),
+    /// A running App Runner dev server, by `(workspace_id, port)`.
+    AppRunner(u64, u16),
     Subagent(EntityId, String),
     /// "3 finished subagents" of an agent.
     Finished(EntityId),
@@ -58,6 +62,7 @@ impl RowKey {
             Self::Request(id) => format!("request-{id}"),
             Self::Finish(id) => format!("finish-{}", id.as_u64()),
             Self::Agent(id) => format!("agent-{}", id.as_u64()),
+            Self::AppRunner(ws, port) => format!("app-{ws}-{port}"),
             Self::Subagent(id, sub) => format!("subagent-{}-{sub}", id.as_u64()),
             Self::Finished(id) => format!("finished-{}", id.as_u64()),
             Self::Wait(id) => format!("wait-{id}"),
@@ -93,12 +98,73 @@ pub(crate) enum Mode {
 #[derive(Clone, Default)]
 pub(crate) struct ListUi {
     pub scope: RepoScope,
+    /// Optional workspace quick-filter (`None` = All workspaces).
+    pub workspace_filter: Option<u64>,
     pub collapsed: HashSet<SectionKey>,
     /// The agents whose finished subagents are listed.
     pub finished_shown: HashSet<EntityId>,
     /// Cleared messages and those of archived tasks are listed too.
     pub show_hidden: bool,
     pub selected: Option<RowKey>,
+}
+
+/// A workspace offered as a quick-filter pill in the Activity header bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceFilterOption {
+    pub id: u64,
+    pub name: String,
+}
+
+/// A live listening dev server / App Runner entry in a workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AppRunnerEntry {
+    pub workspace_id: u64,
+    pub workspace_name: String,
+    pub canonical_root: String,
+    pub repo_key: String,
+    pub repo_name: String,
+    pub is_task: bool,
+    pub requested_from: Option<String>,
+    pub port: u16,
+    pub pid: i32,
+    pub process: String,
+    pub has_agent: bool,
+    pub started: Instant,
+}
+
+impl AppRunnerEntry {
+    /// `<process> :<port>` when the process name is informative, else `Dev server :<port>`.
+    pub(crate) fn title(&self) -> String {
+        let clean = shown_text(self.process.trim(), 40);
+        let informative = !clean.is_empty()
+            && !matches!(
+                clean.to_ascii_lowercase().as_str(),
+                "sh" | "bash" | "zsh" | "fish" | "mainthread" | "tokio-runtime-w" | "worker"
+            );
+        if informative {
+            format!("{clean} :{}", self.port)
+        } else {
+            format!("Dev server :{}", self.port)
+        }
+    }
+
+    /// `App Runner · started by <workspace> agent` when the workspace has an agent,
+    /// else `App Runner · <workspace>`.
+    pub(crate) fn subtitle(&self) -> String {
+        if self.has_agent {
+            format!("App Runner · started by {} agent", self.workspace_name)
+        } else {
+            format!("App Runner · {}", self.workspace_name)
+        }
+    }
+
+    pub(crate) fn url(&self) -> String {
+        format!("http://localhost:{}", self.port)
+    }
+
+    pub(crate) fn uptime(&self, now: Instant) -> String {
+        format_app_uptime(elapsed(now, self.started))
+    }
 }
 
 /// An agent running in a terminal of the window.
@@ -145,12 +211,19 @@ pub(crate) struct WorkspaceEntry {
     pub overlaps: usize,
     pub overlaps_with: String,
     pub ports: String,
+    pub listening_ports: Vec<ListeningPort>,
     pub errors: usize,
 }
 
 impl AgentEntry {
     pub(crate) fn need(&self) -> Option<AgentNeed> {
         agent_need(self.state, self.held_from.is_some())
+    }
+
+    /// Whether this blocked agent is specifically waiting on a tool/command permission.
+    pub(crate) fn is_permission_request(&self) -> bool {
+        self.need() == Some(AgentNeed::Blocked)
+            && (self.requested_tool.is_some() || self.asks.is_some())
     }
 
     /// What it's asking, as its hooks said: `Bash: cargo test`.
@@ -289,6 +362,7 @@ impl SubagentEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FinishEntry {
     pub view: EntityId,
+    pub workspace_id: Option<u64>,
     pub task_name: String,
     pub repository: String,
     pub requester: Option<String>,
@@ -302,6 +376,7 @@ impl From<FinishReadyItem> for FinishEntry {
     fn from(item: FinishReadyItem) -> Self {
         Self {
             view: item.view.entity_id(),
+            workspace_id: None,
             task_name: item.info.task_name,
             repository: item.info.repository,
             requester: item.info.requester,
@@ -339,6 +414,8 @@ pub(crate) struct Facts {
     pub finishes: Vec<FinishEntry>,
     /// In the order of the sidebar.
     pub agents: Vec<AgentEntry>,
+    /// Live listening dev servers across open workspaces.
+    pub app_runners: Vec<AppRunnerEntry>,
     pub subagents: Vec<SubagentEntry>,
     pub waits: Vec<ActivityWait>,
     /// Newest first, the hidden ones included.
@@ -349,6 +426,12 @@ pub(crate) struct Facts {
     pub repositories: usize,
     /// The names of open workspaces by folder, for "from main".
     pub workspace_names: HashMap<String, String>,
+    /// Open workspaces in sidebar order, for quick-filter pills.
+    pub open_workspaces: Vec<WorkspaceFilterOption>,
+    /// Canonical root folder for each open workspace id.
+    pub workspace_roots: HashMap<u64, String>,
+    /// Which workspace id owns each terminal pane id.
+    pub pane_workspaces: HashMap<String, u64>,
 }
 
 impl Facts {
@@ -364,8 +447,63 @@ impl Facts {
         counts
     }
 
+    pub(crate) fn apps_running(&self) -> usize {
+        self.app_runners.len()
+    }
+
+    /// Workspaces that have at least one live agent or App Runner (plus the
+    /// currently active workspace filter if it is still open).
+    pub(crate) fn workspace_filter_options(
+        &self,
+        active_filter: Option<u64>,
+    ) -> Vec<WorkspaceFilterOption> {
+        let mut active_ids: HashSet<u64> = HashSet::new();
+        for agent in &self.agents {
+            if agent.state != AgentState::Exited {
+                active_ids.insert(agent.workspace.id);
+            }
+        }
+        for app in &self.app_runners {
+            active_ids.insert(app.workspace_id);
+        }
+        if let Some(id) = active_filter {
+            active_ids.insert(id);
+        }
+
+        let mut options = Vec::new();
+        let mut seen = HashSet::new();
+        for ws in &self.open_workspaces {
+            if active_ids.contains(&ws.id) && seen.insert(ws.id) {
+                options.push(ws.clone());
+            }
+        }
+        for agent in &self.agents {
+            if agent.state != AgentState::Exited && seen.insert(agent.workspace.id) {
+                options.push(WorkspaceFilterOption {
+                    id: agent.workspace.id,
+                    name: agent.workspace.name.clone(),
+                });
+            }
+        }
+        for app in &self.app_runners {
+            if seen.insert(app.workspace_id) {
+                options.push(WorkspaceFilterOption {
+                    id: app.workspace_id,
+                    name: app.workspace_name.clone(),
+                });
+            }
+        }
+        options
+    }
+
     pub(crate) fn agent(&self, terminal: EntityId) -> Option<&AgentEntry> {
         self.agents.iter().find(|a| a.terminal == terminal)
+    }
+
+    pub(crate) fn app_runner(&self, workspace_id: u64, port: u16) -> Option<&AppRunnerEntry> {
+        self.app_runners
+            .iter()
+            .find(|a| a.workspace_id == workspace_id && a.port == port)
     }
 
     /// The messages to and from an agent, newest first.
@@ -404,6 +542,8 @@ pub(crate) enum Act {
     OpenFinish,
     /// Go to the row's terminal.
     Open,
+    /// Open an App Runner's local URL in the browser.
+    OpenUrl,
     Message,
     ReviewTurn,
     FinishTask,
@@ -472,6 +612,12 @@ pub(crate) enum Row {
         age: SharedString,
         selected: bool,
     },
+    AppRunner {
+        app: AppRunnerEntry,
+        indent: usize,
+        uptime: SharedString,
+        selected: bool,
+    },
     Subagent {
         subagent: SubagentEntry,
         indent: usize,
@@ -509,6 +655,10 @@ pub(crate) enum Row {
 /// empty state's. Fixed, so nothing in a row can push another away, the
 /// menu knows its height, and a row's place is known before it's drawn.
 pub(crate) const ROW_HEIGHT: f32 = 48.;
+/// Card height for a Needs You item (`px(12) py(8)` card + vertical gap).
+pub(crate) const NEEDS_YOU_CARD_HEIGHT: f32 = 58.;
+/// Card height for a live App Runner entry.
+pub(crate) const APP_RUNNER_ROW_HEIGHT: f32 = 56.;
 /// A line of what a request asks for, at most `SUMMARY_LINES` of them.
 pub(crate) const SUMMARY_LINE_HEIGHT: f32 = 16.;
 const SUMMARY_LINES: usize = 3;
@@ -528,6 +678,7 @@ impl Row {
             Self::Request { request, .. } => RowKey::Request(request.id),
             Self::Finish { finish, .. } => RowKey::Finish(finish.view),
             Self::Agent { agent, .. } => RowKey::Agent(agent.terminal),
+            Self::AppRunner { app, .. } => RowKey::AppRunner(app.workspace_id, app.port),
             Self::Subagent { subagent, .. } => {
                 RowKey::Subagent(subagent.parent, subagent.id.clone())
             }
@@ -543,9 +694,11 @@ impl Row {
             Self::Section { .. } => SECTION_HEIGHT,
             Self::Request { .. } | Self::Finish { .. } => {
                 let lines = self.summary().map_or(0, |s| summary_lines(&s));
-                ROW_HEIGHT + SUMMARY_LINE_HEIGHT * lines as f32
+                NEEDS_YOU_CARD_HEIGHT + SUMMARY_LINE_HEIGHT * lines as f32
             }
+            Self::Agent { agent, .. } if agent.need().is_some() => NEEDS_YOU_CARD_HEIGHT,
             Self::Agent { .. } | Self::Message { .. } => ROW_HEIGHT,
+            Self::AppRunner { .. } => APP_RUNNER_ROW_HEIGHT,
             Self::Subagent { .. } | Self::Finished { .. } | Self::Wait { .. } => LINE_HEIGHT,
             Self::Empty => EMPTY_HEIGHT,
             Self::End => END_HEIGHT,
@@ -584,6 +737,12 @@ impl Row {
             Self::Request { request, .. } => request_actions(request),
             Self::Finish { finish, .. } => finish_actions(finish),
             Self::Agent { agent, .. } => agent_actions(agent),
+            Self::AppRunner { .. } => vec![action(
+                Act::OpenUrl,
+                "Open in Browser",
+                "enter",
+                "external-link",
+            )],
             Self::Subagent { subagent, .. } => subagent_actions(subagent),
             Self::Finished { expanded, .. } => vec![action(
                 Act::Toggle,
@@ -630,6 +789,9 @@ impl Row {
                 crate::agent_views::state_label(agent.state),
                 agent.headline(),
             ),
+            Self::AppRunner { app, uptime, .. } => {
+                format!("{}, {}, Running · {uptime}", app.title(), app.subtitle())
+            }
             Self::Subagent {
                 subagent, duration, ..
             } => format!(
@@ -683,6 +845,30 @@ pub(crate) fn finished_label(count: usize) -> String {
         "{count} finished subagent{}",
         if count == 1 { "" } else { "s" }
     )
+}
+
+/// Summary line for the Agent Activity header bar:
+/// `<N> needs you · <F> finished · <W> working · <A> apps running`,
+/// omitting zero counts gracefully.
+pub(crate) fn header_summary(counts: &AgentCounts, apps_running: usize) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(needs) = needs_you_label(counts.needs_you()) {
+        parts.push(needs);
+    }
+    if counts.finished > 0 {
+        parts.push(format!("{} finished", counts.finished));
+    }
+    if counts.working > 0 {
+        parts.push(format!("{} working", counts.working));
+    }
+    if apps_running > 0 {
+        parts.push(if apps_running == 1 {
+            "1 app running".to_string()
+        } else {
+            format!("{apps_running} apps running")
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(crate) fn request_actions(request: &PendingRequestSummary) -> Vec<RowAction> {
@@ -845,15 +1031,82 @@ pub(crate) fn list(
         out: Listing::default(),
     };
     let in_scope = |repo: &str| {
-        facts.repositories < 2
+        ui.workspace_filter.is_some()
+            || facts.repositories < 2
             || ui.scope == RepoScope::All
             || facts.current_repo.as_deref() == Some(repo)
     };
+    let ws_filter = ui.workspace_filter;
+    let ws_root = ws_filter.and_then(|id| {
+        facts.workspace_roots.get(&id).cloned().or_else(|| {
+            facts
+                .agents
+                .iter()
+                .find(|a| a.workspace.id == id)
+                .map(|a| a.workspace.canonical_root.clone())
+                .or_else(|| {
+                    facts
+                        .app_runners
+                        .iter()
+                        .find(|a| a.workspace_id == id)
+                        .map(|a| a.canonical_root.clone())
+                })
+        })
+    });
+    let ws_name = ws_filter.and_then(|id| {
+        facts
+            .open_workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.as_str())
+            .or_else(|| {
+                facts
+                    .agents
+                    .iter()
+                    .find(|a| a.workspace.id == id)
+                    .map(|a| a.workspace.name.as_str())
+            })
+            .or_else(|| {
+                facts
+                    .app_runners
+                    .iter()
+                    .find(|a| a.workspace_id == id)
+                    .map(|a| a.workspace_name.as_str())
+            })
+    });
+    let matches_workspace = |workspace_id: u64| ws_filter.is_none_or(|id| id == workspace_id);
 
-    let needing: Vec<&AgentEntry> = facts.agents.iter().filter(|a| a.need().is_some()).collect();
-    let count = facts.counts().needs_you();
+    let requests: Vec<&PendingRequestSummary> = facts
+        .requests
+        .iter()
+        .filter(|request| match ws_filter {
+            None => true,
+            Some(_) => match (&request.repository, &ws_root) {
+                (Some(repo), Some(root)) => repo == root,
+                _ => ws_name.is_some_and(|name| request.requester.contains(name)),
+            },
+        })
+        .collect();
+    let finishes: Vec<&FinishEntry> = facts
+        .finishes
+        .iter()
+        .filter(|finish| match ws_filter {
+            None => true,
+            Some(id) => {
+                finish.workspace_id == Some(id)
+                    || (finish.workspace_id.is_none()
+                        && ws_name.is_some_and(|name| finish.task_name == name))
+            }
+        })
+        .collect();
+    let needing: Vec<&AgentEntry> = facts
+        .agents
+        .iter()
+        .filter(|a| a.need().is_some() && matches_workspace(a.workspace.id))
+        .collect();
+    let count = requests.len() + finishes.len() + needing.len();
     if count > 0 && b.section(SectionKey::NeedsYou, "Needs You".into(), count) {
-        for request in &facts.requests {
+        for request in requests {
             b.out.ages.push(request.created_at);
             let row = Row::Request {
                 request: request.clone(),
@@ -862,7 +1115,7 @@ pub(crate) fn list(
             };
             b.out.rows.push(row);
         }
-        for finish in &facts.finishes {
+        for finish in finishes {
             let row = Row::Finish {
                 finish: finish.clone(),
                 selected: b.selected(&RowKey::Finish(finish.view)),
@@ -874,14 +1127,19 @@ pub(crate) fn list(
         }
     }
 
-    // The other agents, by repository, each task under the agent it came
-    // from.
+    // The other agents and running App Runner servers, grouped by repository
+    // and workspace topology (App Runner entries at the top of each workspace).
     let mut repositories: Vec<(&str, &str)> = Vec::new();
     let others: Vec<&AgentEntry> = facts
         .agents
         .iter()
         .filter(|a| a.need().is_none() && a.state != AgentState::Exited)
-        .filter(|a| in_scope(&a.workspace.repo_key))
+        .filter(|a| in_scope(&a.workspace.repo_key) && matches_workspace(a.workspace.id))
+        .collect();
+    let apps: Vec<&AppRunnerEntry> = facts
+        .app_runners
+        .iter()
+        .filter(|app| in_scope(&app.repo_key) && matches_workspace(app.workspace_id))
         .collect();
     for agent in &others {
         let key = agent.workspace.repo_key.as_str();
@@ -889,37 +1147,79 @@ pub(crate) fn list(
             repositories.push((key, agent.workspace.repo_name.as_str()));
         }
     }
+    for app in &apps {
+        let key = app.repo_key.as_str();
+        if !repositories.iter().any(|(k, _)| *k == key) {
+            repositories.push((key, app.repo_name.as_str()));
+        }
+    }
+    struct WorkspaceBucket<'a> {
+        id: u64,
+        name: &'a str,
+        canonical_root: &'a str,
+        is_task: bool,
+        requested_from: Option<&'a str>,
+        apps: Vec<&'a AppRunnerEntry>,
+        agents: Vec<&'a AgentEntry>,
+    }
     for (repo, name) in repositories {
-        let mut workspaces: Vec<(&WorkspaceEntry, Vec<&AgentEntry>)> = Vec::new();
+        let mut workspaces: Vec<WorkspaceBucket<'_>> = Vec::new();
         for agent in others.iter().filter(|a| a.workspace.repo_key == repo) {
-            match workspaces
-                .iter_mut()
-                .find(|(w, _)| w.id == agent.workspace.id)
-            {
-                Some((_, agents)) => agents.push(agent),
-                None => workspaces.push((&agent.workspace, vec![agent])),
+            match workspaces.iter_mut().find(|w| w.id == agent.workspace.id) {
+                Some(bucket) => bucket.agents.push(agent),
+                None => workspaces.push(WorkspaceBucket {
+                    id: agent.workspace.id,
+                    name: agent.workspace.name.as_str(),
+                    canonical_root: agent.workspace.canonical_root.as_str(),
+                    is_task: agent.workspace.is_task,
+                    requested_from: agent.workspace.requested_from.as_deref(),
+                    apps: Vec::new(),
+                    agents: vec![agent],
+                }),
             }
         }
-        let agents = workspaces.iter().map(|(_, agents)| agents.len()).sum();
+        for app in apps.iter().filter(|a| a.repo_key == repo) {
+            match workspaces.iter_mut().find(|w| w.id == app.workspace_id) {
+                Some(bucket) => bucket.apps.push(app),
+                None => workspaces.push(WorkspaceBucket {
+                    id: app.workspace_id,
+                    name: app.workspace_name.as_str(),
+                    canonical_root: app.canonical_root.as_str(),
+                    is_task: app.is_task,
+                    requested_from: app.requested_from.as_deref(),
+                    apps: vec![app],
+                    agents: Vec::new(),
+                }),
+            }
+        }
+        let items: usize = workspaces
+            .iter()
+            .map(|w| w.apps.len() + w.agents.len())
+            .sum();
         if !b.section(
             SectionKey::Repository(repo.to_string()),
             name.to_string().into(),
-            agents,
+            items,
         ) {
             continue;
         }
         let nodes: Vec<TopologyNode> = workspaces
             .iter()
-            .map(|(workspace, _)| TopologyNode {
-                canonical_root: workspace.canonical_root.clone(),
-                workspace_name: workspace.name.clone(),
-                is_task: workspace.is_task,
-                requested_from: workspace.requested_from.clone(),
+            .map(|w| TopologyNode {
+                canonical_root: w.canonical_root.to_string(),
+                workspace_name: w.name.to_string(),
+                is_task: w.is_task,
+                requested_from: w.requested_from.map(str::to_string),
             })
             .collect();
         for placed in order_repo_topology(&nodes, &facts.workspace_names) {
-            for agent in &workspaces[placed.index].1 {
-                b.agent(agent, placed.parent_label.clone(), placed.depth.min(4));
+            let bucket = &workspaces[placed.index];
+            let indent = placed.depth.min(4);
+            for app in &bucket.apps {
+                b.app_runner(app, indent);
+            }
+            for agent in &bucket.agents {
+                b.agent(agent, placed.parent_label.clone(), indent);
             }
         }
     }
@@ -928,7 +1228,13 @@ pub(crate) fn list(
     // `impulse tasks wait`).
     for wait in &facts.waits {
         if !facts.agents.iter().any(|a| a.pane == wait.waiter_pane) {
-            b.wait(wait, None, true, 0);
+            let matches = match ws_filter {
+                None => true,
+                Some(id) => facts.pane_workspaces.get(&wait.waiter_pane) == Some(&id),
+            };
+            if matches {
+                b.wait(wait, None, true, 0);
+            }
         }
     }
 
@@ -938,11 +1244,26 @@ pub(crate) fn list(
             .requests
             .iter()
             .any(|r| r.kind == RequestKind::SendMessage);
+        let matches_message_ws = |m: &MessageEntry| match ws_filter {
+            None => true,
+            Some(id) => {
+                facts.pane_workspaces.get(&m.sender_pane) == Some(&id)
+                    || facts.pane_workspaces.get(&m.target_pane) == Some(&id)
+                    || ws_root.as_deref().is_some_and(|root| {
+                        m.sender_folder.as_deref() == Some(root)
+                            || m.target_folder.as_deref() == Some(root)
+                    })
+                    || facts.agents.iter().any(|a| {
+                        a.workspace.id == id && (a.pane == m.sender_pane || a.pane == m.target_pane)
+                    })
+            }
+        };
         let shown: Vec<&MessageEntry> = facts
             .messages
             .iter()
             .filter(|m| ui.show_hidden || !m.hidden)
             .filter(|m| m.repo_key.as_deref().is_none_or(in_scope))
+            .filter(|m| matches_message_ws(m))
             .filter(|m| !asked || m.status != MessageDeliveryStatus::AwaitingApproval)
             .collect();
         if !shown.is_empty() {
@@ -1004,10 +1325,21 @@ impl Builder<'_> {
         !collapsed
     }
 
+    fn app_runner(&mut self, app: &AppRunnerEntry, indent: usize) {
+        self.out.running.push(app.started);
+        let row = Row::AppRunner {
+            app: app.clone(),
+            indent,
+            uptime: app.uptime(self.now).into(),
+            selected: self.selected(&RowKey::AppRunner(app.workspace_id, app.port)),
+        };
+        self.out.rows.push(row);
+    }
+
     /// An agent with its waits and subagents under it.
     fn agent(&mut self, agent: &AgentEntry, parent: Option<String>, indent: usize) {
         self.out.ages.push(agent.since);
-        self.out.spins |= agent.state == AgentState::Working;
+        self.out.spins |= agent.state == AgentState::Working && agent.need().is_none();
         let row = Row::Agent {
             agent: agent.clone(),
             parent,
@@ -1049,7 +1381,6 @@ impl Builder<'_> {
 
     fn subagent(&mut self, subagent: &SubagentEntry, indent: usize) {
         if subagent.running {
-            self.out.spins = true;
             self.out.running.push(subagent.started);
         }
         let row = Row::Subagent {
@@ -1102,6 +1433,7 @@ pub(super) mod tests {
             overlaps: 0,
             overlaps_with: String::new(),
             ports: String::new(),
+            listening_ports: Vec::new(),
             errors: 0,
         }
     }
@@ -1262,6 +1594,7 @@ pub(super) mod tests {
         facts.agents[3].held_from = Some("main".into());
         facts.finishes = vec![FinishEntry {
             view: EntityId::from(90),
+            workspace_id: None,
             task_name: "docs".into(),
             repository: "repo".into(),
             requester: None,
@@ -1434,7 +1767,10 @@ pub(super) mod tests {
     #[test]
     fn a_menu_row_has_room_for_what_a_request_asks() {
         let bare = row_of("", Mode::Menu);
-        assert_eq!((bare.summary(), bare.height()), (None, ROW_HEIGHT));
+        assert_eq!(
+            (bare.summary(), bare.height()),
+            (None, NEEDS_YOU_CARD_HEIGHT)
+        );
         for (text, lines) in [
             ("short", 1.),
             (&*"word ".repeat(12), 2.),
@@ -1443,7 +1779,10 @@ pub(super) mod tests {
             for mode in [Mode::Menu, Mode::Full] {
                 let row = row_of(text, mode);
                 assert!(row.summary().unwrap().starts_with(&text[..5]));
-                assert_eq!(row.height(), ROW_HEIGHT + lines * SUMMARY_LINE_HEIGHT);
+                assert_eq!(
+                    row.height(),
+                    NEEDS_YOU_CARD_HEIGHT + lines * SUMMARY_LINE_HEIGHT
+                );
             }
         }
         let whole = row_of(&"word ".repeat(500), Mode::Menu).summary().unwrap();
@@ -1592,5 +1931,273 @@ pub(super) mod tests {
         a.turn_ended = Some("failed");
         a.last_message = Some("Error \u{2066}hidden".into());
         assert_eq!(a.headline(), "Failed: Error \\u{2066}hidden");
+    }
+
+    fn app_runner(
+        ws_id: u64,
+        ws_name: &str,
+        repo: &str,
+        port: u16,
+        process: &str,
+        has_agent: bool,
+        started: Instant,
+    ) -> AppRunnerEntry {
+        AppRunnerEntry {
+            workspace_id: ws_id,
+            workspace_name: ws_name.into(),
+            canonical_root: format!("/{repo}/{ws_name}"),
+            repo_key: repo.into(),
+            repo_name: repo.into(),
+            is_task: false,
+            requested_from: None,
+            port,
+            pid: 4242,
+            process: process.into(),
+            has_agent,
+            started,
+        }
+    }
+
+    #[test]
+    fn header_summary_formats_running_apps_and_omits_zero_counts() {
+        let mut counts = AgentCounts::default();
+        assert_eq!(header_summary(&counts, 0), None);
+        assert_eq!(header_summary(&counts, 1).as_deref(), Some("1 app running"));
+        assert_eq!(
+            header_summary(&counts, 3).as_deref(),
+            Some("3 apps running")
+        );
+
+        counts.add_agent(AgentState::NeedsInput, false);
+        counts.add_agent(AgentState::Done, false);
+        counts.add_agent(AgentState::Working, false);
+        counts.add_agent(AgentState::Working, false);
+        assert_eq!(
+            header_summary(&counts, 2).as_deref(),
+            Some("1 needs you · 1 finished · 2 working · 2 apps running")
+        );
+    }
+
+    #[test]
+    fn workspace_filter_pills_include_agent_and_app_workspaces_and_filter_rows() {
+        let now = Instant::now();
+        let ws1 = workspace(1, "trailhead", "trailhead", false);
+        let ws2 = workspace(2, "ridge-api", "ridge-api", false);
+        let mut a1 = agent(1, AgentState::NeedsInput, ws1);
+        a1.requested_tool = Some("Bash".into());
+        a1.asks = Some("cargo test".into());
+        assert!(a1.is_permission_request());
+
+        let a2 = agent(2, AgentState::Working, ws2);
+        let app1 = app_runner(
+            1,
+            "trailhead",
+            "trailhead",
+            3000,
+            "vite",
+            true,
+            now - Duration::from_secs(75),
+        );
+        let app3 = app_runner(
+            3,
+            "docs-only",
+            "docs-only",
+            4000,
+            "",
+            false,
+            now - Duration::from_secs(45),
+        );
+
+        let facts = Facts {
+            agents: vec![a1, a2],
+            app_runners: vec![app1, app3],
+            repositories: 3,
+            current_repo: Some("ridge-api".into()),
+            open_workspaces: vec![
+                WorkspaceFilterOption {
+                    id: 1,
+                    name: "trailhead".into(),
+                },
+                WorkspaceFilterOption {
+                    id: 2,
+                    name: "ridge-api".into(),
+                },
+                WorkspaceFilterOption {
+                    id: 3,
+                    name: "docs-only".into(),
+                },
+                WorkspaceFilterOption {
+                    id: 4,
+                    name: "quiet-ws".into(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Pills include workspaces with agents or apps, skipping quiet workspaces.
+        let pills = facts.workspace_filter_options(None);
+        assert_eq!(
+            pills,
+            vec![
+                WorkspaceFilterOption {
+                    id: 1,
+                    name: "trailhead".into()
+                },
+                WorkspaceFilterOption {
+                    id: 2,
+                    name: "ridge-api".into()
+                },
+                WorkspaceFilterOption {
+                    id: 3,
+                    name: "docs-only".into()
+                },
+            ]
+        );
+        // Active filter preserves an otherwise quiet open workspace so the user can clear it.
+        assert_eq!(facts.workspace_filter_options(Some(4)).len(), 4);
+
+        // Filtering to trailhead (id 1) even when RepoScope::Current points to ridge-api
+        // shows trailhead's Needs You agent and its App Runner, hiding other workspaces.
+        let ui = ListUi {
+            scope: RepoScope::Current,
+            workspace_filter: Some(1),
+            ..Default::default()
+        };
+        let listing = list(&facts, &ui, Mode::Full, now, SystemTime::now());
+        let listed_keys = keys(&listing.rows);
+        assert!(listed_keys.contains(&RowKey::Agent(EntityId::from(1))));
+        assert!(listed_keys.contains(&RowKey::AppRunner(1, 3000)));
+        assert!(!listed_keys.contains(&RowKey::Agent(EntityId::from(2))));
+        assert!(!listed_keys.contains(&RowKey::AppRunner(3, 4000)));
+    }
+
+    #[test]
+    fn app_runner_rows_sit_at_top_of_workspace_group_with_uptime_and_titles() {
+        let now = Instant::now();
+        let ws = workspace(10, "trailhead", "trailhead", false);
+        let a = agent(10, AgentState::Working, ws);
+        let vite = app_runner(
+            10,
+            "trailhead",
+            "trailhead",
+            5173,
+            "vite",
+            true,
+            now - Duration::from_secs(720),
+        );
+        let generic = app_runner(
+            10,
+            "trailhead",
+            "trailhead",
+            3000,
+            "MainThread",
+            false,
+            now - Duration::from_secs(45),
+        );
+
+        assert_eq!(vite.title(), "vite :5173");
+        assert_eq!(vite.subtitle(), "App Runner · started by trailhead agent");
+        assert_eq!(vite.url(), "http://localhost:5173");
+        assert_eq!(vite.uptime(now), "12m");
+
+        assert_eq!(generic.title(), "Dev server :3000");
+        assert_eq!(generic.subtitle(), "App Runner · trailhead");
+        assert_eq!(generic.uptime(now), "45s");
+
+        let facts = Facts {
+            agents: vec![a],
+            app_runners: vec![vite, generic],
+            repositories: 1,
+            ..Default::default()
+        };
+        let listing = list(
+            &facts,
+            &ListUi::default(),
+            Mode::Full,
+            now,
+            SystemTime::now(),
+        );
+        assert_eq!(
+            keys(&listing.rows),
+            vec![
+                RowKey::Section(SectionKey::Repository("trailhead".into())),
+                RowKey::AppRunner(10, 5173),
+                RowKey::AppRunner(10, 3000),
+                RowKey::Agent(EntityId::from(10)),
+            ]
+        );
+        // Section count includes both app runners and the agent (3 items).
+        assert!(matches!(&listing.rows[0], Row::Section { count: 3, .. }));
+        // App Runner start instants enter `listing.running` so uptime advances live.
+        assert_eq!(listing.running.len(), 2);
+        // Action keys for AppRunner are valid and unique.
+        let app_row = &listing.rows[1];
+        assert_eq!(app_row.actions()[0].act, Act::OpenUrl);
+        assert_eq!(app_row.actions()[0].key, "enter");
+    }
+
+    #[test]
+    fn row_heights_and_diff_hunks_remain_consistent_across_cards_and_ticks() {
+        let now = Instant::now();
+        let ws = workspace(1, "trailhead", "trailhead", true);
+        let blocked = agent(1, AgentState::NeedsInput, ws.clone());
+        let done = agent(2, AgentState::Done, ws);
+        let app = app_runner(
+            1,
+            "trailhead",
+            "trailhead",
+            3000,
+            "vite",
+            true,
+            now - Duration::from_secs(59),
+        );
+
+        let facts = Facts {
+            agents: vec![blocked, done],
+            app_runners: vec![app],
+            repositories: 1,
+            ..Default::default()
+        };
+        let before = list(
+            &facts,
+            &ListUi::default(),
+            Mode::Full,
+            now,
+            SystemTime::now(),
+        )
+        .rows;
+        // Verify fixed card/row heights.
+        let blocked_row = before
+            .iter()
+            .find(|r| r.key() == Some(RowKey::Agent(EntityId::from(1))))
+            .unwrap();
+        let app_row = before
+            .iter()
+            .find(|r| r.key() == Some(RowKey::AppRunner(1, 3000)))
+            .unwrap();
+        let done_row = before
+            .iter()
+            .find(|r| r.key() == Some(RowKey::Agent(EntityId::from(2))))
+            .unwrap();
+        assert_eq!(blocked_row.height(), NEEDS_YOU_CARD_HEIGHT);
+        assert_eq!(app_row.height(), APP_RUNNER_ROW_HEIGHT);
+        assert_eq!(done_row.height(), ROW_HEIGHT);
+
+        // 1 second later only the App Runner's uptime rolls from "59s" -> "1m",
+        // producing a single 1-row replacement hunk that leaves all other rows cached.
+        let after = list(
+            &facts,
+            &ListUi::default(),
+            Mode::Full,
+            now + Duration::from_secs(1),
+            SystemTime::now(),
+        )
+        .rows;
+        let hunks = super::super::model::diff_hunks(&before, &after);
+        let app_idx = before
+            .iter()
+            .position(|r| r.key() == Some(RowKey::AppRunner(1, 3000)))
+            .unwrap();
+        assert_eq!(hunks, vec![(app_idx..app_idx + 1, 1)]);
     }
 }

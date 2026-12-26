@@ -284,7 +284,10 @@ impl AgentActivityView {
         };
         let state = BarState {
             counts: Default::default(),
+            apps_running: 0,
             scope: RepoScope::All,
+            workspace_filter: None,
+            filter_workspaces: Vec::new(),
             repositories: 0,
             current_repo: None,
             hidden_messages: 0,
@@ -484,6 +487,13 @@ impl AgentActivityView {
         self.was_visible = true;
         self.last_revision = agent_messages::activity_view_revision();
         self.facts = snapshot::read(workbench.read(cx), &mut self.cache, cx);
+        if let Some(id) = self.ui.workspace_filter {
+            if !self.facts.open_workspaces.is_empty()
+                && !self.facts.open_workspaces.iter().any(|w| w.id == id)
+            {
+                self.ui.workspace_filter = None;
+            }
+        }
         self.relist(cx);
     }
 
@@ -545,9 +555,13 @@ impl AgentActivityView {
     }
 
     fn show_bars(&mut self, cx: &mut Context<Self>) {
+        let workspace_filter = self.workspace_filter();
         let state = BarState {
             counts: self.facts.counts(),
+            apps_running: self.facts.apps_running(),
             scope: self.ui.scope,
+            workspace_filter,
+            filter_workspaces: self.facts.workspace_filter_options(workspace_filter),
             repositories: self.facts.repositories,
             current_repo: self.facts.current_repo_name.clone(),
             hidden_messages: self.facts.hidden_messages(),
@@ -677,6 +691,24 @@ impl AgentActivityView {
             RepoScope::Current => RepoScope::All,
         };
         self.relist(cx);
+    }
+
+    /// Filter the activity feed to a single workspace (`Some(id)`) or show all
+    /// workspaces (`None`). Used by the header quick-filter pills and by the
+    /// sidebar Workspaces Scope Drawer.
+    pub(crate) fn set_workspace_filter(
+        &mut self,
+        workspace_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.workspace_filter != workspace_id {
+            self.ui.workspace_filter = workspace_id;
+            self.relist(cx);
+        }
+    }
+
+    pub(crate) fn workspace_filter(&self) -> Option<u64> {
+        self.ui.workspace_filter
     }
 
     pub(crate) fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
@@ -894,6 +926,16 @@ impl AgentActivityView {
                 });
             }
             RowKey::Agent(id) | RowKey::Finished(id) => self.act_on_agent(*id, act, window, cx),
+            RowKey::AppRunner(workspace_id, port) => {
+                if act == Act::OpenUrl {
+                    let url = self
+                        .facts
+                        .app_runner(*workspace_id, *port)
+                        .map(|app| app.url())
+                        .unwrap_or_else(|| format!("http://localhost:{port}"));
+                    cx.open_url(&url);
+                }
+            }
             RowKey::Subagent(parent, id) => {
                 let found = self
                     .facts
@@ -1530,12 +1572,14 @@ impl AgentActivityView {
         };
         div()
             .relative()
-            .flex_1()
-            .min_w_0()
             .h_full()
             .when(wide, |d| {
-                d.border_l_1().border_color(hsla(self.palette.hairline))
+                d.w(px(320.))
+                    .flex_none()
+                    .border_l_1()
+                    .border_color(hsla(self.palette.hairline))
             })
+            .when(!wide, |d| d.flex_1().min_w_0())
             .child(detail)
             .child(self.detail_scrollbar.clone())
     }
@@ -1560,6 +1604,8 @@ impl AgentActivityView {
         serde_json::json!({
             "placement": format!("{:?}", self.placement).to_lowercase(),
             "counts": self.facts.counts().summary(),
+            "appsRunning": self.facts.apps_running(),
+            "workspaceFilter": self.ui.workspace_filter,
             "rows": rows,
             "detail": self.shows_detail(cx),
             "inDetail": self.in_detail,
@@ -1661,13 +1707,7 @@ impl Render for AgentActivityView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .children(list.map(|list| {
-                if detail_shown {
-                    list.w(gpui_kit::relative(0.44)).max_w(px(560.)).flex_none()
-                } else {
-                    list.flex_1()
-                }
-            }))
+            .children(list.map(|list| list.flex_1().min_w_0()))
             .children(detail);
 
         // Its size, known only once it's laid out: across the threshold it
