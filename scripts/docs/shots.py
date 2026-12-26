@@ -261,7 +261,6 @@ SHOTS = [
     {"name": "git-titlebar", "session": ONE, "actions": ["no-sidebar"], "crop": TITLEBAR},
     {"name": "git-changes-panel", "session": session([trailhead()], sidebar_width=340), "actions": ["changes"],
      "crop": (0, TITLE_H, 340, H - TITLE_H - STATUS_H)},
-    {"name": "git-branch-switcher", "session": ONE, "actions": ["branches"], "crop": "overlay"},
     {"name": "git-manage-branches", "session": ONE, "actions": ["manage-branches", *wait(2)], "crop": "overlay", "pad": 0},
     {"name": "git-operation-banner", "session": session([trailhead()], sidebar_width=400), "variant": "conflict",
      "actions": ["changes"], "crop": (0, TITLE_H, 400, 300)},

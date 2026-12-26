@@ -19,18 +19,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT}/vendor/lucide"
 
 ICONS=(
-  archive arrow-down arrow-up arrow-up-down bell bell-dot bookmark bot check
+  archive arrow-down arrow-up bell-dot bookmark bot check
   chevron-down chevron-left chevron-right chevron-up chevrons-down-up chevrons-up-down
-  circle circle-alert circle-check circle-dot circle-stop circle-x clipboard clock code
+  circle circle-alert circle-check circle-dot circle-x clipboard clock code
   columns-2 command copy corner-down-left ellipsis external-link eye eye-off file
-  file-code file-diff file-plus files filter folder folder-git-2 folder-open folder-plus
+  file-code file-diff file-plus files folder folder-git-2 folder-open folder-plus
   folder-tree git-branch git-branch-plus git-commit-horizontal git-compare git-fork
-  git-graph git-merge git-pull-request globe history inbox info keyboard layers list
-  list-filter list-tree loader-circle maximize-2 message-square minimize-2 minus
-  package panel-bottom panel-left panel-right pencil pin pin-off play plug plus
+  git-merge globe history inbox info keyboard layers list
+  list-filter list-tree maximize-2 message-square minimize-2 minus
+  package panel-left panel-right pencil pin pin-off play plug plus
   refresh-cw rotate-ccw rows-2 search settings sliders-horizontal square-terminal tag
   terminal trash-2 triangle-alert undo-2 upload user x zap
-  space list-collapse wrap-text message-square-plus square-check square menu
+  space wrap-text message-square-plus square menu
   shield-alert shield-check flag palette repeat-2 split
 )
 

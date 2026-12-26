@@ -188,7 +188,7 @@ Open the branch switcher in any of these ways:
 - Click the branch in the titlebar, the status bar, the terminal context bar or the Changes panel header.
 - Type `b:` in the [command palette](command-palette.md).
 
-![The command palette in branch mode: feature/forecast-cache marked current, then main and older local branches, then origin/trail-search marked remote](images/git-branch-switcher.png)
+![The command palette in branch mode: feature/forecast-cache marked current, then main and older local branches, then origin/trail-search marked remote](images/command-palette-branches.png)
 
 The list shows local branches first (the current one on top, marked "current", then the most recently committed), followed by remote branches that don't have a local branch yet (with a globe icon, marked "remote"). Type to filter, then press ↩:
 

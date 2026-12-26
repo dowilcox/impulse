@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# package-linux.sh: the Rust app (rust branch) as a Linux package.
+# package-linux.sh: build and package Impulse for Linux.
 #
 # Builds impulse-app and the impulse CLI in release mode and lays them out
 # as an installed app: the binaries in bin/, and the icons and fonts the app
