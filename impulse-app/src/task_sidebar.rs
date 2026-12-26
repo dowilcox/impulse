@@ -180,10 +180,12 @@ impl Workbench {
         self.workspaces.iter().map(|w| w.ports.len()).sum()
     }
 
-    /// Drawer header shared by the Workspaces accordion drawer and the Activity
-    /// Workspaces scope drawer (`36px` tall: `WORKSPACES` + count + `+ New Task`).
+    /// Drawer header shared by the Workspaces accordion drawer (`WORKSPACES`)
+    /// and the Activity Scope drawer (`ACTIVITY SCOPE`).
     fn workspaces_drawer_header(
         &self,
+        title: &'static str,
+        count: Option<usize>,
         new_task_id: &'static str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -203,18 +205,20 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        tracked("WORKSPACES")
+                        tracked(title)
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(p.text_tertiary)),
                     )
-                    .child(
-                        div()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(11.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(self.workspaces.len().to_string()),
-                    ),
+                    .when_some(count, |d, n| {
+                        d.child(
+                            div()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(n.to_string()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1572,7 +1576,12 @@ impl Workbench {
             .flex_col()
             .size_full()
             .bg(hsla(p.panel))
-            .child(self.workspaces_drawer_header("workspaces-new-task", cx))
+            .child(self.workspaces_drawer_header(
+                "WORKSPACES",
+                Some(self.workspaces.len()),
+                "workspaces-new-task",
+                cx,
+            ))
             .child(
                 div()
                     .flex()
@@ -1853,7 +1862,7 @@ impl Workbench {
             .flex_col()
             .size_full()
             .bg(hsla(p.panel))
-            .child(self.workspaces_drawer_header("activity-new-task", cx))
+            .child(self.workspaces_drawer_header("ACTIVITY SCOPE", None, "activity-new-task", cx))
             .child(
                 div()
                     .id("activity-all-workspaces")
