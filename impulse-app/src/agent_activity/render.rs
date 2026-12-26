@@ -6,11 +6,12 @@
 //! scrollbar fades. Every row has a fixed height and every text in it gives
 //! way by its end, so at any width nothing runs under anything else.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
     div, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, ListAlignment, ListOffset,
-    ListState, MouseButton, Role, SharedString, Stateful, WeakEntity, Window,
+    ListState, MouseButton, Role, ScrollHandle, SharedString, Stateful, WeakEntity, Window,
 };
 use impulse_kit::agents::counts::AgentCounts;
 use impulse_kit::agents::state_machine::AgentState;
@@ -853,12 +854,20 @@ impl ActivityContent {
         let key = row.key()?;
         let primary = row.actions().into_iter().next()?;
         let p = &self.palette;
+        let row_base = if self.mode == Mode::Menu {
+            p.raised
+        } else {
+            p.content
+        };
+        let hover_bg = row_base.mix(p.hover, p.hover.a);
         Some(
             div()
                 .absolute()
                 .right_0()
                 .top_0()
                 .bottom_0()
+                .pl(px(8.))
+                .bg(hsla(hover_bg))
                 .flex()
                 .items_center()
                 .invisible()
@@ -881,6 +890,10 @@ impl ActivityContent {
     ) -> AnyElement {
         let p = &self.palette;
         let has_inline = inline_action.is_some();
+        let hover_action = (!has_inline)
+            .then(|| self.hover_action(row, selected))
+            .flatten();
+        let has_hover_action = hover_action.is_some();
         let inside = div()
             .flex()
             .items_center()
@@ -925,7 +938,19 @@ impl ActivityContent {
                             .gap(px(8.))
                             .min_w_0()
                             .child(line(place, 11., p.text_secondary).flex_1())
-                            .children(trailing),
+                            .when(!trailing.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(has_hover_action, |d| {
+                                            d.group_hover(ROW_GROUP, |s| s.invisible())
+                                        })
+                                        .children(trailing),
+                                )
+                            }),
                     ),
             )
             .children(if selected {
@@ -934,11 +959,7 @@ impl ActivityContent {
             } else {
                 inline_action
             })
-            .children(
-                (!has_inline)
-                    .then(|| self.hover_action(row, selected))
-                    .flatten(),
-            );
+            .children(hover_action);
         self.frame(row, selected, indent, inside)
     }
 
@@ -952,6 +973,8 @@ impl ActivityContent {
         trailing: Option<&SharedString>,
     ) -> AnyElement {
         let p = &self.palette;
+        let hover_action = self.hover_action(row, selected);
+        let has_hover_action = hover_action.is_some();
         let inside = div()
             .flex()
             .items_center()
@@ -966,8 +989,15 @@ impl ActivityContent {
                     .child(glyph),
             )
             .child(line(text, 11.5, p.text_secondary).flex_1())
-            .children(trailing.map(|t| self.age(t, p.text_tertiary)))
-            .children(self.hover_action(row, selected));
+            .children(trailing.map(|t| {
+                div()
+                    .flex_none()
+                    .when(has_hover_action, |d| {
+                        d.group_hover(ROW_GROUP, |s| s.invisible())
+                    })
+                    .child(self.age(t, p.text_tertiary))
+            }))
+            .children(hover_action);
         self.frame(row, selected, indent, inside)
     }
 
@@ -1110,6 +1140,8 @@ pub(crate) struct ActivityBar {
     pub(crate) state: BarState,
     pub(crate) palette: ChromePalette,
     pub(crate) host: WeakEntity<AgentActivityView>,
+    pub(crate) filter_scroll: ScrollHandle,
+    pub(crate) last_filter: Cell<Option<Option<u64>>>,
 }
 
 impl ActivityBar {
@@ -1149,12 +1181,18 @@ impl ActivityBar {
         let host = self.host.clone();
         let hover_bg = hsla(p.hover);
         let hover_fg = hsla(p.text);
+        let tip = if target.is_none() {
+            "Show all workspaces".to_string()
+        } else {
+            format!("Filter workspace: {label}")
+        };
         div()
             .id(id)
             .flex()
             .flex_none()
             .items_center()
             .h(px(22.))
+            .max_w(px(140.))
             .px(px(8.))
             .rounded(px(metrics::RADIUS_SMALL))
             .border_1()
@@ -1174,10 +1212,18 @@ impl ActivityBar {
             .role(Role::Button)
             .aria_label(format!("Filter workspace: {label}"))
             .aria_toggled(active.into())
+            .tooltip(tooltip(tip))
             .on_click(move |_, _, cx| {
                 let _ = host.update(cx, |view, cx| view.set_workspace_filter(target, cx));
             })
-            .child(div().whitespace_nowrap().child(label))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
     }
 
     fn header(&self) -> Div {
@@ -1220,12 +1266,27 @@ impl ActivityBar {
             }))
             .child(div().flex_1())
             .when(show_pills, |d| {
+                if self.last_filter.get() != Some(s.workspace_filter) {
+                    self.last_filter.set(Some(s.workspace_filter));
+                    let active_ix = s
+                        .workspace_filter
+                        .and_then(|id| {
+                            s.filter_workspaces
+                                .iter()
+                                .position(|ws| ws.id == id)
+                                .map(|ix| ix + 1)
+                        })
+                        .unwrap_or(0);
+                    self.filter_scroll.scroll_to_item(active_ix);
+                }
                 let mut pills = div()
+                    .id("act-ws-filter-strip")
                     .flex()
                     .items_center()
                     .gap(px(4.))
                     .min_w_0()
-                    .overflow_hidden();
+                    .overflow_x_scroll()
+                    .track_scroll(&self.filter_scroll);
                 pills = pills.child(self.filter_pill(
                     "act-ws-filter-all".into(),
                     "All".into(),
