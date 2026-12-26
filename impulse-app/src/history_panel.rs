@@ -19,7 +19,7 @@ use gpui_kit::{
 use impulse_git::history_query::HistoryQuery;
 use impulse_git::log::{self, LogEntry, LogScope};
 use impulse_kit::chrome::{metrics, ChromePalette};
-use impulse_kit::dates::{abbreviated_relative, seconds_ago};
+use impulse_kit::dates::{abbreviated_relative, local_medium_date_time, seconds_ago};
 use impulse_kit::trust::WorkspaceTrust;
 
 use crate::context_menu::{MenuSpec, RightClickMenu as _};
@@ -157,6 +157,24 @@ fn primary_ref(refs: &[String]) -> Option<PrimaryRef> {
         label: r.clone(),
         kind: RefKind::Remote,
     })
+}
+
+fn commit_row_tooltip(entry: &LogEntry) -> String {
+    let subject = if entry.subject.is_empty() {
+        "(no commit message)"
+    } else {
+        entry.subject.as_str()
+    };
+    let date = local_medium_date_time(entry.date);
+    let mut lines = vec![
+        subject.to_string(),
+        entry.sha.clone(),
+        format!("{} · {date}", entry.author),
+    ];
+    if !entry.refs.is_empty() {
+        lines.push(format!("Refs: {}", entry.refs.join(", ")));
+    }
+    lines.join("\n")
 }
 
 fn is_trusted(trust: &WorkspaceTrust, root: &str, cx: &App) -> bool {
@@ -683,6 +701,7 @@ impl HistoryPanel {
         } else {
             None
         };
+        let row_tip = commit_row_tooltip(entry);
 
         div()
             .w_full()
@@ -706,6 +725,7 @@ impl HistoryPanel {
                     .gap(px(2.))
                     .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
+                    .tooltip(tooltip(row_tip))
                     .when_some(row_bg, |d, bg| d.bg(hsla(bg)))
                     .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                     .on_click(cx.listener(
@@ -1027,10 +1047,41 @@ impl Render for HistoryPanel {
             div()
                 .flex_1()
                 .min_h_0()
-                .p(px(12.))
-                .text_size(px(11.5))
-                .text_color(hsla(p.danger))
-                .child(error.clone())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .child(icon("triangle-alert", 20., p.danger))
+                .child(
+                    div()
+                        .max_w(px(220.))
+                        .text_center()
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.danger))
+                        .child(error.clone()),
+                )
+                .child(
+                    div()
+                        .id("history-drawer-retry")
+                        .role(Role::Button)
+                        .aria_label("Retry")
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .bg(hsla(p.raised))
+                        .border_1()
+                        .border_color(hsla(p.hairline))
+                        .text_size(px(11.))
+                        .text_color(hsla(p.text))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hsla(p.hover)))
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.reload(true, cx);
+                        }))
+                        .child("Retry"),
+                )
                 .into_any_element()
         } else if self.loading && self.visible.is_empty() {
             div()
@@ -1192,6 +1243,26 @@ mod tests {
             })
         );
         assert_eq!(primary_ref(&[]), None);
+    }
+
+    #[test]
+    fn commit_row_tooltip_includes_subject_sha_author_and_all_refs() {
+        let entry = sample(
+            "Fix sidebar drawer layout",
+            "Jane Developer",
+            "a1b2c3d4e5f67890abcdef1234567890abcdef12",
+            &["HEAD -> main", "origin/main", "tag: v1.0.0"],
+        );
+        let tip = commit_row_tooltip(&entry);
+        assert!(tip.contains("Fix sidebar drawer layout"));
+        assert!(tip.contains("a1b2c3d4e5f67890abcdef1234567890abcdef12"));
+        assert!(tip.contains("Jane Developer · "));
+        assert!(tip.contains("Refs: HEAD -> main, origin/main, tag: v1.0.0"));
+
+        let no_refs = sample("", "Alex", "deadbeef", &[]);
+        let tip_no_refs = commit_row_tooltip(&no_refs);
+        assert!(tip_no_refs.contains("(no commit message)"));
+        assert!(!tip_no_refs.contains("Refs:"));
     }
 
     #[test]
