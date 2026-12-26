@@ -2314,7 +2314,7 @@ impl Render for Workbench {
             .font_features(gpui_kit::FontFeatures::disable_ligatures())
             .text_color(crate::workbench_chrome::hsla(p.text))
             .child(crate::overlays::frame_start())
-            .child(self.bar(Part::Titlebar, metrics::TITLEBAR_HEIGHT, window))
+            .child(self.bar(Part::Titlebar, metrics::TITLEBAR_HEIGHT, window, cx))
             .children(banner)
             .child(
                 div()
@@ -2324,7 +2324,7 @@ impl Render for Workbench {
                     .when(sidebar, |row| row.child(self.sidebar(window, cx)))
                     .child(self.content(window, cx)),
             )
-            .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window))
+            .child(self.bar(Part::StatusBar, metrics::STATUS_BAR_HEIGHT, window, cx))
             .child(self.ring_layer(cx))
             .child(gpui_kit::deferred(self.command_palette.clone()).with_priority(1))
             .children(crate::toasts::layer(

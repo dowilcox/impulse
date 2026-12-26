@@ -176,9 +176,13 @@ struct Seen {
     restricted: bool,
     /// The titlebar leaves no room for the Mac's window buttons then.
     full_screen: bool,
+    /// Active GPUI drag state: `kept()` bypasses `.cached()` during drags so
+    /// `drag_over` styles and `on_drop` listeners evaluate live, and leaving a
+    /// drag refreshes the cached chrome cleanly.
+    active_drag: bool,
     repository: Option<EntityId>,
     tree_root: std::path::PathBuf,
-    /// The workspaces with their branches, and the collapsed repositories.
+    /// The workspaces with their branches, tab counts, and collapsed state.
     workspaces: u64,
     /// Queued non-modal agent requests and Finish-ready count.
     pending_requests: (u64, usize),
@@ -232,13 +236,19 @@ impl ChromeParts {
 /// bounds change or the whole window is refreshed. While a screen reader is
 /// attached it's drawn for every frame: GPUI leaves a kept view's nodes out
 /// of the accessibility tree. In a snapshot with a popover open it's drawn
-/// for every frame too, as the probe telling where that is has to be.
+/// for every frame too, as the probe telling where that is has to be. While a
+/// GPUI drag is active it's also drawn live so `drag_over` styles and
+/// `on_drop` handlers inside cached chrome or panes evaluate and fire.
 pub(crate) fn kept<V: Render>(
     view: &Entity<V>,
     style: StyleRefinement,
     window: &Window,
+    cx: &App,
 ) -> AnyElement {
-    if crate::display_options::screen_reader_active(window) || overlay_shown(window) {
+    if crate::display_options::screen_reader_active(window)
+        || overlay_shown(window)
+        || cx.has_active_drag()
+    {
         let mut place: Div = div();
         *place.style() = style;
         return place.child(view.clone()).into_any_element();
@@ -347,8 +357,9 @@ impl Workbench {
         part: Part,
         place: impl FnOnce(StyleRefinement) -> StyleRefinement,
         window: &Window,
+        cx: &App,
     ) -> AnyElement {
-        kept(self.parts.part(part), place(Default::default()), window)
+        kept(self.parts.part(part), place(Default::default()), window, cx)
     }
 
     /// Whether any chrome part currently shown by `RingLayer` has working rings
@@ -457,7 +468,9 @@ impl Workbench {
             let in_active_ws = ws_index == Some(workbench.active);
             let tabs_in_sidebar = workbench.tabs_in_sidebar(cx);
             let ws_tabs_visible_in_sidebar = ws_index.is_some_and(|idx| {
-                workbench.workspaces[idx].expanded || (idx == workbench.active && tabs_in_sidebar)
+                let key = crate::tasks::group_key(&workbench.workspaces[idx]);
+                !workbench.repository_collapsed(&key)
+                    || (idx == workbench.active && tabs_in_sidebar)
             });
             let is_focused_terminal = workbench
                 .focused_surface()
@@ -559,14 +572,23 @@ impl Workbench {
         let seen = Seen {
             restricted: self.is_restricted(),
             full_screen: window.is_fullscreen(),
+            active_drag: cx.has_active_drag(),
             repository: self.git.active.as_ref().map(|r| r.entity_id()),
             tree_root: self.tree_root(cx),
             workspaces: {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 for workspace in &self.workspaces {
-                    (workspace.id, &workspace.branch).hash(&mut hasher);
+                    let key = crate::tasks::group_key(workspace);
+                    (
+                        workspace.id,
+                        &workspace.branch,
+                        workspace.tabs.len(),
+                        workspace.active,
+                        self.repository_collapsed(&key),
+                    )
+                        .hash(&mut hasher);
                 }
-                (self.active, self.collapsed_repositories.len()).hash(&mut hasher);
+                self.active.hash(&mut hasher);
                 hasher.finish()
             },
             pending_requests: (
@@ -676,8 +698,8 @@ impl Workbench {
     }
 
     /// A part of its own height, the width of what it's in.
-    pub(crate) fn bar(&self, part: Part, height: f32, window: &Window) -> AnyElement {
-        self.chrome_part(part, |s| s.w_full().flex_none().h(px(height)), window)
+    pub(crate) fn bar(&self, part: Part, height: f32, window: &Window, cx: &App) -> AnyElement {
+        self.chrome_part(part, |s| s.w_full().flex_none().h(px(height)), window, cx)
     }
 }
 

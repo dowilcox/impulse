@@ -1291,6 +1291,7 @@ fn perform_now(action: &str, cx: &mut App) {
                 }
             }
             ("expand-workspaces", None) => {
+                workbench.collapsed_repositories.clear();
                 for workspace in &mut workbench.workspaces {
                     workspace.expanded = true;
                 }

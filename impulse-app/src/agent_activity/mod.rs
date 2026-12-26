@@ -1573,6 +1573,7 @@ impl AgentActivityView {
                 &self.content,
                 StyleRefinement::default().size_full(),
                 window,
+                cx,
             )
         };
         div()
@@ -1603,7 +1604,12 @@ impl AgentActivityView {
                 .child(self.detail.clone())
                 .into_any_element()
         } else {
-            kept(&self.detail, StyleRefinement::default().size_full(), window)
+            kept(
+                &self.detail,
+                StyleRefinement::default().size_full(),
+                window,
+                cx,
+            )
         };
         div()
             .relative()
@@ -1799,6 +1805,7 @@ impl Render for AgentActivityView {
                 &self.header,
                 full(),
                 window,
+                cx,
             )))
             .child(body)
             .children(self.writing_bar(cx))
@@ -1807,6 +1814,7 @@ impl Render for AgentActivityView {
                     &self.footer,
                     full(),
                     window,
+                    cx,
                 )))
             })
     }

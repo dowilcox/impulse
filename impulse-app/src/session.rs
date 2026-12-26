@@ -519,6 +519,8 @@ impl Workbench {
             .unwrap_or(0);
         // An empty Scratch beside folders goes, unless it's the one shown
         // (Swift's `finishRestore`); closing the last folder brings it back.
+        // Keep a non-empty or active Scratch in its saved sidebar position so
+        // user reordering persists across restarts.
         if let Some(scratch) = self.workspaces.iter().position(|w| w.kind == Kind::Scratch) {
             if self.workspaces.len() > 1
                 && self.workspaces[scratch].tabs.is_empty()
@@ -526,15 +528,6 @@ impl Workbench {
             {
                 self.workspaces.remove(scratch);
                 if active > scratch {
-                    active -= 1;
-                }
-            } else {
-                // Scratch stays last.
-                let workspace = self.workspaces.remove(scratch);
-                self.workspaces.push(workspace);
-                if active == scratch {
-                    active = self.workspaces.len() - 1;
-                } else if active > scratch {
                     active -= 1;
                 }
             }

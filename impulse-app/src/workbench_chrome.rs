@@ -1863,13 +1863,14 @@ impl Workbench {
         .size_0()
     }
 
-    /// Tabs listed inside a workspace card when `sidebar_tabs` is enabled or
-    /// the workspace has `expanded` toggled via "Show Tabs", skipping any tab
-    /// whose focused terminal is already shown as an agent row in the card.
+    /// Tabs listed inside an expanded workspace card, skipping any tab whose
+    /// focused terminal is already shown as an agent row in the card.
     pub(crate) fn workspace_tab_rows(
         &self,
         index: usize,
         skip_terminals: &std::collections::HashSet<gpui_kit::EntityId>,
+        filter_query: &str,
+        needs_you_only: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = &self.palette;
@@ -1898,10 +1899,19 @@ impl Workbench {
                 }
             }
             let active_tab = selected && t == workspace.active;
+            let tab_attention = Self::tab_needs_attention(tab, cx);
+            if needs_you_only && !tab_attention {
+                continue;
+            }
             let menu = self.tab_menu(index, t, cx);
             let title = surface_tab_title(surface, cx);
+            if !filter_query.trim().is_empty()
+                && !crate::task_sidebar::matches_filter_query(filter_query, &[&title])
+            {
+                continue;
+            }
             let disambig = ws_disambig.get(t).cloned().flatten();
-            let attention = !active_tab && Self::tab_needs_attention(tab, cx);
+            let attention = !active_tab && tab_attention;
             let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
             rows.push(
                 div()
@@ -1915,8 +1925,7 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .h(px(WORKSPACE_TAB_ROW_HEIGHT))
-                    .pl(px(14.))
-                    .pr(px(6.))
+                    .px(px(6.))
                     .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
                     .text_size(px(11.5))
@@ -1941,7 +1950,11 @@ impl Workbench {
                         tab,
                         surface.icon(),
                         metrics::ICON_SMALL,
-                        p.text_tertiary,
+                        if active_tab {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        },
                         cx,
                     ))
                     .child(
@@ -1953,7 +1966,7 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .when(tab.preview, |d| d.italic())
-                            .when_some(disambig, |d, dir| {
+                            .when_some(disambig.clone(), |d, dir| {
                                 d.child(
                                     div()
                                         .flex_shrink(1.)
@@ -1967,7 +1980,8 @@ impl Workbench {
                             })
                             .child(
                                 div()
-                                    .flex_shrink(0.)
+                                    .when(disambig.is_some(), |d| d.flex_shrink(0.))
+                                    .when(disambig.is_none(), |d| d.flex_1().min_w_0())
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis_middle()
@@ -1991,7 +2005,7 @@ impl Workbench {
                     .into_any_element(),
             );
         }
-        if tabs_in_sidebar && selected {
+        if tabs_in_sidebar && selected && !needs_you_only && filter_query.trim().is_empty() {
             rows.push(
                 div()
                     .id(("workspace-new-tab", id))
@@ -2003,8 +2017,7 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .h(px(metrics::ROW_HEIGHT))
-                    .pl(px(14.))
-                    .pr(px(6.))
+                    .px(px(6.))
                     .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
@@ -2646,13 +2659,17 @@ impl Workbench {
             Part::ActivityRail,
             |s| s.w(px(metrics::ACTIVITY_RAIL_WIDTH)).flex_none().h_full(),
             window,
+            cx,
         );
         let drawer_body: AnyElement = match self.panel {
-            SidebarPanel::Workspaces | SidebarPanel::Activity => {
-                self.chrome_part(Part::Workspaces, |s| s.w_full().flex_1().min_h_0(), window)
-            }
+            SidebarPanel::Workspaces | SidebarPanel::Activity => self.chrome_part(
+                Part::Workspaces,
+                |s| s.w_full().flex_1().min_h_0(),
+                window,
+                cx,
+            ),
             SidebarPanel::Files | SidebarPanel::Changes => {
-                self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window)
+                self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window, cx)
             }
             SidebarPanel::History => div()
                 .flex()
@@ -2666,7 +2683,12 @@ impl Workbench {
                         .min_h_0()
                         .child(self.history_panel.clone()),
                 )
-                .child(self.chrome_part(Part::ContextFooter, |s| s.w_full().flex_none(), window))
+                .child(self.chrome_part(
+                    Part::ContextFooter,
+                    |s| s.w_full().flex_none(),
+                    window,
+                    cx,
+                ))
                 .into_any_element(),
             SidebarPanel::Search => div()
                 .flex()
@@ -2680,7 +2702,12 @@ impl Workbench {
                         .min_h_0()
                         .child(self.search.clone()),
                 )
-                .child(self.chrome_part(Part::ContextFooter, |s| s.w_full().flex_none(), window))
+                .child(self.chrome_part(
+                    Part::ContextFooter,
+                    |s| s.w_full().flex_none(),
+                    window,
+                    cx,
+                ))
                 .into_any_element(),
         };
         div()

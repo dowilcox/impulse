@@ -613,24 +613,29 @@ impl Workbench {
         // one terminal, or typing in one editor, redraws that pane, not
         // every pane. So each view notifies for everything it shows; an
         // image's loads while it's drawn.
-        fn fill<V: gpui_kit::Render>(view: &gpui_kit::Entity<V>, window: &Window) -> AnyElement {
+        fn fill<V: gpui_kit::Render>(
+            view: &gpui_kit::Entity<V>,
+            window: &Window,
+            cx: &gpui_kit::App,
+        ) -> AnyElement {
             kept(
                 view,
                 gpui_kit::StyleRefinement::default().size_full(),
                 window,
+                cx,
             )
         }
         let body: AnyElement = match surface {
             Surface::Terminal(t) => t.clone().into_any_element(),
             Surface::Editor(e) => self.editor_pane(e, window, cx),
-            Surface::Review(r) => fill(r, window),
-            Surface::History(h) => fill(h, window),
+            Surface::Review(r) => fill(r, window, cx),
+            Surface::History(h) => fill(h, window, cx),
             Surface::Image(i) => i.clone().into_any_element(),
-            Surface::Settings(s) => fill(s, window),
-            Surface::Keybindings(k) => fill(k, window),
-            Surface::TaskFinish(f) => fill(f, window),
-            Surface::Problems(p) => fill(p, window),
-            Surface::ProjectSetup(s) => fill(s, window),
+            Surface::Settings(s) => fill(s, window, cx),
+            Surface::Keybindings(k) => fill(k, window, cx),
+            Surface::TaskFinish(f) => fill(f, window, cx),
+            Surface::Problems(p) => fill(p, window, cx),
+            Surface::ProjectSetup(s) => fill(s, window, cx),
             // It keeps its parts as drawn itself, with the working rings
             // and the scrollbar beside them.
             Surface::AgentActivity(a) => a.clone().into_any_element(),
@@ -1690,8 +1695,8 @@ impl Workbench {
     ) -> AnyElement {
         let fill = || gpui_kit::StyleRefinement::default().size_full();
         match editor.read(cx).shown_preview() {
-            None => kept(editor, fill(), window),
-            Some((preview, false)) => kept(&preview, fill(), window),
+            None => kept(editor, fill(), window, cx),
+            Some((preview, false)) => kept(&preview, fill(), window, cx),
             Some((preview, true)) => {
                 let ratio = editor.read(cx).preview_ratio;
                 let id = editor.entity_id();
@@ -1718,6 +1723,7 @@ impl Workbench {
                             .w(relative(ratio))
                             .h_full(),
                         window,
+                        cx,
                     ))
                     .child(
                         div()
@@ -1771,6 +1777,7 @@ impl Workbench {
                             .min_w_0()
                             .h_full(),
                         window,
+                        cx,
                     ))
                     .into_any_element()
             }

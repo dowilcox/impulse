@@ -4692,6 +4692,7 @@ impl Render for TerminalView {
                     .min_h_0()
                     .w_full(),
                 window,
+                cx,
             ))
             .children(self.link_tooltip())
             .children(self.image_peek_view())
