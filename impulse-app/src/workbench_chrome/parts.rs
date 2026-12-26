@@ -32,6 +32,8 @@ pub(crate) enum Part {
     Workspaces,
     /// The Files drawer or the Changes panel.
     Panel,
+    /// Compact Agent & App Context Footer mounted under History and Search drawers.
+    ContextFooter,
     StatusBar,
 }
 
@@ -141,6 +143,11 @@ impl Render for ChromePart {
                 .workbench
                 .update(cx, |workbench, cx| workbench.start_spinner(window, cx));
         }
+        if part == Part::Workspaces {
+            let _ = self.workbench.update(cx, |workbench, cx| {
+                workbench.sync_workspaces_elapsed_tick(window, cx);
+            });
+        }
         div().size_full().flex().flex_col().children(drawn.ok())
     }
 }
@@ -151,6 +158,7 @@ pub(crate) struct ChromeParts {
     activity_rail: Entity<ChromePart>,
     workspaces: Entity<ChromePart>,
     panel: Entity<ChromePart>,
+    context_footer: Entity<ChromePart>,
     status_bar: Entity<ChromePart>,
     titlebar_has_rings: Rc<Cell<bool>>,
     workspaces_has_rings: Rc<Cell<bool>>,
@@ -198,6 +206,7 @@ impl ChromeParts {
             activity_rail: part(Part::ActivityRail, Rc::new(Cell::new(false))),
             workspaces: part(Part::Workspaces, workspaces_has_rings.clone()),
             panel: part(Part::Panel, Rc::new(Cell::new(false))),
+            context_footer: part(Part::ContextFooter, Rc::new(Cell::new(false))),
             status_bar: part(Part::StatusBar, Rc::new(Cell::new(false))),
             titlebar_has_rings,
             workspaces_has_rings,
@@ -213,6 +222,7 @@ impl ChromeParts {
             Part::ActivityRail => &self.activity_rail,
             Part::Workspaces => &self.workspaces,
             Part::Panel => &self.panel,
+            Part::ContextFooter => &self.context_footer,
             Part::StatusBar => &self.status_bar,
         }
     }
@@ -268,14 +278,18 @@ impl TerminalFollowKey {
             t.cwd.hash(&mut hasher);
             hasher.finish()
         };
-        let has_running_subagent = t.agent.subagents.running_count() > 0;
+        let running_subagents = t.agent.subagents.running_count();
         let workspace_key = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             crate::terminal_view::hash_progress(&t.progress, &mut hasher);
             t.agent.needs_attention.hash(&mut hasher);
             t.agent.agent.hash(&mut hasher);
             t.agent.machine.state().hash(&mut hasher);
-            has_running_subagent.hash(&mut hasher);
+            running_subagents.hash(&mut hasher);
+            t.agent.last_tool.hash(&mut hasher);
+            t.agent.last_permission_detail.hash(&mut hasher);
+            t.agent.status_message.hash(&mut hasher);
+            t.agent.last_turn_message.hash(&mut hasher);
             hasher.finish()
         };
         let window_agent_key = {
@@ -379,6 +393,7 @@ impl Workbench {
             Part::ActivityRail => self.activity_rail(cx).into_any_element(),
             Part::Workspaces => self.workspaces_or_activity_drawer(window, cx),
             Part::Panel => self.panel(window, cx),
+            Part::ContextFooter => self.context_footer(cx),
             Part::StatusBar => self.status_bar(cx).into_any_element(),
         }
     }
@@ -390,6 +405,7 @@ impl Workbench {
             Part::ActivityRail,
             Part::Workspaces,
             Part::Panel,
+            Part::ContextFooter,
             Part::StatusBar,
         ] {
             self.refresh_part(part, cx);
@@ -464,11 +480,15 @@ impl Workbench {
             if refresh.workspaces {
                 workbench.refresh_part(Part::Workspaces, cx);
                 workbench.refresh_part(Part::ActivityRail, cx);
-                if matches!(
-                    workbench.panel,
-                    crate::workbench::SidebarPanel::Files | crate::workbench::SidebarPanel::Search
-                ) {
-                    workbench.refresh_part(Part::Panel, cx);
+                match workbench.panel {
+                    crate::workbench::SidebarPanel::Files => {
+                        workbench.refresh_part(Part::Panel, cx);
+                    }
+                    crate::workbench::SidebarPanel::History
+                    | crate::workbench::SidebarPanel::Search => {
+                        workbench.refresh_part(Part::ContextFooter, cx);
+                    }
+                    _ => {}
                 }
             }
             if refresh.status_bar || (refresh.titlebar && workbench.activity_shown().1) {
@@ -476,6 +496,24 @@ impl Workbench {
             }
             if refresh.scratch_panel {
                 workbench.refresh_part(Part::Panel, cx);
+            }
+            // Pane headers render inside `Workbench::render`: redraw when a
+            // terminal visible in the active tab changes cwd or agent state.
+            let in_active_tab = in_active_ws
+                && workbench.workspace().active_tab().is_some_and(|tab| {
+                    tab.panes.values().any(|s| {
+                        s.terminal()
+                            .is_some_and(|t| t.entity_id() == terminal.entity_id())
+                    })
+                });
+            if in_active_tab
+                && prev.is_some_and(|p| {
+                    p.cwd_hash != now.cwd_hash
+                        || p.tab_key != now.tab_key
+                        || p.workspace_key != now.workspace_key
+                })
+            {
+                cx.notify();
             }
         })
         .detach();
@@ -559,6 +597,12 @@ impl Workbench {
     /// terminals so `terminal_input_chips = "divergent"` omits redundant chips.
     fn sync_terminal_chip_context(&self, cx: &mut Context<Self>) {
         let workspace = self.workspace();
+        let Some(tab) = workspace.active_tab() else {
+            return;
+        };
+        if !tab.panes.values().any(|s| s.terminal().is_some()) {
+            return;
+        }
         let diff = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
             .filter(|r| r.changed > 0)
             .map(|r| (r.changed, r.added, r.removed));
@@ -571,9 +615,6 @@ impl Workbench {
             branch: workspace.branch.clone(),
             default_shell: crate::workspace::shell_name(),
             diff,
-        };
-        let Some(tab) = workspace.active_tab() else {
-            return;
         };
         let to_update: Vec<_> = tab
             .panes

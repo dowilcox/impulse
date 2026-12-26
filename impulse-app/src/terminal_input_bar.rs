@@ -1311,6 +1311,8 @@ impl TerminalView {
         let p = &self.palette;
         div()
             .id("command-history")
+            .role(gpui_kit::Role::Button)
+            .aria_label("Command History")
             .size(px(20.))
             .flex()
             .flex_none()
@@ -1318,6 +1320,7 @@ impl TerminalView {
             .justify_center()
             .rounded(px(4.))
             .cursor_pointer()
+            .tooltip(crate::workbench_chrome::tooltip("Command History (Ctrl+R)"))
             .hover(|s| s.bg(hsla(p.hover)))
             .child(crate::workbench_chrome::icon(
                 "history",

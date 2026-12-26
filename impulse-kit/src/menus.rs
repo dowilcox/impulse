@@ -31,6 +31,9 @@ pub enum Fixed {
     Services,
     /// Tab 1 to 9 of the active workspace (9 is the last).
     Tab(u8),
+    /// Left Activity Rail panel 1 to 6 (Workspaces, Files, Changes, History,
+    /// Search, Agent Activity).
+    SidebarPanel(u8),
     Help,
 }
 
@@ -65,6 +68,8 @@ pub fn fixed_shortcut(fixed: Fixed, platform: Platform) -> Option<String> {
         Fixed::Minimize if mac => "Cmd+M".into(),
         Fixed::Tab(n) if mac => format!("Cmd+{n}"),
         Fixed::Tab(n) => format!("Alt+{n}"),
+        Fixed::SidebarPanel(n) if mac => format!("Alt+Cmd+{n}"),
+        Fixed::SidebarPanel(n) => format!("Ctrl+{n}"),
         Fixed::Help if mac => "Shift+Cmd+?".into(),
         Fixed::Undo => if mac { "Cmd+Z" } else { "Ctrl+Z" }.into(),
         Fixed::Redo => if mac { "Shift+Cmd+Z" } else { "Ctrl+Shift+Z" }.into(),
@@ -173,6 +178,18 @@ pub fn main_menu(platform: Platform) -> Vec<Menu> {
             command("Toggle Sidebar", "toggle_sidebar"),
             command("Show Workspaces", "show_workspaces"),
             command("Show Files", "show_files"),
+            command("Show History", "show_history"),
+            Item::Submenu(
+                "Sidebar Panels",
+                vec![
+                    fixed("Workspaces & Tasks", Fixed::SidebarPanel(1)),
+                    fixed("Files", Fixed::SidebarPanel(2)),
+                    fixed("Git Changes", Fixed::SidebarPanel(3)),
+                    fixed("Git History", Fixed::SidebarPanel(4)),
+                    fixed("Search", Fixed::SidebarPanel(5)),
+                    fixed("Agent Activity", Fixed::SidebarPanel(6)),
+                ],
+            ),
             Separator,
             command("Command Palette", "command_palette"),
             command("Go to File…", "quick_open"),
@@ -365,11 +382,29 @@ mod tests {
 
     #[test]
     fn linux_takes_no_shell_keys() {
-        for fixed in [Fixed::Quit, Fixed::Open, Fixed::Tab(3), Fixed::CloseWindow] {
+        let mut items = vec![Fixed::Quit, Fixed::Open, Fixed::Tab(3), Fixed::CloseWindow];
+        items.extend((1..=6).map(Fixed::SidebarPanel));
+        for fixed in items {
             if let Some(text) = fixed_shortcut(fixed, Platform::Linux) {
                 let shortcut = crate::keybindings::Shortcut::parse(&text).unwrap();
                 assert!(!crate::keybindings::is_shell_chord(&shortcut), "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn sidebar_panel_shortcuts_have_no_default_conflicts() {
+        let none = std::collections::BTreeMap::new();
+        for platform in [Platform::Mac, Platform::Linux] {
+            let extra: Vec<(String, String)> = (1..=6)
+                .filter_map(|n| {
+                    fixed_shortcut(Fixed::SidebarPanel(n), platform)
+                        .map(|key| (format!("sidebar_panel_{n}"), key))
+                })
+                .collect();
+            assert_eq!(extra.len(), 6);
+            let conflicts = crate::keybindings::conflicts(&none, &extra, platform);
+            assert!(conflicts.is_empty(), "{platform:?}: {conflicts:?}");
         }
     }
 }

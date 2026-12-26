@@ -52,6 +52,7 @@ pub fn bind_keys(cx: &mut App) {
         cx.bind_keys([KeyBinding::new("cmd-z", UndoClose, Some("Workbench"))]);
     }
     crate::changes_panel::bind_keys(cx);
+    crate::history_panel::bind_keys(cx);
     crate::search_panel::bind_keys(cx);
 }
 
@@ -85,12 +86,14 @@ pub(crate) enum SidebarPanel {
     Workspaces,
     Files,
     Changes,
+    History,
     Search,
     Activity,
 }
 
 pub struct Workbench {
     pub(crate) search: Entity<crate::search_panel::SearchPanel>,
+    pub(crate) history_panel: Entity<crate::history_panel::HistoryPanel>,
     pub(crate) palette: ChromePalette,
     pub(crate) theme: ResolvedTheme,
     pub(crate) workspaces: Vec<Workspace>,
@@ -335,6 +338,14 @@ impl Workbench {
         .detach();
         let search =
             cx.new(|cx| crate::search_panel::SearchPanel::new(palette.clone(), window, cx));
+        let history_panel = cx.new(|cx| {
+            crate::history_panel::HistoryPanel::new(
+                palette.clone(),
+                args.trust_store.clone(),
+                window,
+                cx,
+            )
+        });
         let workspaces_filter = cx.new(|cx| {
             gpui_kit::component::input::InputState::new(window, cx)
                 .placeholder("Filter workspaces & tasks...")
@@ -356,6 +367,26 @@ impl Workbench {
             workbench.search_event(panel.clone(), event, window, cx)
         })
         .detach();
+        cx.subscribe_in(&history_panel, window, |workbench, _, event, window, cx| {
+            use crate::history_panel::HistoryPanelEvent;
+            match event {
+                HistoryPanelEvent::OpenCommitReview { root, sha } => {
+                    workbench.open_review_of(
+                        root.clone(),
+                        Some(impulse_git::types::DiffScope::Commit { sha: sha.clone() }),
+                        window,
+                        cx,
+                    );
+                }
+                HistoryPanelEvent::OpenFullGraph { root, sha, scope } => {
+                    workbench.open_history_of(root.clone(), sha.clone(), scope.clone(), window, cx);
+                }
+                HistoryPanelEvent::ReturnFocus => {
+                    workbench.focus_active(window, cx);
+                }
+            }
+        })
+        .detach();
         let initial_drawer_px = if settings.sidebar_width == 260 {
             metrics::LEFT_DOCK_DEFAULT_WIDTH
         } else {
@@ -363,6 +394,7 @@ impl Workbench {
         };
         Self {
             search,
+            history_panel,
             palette: palette.clone(),
             theme,
             workspaces: Vec::new(),
@@ -640,6 +672,9 @@ impl Workbench {
             let palette = self.palette.clone();
             self.search
                 .update(cx, |search, cx| search.set_palette(palette, cx));
+            let palette = self.palette.clone();
+            self.history_panel
+                .update(cx, |panel, cx| panel.set_palette(palette, cx));
             let palette = self.palette.clone();
             self.command_palette
                 .update(cx, |p, cx| p.set_colors(palette, cx));
@@ -1679,6 +1714,105 @@ impl Workbench {
 
     // MARK: Commands
 
+    /// Open `panel` in the left sidebar and focus it; if it already has focus,
+    /// return keyboard focus to the active main tab.
+    pub(crate) fn open_sidebar_panel(
+        &mut self,
+        panel: SidebarPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if panel == SidebarPanel::Activity {
+            let was_shown = self.sidebar_shown;
+            self.sidebar_shown = true;
+            if was_shown && self.panel == SidebarPanel::Activity {
+                self.toggle_agent_activity(window, cx);
+            } else {
+                self.open_agent_activity(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        // Leave Agent Activity overlay when navigating to another rail tab.
+        self.leave_agent_activity(cx);
+        // Pressed again while the panel has the keyboard: back to the tab.
+        if self.panel == panel && self.sidebar_shown && self.panel_has_focus(window, cx) {
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        self.panel = panel;
+        self.sidebar_shown = true;
+        match self.panel {
+            SidebarPanel::Workspaces => {
+                use gpui_kit::Focusable as _;
+                let focus = self.workspaces_filter.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            SidebarPanel::Files => self.focus_tree(window, cx),
+            SidebarPanel::Changes => self.focus_changes_list(window, cx),
+            SidebarPanel::History => {
+                let repo = self.git.active.clone();
+                self.history_panel.update(cx, |history, cx| {
+                    history.sync_repo(repo, cx);
+                    history.focus(window, cx);
+                });
+            }
+            SidebarPanel::Search => self
+                .search
+                .update(cx, |search, cx| search.focus(window, cx)),
+            SidebarPanel::Activity => self.focus_active(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Select an Activity Rail panel by its 1-based position (Ctrl+1..6 on
+    /// Linux, ⌥⌘1..6 on macOS).
+    pub(crate) fn select_sidebar_panel(
+        &mut self,
+        number: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = Self::sidebar_panel_for_slot(number) else {
+            return;
+        };
+        self.open_sidebar_panel(panel, window, cx);
+    }
+
+    /// Click an Activity Rail icon: clicking an already-active drawer (1..=5)
+    /// collapses the sidebar; clicking another switches to and focuses it;
+    /// clicking Agent Activity (6) toggles Agent Activity.
+    pub(crate) fn click_sidebar_rail(
+        &mut self,
+        number: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = Self::sidebar_panel_for_slot(number) else {
+            return;
+        };
+        if panel != SidebarPanel::Activity && self.sidebar_shown && self.panel == panel {
+            self.sidebar_shown = false;
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        self.open_sidebar_panel(panel, window, cx);
+    }
+
+    fn sidebar_panel_for_slot(number: u8) -> Option<SidebarPanel> {
+        Some(match number {
+            1 => SidebarPanel::Workspaces,
+            2 => SidebarPanel::Files,
+            3 => SidebarPanel::Changes,
+            4 => SidebarPanel::History,
+            5 => SidebarPanel::Search,
+            6 => SidebarPanel::Activity,
+            _ => return None,
+        })
+    }
+
     fn run_command_action(
         &mut self,
         action: &RunCommand,
@@ -1746,44 +1880,27 @@ impl Workbench {
             "import_shell_history" => self.import_shell_history(window, cx),
             "clear_command_history" => self.clear_command_history(window, cx),
             "toggle_sidebar" => {
+                let had_focus = self.panel_has_focus(window, cx);
                 self.sidebar_shown = !self.sidebar_shown;
+                if !self.sidebar_shown && had_focus {
+                    self.focus_active(window, cx);
+                }
                 cx.notify();
             }
             palette if crate::palette::prefix_for(palette).is_some() => {
                 let prefix = crate::palette::prefix_for(palette).unwrap_or_default();
                 self.show_palette(prefix, window, cx)
             }
-            "show_workspaces" | "show_files" | "show_changes" | "project_search"
-            | "show_search" => {
+            "show_workspaces" | "show_files" | "show_changes" | "show_history"
+            | "project_search" | "show_search" => {
                 let panel = match id {
                     "show_workspaces" => SidebarPanel::Workspaces,
                     "show_files" => SidebarPanel::Files,
                     "show_changes" => SidebarPanel::Changes,
+                    "show_history" => SidebarPanel::History,
                     _ => SidebarPanel::Search,
                 };
-                // Pressed again while the panel has the keyboard: back to
-                // the tab.
-                if self.panel == panel && self.sidebar_shown && self.panel_has_focus(window, cx) {
-                    self.focus_active(window, cx);
-                    cx.notify();
-                    return;
-                }
-                self.panel = panel;
-                self.sidebar_shown = true;
-                match self.panel {
-                    SidebarPanel::Workspaces => {
-                        use gpui_kit::Focusable as _;
-                        let focus = self.workspaces_filter.read(cx).focus_handle(cx);
-                        window.focus(&focus, cx);
-                    }
-                    SidebarPanel::Search => self
-                        .search
-                        .update(cx, |search, cx| search.focus(window, cx)),
-                    SidebarPanel::Changes => self.focus_changes_list(window, cx),
-                    SidebarPanel::Files => self.focus_tree(window, cx),
-                    SidebarPanel::Activity => self.focus_active(window, cx),
-                }
-                cx.notify();
+                self.open_sidebar_panel(panel, window, cx);
             }
             "font_increase" | "font_decrease" | "font_reset" => {
                 let delta = match id {

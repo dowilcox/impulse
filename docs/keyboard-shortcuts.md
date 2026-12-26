@@ -40,6 +40,9 @@ The defaults are the Mac's with ⌘ as Ctrl, and ⌥ is Alt. Keys this page give
 | Run Project Action…                     | ⌃⌘R      | Ctrl+Alt+R                                          |
 | Go to Symbol in Project…                | ⌥⌘O      | Ctrl+Alt+Shift+O                                    |
 | Show Changes                            | ⌃⇧G      | Ctrl+Alt+Shift+G (Ctrl+Shift+G is Review Changes)   |
+| Show History                            | ⌃⌘H      | Ctrl+Alt+H                                          |
+| Show Workspaces                         | ⌃⌘W      | Ctrl+Alt+W                                          |
+| Sidebar Panels 1 … 6                    | ⌥⌘1 … ⌥⌘6 | Ctrl+1 … Ctrl+6                                    |
 | Tab 1 … Tab 9                           | ⌘1 … ⌘9  | Alt+1 … Alt+9                                       |
 | Quit Impulse                            | ⌘Q       | Ctrl+Shift+Q                                        |
 | Close Window                            | ⇧⌘W      | Alt+F4                                              |
@@ -113,12 +116,25 @@ All of these are in **View › Panes**.
 
 | Shortcut | Command         | Menu | ID                |
 | -------- | --------------- | ---- | ----------------- |
-| ⌃⌘W      | Show Workspaces | View | `show_workspaces` |
-| ⇧⌘E      | Show Files      | View | `show_files`      |
-| ⇧⌘F      | Find in Project | View | `project_search`  |
-| ⌃⇧G      | Show Changes    | Git  | `show_changes`    |
+| ⌥⌘1 / ⌃⌘W | Show Workspaces | View | `show_workspaces` |
+| ⌥⌘2 / ⇧⌘E | Show Files      | View | `show_files`      |
+| ⌥⌘3 / ⌃⇧G | Show Changes    | Git  | `show_changes`    |
+| ⌥⌘4 / ⌃⌘H | Show History    | View | `show_history`    |
+| ⌥⌘5 / ⇧⌘F | Find in Project | View | `project_search`  |
+| ⌥⌘6 / ⇧⌘A | Agent Activity  | View | `agent_activity`  |
 
-Each of these opens the sidebar on that panel and gives it the keyboard. Press the same shortcut again while the panel has the keyboard to go back to the tab you were working in.
+On Linux, the positional shortcuts for the six left Activity Rail panels are **Ctrl+1 … Ctrl+6** (and work even while focus is in a terminal). Each shortcut opens the sidebar on that panel and gives it the keyboard. Press the same shortcut again while the panel has the keyboard to go back to the tab you were working in.
+
+### Git History drawer
+
+When the History drawer has the keyboard (press ⌥⌘4 / Ctrl+4 or ⌃⌘H / Ctrl+Alt+H):
+
+| Keys    | Action                                                                   |
+| ------- | ------------------------------------------------------------------------ |
+| ↑ / ↓ or K / J | Select the previous / next commit                                 |
+| ↩       | Open the selected commit's diff in Review                                |
+| ⌘↩      | Open the selected commit in the full Git History graph tab               |
+| Esc     | Clear the filter (in the filter field) or return to the active tab       |
 
 ## Command palette
 

@@ -1192,9 +1192,15 @@ impl Workbench {
 
             // Collapsed folder workspace card: compact 1-line row
             if collapsed {
-                let main = Some(tasks::main_checkout_root(
-                    &primary_ws.root.to_string_lossy(),
-                ));
+                // Derive the main checkout root from cached `task.common_dir`
+                // instead of opening libgit2 on every render.
+                let main = primary_ws
+                    .task
+                    .common_dir
+                    .as_deref()
+                    .and_then(|d| std::path::Path::new(d).parent())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| Some(primary_ws.root.to_string_lossy().into_owned()));
                 let attention = self.attention_in(&group, main.as_deref(), cx);
                 let toggle_key = group_key.clone();
                 let row = div()
@@ -1310,7 +1316,9 @@ impl Workbench {
                                 .child(primary_ws.branch.clone()),
                         )
                     })
-                    .children(self.workspace_agent_counts(primary_idx, cx))
+                    .when(attention == 0, |d| {
+                        d.children(self.workspace_agent_counts(primary_idx, cx))
+                    })
                     .when(attention > 0, |d| {
                         d.child(
                             div()
@@ -1934,6 +1942,9 @@ impl Workbench {
                             .child(
                                 div()
                                     .pl(px(19.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .text_size(px(11.))
                                     .text_color(hsla(p.text_tertiary))
                                     .child({
@@ -1948,7 +1959,11 @@ impl Workbench {
                                             parts.push(apps_running_label(total_apps));
                                         }
                                         if parts.is_empty() {
-                                            "All idle".to_string()
+                                            if total_waiting > 0 {
+                                                format!("{total_waiting} waiting")
+                                            } else {
+                                                "All idle".to_string()
+                                            }
                                         } else {
                                             parts.join(" · ")
                                         }
@@ -2269,144 +2284,161 @@ impl Workbench {
         lines.join("\n")
     }
 
-    /// The row's context menu, as the Swift sidebar's (`WorkspaceRow`'s
-    /// `contextMenu`; the parts the Rust app has).
+    /// The row's context menu, built lazily when right-clicked (avoiding
+    /// O(W^2) `moved_order` checks and menu allocations on every render).
     pub(crate) fn workspace_menu(
         &self,
         index: usize,
         cx: &mut Context<Self>,
     ) -> impl Fn(&mut Window, &mut gpui_kit::App) -> MenuSpec + 'static {
-        let workspace = &self.workspaces[index];
-        let task = &workspace.task;
-        let in_repository = task.common_dir.is_some();
-        // Title, enabled, and what it does; `None` is a separator.
-        let mut items: Vec<(String, bool, Option<MenuAction>)> = Vec::new();
-        let mut push = |title: &str, enabled: bool, run: Option<MenuAction>| {
-            items.push((title.to_string(), enabled, run));
-        };
-        if task.merged {
-            push(
-                "Archive Task…",
-                true,
-                action(|w, i, window, cx| w.archive_task(i, window, cx)),
-            );
-            push("", false, None);
-        } else if task.is_task {
-            push(
-                "Finish Task…",
-                true,
-                action(|w, i, window, cx| w.open_finish_task(Some(i), window, cx)),
-            );
-            push("", false, None);
-        }
-        if in_repository {
-            push(
-                "New Task…",
-                true,
-                action(|w, i, window, cx| w.present_new_task(Some(i), false, window, cx)),
-            );
-            let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
+        let id = self.workspaces[index].id;
+        let workbench = cx.entity().downgrade();
+        move |_, cx| {
+            let Some(entity) = workbench.upgrade() else {
+                return MenuSpec::new();
+            };
+            let root_for_summary = {
+                let w = entity.read(cx);
+                let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) else {
+                    return MenuSpec::new();
+                };
+                w.workspaces[index].root.clone()
+            };
+            let changed = crate::repository_state::RepositoryStore::summary(&root_for_summary, cx)
                 .is_some_and(|r| r.changed > 0);
-            if !task.is_task && changed {
+            let items: Vec<(String, bool, Option<MenuAction>)> = {
+                let w = entity.read(cx);
+                let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) else {
+                    return MenuSpec::new();
+                };
+                let workspace = &w.workspaces[index];
+                let task = &workspace.task;
+                let in_repository = task.common_dir.is_some();
+                let mut items: Vec<(String, bool, Option<MenuAction>)> = Vec::new();
+                let mut push = |title: &str, enabled: bool, run: Option<MenuAction>| {
+                    items.push((title.to_string(), enabled, run));
+                };
+                if task.merged {
+                    push(
+                        "Archive Task…",
+                        true,
+                        action(|w, i, window, cx| w.archive_task(i, window, cx)),
+                    );
+                    push("", false, None);
+                } else if task.is_task {
+                    push(
+                        "Finish Task…",
+                        true,
+                        action(|w, i, window, cx| w.open_finish_task(Some(i), window, cx)),
+                    );
+                    push("", false, None);
+                }
+                if in_repository {
+                    push(
+                        "New Task…",
+                        true,
+                        action(|w, i, window, cx| w.present_new_task(Some(i), false, window, cx)),
+                    );
+                    if !task.is_task && changed {
+                        push(
+                            "Move Changes to New Task…",
+                            true,
+                            action(|w, i, window, cx| {
+                                w.present_new_task(Some(i), true, window, cx)
+                            }),
+                        );
+                    }
+                    push(
+                        "Project Setup…",
+                        true,
+                        action(|w, i, window, cx| w.open_project_setup(Some(i), None, window, cx)),
+                    );
+                }
                 push(
-                    "Move Changes to New Task…",
+                    "Open Folder as Workspace…",
                     true,
-                    action(|w, i, window, cx| w.present_new_task(Some(i), true, window, cx)),
+                    action(|w, _, window, cx| w.run_command("open_workspace", window, cx)),
                 );
-            }
-            push(
-                "Project Setup…",
-                true,
-                action(|w, i, window, cx| w.open_project_setup(Some(i), None, window, cx)),
-            );
-        }
-        push(
-            "Open Folder as Workspace…",
-            true,
-            action(|w, _, window, cx| w.run_command("open_workspace", window, cx)),
-        );
-        push("", false, None);
-        push(
-            "Rename…",
-            true,
-            action(|w, i, window, cx| w.rename_workspace(i, window, cx)),
-        );
-        if workspace.kind == Kind::Folder {
-            push(
-                crate::file_tree_actions::REVEAL,
-                true,
-                action(|w, i, _, cx| {
-                    crate::file_tree_actions::reveal(&w.workspaces[i].root.clone(), cx)
-                }),
-            );
-            push(
-                "Copy Path",
-                true,
-                action(|w, i, _, cx| {
-                    let path = w.workspaces[i].root.to_string_lossy().into_owned();
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
-                }),
-            );
-        }
-        push("", false, None);
-        // The active workspace's tabs stay listed while the sidebar shows
-        // tabs: nothing to hide or show.
-        if !(self.tabs_in_sidebar(cx) && index == self.active) {
-            push(
-                if workspace.expanded {
-                    "Hide Tabs"
-                } else {
-                    "Show Tabs"
-                },
-                true,
-                action(|w, i, _, cx| {
-                    w.workspaces[i].expanded = !w.workspaces[i].expanded;
-                    cx.notify();
-                }),
-            );
-        }
-        push(
-            "Move Up",
-            self.moved_order(index, -1).is_some(),
-            action(|w, i, _, cx| w.move_workspace(i, -1, cx)),
-        );
-        push(
-            "Move Down",
-            self.moved_order(index, 1).is_some(),
-            action(|w, i, _, cx| w.move_workspace(i, 1, cx)),
-        );
-        push("", false, None);
-        if task.is_task && !task.merged {
-            push(
-                "Archive Task…",
-                true,
-                action(|w, i, window, cx| w.archive_task(i, window, cx)),
-            );
-        }
-        if task.repository_has_merged_tasks {
-            push(
-                "Archive Merged Tasks…",
-                true,
-                action(|w, i, window, cx| w.present_archive_merged_tasks(i, window, cx)),
-            );
-        }
-        if self.can_close_workspace(index) {
-            push(
-                "Close Workspace",
-                true,
-                action(|w, i, window, cx| w.close_workspace(i, window, cx)),
-            );
-        }
-        let (id, workbench) = (workspace.id, cx.entity().downgrade());
-        move |_, _| {
+                push("", false, None);
+                push(
+                    "Rename…",
+                    true,
+                    action(|w, i, window, cx| w.rename_workspace(i, window, cx)),
+                );
+                if workspace.kind == Kind::Folder {
+                    push(
+                        crate::file_tree_actions::REVEAL,
+                        true,
+                        action(|w, i, _, cx| {
+                            crate::file_tree_actions::reveal(&w.workspaces[i].root.clone(), cx)
+                        }),
+                    );
+                    push(
+                        "Copy Path",
+                        true,
+                        action(|w, i, _, cx| {
+                            let path = w.workspaces[i].root.to_string_lossy().into_owned();
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(path));
+                        }),
+                    );
+                }
+                push("", false, None);
+                if !(w.tabs_in_sidebar(cx) && index == w.active) {
+                    push(
+                        if workspace.expanded {
+                            "Hide Tabs"
+                        } else {
+                            "Show Tabs"
+                        },
+                        true,
+                        action(|w, i, _, cx| {
+                            w.workspaces[i].expanded = !w.workspaces[i].expanded;
+                            cx.notify();
+                        }),
+                    );
+                }
+                push(
+                    "Move Up",
+                    w.moved_order(index, -1).is_some(),
+                    action(|w, i, _, cx| w.move_workspace(i, -1, cx)),
+                );
+                push(
+                    "Move Down",
+                    w.moved_order(index, 1).is_some(),
+                    action(|w, i, _, cx| w.move_workspace(i, 1, cx)),
+                );
+                push("", false, None);
+                if task.is_task && !task.merged {
+                    push(
+                        "Archive Task…",
+                        true,
+                        action(|w, i, window, cx| w.archive_task(i, window, cx)),
+                    );
+                }
+                if task.repository_has_merged_tasks {
+                    push(
+                        "Archive Merged Tasks…",
+                        true,
+                        action(|w, i, window, cx| w.present_archive_merged_tasks(i, window, cx)),
+                    );
+                }
+                if w.can_close_workspace(index) {
+                    push(
+                        "Close Workspace",
+                        true,
+                        action(|w, i, window, cx| w.close_workspace(i, window, cx)),
+                    );
+                }
+                items
+            };
             let mut menu = MenuSpec::new();
-            for (title, enabled, run) in &items {
-                let Some(run) = run.clone() else {
+            for (title, enabled, run) in items {
+                let Some(run) = run else {
                     menu = menu.separator();
                     continue;
                 };
                 let workbench = workbench.clone();
-                menu = menu.item_enabled(title.clone(), *enabled, move |window, cx| {
+                menu = menu.item_enabled(title, enabled, move |window, cx| {
                     let _ = workbench.update(cx, |w, cx| {
                         if let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) {
                             run(w, index, window, cx)

@@ -231,6 +231,7 @@ pub const BUILTINS: &[Builtin] = &[
         "Ctrl+Cmd+W",
     ),
     b("show_changes", "Show Changes", "Navigation", "Ctrl+Shift+G"),
+    b("show_history", "Show History", "Navigation", "Ctrl+Cmd+H"),
     b(
         "go_to_symbol",
         "Go to Symbol in File…",
@@ -303,6 +304,7 @@ const LINUX: &[(&str, &str)] = &[
     ("go_to_project_symbol", "Ctrl+Alt+Shift+O"),
     // The Mac's Ctrl+Shift+G is Review Changes' Ctrl+Shift+G here.
     ("show_changes", "Ctrl+Alt+Shift+G"),
+    ("show_history", "Ctrl+Alt+H"),
     ("show_workspaces", "Ctrl+Alt+W"),
 ];
 
@@ -756,6 +758,18 @@ mod tests {
                 .unwrap()
                 .display(Platform::Linux),
             "Ctrl+Alt+W"
+        );
+        assert_eq!(
+            effective("show_history", &none(), Platform::Mac)
+                .unwrap()
+                .display(Platform::Mac),
+            "⌃⌘H"
+        );
+        assert_eq!(
+            effective("show_history", &none(), Platform::Linux)
+                .unwrap()
+                .display(Platform::Linux),
+            "Ctrl+Alt+H"
         );
     }
 

@@ -52,6 +52,27 @@ pub(crate) fn with_shortcut(help: &str, command: &str, cx: &gpui_kit::App) -> St
     }
 }
 
+/// Tooltip for an Activity Rail tab showing its positional shortcut (Ctrl+1..6
+/// on Linux, ⌥⌘1..6 on macOS) and its command shortcut when distinct.
+fn rail_tooltip(help: &str, slot: u8, command: &str, cx: &gpui_kit::App) -> String {
+    let platform = impulse_kit::keybindings::Platform::current();
+    let positional =
+        impulse_kit::menus::fixed_shortcut(impulse_kit::menus::Fixed::SidebarPanel(slot), platform)
+            .and_then(|t| impulse_kit::keybindings::Shortcut::parse(&t))
+            .map(|s| s.display(platform));
+    let cmd_key = impulse_kit::keybindings::display_for(
+        command,
+        &SettingsStore::get(cx).keybinding_overrides,
+        platform,
+    );
+    match (positional, cmd_key) {
+        (Some(pos), Some(cmd)) if pos != cmd => format!("{help} ({pos} · {cmd})"),
+        (Some(pos), _) => format!("{help} ({pos})"),
+        (None, Some(cmd)) => format!("{help} ({cmd})"),
+        (None, None) => help.to_string(),
+    }
+}
+
 /// Height of a tab row listed inside a workspace card when `sidebar_tabs` is on.
 const WORKSPACE_TAB_ROW_HEIGHT: f32 = 24.;
 
@@ -577,7 +598,7 @@ pub(crate) fn drawer_filter_input(
 }
 
 /// Filter flattened file-tree rows by a case-insensitive multi-token query,
-/// preserving ancestor directory rows of any matching entry.
+/// preserving ancestor directory rows of any matching entry in O(N).
 pub(crate) fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -585,28 +606,24 @@ pub(crate) fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
     }
     let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
     let mut keep = vec![false; rows.len()];
+    let mut dir_stack: Vec<(usize, usize)> = Vec::new();
     for (idx, row) in rows.iter().enumerate() {
-        let name = row.name.to_lowercase();
-        let path_text = row.path.to_string_lossy().to_lowercase();
-        let matched = tokens
-            .iter()
-            .all(|token| name.contains(token) || path_text.contains(token));
-        if !matched {
-            continue;
+        while dir_stack
+            .last()
+            .is_some_and(|&(depth, _)| depth >= row.depth)
+        {
+            dir_stack.pop();
         }
-        keep[idx] = true;
-        // Walk backwards to retain every ancestor directory of this row.
-        let mut needed_depth = row.depth;
-        if needed_depth > 0 {
-            for back in (0..idx).rev() {
-                if rows[back].is_dir && rows[back].depth + 1 == needed_depth {
-                    keep[back] = true;
-                    needed_depth = rows[back].depth;
-                    if needed_depth == 0 {
-                        break;
-                    }
-                }
+        let path_text = row.path.to_string_lossy().to_lowercase();
+        let matched = tokens.iter().all(|token| path_text.contains(token));
+        if matched {
+            keep[idx] = true;
+            for &(_, ancestor_idx) in &dir_stack {
+                keep[ancestor_idx] = true;
             }
+        }
+        if row.is_dir {
+            dir_stack.push((row.depth, idx));
         }
     }
     rows.iter()
@@ -736,6 +753,7 @@ pub(crate) fn status_button(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     status_item(id, icon_name, help, tint, p)
         .role(gpui_kit::Role::Button)
+        .cursor_pointer()
         .hover(|s| s.bg(hsla(p.hover)))
 }
 
@@ -785,8 +803,9 @@ fn shrinking(
 }
 
 pub(crate) fn abbreviate_home(path: &str) -> String {
-    let home = crate::workspace::home().to_string_lossy().into_owned();
-    match path.strip_prefix(&home) {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| crate::workspace::home().to_string_lossy().into_owned());
+    match path.strip_prefix(home.as_str()) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
             format!("~{rest}")
         }
@@ -812,20 +831,22 @@ impl Workbench {
                         .focus_handle(cx)
                         .is_focused(window)
             }
-            SidebarPanel::Changes => self.changes_list_focused(window, cx),
+            SidebarPanel::Changes => self.changes_panel_focused(window, cx),
+            SidebarPanel::History => self.history_panel.read(cx).is_focused(window, cx),
             SidebarPanel::Search => self.search.read(cx).is_focused(window, cx),
             SidebarPanel::Activity => false,
         }
     }
 
     /// Visible file-tree rows after applying the Files drawer's filter input.
-    fn filtered_tree_rows(&mut self, cx: &mut Context<Self>) -> Vec<TreeRow> {
+    /// Returns the cached `Rc` directly (zero clones) when the filter is empty.
+    fn filtered_tree_rows(&mut self, cx: &mut Context<Self>) -> std::rc::Rc<Vec<TreeRow>> {
         let query = self.files_filter.read(cx).value().to_string();
         let rows = self.tree_rows(cx);
         if query.trim().is_empty() {
-            (*rows).clone()
+            rows
         } else {
-            filter_tree_rows(&rows, &query)
+            std::rc::Rc::new(filter_tree_rows(&rows, &query))
         }
     }
 
@@ -1885,6 +1906,9 @@ impl Workbench {
             rows.push(
                 div()
                     .id(("workspace-tab", tab.id))
+                    .role(gpui_kit::Role::Tab)
+                    .aria_label(title.clone())
+                    .aria_selected(active_tab)
                     .group("workspace-tab")
                     .relative()
                     .flex()
@@ -1894,6 +1918,7 @@ impl Workbench {
                     .pl(px(14.))
                     .pr(px(6.))
                     .rounded(px(metrics::RADIUS_SMALL))
+                    .cursor_pointer()
                     .text_size(px(11.5))
                     .text_color(hsla(if active_tab { p.text } else { p.text_secondary }))
                     .when(active_tab, |d| d.bg(hsla(p.selection)))
@@ -1970,6 +1995,8 @@ impl Workbench {
             rows.push(
                 div()
                     .id(("workspace-new-tab", id))
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("New Tab")
                     .group("workspace-new-tab")
                     .relative()
                     .flex()
@@ -1979,6 +2006,7 @@ impl Workbench {
                     .pl(px(14.))
                     .pr(px(6.))
                     .rounded(px(metrics::RADIUS_SMALL))
+                    .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .text_size(px(11.5))
                     .text_color(hsla(p.text_tertiary))
@@ -2179,8 +2207,40 @@ impl Workbench {
         }
     }
 
-    /// Keep live elapsed seconds ticking on Working agent rows in the Workspaces
-    /// drawer while it is visible and the window is active.
+    /// Shortest next elapsed-label tick delay across all working agents in the
+    /// window (`None` when no agent is working): 1s while any agent is under
+    /// 60s, otherwise sleeps until the next whole-minute boundary.
+    fn next_working_elapsed_delay(&self, cx: &gpui_kit::App) -> Option<std::time::Duration> {
+        let mut min_delay: Option<u64> = None;
+        for ws in &self.workspaces {
+            for surface in ws.all_surfaces() {
+                let Some(terminal) = surface.terminal() else {
+                    continue;
+                };
+                let t = terminal.read(cx);
+                if t.agent.agent.is_none()
+                    || t.agent.machine.state()
+                        != impulse_kit::agents::state_machine::AgentState::Working
+                {
+                    continue;
+                }
+                let secs = t.agent.machine.since().elapsed().as_secs();
+                let wait = if secs < 60 {
+                    1
+                } else {
+                    (60 - (secs % 60)).max(1)
+                };
+                min_delay = Some(min_delay.map_or(wait, |m| m.min(wait)));
+                if wait == 1 {
+                    return Some(std::time::Duration::from_secs(1));
+                }
+            }
+        }
+        min_delay.map(std::time::Duration::from_secs)
+    }
+
+    /// Keep live elapsed durations ticking on Working agent rows in the
+    /// Workspaces drawer while it is visible and the window is active.
     pub(crate) fn sync_workspaces_elapsed_tick(
         &mut self,
         window: &mut Window,
@@ -2191,35 +2251,36 @@ impl Workbench {
             self.workspaces_elapsed_tick = None;
             return;
         }
-        let has_working = self.sidebar_shown
+        let initial_delay = (self.sidebar_shown
             && self.panel == SidebarPanel::Workspaces
-            && window.is_window_active()
-            && self.agent_counts(cx).working > 0;
-        if !has_working {
+            && window.is_window_active())
+        .then(|| self.next_working_elapsed_delay(cx))
+        .flatten();
+        let Some(mut delay) = initial_delay else {
             self.workspaces_elapsed_tick = None;
             return;
-        }
+        };
         if self.workspaces_elapsed_tick.is_some() {
             return;
         }
         self.workspaces_elapsed_tick = Some(cx.spawn_in(window, async move |workbench, cx| loop {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(1))
-                .await;
-            let keep_going = workbench.update_in(cx, |w, window, cx| {
-                let active = w.sidebar_shown
+            cx.background_executor().timer(delay).await;
+            let next = workbench.update_in(cx, |w, window, cx| {
+                let next_delay = (w.sidebar_shown
                     && w.panel == SidebarPanel::Workspaces
-                    && window.is_window_active()
-                    && w.agent_counts(cx).working > 0;
-                if active {
+                    && window.is_window_active())
+                .then(|| w.next_working_elapsed_delay(cx))
+                .flatten();
+                if next_delay.is_some() {
                     w.refresh_part(Part::Workspaces, cx);
                 } else {
                     w.workspaces_elapsed_tick = None;
                 }
-                active
+                next_delay
             });
-            if !matches!(keep_going, Ok(true)) {
-                break;
+            match next {
+                Ok(Some(d)) => delay = d,
+                _ => break,
             }
         }));
     }
@@ -2310,71 +2371,72 @@ impl Workbench {
                         rail_btn(
                             "rail-workspaces",
                             "layers",
-                            with_shortcut("Workspaces & Tasks", "show_workspaces", cx),
+                            rail_tooltip("Workspaces & Tasks", 1, "show_workspaces", cx),
                             self.panel == SidebarPanel::Workspaces,
                             None,
                         )
-                        .on_click(cx.listener(|w, _, _, cx| {
-                            w.panel = SidebarPanel::Workspaces;
-                            cx.notify();
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.click_sidebar_rail(1, window, cx);
                         })),
                     )
                     .child(
                         rail_btn(
                             "rail-files",
                             "folder-tree",
-                            with_shortcut("Files", "show_files", cx),
+                            rail_tooltip("Files", 2, "show_files", cx),
                             self.panel == SidebarPanel::Files,
                             None,
                         )
-                        .on_click(cx.listener(|w, _, _, cx| {
-                            w.panel = SidebarPanel::Files;
-                            cx.notify();
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.click_sidebar_rail(2, window, cx);
                         })),
                     )
                     .child(
                         rail_btn(
                             "rail-changes",
                             "git-branch",
-                            with_shortcut("Git Changes", "show_changes", cx),
+                            rail_tooltip("Git Changes", 3, "show_changes", cx),
                             self.panel == SidebarPanel::Changes,
                             changes_badge,
                         )
-                        .on_click(cx.listener(|w, _, _, cx| {
-                            w.panel = SidebarPanel::Changes;
-                            cx.notify();
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.click_sidebar_rail(3, window, cx);
+                        })),
+                    )
+                    .child(
+                        rail_btn(
+                            "rail-history",
+                            "history",
+                            rail_tooltip("Git History", 4, "show_history", cx),
+                            self.panel == SidebarPanel::History,
+                            None,
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.click_sidebar_rail(4, window, cx);
                         })),
                     )
                     .child(
                         rail_btn(
                             "rail-search",
                             "search",
-                            with_shortcut("Search", "project_search", cx),
+                            rail_tooltip("Search", 5, "project_search", cx),
                             self.panel == SidebarPanel::Search,
                             None,
                         )
                         .on_click(cx.listener(|w, _, window, cx| {
-                            w.panel = SidebarPanel::Search;
-                            w.search.update(cx, |s, cx| s.focus(window, cx));
-                            cx.notify();
+                            w.click_sidebar_rail(5, window, cx);
                         })),
                     )
                     .child(
                         rail_btn(
                             "rail-activity",
                             "bot",
-                            with_shortcut("Agent Activity", "agent_activity", cx),
+                            rail_tooltip("Agent Activity", 6, "agent_activity", cx),
                             self.panel == SidebarPanel::Activity,
                             waiting_badge,
                         )
                         .on_click(cx.listener(|w, _, window, cx| {
-                            if w.panel == SidebarPanel::Activity {
-                                w.toggle_agent_activity(window, cx);
-                            } else {
-                                w.panel = SidebarPanel::Activity;
-                                w.open_agent_activity(window, cx);
-                            }
-                            cx.notify();
+                            w.click_sidebar_rail(6, window, cx);
                         })),
                     ),
             )
@@ -2500,9 +2562,8 @@ impl Workbench {
                     .truncate()
                     .cursor_pointer()
                     .hover(|s| s.text_color(hsla(p.text)))
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        w.panel = SidebarPanel::Workspaces;
-                        cx.notify();
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        w.open_sidebar_panel(SidebarPanel::Workspaces, window, cx);
                     }))
                     .child(format!(
                         "{active_tasks} task{}",
@@ -2550,9 +2611,7 @@ impl Workbench {
                         .text_color(hsla(p.text_on_accent))
                         .tooltip(tooltip("Jump to agents waiting for you"))
                         .on_click(cx.listener(|w, _, window, cx| {
-                            w.panel = SidebarPanel::Activity;
-                            w.open_agent_activity(window, cx);
-                            cx.notify();
+                            w.open_sidebar_panel(SidebarPanel::Activity, window, cx);
                         }))
                         .child(format!("{waiting} waiting")),
                 )
@@ -2565,8 +2624,22 @@ impl Workbench {
     pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.panel == SidebarPanel::Search {
             let root = self.tree_root(cx).to_string_lossy().into_owned();
-            self.search
-                .update(cx, |search, cx| search.set_root(root, cx));
+            if self.search.read(cx).root() != root {
+                let search = self.search.clone();
+                gpui_kit::App::defer(cx, move |cx| {
+                    search.update(cx, |search, cx| search.set_root(root, cx));
+                });
+            }
+        }
+        if self.panel == SidebarPanel::History {
+            let next_id = self.git.active.as_ref().map(gpui_kit::Entity::entity_id);
+            if self.history_panel.read(cx).repo_id() != next_id {
+                let repo = self.git.active.clone();
+                let history = self.history_panel.clone();
+                gpui_kit::App::defer(cx, move |cx| {
+                    history.update(cx, |panel, cx| panel.sync_repo(repo, cx));
+                });
+            }
         }
         let p = &self.palette;
         let rail = self.chrome_part(
@@ -2581,6 +2654,20 @@ impl Workbench {
             SidebarPanel::Files | SidebarPanel::Changes => {
                 self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window)
             }
+            SidebarPanel::History => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.history_panel.clone()),
+                )
+                .child(self.chrome_part(Part::ContextFooter, |s| s.w_full().flex_none(), window))
+                .into_any_element(),
             SidebarPanel::Search => div()
                 .flex()
                 .flex_col()
@@ -2593,7 +2680,7 @@ impl Workbench {
                         .min_h_0()
                         .child(self.search.clone()),
                 )
-                .child(self.context_footer(cx))
+                .child(self.chrome_part(Part::ContextFooter, |s| s.w_full().flex_none(), window))
                 .into_any_element(),
         };
         div()
@@ -2715,7 +2802,7 @@ impl Workbench {
 
     /// The file tree (filtered live by `files_filter`).
     fn files_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = std::rc::Rc::new(self.filtered_tree_rows(cx));
+        let rows = self.filtered_tree_rows(cx);
         let empty = rows.is_empty();
         let has_query = !self.files_filter.read(cx).value().trim().is_empty();
         let root = self.tree_root(cx);

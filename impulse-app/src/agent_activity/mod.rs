@@ -231,6 +231,7 @@ pub struct AgentActivityView {
     moved_at: Option<Instant>,
     writing: Option<Writing>,
     last_revision: (u64, u64),
+    in_refresh_loop: bool,
     has_spinners: bool,
     running: Vec<Instant>,
     ages: Vec<Instant>,
@@ -368,6 +369,7 @@ impl AgentActivityView {
             moved_at: None,
             writing: None,
             last_revision: (0, 0),
+            in_refresh_loop: false,
             has_spinners: false,
             running: Vec::new(),
             ages: Vec::new(),
@@ -492,6 +494,12 @@ impl AgentActivityView {
                 && !self.facts.open_workspaces.iter().any(|w| w.id == id)
             {
                 self.ui.workspace_filter = None;
+                let wb = workbench.clone();
+                gpui_kit::App::defer(cx, move |cx| {
+                    wb.update(cx, |w, cx| {
+                        w.refresh_part(crate::workbench_chrome::parts::Part::Workspaces, cx);
+                    });
+                });
             }
         }
         self.relist(cx);
@@ -499,6 +507,7 @@ impl AgentActivityView {
 
     /// The rows again, of what was last read.
     fn relist(&mut self, cx: &mut Context<Self>) {
+        let detail_before = self.shows_detail(cx);
         let make = |view: &Self| {
             list(
                 &view.facts,
@@ -532,9 +541,18 @@ impl AgentActivityView {
             .update(cx, |content, cx| content.apply(listing.rows, cx));
         self.show_bars(cx);
         self.show_detail(cx);
+        let detail_changed = detail_before != self.shows_detail(cx);
         let resized = self.mode == Mode::Menu && height != self.content.read(cx).height();
-        if reset_detail || spinners_changed || resized {
+        if reset_detail || spinners_changed || resized || detail_changed {
             cx.notify();
+        }
+        // Re-arm the age/uptime timer in `start_refresh` when relisted from
+        // outside the refresh loop (e.g. `open_agent_activity`, filter switch,
+        // or section expand) so live uptimes and ages never stay frozen.
+        if !self.in_refresh_loop
+            && (!self.running.is_empty() || !self.ages.is_empty() || !self.message_ages.is_empty())
+        {
+            let _ = self.wake_tx.try_send(());
         }
     }
 
@@ -570,7 +588,9 @@ impl AgentActivityView {
             shortcut: place::activity_shortcut(cx),
         };
         ActivityBar::show(&self.header, &state, cx);
-        ActivityBar::show(&self.footer, &state, cx);
+        if self.mode == Mode::Menu {
+            ActivityBar::show(&self.footer, &state, cx);
+        }
     }
 
     fn row(&self, key: &RowKey, cx: &App) -> Option<Row> {
@@ -655,6 +675,8 @@ impl AgentActivityView {
         }
         if !self.is_wide() {
             self.set_in_detail(true, cx);
+        } else if self.in_detail {
+            self.set_in_detail(false, cx);
         }
     }
 
@@ -846,7 +868,10 @@ impl AgentActivityView {
             let view = w.open_agent_activity(window, cx);
             window.defer(cx, move |window, cx| {
                 view.update(cx, |view, cx| {
-                    view.refresh_now(cx);
+                    if view.dirty || agent_messages::activity_view_revision() != view.last_revision
+                    {
+                        view.refresh_now(cx);
+                    }
                     match then {
                         Some((key, act)) => {
                             view.select(key.clone(), cx);
@@ -1276,7 +1301,7 @@ impl AgentActivityView {
             "escape" if self.placement == Placement::Pinned => return false,
             "escape" => self.close(window, cx),
             _ if held => {}
-            "s" => self.toggle_scope(cx),
+            "s" if self.mode == Mode::Menu => self.toggle_scope(cx),
             "x" if self.mode == Mode::Full => self.clear_messages(window, cx),
             "z" if self.mode == Mode::Full => self.toggle_hidden(cx),
             "enter" => {
@@ -1433,6 +1458,7 @@ impl AgentActivityView {
                 }
             };
             let immediate = matches!(wake, Wake::Immediate);
+            let age_tick = matches!(wake, Wake::AgeTick);
             match wake {
                 Wake::Closed => break,
                 Wake::Activity => {
@@ -1447,14 +1473,19 @@ impl AgentActivityView {
             }
             let keep_going = this.update(cx, |view, cx| {
                 if view.is_visible(cx) {
-                    let already_fresh = immediate
-                        && !view.dirty
+                    let up_to_date = !view.dirty
                         && view.was_visible
                         && agent_messages::activity_view_revision() == view.last_revision;
                     view.was_visible = true;
-                    if !already_fresh {
+                    view.in_refresh_loop = true;
+                    if age_tick && up_to_date {
+                        // Facts haven't changed: update formatted ages/uptimes
+                        // without re-running `snapshot::read()` fs syscalls.
+                        view.relist(cx);
+                    } else if !(immediate && up_to_date) {
                         view.refresh_now(cx);
                     }
+                    view.in_refresh_loop = false;
                 } else {
                     view.was_visible = false;
                     view.dirty = true;

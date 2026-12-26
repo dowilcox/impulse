@@ -36,7 +36,10 @@ pub(crate) const FOOTER_HEIGHT: f32 = 32.;
 
 /// Tabular numerals font feature (`font-variant-numeric: tabular-nums`).
 pub(crate) fn tabular_nums() -> gpui_kit::FontFeatures {
-    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    static FEATURES: std::sync::OnceLock<gpui_kit::FontFeatures> = std::sync::OnceLock::new();
+    FEATURES
+        .get_or_init(|| gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
 }
 
 /// How far past its edges the list lays rows out.
@@ -777,6 +780,7 @@ impl ActivityContent {
             .h(px(row.height()))
             .pl(px(ROW_INSET + INDENT * indent as f32))
             .pr(px(ROW_INSET))
+            .cursor_pointer()
             .role(Role::ListItem)
             .aria_label(row.spoken())
             .aria_selected(selected)
@@ -1319,6 +1323,7 @@ impl ActivityBar {
                 .px(px(6.))
                 .py(px(3.))
                 .rounded(px(metrics::RADIUS_SMALL))
+                .cursor_pointer()
                 .text_size(px(11.5))
                 .text_color(hsla(p.text_secondary))
                 .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))

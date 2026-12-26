@@ -45,6 +45,13 @@ pub struct SelectTab {
     pub number: u8,
 }
 
+/// Left Activity Rail panel 1 to 6 (View › Sidebar Panels).
+#[derive(Clone, PartialEq, Debug, serde::Deserialize, gpui_kit::Action)]
+#[action(namespace = impulse_menu, no_json)]
+pub struct SelectSidebarPanel {
+    pub number: u8,
+}
+
 fn action(fixed: Fixed) -> Box<dyn gpui_kit::Action> {
     use gpui_kit::component::input::{Cut, Redo, Undo};
     match fixed {
@@ -68,6 +75,7 @@ fn action(fixed: Fixed) -> Box<dyn gpui_kit::Action> {
         // A submenu macOS fills (`native_items`), never run.
         Fixed::Services => Box::new(gpui_kit::NoAction),
         Fixed::Tab(number) => Box::new(SelectTab { number }),
+        Fixed::SidebarPanel(number) => Box::new(SelectSidebarPanel { number }),
         Fixed::Help => Box::new(Help),
     }
 }
@@ -89,6 +97,7 @@ pub fn init(cx: &mut App) {
         Fixed::Help,
     ];
     fixed.extend((1..=9).map(Fixed::Tab));
+    fixed.extend((1..=6).map(Fixed::SidebarPanel));
     let labels = [
         Fixed::Copy,
         Fixed::Paste,
@@ -314,6 +323,9 @@ impl Workbench {
                 if index < count {
                     this.activate_tab(index, window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, panel: &SelectSidebarPanel, window, cx| {
+                this.select_sidebar_panel(panel.number, window, cx);
             }))
             .on_action(cx.listener(|_, _: &MenuCopy, window, cx| {
                 window.dispatch_action(Box::new(gpui_kit::component::input::Copy), cx);

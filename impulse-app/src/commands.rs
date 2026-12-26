@@ -53,6 +53,13 @@ const WORKBENCH: &[(&str, &str, &str, &[&str], &str)] = &[
         "git-branch",
     ),
     (
+        "show_history",
+        "Show History",
+        "Git",
+        &["git", "commits", "log", "sidebar", "history"],
+        "history",
+    ),
+    (
         "show_files",
         "Show Files",
         "Navigation",

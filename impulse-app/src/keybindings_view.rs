@@ -111,6 +111,21 @@ fn fixed_shortcuts() -> Vec<(String, String)> {
         let key = impulse_kit::menus::fixed_shortcut(impulse_kit::menus::Fixed::Tab(n), platform)?;
         Some((format!("Tab {n}"), key))
     }));
+    const PANELS: [&str; 6] = [
+        "Workspaces & Tasks",
+        "Files",
+        "Git Changes",
+        "Git History",
+        "Search",
+        "Agent Activity",
+    ];
+    out.extend((1..=6u8).filter_map(|n| {
+        let key = impulse_kit::menus::fixed_shortcut(
+            impulse_kit::menus::Fixed::SidebarPanel(n),
+            platform,
+        )?;
+        Some((format!("Sidebar: {}", PANELS[n as usize - 1]), key))
+    }));
     out
 }
 

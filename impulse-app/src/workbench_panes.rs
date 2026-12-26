@@ -105,7 +105,10 @@ fn fit_terminals(
 
 /// OpenType tabular numerals (`tnum`) for aligned ports and line badges.
 fn tabular_nums() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    static FEATURES: std::sync::OnceLock<FontFeatures> = std::sync::OnceLock::new();
+    FEATURES
+        .get_or_init(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
 }
 
 /// Whether the pane header bar is shown for a pane given the `pane_headers`
@@ -795,17 +798,20 @@ impl Workbench {
         let tip = with_shortcut("Split Right", "split_right", cx);
         let hover_bg = hsla(p.hover);
         let hover_text = hsla(p.text);
+        let group: SharedString = format!("pane-split-right-btn-{pane_id}").into();
         div()
             .id(("pane-split-right", pane_id))
+            .group(group.clone())
+            .role(gpui_kit::Role::Button)
+            .aria_label(tip.clone())
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(24.))
+            .size(px(20.))
             .rounded(px(metrics::RADIUS_SMALL))
             .cursor_pointer()
-            .text_color(hsla(p.text_secondary))
-            .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+            .hover(move |s| s.bg(hover_bg))
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
             })
@@ -815,7 +821,14 @@ impl Workbench {
                 w.note_pane_focus(tab_id, pane_id, cx);
                 w.run_command("split_right", window, cx);
             }))
-            .child(svg().path("icons/columns-2.svg").size(px(14.)).flex_none())
+            .child(
+                svg()
+                    .path("icons/columns-2.svg")
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(hsla(p.text_secondary))
+                    .group_hover(group, move |s| s.text_color(hover_text)),
+            )
             .into_any_element()
     }
 
@@ -888,6 +901,7 @@ impl Workbench {
 
         let right_cluster = self.pane_header_right_cluster(tab_id, id, is_editor_or_terminal, cx);
 
+        let has_leading_actions = editor_actions.is_some() || right_cluster.is_some();
         let pane_actions = group_name.as_ref().map(|group_name| {
             let group_for_hover = group_name.clone();
             let zoomed = tab.zoomed == Some(id);
@@ -898,6 +912,8 @@ impl Workbench {
                               active: bool| {
                 div()
                     .id(btn_id)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(tip)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -924,6 +940,16 @@ impl Workbench {
                 .gap(px(2.))
                 .when(!focused, |d| {
                     d.invisible().group_hover(group_for_hover, |s| s.visible())
+                })
+                .when(has_leading_actions, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(px(1.))
+                            .h(px(12.))
+                            .mx(px(2.))
+                            .bg(hsla(p.hairline_strong)),
+                    )
                 })
                 .when(is_split, |d| {
                     d.child(
@@ -968,8 +994,6 @@ impl Workbench {
                 )
         });
 
-        let has_leading_actions = editor_actions.is_some() || right_cluster.is_some();
-        let has_both_right = has_leading_actions && pane_actions.is_some();
         let mut bar = div()
             .id(("pane-header", id))
             .flex()
@@ -1010,16 +1034,6 @@ impl Workbench {
                         .gap(px(4.))
                         .children(editor_actions)
                         .children(right_cluster)
-                        .when(has_both_right, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .w(px(1.))
-                                    .h(px(12.))
-                                    .mx(px(2.))
-                                    .bg(hsla(p.hairline_strong)),
-                            )
-                        })
                         .children(pane_actions),
                 )
                 .into_any_element(),

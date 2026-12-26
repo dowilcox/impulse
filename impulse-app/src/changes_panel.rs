@@ -620,6 +620,7 @@ impl Workbench {
         let p = &self.palette;
         div()
             .id(id)
+            .role(gpui_kit::Role::Button)
             .flex()
             .flex_none()
             .items_center()
@@ -627,6 +628,7 @@ impl Workbench {
             .w(px(size))
             .h(px(size))
             .rounded(px(metrics::RADIUS_SMALL + 1.))
+            .cursor_pointer()
             .hover(|s| s.bg(hsla(p.hover)))
             .on_click(cx.listener(move |workbench, _, window, cx| {
                 cx.stop_propagation();
@@ -667,48 +669,84 @@ impl Workbench {
 
     /// The panel, below the sidebar's panel selector.
     pub(crate) fn changes_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(repo) = self.git.active.clone() else {
-            return self.empty_state(
-                "git-branch",
-                "Not a git repository",
-                "Open a folder inside a git repository to see its changes.".into(),
-            );
-        };
         let p = &self.palette;
+        let Some(repo) = self.git.active.clone() else {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(metrics::DRAWER_HEADER_HEIGHT))
+                        .px(px(10.))
+                        .border_b_1()
+                        .border_color(hsla(p.hairline))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(p.text_tertiary))
+                                .child(crate::workbench_chrome::tracked("CHANGES")),
+                        ),
+                )
+                .child(self.empty_state(
+                    "git-branch",
+                    "Not a git repository",
+                    "Open a folder inside a git repository to see its changes.".into(),
+                ))
+                .into_any_element();
+        };
         let state = repo.read(cx);
         let snapshot = state.snapshot.clone();
         let activity = state.activity.clone();
         let detail = state.activity_detail.clone();
         let focused = self.git.list_focus.is_focused(window);
-        let mut list = div()
-            .id("changes-list")
-            .track_focus(&self.git.list_focus)
-            .on_key_down(cx.listener(Self::changes_key))
-            .relative()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0();
         let clean = snapshot
             .as_ref()
-            .is_some_and(|s| !s.has_changes() && s.operation.is_none());
-        if let Some(snapshot) = &snapshot {
-            let items = self.change_items(snapshot);
-            self.sync_change_list(&items);
-            let (items, snapshot, repo) = (Rc::new(items), Rc::new(snapshot.clone()), repo.clone());
-            list = list
-                .child(
-                    gpui_kit::list(
-                        self.git.list_state.clone(),
-                        cx.processor(move |this, index: usize, _, cx| {
-                            this.change_item(&repo, &snapshot, &items[index], focused, cx)
-                        }),
+            .is_some_and(|s| !s.has_changes() && s.operation.is_none() && s.stash_count == 0);
+        let body = if clean {
+            let message = snapshot
+                .as_ref()
+                .and_then(|s| s.branch.clone())
+                .map(|b| format!("Working tree clean on {b}."))
+                .unwrap_or_else(|| "Working tree clean.".into());
+            self.empty_state("circle-check", "No changes", message)
+        } else {
+            let mut list = div()
+                .id("changes-list")
+                .track_focus(&self.git.list_focus)
+                .on_key_down(cx.listener(Self::changes_key))
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0();
+            if let Some(snapshot) = &snapshot {
+                let items = self.change_items(snapshot);
+                self.sync_change_list(&items);
+                let (items, snapshot, repo) =
+                    (Rc::new(items), Rc::new(snapshot.clone()), repo.clone());
+                list = list
+                    .child(
+                        gpui_kit::list(
+                            self.git.list_state.clone(),
+                            cx.processor(move |this, index: usize, _, cx| {
+                                this.change_item(&repo, &snapshot, &items[index], focused, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .pb(px(8.)),
                     )
-                    .flex_1()
-                    .pb(px(8.)),
-                )
-                .vertical_scrollbar(&self.git.list_state);
-        }
+                    .vertical_scrollbar(&self.git.list_state);
+            }
+            list.into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -748,16 +786,7 @@ impl Workbench {
                             .child(detail.unwrap_or(activity)),
                     )
             }))
-            .child(if clean {
-                let message = snapshot
-                    .as_ref()
-                    .and_then(|s| s.branch.clone())
-                    .map(|b| format!("Working tree clean on {b}."))
-                    .unwrap_or_else(|| "Working tree clean.".into());
-                self.empty_state("circle-check", "No changes", message)
-            } else {
-                list.into_any_element()
-            })
+            .child(body)
             .child(self.commit_composer(snapshot.as_ref(), window, cx))
             .into_any_element()
     }
@@ -776,9 +805,10 @@ impl Workbench {
         let has_head = snapshot.is_some_and(|s| s.head_oid.is_some());
         let root = repo.read(cx).root.clone();
         // Only the main checkout's changes can go to a task (Swift's
-        // `canMoveChangesToTask`).
-        let can_move = crate::tasks::main_checkout_root(&root) == root
-            && snapshot.is_some_and(|s| s.changed_file_count() > 0);
+        // `canMoveChangesToTask`). Avoid opening libgit2 on every render: the
+        // snapshot already holds both `git_dir` and `common_dir`.
+        let can_move =
+            snapshot.is_some_and(|s| s.git_dir == s.common_dir && s.changed_file_count() > 0);
         let review_root = root.clone();
         let workspace_name = self.workspace().name();
         div()
@@ -913,6 +943,8 @@ impl Workbench {
             .child(
                 div()
                     .id("changes-branch")
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Switch Branch")
                     .flex()
                     .min_w_0()
                     .items_center()
@@ -920,6 +952,7 @@ impl Workbench {
                     .px(px(4.))
                     .py(px(2.))
                     .rounded(px(metrics::RADIUS_SMALL))
+                    .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .on_click(cx.listener(|workbench, _, window, cx| {
                         workbench.run_command("switch_branch", window, cx)
@@ -998,9 +1031,12 @@ impl Workbench {
                     d.child(
                         div()
                             .id("changes-push")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(format!("Push {} commits", snapshot.ahead))
                             .px(px(4.))
                             .py(px(2.))
                             .rounded(px(metrics::RADIUS_SMALL))
+                            .cursor_pointer()
                             .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                             .on_click(cx.listener(move |wb, _, window, cx| {
                                 cx.stop_propagation();
@@ -1013,9 +1049,12 @@ impl Workbench {
                     d.child(
                         div()
                             .id("changes-pull")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(format!("Pull {} commits", snapshot.behind))
                             .px(px(4.))
                             .py(px(2.))
                             .rounded(px(metrics::RADIUS_SMALL))
+                            .cursor_pointer()
                             .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                             .on_click(cx.listener(move |wb, _, window, cx| {
                                 cx.stop_propagation();
@@ -1146,6 +1185,7 @@ impl Workbench {
         let p = &self.palette;
         div()
             .id(id)
+            .role(gpui_kit::Role::Button)
             .flex()
             .flex_none()
             // A list item is laid out on its own: without this it would
@@ -1155,6 +1195,7 @@ impl Workbench {
             .gap(px(6.))
             .h(px(26.))
             .px(px(12.))
+            .cursor_pointer()
             .on_click(cx.listener(move |workbench, _, _, cx| {
                 toggle(workbench);
                 workbench.sync_git(cx);
@@ -1230,6 +1271,17 @@ impl Workbench {
     /// The file list has the keyboard.
     pub(crate) fn changes_list_focused(&self, window: &Window, cx: &App) -> bool {
         self.git.list_focus.contains_focused(window, cx)
+    }
+
+    /// Either the Changes file list or its commit message composer has the keyboard.
+    pub(crate) fn changes_panel_focused(&self, window: &Window, cx: &App) -> bool {
+        self.changes_list_focused(window, cx)
+            || self
+                .git
+                .message
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
     }
 
     /// Keyboard focus to the file list, with the first row selected if
@@ -1610,9 +1662,8 @@ impl Workbench {
         let hover_overlay_bg = if selected {
             p.raised
         } else {
-            p.chrome.mix(p.hover, p.hover.a)
+            p.panel.mix(p.hover, p.hover.a)
         };
-        let _ = focused;
         div()
             .id(SharedString::from(format!("row-{key}")))
             .flex_none()
@@ -1628,8 +1679,13 @@ impl Workbench {
                     .py(px(4.))
                     .rounded(px(metrics::RADIUS))
                     .border_1()
+                    .cursor_pointer()
                     .when(selected, |d| {
-                        d.bg(hsla(p.raised)).border_color(hsla(p.accent))
+                        d.bg(hsla(p.raised)).border_color(hsla(if focused {
+                            p.accent
+                        } else {
+                            p.hairline_strong
+                        }))
                     })
                     .when(!selected, |d| {
                         d.border_color(gpui_kit::transparent_black())
@@ -1642,8 +1698,8 @@ impl Workbench {
                     )
                     .child(
                         div()
-                            .flex_none()
-                            .max_w_full()
+                            .flex_shrink(1.)
+                            .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()

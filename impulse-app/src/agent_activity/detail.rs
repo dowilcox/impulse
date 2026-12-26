@@ -160,7 +160,12 @@ impl ActivityDetail {
         }
     }
 
-    pub(crate) fn show(&mut self, data: DetailData, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, mut data: DetailData, cx: &mut Context<Self>) {
+        // Detail never renders `Row::Agent.age`; normalize it so agent age
+        // ticks don't rebuild, remeasure, and repaint the detail inspector.
+        if let Some(Row::Agent { age, .. }) = &mut data.row {
+            *age = gpui_kit::SharedString::default();
+        }
         let key = |d: &DetailData| d.row.as_ref().and_then(Row::key);
         let terminal = |d: &DetailData| d.agent.as_ref().map(|a| a.terminal);
         let changed = self.data != data;
@@ -210,6 +215,8 @@ impl ActivityDetail {
         }
         self.changes.key = key;
         let Some(turn) = crate::agent_checkpoints::last_turn(&agent.pane) else {
+            self.changes.files = Rc::new(Vec::new());
+            self.changes.read = true;
             return;
         };
         let read = cx.background_spawn(async move {

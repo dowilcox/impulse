@@ -88,43 +88,152 @@ fn find(text: &str, query: &str, from: usize, case_sensitive: bool) -> Option<(u
     None
 }
 
+/// A compiled search/replace query whose regex (when `regex || whole_word` is
+/// set) is built once and reused across every line in a file or virtualized list.
+#[derive(Clone, Debug)]
+pub struct CompiledQuery {
+    query: String,
+    options: ReplaceOptions,
+    regex: Option<Regex>,
+}
+
+impl CompiledQuery {
+    pub fn new(query: &str, options: &ReplaceOptions) -> Result<Self, String> {
+        let regex = if !query.is_empty() && (options.regex || options.whole_word) {
+            Some(compile_regex(query, options)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            query: query.to_string(),
+            options: *options,
+            regex,
+        })
+    }
+
+    pub fn match_ranges(&self, line: &str) -> Vec<(usize, usize)> {
+        if self.query.is_empty() {
+            return Vec::new();
+        }
+        if let Some(re) = &self.regex {
+            return regex_match_ranges(re, line);
+        }
+        literal_match_ranges(line, &self.query, self.options.case_sensitive)
+    }
+
+    pub fn preview(&self, line: &str, replacement: &str) -> Vec<Segment> {
+        if self.query.is_empty() {
+            return vec![Segment::Same(line.to_string())];
+        }
+        if let Some(re) = &self.regex {
+            return regex_preview(re, line, replacement, self.options.regex);
+        }
+        literal_preview(line, &self.query, replacement, self.options.case_sensitive)
+    }
+}
+
+fn regex_match_ranges(re: &Regex, line: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while cursor <= line.len() {
+        let Some(m) = re.find_at(line, cursor) else {
+            break;
+        };
+        if m.start() == m.end() {
+            if let Some(ch) = line[m.end()..].chars().next() {
+                cursor = m.end() + ch.len_utf8();
+                continue;
+            } else {
+                break;
+            }
+        }
+        ranges.push((m.start(), m.end()));
+        cursor = m.end();
+    }
+    ranges
+}
+
+fn literal_match_ranges(line: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, end)) = find(line, query, cursor, case_sensitive) {
+        ranges.push((start, end));
+        cursor = end;
+    }
+    ranges
+}
+
+fn regex_preview(re: &Regex, line: &str, replacement: &str, expand_captures: bool) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    while cursor <= line.len() {
+        let Some(caps) = re.captures_at(line, cursor) else {
+            break;
+        };
+        let m = caps.get(0).unwrap();
+        if m.start() == m.end() {
+            if let Some(ch) = line[m.end()..].chars().next() {
+                let next = m.end() + ch.len_utf8();
+                segments.push(Segment::Same(line[cursor..next].to_string()));
+                cursor = next;
+                continue;
+            } else {
+                break;
+            }
+        }
+        if cursor < m.start() {
+            segments.push(Segment::Same(line[cursor..m.start()].to_string()));
+        }
+        segments.push(Segment::Removed(m.as_str().to_string()));
+        let added = if expand_captures {
+            let mut buf = String::new();
+            caps.expand(replacement, &mut buf);
+            buf
+        } else {
+            replacement.to_string()
+        };
+        if !added.is_empty() {
+            segments.push(Segment::Added(added));
+        }
+        cursor = m.end();
+    }
+    if cursor < line.len() {
+        segments.push(Segment::Same(line[cursor..].to_string()));
+    }
+    segments
+}
+
+fn literal_preview(
+    line: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, end)) = find(line, query, cursor, case_sensitive) {
+        if cursor < start {
+            segments.push(Segment::Same(line[cursor..start].to_string()));
+        }
+        segments.push(Segment::Removed(line[start..end].to_string()));
+        if !replacement.is_empty() {
+            segments.push(Segment::Added(replacement.to_string()));
+        }
+        cursor = end;
+    }
+    if cursor < line.len() {
+        segments.push(Segment::Same(line[cursor..].to_string()));
+    }
+    segments
+}
+
 /// Byte ranges of all matches of `query` in a single `line`.
 pub fn match_ranges(
     line: &str,
     query: &str,
     options: &ReplaceOptions,
 ) -> Result<Vec<(usize, usize)>, String> {
-    if query.is_empty() {
-        return Ok(Vec::new());
-    }
-    if options.regex || options.whole_word {
-        let re = compile_regex(query, options)?;
-        let mut ranges = Vec::new();
-        let mut cursor = 0;
-        while cursor <= line.len() {
-            let Some(m) = re.find_at(line, cursor) else {
-                break;
-            };
-            if m.start() == m.end() {
-                if let Some(ch) = line[m.end()..].chars().next() {
-                    cursor = m.end() + ch.len_utf8();
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            ranges.push((m.start(), m.end()));
-            cursor = m.end();
-        }
-        return Ok(ranges);
-    }
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    while let Some((start, end)) = find(line, query, cursor, options.case_sensitive) {
-        ranges.push((start, end));
-        cursor = end;
-    }
-    Ok(ranges)
+    Ok(CompiledQuery::new(query, options)?.match_ranges(line))
 }
 
 /// Replace every occurrence of `query` in `text`, with how many there were.
@@ -266,68 +375,10 @@ pub fn preview_with_options(
     replacement: &str,
     options: &ReplaceOptions,
 ) -> Vec<Segment> {
-    if query.is_empty() {
-        return vec![Segment::Same(line.to_string())];
+    match CompiledQuery::new(query, options) {
+        Ok(compiled) => compiled.preview(line, replacement),
+        Err(_) => vec![Segment::Same(line.to_string())],
     }
-    if options.regex || options.whole_word {
-        let Ok(re) = compile_regex(query, options) else {
-            return vec![Segment::Same(line.to_string())];
-        };
-        let mut segments = Vec::new();
-        let mut cursor = 0;
-        while cursor <= line.len() {
-            let Some(caps) = re.captures_at(line, cursor) else {
-                break;
-            };
-            let m = caps.get(0).unwrap();
-            if m.start() == m.end() {
-                if let Some(ch) = line[m.end()..].chars().next() {
-                    let next = m.end() + ch.len_utf8();
-                    segments.push(Segment::Same(line[cursor..next].to_string()));
-                    cursor = next;
-                    continue;
-                } else {
-                    break;
-                }
-            }
-            if cursor < m.start() {
-                segments.push(Segment::Same(line[cursor..m.start()].to_string()));
-            }
-            segments.push(Segment::Removed(m.as_str().to_string()));
-            let added = if options.regex {
-                let mut buf = String::new();
-                caps.expand(replacement, &mut buf);
-                buf
-            } else {
-                replacement.to_string()
-            };
-            if !added.is_empty() {
-                segments.push(Segment::Added(added));
-            }
-            cursor = m.end();
-        }
-        if cursor < line.len() {
-            segments.push(Segment::Same(line[cursor..].to_string()));
-        }
-        return segments;
-    }
-
-    let mut segments = Vec::new();
-    let mut cursor = 0;
-    while let Some((start, end)) = find(line, query, cursor, options.case_sensitive) {
-        if cursor < start {
-            segments.push(Segment::Same(line[cursor..start].to_string()));
-        }
-        segments.push(Segment::Removed(line[start..end].to_string()));
-        if !replacement.is_empty() {
-            segments.push(Segment::Added(replacement.to_string()));
-        }
-        cursor = end;
-    }
-    if cursor < line.len() {
-        segments.push(Segment::Same(line[cursor..].to_string()));
-    }
-    segments
 }
 
 #[cfg(test)]

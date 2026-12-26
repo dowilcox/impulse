@@ -59,10 +59,7 @@ impl Workbench {
             self.workspace_mut().active = t;
             self.workspace_mut().tabs[t].focused = pane;
             if let Some(scope) = scope {
-                review.update(cx, |r, cx| {
-                    r.scope = scope;
-                    r.refresh(cx)
-                });
+                review.update(cx, |r, cx| r.show_scope(scope, cx));
             }
             self.focus_active(window, cx);
             cx.notify();
@@ -192,6 +189,67 @@ impl Workbench {
         let surface = self.make_history(root, path, None, window, cx);
         let active = self.active;
         self.add_tab(active, surface, window, cx);
+    }
+
+    /// Open (or reuse) the full Git History tab for `root`, optionally
+    /// scrolling to and selecting `sha`.
+    pub(crate) fn open_history_of(
+        &mut self,
+        root: String,
+        sha: Option<String>,
+        scope: impulse_git::log::LogScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing = self
+            .workspace()
+            .tabs
+            .iter()
+            .enumerate()
+            .find_map(|(t, tab)| {
+                tab.surfaces().into_iter().find_map(|(pane, s)| match s {
+                    Surface::History(h) if h.read(cx).root == root && h.read(cx).path.is_none() => {
+                        Some((t, pane, h.clone()))
+                    }
+                    _ => None,
+                })
+            });
+        if let Some((t, pane, history)) = existing {
+            self.leave_agent_activity(cx);
+            self.workspace_mut().active = t;
+            self.workspace_mut().tabs[t].focused = pane;
+            history.update(cx, |h, cx| {
+                if h.scope != scope {
+                    h.set_scope(scope, cx);
+                }
+                if let Some(sha) = sha {
+                    h.reveal(sha, cx);
+                }
+            });
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let (theme, palette) = (self.theme.clone(), self.palette.clone());
+        let trust = self.trust.clone();
+        let history =
+            cx.new(|cx| HistoryView::new(root, None, scope, trust, &theme, &palette, window, cx));
+        Self::follow(&history, |h, _| (h.title(), h.root.clone()), cx);
+        cx.subscribe_in(&history, window, |workbench, history, event, window, cx| {
+            let root = history.read(cx).root.clone();
+            workbench.history_action(root, event, window, cx)
+        })
+        .detach();
+        let review = history.read(cx).review().clone();
+        cx.subscribe_in(&review, window, |workbench, review, event, window, cx| {
+            workbench.review_event(review, event, window, cx)
+        })
+        .detach();
+        if let Some(sha) = sha {
+            history.update(cx, |h, cx| h.reveal(sha, cx));
+        }
+        let active = self.active;
+        self.add_tab(active, Surface::History(history), window, cx);
     }
 
     pub(crate) fn make_history(

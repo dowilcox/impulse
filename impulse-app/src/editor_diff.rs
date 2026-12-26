@@ -127,6 +127,9 @@ pub(crate) struct DiffView {
     base_generation: u64,
     base_marked: Option<u64>,
     hunks: Vec<LineHunk>,
+    /// Precomputed `align_lines` pairs for each hunk (computed off the UI thread
+    /// in `refresh_diff` so `sync_diff_zones` never allocates DP tables per frame).
+    aligned_hunks: Vec<Vec<(usize, usize)>>,
     /// Inline: the combined document, rebuilt as the buffer changes.
     inline: Option<InlineView>,
     /// The last scroll position the sync set on either side, so a side
@@ -223,6 +226,7 @@ impl EditorTab {
             base_generation: 0,
             base_marked: None,
             hunks: Vec::new(),
+            aligned_hunks: Vec::new(),
             inline: None,
             synced: Rc::default(),
             revealed: Vec::new(),
@@ -414,6 +418,7 @@ impl EditorTab {
             }
             let (
                 hunks,
+                aligned_hunks,
                 removed,
                 added,
                 (inline, inline_hidden, hidden),
@@ -428,6 +433,19 @@ impl EditorTab {
                         (old.clone(), scanned)
                     });
                     let hunks = line_hunks(&old, &new);
+                    let new_all_lines: Vec<&str> = new.lines().collect();
+                    let aligned_hunks: Vec<Vec<(usize, usize)>> = hunks
+                        .iter()
+                        .map(|hunk| {
+                            let start = hunk.new_start.saturating_sub(1);
+                            let end = (start + hunk.new_count).min(new_all_lines.len());
+                            let new_slice: Vec<String> = new_all_lines[start..end]
+                                .iter()
+                                .map(|s| (*s).to_string())
+                                .collect();
+                            align_lines(&hunk.old_lines, &new_slice)
+                        })
+                        .collect();
                     let rows = |start: usize, len: usize| {
                         let start = start.saturating_sub(1) as u32;
                         start..start + len as u32
@@ -448,6 +466,7 @@ impl EditorTab {
                     let words = changed_words(&old, &new, &hunks);
                     (
                         hunks,
+                        aligned_hunks,
                         removed,
                         added,
                         (inline, inline_hidden, hidden),
@@ -482,6 +501,7 @@ impl EditorTab {
                     }
                 }
                 diff.hunks = hunks;
+                diff.aligned_hunks = aligned_hunks;
                 diff.hidden = hidden;
                 let diff_colors = DiffColors::from_app(cx);
                 let red = diff_colors.removed_bg;
@@ -654,21 +674,16 @@ impl EditorTab {
                 .sum()
         };
         let (own, base) = (self.state.read(cx), diff.base.read(cx));
-        let text = own.text();
         let mut places: Vec<(bool, usize, usize)> = Vec::new();
-        for hunk in &diff.hunks {
+        for (hunk_idx, hunk) in diff.hunks.iter().enumerate() {
             let old_start = hunk.old_start.saturating_sub(1);
             let new_start = hunk.new_start.saturating_sub(1);
-            let new_lines: Vec<String> = (new_start..new_start + hunk.new_count)
-                .filter(|&row| row < text.lines_len())
-                .map(|row| {
-                    let at = text.line_start_offset(row);
-                    text.slice(at..at + text.line_len(row)).to_string()
-                })
-                .collect();
-            // Matching lines inside the change line up, as Monaco aligns
-            // them; the rest of each stretch is padded on its shorter side.
-            let matches = align_lines(&hunk.old_lines, &new_lines);
+            // Reuse precomputed line alignments from `refresh_diff`.
+            let matches: &[(usize, usize)] = diff
+                .aligned_hunks
+                .get(hunk_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let (mut old_at, mut new_at) = (old_start, new_start);
             let ends = matches
                 .iter()
@@ -1254,7 +1269,10 @@ impl DiffHeaderBadge {
 
 /// OpenType tabular numerals (`tnum`) for aligned counters and ports.
 fn tabular_nums() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+    static FEATURES: std::sync::OnceLock<FontFeatures> = std::sync::OnceLock::new();
+    FEATURES
+        .get_or_init(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
 }
 
 /// Choose the Diff View header mode badge from git index/working-tree status
@@ -1677,21 +1695,32 @@ fn side(
                         bounds: area.view(bounds),
                     };
                     window.with_content_mask(Some(view), |window| {
+                        // Shape each distinct sign glyph ("+" / "−") at most
+                        // once per frame instead of once per visible diff row.
+                        let mut shaped_signs: Vec<(&'static str, gpui_kit::ShapedLine)> =
+                            Vec::with_capacity(2);
                         for (line, sign) in spots {
-                            let run = gpui_kit::TextRun {
-                                len: sign.len(),
-                                font: signs.font.clone(),
-                                color: signs.color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
+                            let shaped = match shaped_signs.iter().find(|(s, _)| *s == sign) {
+                                Some((_, shaped)) => shaped,
+                                None => {
+                                    let run = gpui_kit::TextRun {
+                                        len: sign.len(),
+                                        font: signs.font.clone(),
+                                        color: signs.color,
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    };
+                                    let shaped = window.text_system().shape_line(
+                                        sign.into(),
+                                        signs.size,
+                                        &[run],
+                                        None,
+                                    );
+                                    shaped_signs.push((sign, shaped));
+                                    &shaped_signs.last().unwrap().1
+                                }
                             };
-                            let shaped = window.text_system().shape_line(
-                                sign.into(),
-                                signs.size,
-                                &[run],
-                                None,
-                            );
                             // Centered in the lane.
                             let x = area.text_left - lane + (lane - shaped.width) / 2.;
                             let _ = shaped.paint(

@@ -60,6 +60,7 @@ mod find_bar;
 mod fonts;
 mod git_actions;
 mod history_actions;
+mod history_panel;
 mod history_view;
 mod image_files;
 mod image_view;

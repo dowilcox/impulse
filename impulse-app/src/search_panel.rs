@@ -11,30 +11,30 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
     actions, div, prelude::*, px, uniform_list, App, Context, Entity, EventEmitter, FocusHandle,
-    Focusable as _, FontWeight, KeyBinding, ScrollStrategy, SharedString, StyledText, Subscription,
-    Task, TextRun, UniformListScrollHandle, Window,
+    Focusable as _, FontWeight, KeyBinding, Role, ScrollStrategy, SharedString, StyledText,
+    Subscription, Task, TextRun, UniformListScrollHandle, Window,
 };
 use impulse_git::search::{parse_globs, validate_search, SearchOptions, SearchResult, StopOnDrop};
 use impulse_kit::chrome::{metrics, ChromePalette};
-use impulse_kit::project_replace::{self, ReplaceOptions, Segment};
+use impulse_kit::project_replace::{CompiledQuery, ReplaceOptions, Segment};
 
-use crate::workbench_chrome::{hsla, icon};
+use crate::workbench_chrome::{hsla, icon, tooltip};
 
 actions!(
     search_panel,
     [MoveDown, MoveUp, ExpandOrOpen, Collapse, Confirm, Escape]
 );
 
-/// Key bindings for moving between the search query and the grouped result list.
+/// Key bindings for moving between the search inputs and the grouped result list.
 pub fn bind_keys(cx: &mut App) {
     let query_ctx = Some("SearchPanelQuery > Input");
-    cx.bind_keys([
-        KeyBinding::new("down", MoveDown, query_ctx),
-        KeyBinding::new("escape", Escape, query_ctx),
-    ]);
+    cx.bind_keys([KeyBinding::new("down", MoveDown, query_ctx)]);
+    let panel_input_ctx = Some("SearchPanel > Input");
+    cx.bind_keys([KeyBinding::new("escape", Escape, panel_input_ctx)]);
     let list_ctx = Some("SearchPanelList");
     cx.bind_keys([
         KeyBinding::new("down", MoveDown, list_ctx),
@@ -53,7 +53,10 @@ const LIMIT: usize = 500;
 const ROW_HEIGHT: f32 = 24.;
 
 fn tabular_figures() -> gpui_kit::FontFeatures {
-    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+    static FEATURES: std::sync::OnceLock<gpui_kit::FontFeatures> = std::sync::OnceLock::new();
+    FEATURES
+        .get_or_init(|| gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
 }
 
 /// A workspace root registered for multi-workspace search.
@@ -191,9 +194,11 @@ pub(crate) fn build_tree_rows(
         if dismissed_files.contains(&result.path) {
             continue;
         }
-        if let (Some(line), Some(col)) = (result.line_number, result.column_start) {
-            if dismissed_matches.contains(&(result.path.clone(), line, col)) {
-                continue;
+        if !dismissed_matches.is_empty() {
+            if let (Some(line), Some(col)) = (result.line_number, result.column_start) {
+                if dismissed_matches.contains(&(result.path.clone(), line, col)) {
+                    continue;
+                }
             }
         }
         if !seen_matches.insert((
@@ -375,9 +380,11 @@ pub struct SearchPanel {
     searching: bool,
     searched: String,
     searched_options: ReplaceOptions,
+    compiled_query: Option<CompiledQuery>,
     scroll: UniformListScrollHandle,
     palette: ChromePalette,
     _search: Option<Task<()>>,
+    _canonicalize: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -450,11 +457,25 @@ impl SearchPanel {
             searching: false,
             searched: String::new(),
             searched_options: ReplaceOptions::default(),
+            compiled_query: None,
             scroll: UniformListScrollHandle::new(),
             palette,
             _search: None,
+            _canonicalize: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub(crate) fn active_workspace_name(&self) -> Option<&str> {
+        self.active_workspace_name.as_deref()
+    }
+
+    pub(crate) fn all_roots(&self) -> &[(String, PathBuf)] {
+        &self.all_roots
     }
 
     pub fn set_palette(&mut self, palette: ChromePalette, cx: &mut Context<Self>) {
@@ -462,14 +483,32 @@ impl SearchPanel {
         cx.notify();
     }
 
-    /// Search this folder from now on (the active workspace's).
+    /// Search this folder from now on (the active workspace's). Resolves
+    /// `canonical_root` off the UI thread to avoid blocking on slow mounts.
     pub fn set_root(&mut self, root: String, cx: &mut Context<Self>) {
         if root != self.root {
-            self.canonical_root = std::fs::canonicalize(&root)
-                .ok()
-                .and_then(|p| p.to_str().map(ToString::to_string))
-                .unwrap_or_else(|| root.clone());
-            self.root = root;
+            self.canonical_root = root.clone();
+            self.root = root.clone();
+            if !root.is_empty() && !impulse_kit::automount::reached(Path::new(&root)) {
+                let target = root.clone();
+                let task = cx.background_executor().spawn(async move {
+                    std::fs::canonicalize(&target)
+                        .ok()
+                        .and_then(|p| p.to_str().map(ToString::to_string))
+                        .unwrap_or(target)
+                });
+                cx.spawn(async move |this, cx| {
+                    let canonical = task.await;
+                    let _ = this.update(cx, |panel, cx| {
+                        if panel.root == root && panel.canonical_root != canonical {
+                            panel.canonical_root = canonical;
+                            panel.rebuild_rows();
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
             if self.all_workspaces {
                 cx.notify();
             } else {
@@ -479,13 +518,47 @@ impl SearchPanel {
     }
 
     /// Provide all open folder workspace roots `(name, path)` for the
-    /// `All workspaces` scope toggle.
+    /// `All workspaces` scope toggle. Canonicalizes paths off the UI thread.
     pub(crate) fn set_all_roots(&mut self, roots: Vec<(String, PathBuf)>, cx: &mut Context<Self>) {
         if roots == self.all_roots {
             return;
         }
-        self.scope_roots = normalize_workspace_roots(roots.clone());
-        self.all_roots = roots;
+        // Populate immediate un-canonicalized roots so searches can start right
+        // away, then refine canonical paths on the background executor.
+        let mut immediate = Vec::with_capacity(roots.len());
+        let mut seen = HashSet::new();
+        for (name, path) in &roots {
+            let raw = path.to_string_lossy().into_owned();
+            if !raw.is_empty() && seen.insert(raw.clone()) {
+                immediate.push(WorkspaceRoot {
+                    name: name.clone(),
+                    canonical: raw.clone(),
+                    raw,
+                });
+            }
+        }
+        self.scope_roots = immediate;
+        self.all_roots = roots.clone();
+        let bg_roots = roots.clone();
+        self._canonicalize = Some(cx.spawn(async move |this, cx| {
+            let normalized = cx
+                .background_executor()
+                .spawn(async move {
+                    let safe: Vec<(String, PathBuf)> = bg_roots
+                        .into_iter()
+                        .filter(|(_, p)| !impulse_kit::automount::reached(p))
+                        .collect();
+                    normalize_workspace_roots(safe)
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.all_roots == roots && panel.scope_roots != normalized {
+                    panel.scope_roots = normalized;
+                    panel.rebuild_rows();
+                    cx.notify();
+                }
+            });
+        }));
         if self.all_workspaces && !self.query_is_empty(cx) {
             self.schedule(Duration::ZERO, cx);
         } else {
@@ -695,6 +768,7 @@ impl SearchPanel {
             self.regex_error = None;
             self.searching = false;
             self.searched.clear();
+            self.compiled_query = None;
             self._search = None;
             cx.notify();
             return;
@@ -713,6 +787,7 @@ impl SearchPanel {
             whole_word: options.whole_word,
             regex: options.regex,
         };
+        let compiled = CompiledQuery::new(&query, &replace_opts).ok();
         self.searching = true;
         cx.notify();
         self._search = Some(cx.spawn(async move |this, cx| {
@@ -734,6 +809,7 @@ impl SearchPanel {
                         panel.selected = None;
                         panel.searched = query.clone();
                         panel.searched_options = replace_opts;
+                        panel.compiled_query = compiled.clone();
                         panel.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     panel.results.append(&mut results);
@@ -756,6 +832,7 @@ impl SearchPanel {
                 panel.searching = false;
                 panel.searched = query;
                 panel.searched_options = replace_opts;
+                panel.compiled_query = compiled;
                 cx.notify();
             });
         }));
@@ -917,9 +994,12 @@ impl SearchPanel {
             self.selected = None;
             self.focus(window, cx);
             cx.notify();
-        } else {
+        } else if self.query.read(cx).focus_handle(cx).is_focused(window)
+            && !self.query.read(cx).value().is_empty()
+        {
             self.query.update(cx, |q, cx| q.set_value("", window, cx));
             self.schedule(Duration::ZERO, cx);
+        } else {
             cx.emit(SearchPanelEvent::Close);
         }
     }
@@ -930,7 +1010,10 @@ impl SearchPanel {
         let secondary = p.text_secondary;
         let mut font = gpui_kit::font("JetBrains Mono");
         font.features = gpui_kit::FontFeatures::disable_ligatures();
-        let ranges = project_replace::match_ranges(line, &self.searched, &self.searched_options)
+        let ranges = self
+            .compiled_query
+            .as_ref()
+            .map(|q| q.match_ranges(line))
             .unwrap_or_default();
         if ranges.is_empty() {
             return StyledText::new(line.to_string()).with_runs(vec![TextRun {
@@ -987,12 +1070,11 @@ impl SearchPanel {
     fn preview(&self, line: &str, replacement: &str) -> StyledText {
         let p = &self.palette;
         let secondary = p.text_secondary;
-        let segments = project_replace::preview_with_options(
-            line,
-            &self.searched,
-            replacement,
-            &self.searched_options,
-        );
+        let segments = self
+            .compiled_query
+            .as_ref()
+            .map(|q| q.preview(line, replacement))
+            .unwrap_or_else(|| vec![Segment::Same(line.to_string())]);
         let mut text = String::new();
         let mut runs = Vec::new();
         let mut font = gpui_kit::font("JetBrains Mono");
@@ -1057,10 +1139,12 @@ impl SearchPanel {
                         .gap(px(5.))
                         .px(px(6.))
                         .rounded(px(metrics::RADIUS_SMALL))
+                        .cursor_pointer()
                         .when(is_selected, |d| d.bg(hsla(p.raised)))
                         .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                        .on_click(cx.listener(move |panel, _, _, cx| {
+                        .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.selected = Some(index);
+                            window.focus(&panel.list_focus, cx);
                             panel.toggle_file_collapsed(&toggle_path, cx);
                         }))
                         .child(icon(
@@ -1074,7 +1158,11 @@ impl SearchPanel {
                         ))
                         .child(
                             div()
-                                .flex_none()
+                                .flex_shrink(1.)
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(hsla(p.text))
@@ -1125,9 +1213,13 @@ impl SearchPanel {
                         .child(
                             div()
                                 .id(("dismiss-file", index))
+                                .role(Role::Button)
+                                .aria_label("Dismiss file")
                                 .flex_none()
                                 .p(px(2.))
                                 .rounded(px(3.))
+                                .cursor_pointer()
+                                .tooltip(tooltip("Dismiss file"))
                                 .invisible()
                                 .group_hover(group, |s| s.visible())
                                 .hover(|s| s.bg(hsla(p.hover)))
@@ -1166,10 +1258,12 @@ impl SearchPanel {
                         .pl(px(18.))
                         .pr(px(6.))
                         .rounded(px(metrics::RADIUS_SMALL))
+                        .cursor_pointer()
                         .when(is_selected, |d| d.bg(hsla(p.raised)))
                         .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                        .on_click(cx.listener(move |panel, _, _, cx| {
+                        .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.selected = Some(index);
+                            window.focus(&panel.list_focus, cx);
                             cx.emit(SearchPanelEvent::Open(open_path.clone(), line));
                         }))
                         .when_some(line, |d, line| {
@@ -1267,9 +1361,12 @@ impl Render for SearchPanel {
             .contains_focused(window, cx);
         let workspace_label = self.active_workspace_label();
         let all_ws = self.all_workspaces;
-        let toggle_pill = |id: &'static str, on: bool| {
+        let toggle_pill = |id: &'static str, help: &'static str, on: bool| {
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(help)
+                .aria_selected(on)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1277,6 +1374,8 @@ impl Render for SearchPanel {
                 .px(px(4.))
                 .py(px(1.))
                 .rounded(px(metrics::RADIUS_SMALL))
+                .cursor_pointer()
+                .tooltip(tooltip(help))
                 .font_family("JetBrains Mono")
                 .text_size(px(11.))
                 .font_weight(FontWeight::MEDIUM)
@@ -1287,21 +1386,19 @@ impl Render for SearchPanel {
                 })
         };
         let empty = self.query_is_empty(cx);
+        let at_limit = self.results.len() >= LIMIT;
         let summary_text: Option<String> = if empty || self.regex_error.is_some() {
             None
-        } else if self.searching && self.rows.is_empty() {
-            Some("Searching…".to_string())
-        } else if self.rows.is_empty() && !self.searched.is_empty() {
-            Some("No results".to_string())
         } else if !self.rows.is_empty() {
+            let count_label = if at_limit {
+                format!("{}+ results (limit)", self.visible_matches)
+            } else if self.visible_matches == 1 {
+                "1 result".to_string()
+            } else {
+                format!("{} results", self.visible_matches)
+            };
             Some(format!(
-                "{} {} in {} {}",
-                self.visible_matches,
-                if self.visible_matches == 1 {
-                    "result"
-                } else {
-                    "results"
-                },
+                "{count_label} in {} {}",
                 self.visible_files,
                 if self.visible_files == 1 {
                     "file"
@@ -1315,17 +1412,52 @@ impl Render for SearchPanel {
         let mut list = div().into_any_element();
         if self.regex_error.is_some() {
             list = div().into_any_element();
+        } else if empty {
+            list = div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px(px(16.))
+                .child(icon("search", 20., tertiary))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(secondary))
+                        .child("Search across files"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(hsla(tertiary))
+                        .child("Type to search, or toggle Replace"),
+                )
+                .into_any_element();
         } else if self.searching && self.rows.is_empty() {
             list = div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
                 .p(px(12.))
                 .text_size(px(12.))
                 .text_color(hsla(tertiary))
+                .child(Spinner::new().with_size(px(13.)).color(hsla(tertiary)))
                 .child("Searching…")
                 .into_any_element();
         } else if self.rows.is_empty() && !self.searched.is_empty() {
             list = div()
+                .flex_1()
+                .min_h_0()
                 .flex()
                 .justify_center()
+                .items_center()
                 .p(px(16.))
                 .text_size(px(12.))
                 .text_color(hsla(secondary))
@@ -1360,8 +1492,6 @@ impl Render for SearchPanel {
                 .vertical_scrollbar(&self.scroll)
                 .into_any_element();
         }
-        // With nothing typed the panel is its header, search box, and hairline,
-        // and the sidebar puts the file tree under it.
         div()
             .key_context("SearchPanel")
             .on_action(cx.listener(Self::on_move_down))
@@ -1372,8 +1502,8 @@ impl Render for SearchPanel {
             .on_action(cx.listener(Self::on_escape))
             .flex()
             .flex_col()
-            .when(!empty, |d| d.flex_1().min_h_0())
-            .when(empty, |d| d.flex_none())
+            .flex_1()
+            .min_h_0()
             // 1. Workspace-Scoped Search Header (36px, 1px bottom hairline)
             .child(
                 div()
@@ -1414,12 +1544,17 @@ impl Render for SearchPanel {
                     .child(
                         div()
                             .id("search-scope-all")
+                            .role(Role::Button)
+                            .aria_label("Search all open workspaces")
+                            .aria_selected(all_ws)
                             .flex()
                             .flex_none()
                             .items_center()
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(metrics::RADIUS_SMALL))
+                            .cursor_pointer()
+                            .tooltip(tooltip("Search across all open workspaces"))
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
@@ -1488,12 +1623,16 @@ impl Render for SearchPanel {
                                 d.child(
                                     div()
                                         .id("clear-search")
+                                        .role(Role::Button)
+                                        .aria_label("Clear search")
                                         .flex()
                                         .flex_none()
                                         .items_center()
                                         .justify_center()
                                         .p(px(2.))
                                         .rounded(px(metrics::RADIUS_SMALL))
+                                        .cursor_pointer()
+                                        .tooltip(tooltip("Clear search"))
                                         .hover(|s| s.bg(hsla(p.hover)))
                                         .on_click(cx.listener(|panel, _, window, cx| {
                                             panel
@@ -1505,7 +1644,7 @@ impl Render for SearchPanel {
                                 )
                             })
                             .child(
-                                toggle_pill("match-case", self.case_sensitive)
+                                toggle_pill("match-case", "Match Case", self.case_sensitive)
                                     .child("Aa")
                                     .on_click(cx.listener(|panel, _, _, cx| {
                                         panel.case_sensitive = !panel.case_sensitive;
@@ -1513,19 +1652,21 @@ impl Render for SearchPanel {
                                     })),
                             )
                             .child(
-                                toggle_pill("whole-word", self.whole_word)
+                                toggle_pill("whole-word", "Match Whole Word", self.whole_word)
                                     .child("ab")
                                     .on_click(cx.listener(|panel, _, _, cx| {
                                         panel.whole_word = !panel.whole_word;
                                         panel.schedule(Duration::ZERO, cx);
                                     })),
                             )
-                            .child(toggle_pill("use-regex", self.regex).child(".*").on_click(
-                                cx.listener(|panel, _, _, cx| {
-                                    panel.regex = !panel.regex;
-                                    panel.schedule(Duration::ZERO, cx);
-                                }),
-                            )),
+                            .child(
+                                toggle_pill("use-regex", "Use Regular Expression", self.regex)
+                                    .child(".*")
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.regex = !panel.regex;
+                                        panel.schedule(Duration::ZERO, cx);
+                                    })),
+                            ),
                     )
                     .when(replacing, |d| {
                         d.child(
@@ -1704,6 +1845,8 @@ impl Render for SearchPanel {
                             .child(
                                 div()
                                     .id("toggle-replace")
+                                    .role(Role::Button)
+                                    .aria_label("Toggle Replace")
                                     .flex()
                                     .flex_none()
                                     .items_center()
@@ -1711,6 +1854,8 @@ impl Render for SearchPanel {
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(metrics::RADIUS_SMALL))
+                                    .cursor_pointer()
+                                    .tooltip(tooltip("Toggle Replace"))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .when(replacing, |d| {
@@ -1720,8 +1865,12 @@ impl Render for SearchPanel {
                                         d.text_color(hsla(tertiary))
                                             .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
                                     })
-                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                    .on_click(cx.listener(|panel, _, window, cx| {
                                         panel.replace_visible = !panel.replace_visible;
+                                        if panel.replace_visible {
+                                            let focus = panel.replacement.read(cx).focus_handle(cx);
+                                            window.focus(&focus, cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(icon(
@@ -1738,6 +1887,8 @@ impl Render for SearchPanel {
                             .child(
                                 div()
                                     .id("toggle-filters")
+                                    .role(Role::Button)
+                                    .aria_label("Files to include / exclude")
                                     .flex()
                                     .flex_none()
                                     .items_center()
@@ -1745,6 +1896,8 @@ impl Render for SearchPanel {
                                     .px(px(5.))
                                     .py(px(2.))
                                     .rounded(px(metrics::RADIUS_SMALL))
+                                    .cursor_pointer()
+                                    .tooltip(tooltip("Files to include / exclude"))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .when(self.filters_visible || has_globs, |d| {

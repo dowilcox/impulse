@@ -26,8 +26,7 @@ struct Rewritten {
 
 impl Workbench {
     /// Sync the active workspace label and all open folder workspace roots
-    /// into `SearchPanel` so the header badge and `All workspaces` scope toggle
-    /// stay current.
+    /// into `SearchPanel` only when they actually changed.
     pub(crate) fn sync_search_roots(&mut self, cx: &mut Context<Self>) {
         let active_name = self.workspace().name();
         let roots: Vec<(String, PathBuf)> = self
@@ -36,6 +35,14 @@ impl Workbench {
             .filter(|w| w.kind == Kind::Folder)
             .map(|w| (w.name(), w.root.clone()))
             .collect();
+        {
+            let search = self.search.read(cx);
+            if search.active_workspace_name() == Some(active_name.as_str())
+                && search.all_roots() == roots.as_slice()
+            {
+                return;
+            }
+        }
         let search = self.search.clone();
         gpui_kit::App::defer(cx, move |cx| {
             search.update(cx, |search, cx| {
@@ -53,7 +60,7 @@ impl Workbench {
     ) {
         match event {
             SearchPanelEvent::Close => {
-                self.panel = crate::workbench::SidebarPanel::Files;
+                self.focus_active(window, cx);
                 cx.notify();
             }
             SearchPanelEvent::Open(path, line) => {

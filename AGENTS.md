@@ -149,11 +149,15 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           paint_ring_in / spinner avoiding per-frame path
                           passes via PaintQuad + rotated SVG atlas sprites;
                           the 40px far-left Activity Rail
-                          (Workbench::activity_rail) switching dedicated
-                          272px drawers (Workspaces accordion + Activity
-                          Scope drawer in task_sidebar.rs, Files drawer with
-                          filter & context footer, Git Changes drawer,
-                          Project Search drawer with All-workspaces scope);
+                          (Workbench::activity_rail, positional shortcuts
+                          Ctrl+1..6 on Linux / Alt+Cmd+1..6 on macOS via
+                          Fixed::SidebarPanel and SelectSidebarPanel) switching
+                          dedicated 272px drawers (Workspaces accordion +
+                          Activity Scope drawer in task_sidebar.rs, Files drawer
+                          with filter & context footer, Git Changes drawer, Git
+                          History drawer in history_panel.rs with live
+                          HistoryQuery filter & commit Review opening, Project
+                          Search drawer with All-workspaces scope);
                           the sidebar's edge dragged: SidebarDrag), listening ports (port_scan.rs over
                           impulse_kit::listening_ports: /proc on Linux,
                           libproc on macOS), the terminal (the login shell

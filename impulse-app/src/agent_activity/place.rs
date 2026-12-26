@@ -63,6 +63,8 @@ pub(crate) struct ActivityPlace {
     view: Option<Surface>,
     /// Shown over the content.
     open: bool,
+    /// The sidebar panel that was active before Agent Activity opened.
+    prev_panel: Option<crate::workbench::SidebarPanel>,
     /// The workspace and tab it's over.
     over: Option<(u64, Option<u64>)>,
     back: Option<Back>,
@@ -300,6 +302,10 @@ impl Workbench {
         let view = self.activity_view(window, cx);
         if self.showing_activity() == Showing::Nowhere {
             self.remember_place(window, cx);
+            if self.panel != crate::workbench::SidebarPanel::Activity {
+                self.activity.prev_panel = Some(self.panel);
+            }
+            self.panel = crate::workbench::SidebarPanel::Activity;
             self.close_agents_menu(false, window, cx);
             self.activity.open = true;
             self.activity_stays();
@@ -316,6 +322,10 @@ impl Workbench {
             if !self.focused_surface().is_some_and(is_activity) {
                 self.remember_place(window, cx);
             }
+            if self.panel != crate::workbench::SidebarPanel::Activity {
+                self.activity.prev_panel = Some(self.panel);
+            }
+            self.panel = crate::workbench::SidebarPanel::Activity;
             self.close_agents_menu(false, window, cx);
             if self.active != w {
                 self.activate_workspace(w, window, cx);
@@ -341,6 +351,13 @@ impl Workbench {
             return;
         }
         self.activity.open = false;
+        if self.panel == crate::workbench::SidebarPanel::Activity {
+            self.panel = self
+                .activity
+                .prev_panel
+                .take()
+                .unwrap_or(crate::workbench::SidebarPanel::Workspaces);
+        }
         let back = self.activity.back.take();
         let tab = self.workspace().active_tab().map(|t| t.id);
         let same = back
@@ -356,7 +373,15 @@ impl Workbench {
     /// From the pinned view to the tab and pane before it, if it's still
     /// there.
     fn go_back_from_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == crate::workbench::SidebarPanel::Activity {
+            self.panel = self
+                .activity
+                .prev_panel
+                .take()
+                .unwrap_or(crate::workbench::SidebarPanel::Workspaces);
+        }
         let Some(back) = self.activity.back.take() else {
+            cx.notify();
             return;
         };
         let place = self
@@ -392,10 +417,15 @@ impl Workbench {
         if !self.activity.open && !self.activity.menu_open {
             return;
         }
+        let was_open = self.activity.open;
         self.activity.open = false;
         self.activity.menu_open = false;
         self.activity.back = None;
         self.activity.menu_back = None;
+        let prev = self.activity.prev_panel.take();
+        if was_open && self.panel == crate::workbench::SidebarPanel::Activity {
+            self.panel = prev.unwrap_or(crate::workbench::SidebarPanel::Workspaces);
+        }
         cx.notify();
     }
 
@@ -416,10 +446,14 @@ impl Workbench {
     ) {
         let open = self.activity.open;
         let back = open.then(|| self.activity.back.take()).flatten();
+        let prev_panel = open.then(|| self.activity.prev_panel.take()).flatten();
+        let panel = self.panel;
         change(self, window, cx);
         if open {
             self.activity.open = true;
             self.activity.back = back;
+            self.activity.prev_panel = prev_panel;
+            self.panel = panel;
             self.activity_stays();
             self.focus_active(window, cx);
         }
@@ -454,6 +488,8 @@ impl Workbench {
         }
         let view = self.activity_view(window, cx);
         let surface = Surface::AgentActivity(view.clone());
+        let back = self.activity.back.take();
+        let prev_panel = self.activity.prev_panel.take();
         self.activity.open = false;
         match pin {
             Pin::Split if self.workspace().active_tab().is_some() => {
@@ -464,6 +500,9 @@ impl Workbench {
                 self.add_tab(index, surface, window, cx)
             }
         }
+        self.activity.back = back;
+        self.activity.prev_panel = prev_panel;
+        self.panel = crate::workbench::SidebarPanel::Activity;
         view.update(cx, |v, cx| v.set_placement(Placement::Pinned, cx));
     }
 

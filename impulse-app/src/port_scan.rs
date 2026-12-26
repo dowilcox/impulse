@@ -68,17 +68,20 @@ impl Pace {
     }
 }
 
-/// `pid` and every process under it.
+/// `pid` and every process under it, deduplicated in O(N) and sorted so
+/// `Pace::scanned` equality checks stay deterministic across `/proc` runs.
 fn tree(pid: i32) -> Vec<i32> {
+    let mut seen = HashSet::new();
     let mut all = Vec::new();
     let mut pending = vec![pid];
     while let Some(pid) = pending.pop() {
-        if pid <= 0 || all.contains(&pid) {
+        if pid <= 0 || !seen.insert(pid) {
             continue;
         }
         all.push(pid);
         pending.extend(crate::agent_process::children(pid));
     }
+    all.sort_unstable();
     all
 }
 
@@ -293,6 +296,8 @@ fn scan(shells: Vec<(u64, Vec<ShellEntry>)>) -> Scan {
                 pids.extend(shell_pids);
                 per_shell.push((shell.is_agent, shell_ports));
             }
+            pids.sort_unstable();
+            pids.dedup();
             let (ports, agent_ports) = collect_workspace_ports(per_shell);
             (id, (pids, ports, agent_ports))
         })
@@ -384,6 +389,7 @@ impl Workbench {
             }
         }
         if changed {
+            crate::agent_messages::bump_activity();
             cx.notify();
         }
     }
