@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Local};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::Sizable as _;
-use gpui_kit::{div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, Window};
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::{div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, Role, Window};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::agents::subagents::Subagent;
 use impulse_kit::chrome::Rgba as KitRgba;
@@ -17,7 +17,7 @@ use impulse_kit::chrome::Rgba as KitRgba;
 use crate::agent_tracker::AgentSignal;
 use crate::context_menu::{DropdownMenuButton as _, MenuSpec};
 use crate::terminal_view::TerminalView;
-use crate::workbench_chrome::{hsla, icon};
+use crate::workbench_chrome::{hsla, icon, tooltip};
 
 /// The toolbelt's height, its stand-in's too.
 const TOOLBELT_HEIGHT: f32 = 32.;
@@ -208,6 +208,10 @@ impl TerminalView {
                         .child(hint)
                 }))
         };
+        let compose_tip = match &compose_hint {
+            Some(hint) => format!("Open composer ({hint})"),
+            None => "Open composer".to_string(),
+        };
         let compose = pill(
             "toolbelt-compose",
             "Compose",
@@ -215,13 +219,14 @@ impl TerminalView {
             compose_hint,
             true,
         )
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-                cx.emit(AgentSignal::Compose);
-            }),
-        );
+        .role(Role::Button)
+        .aria_label("Compose")
+        .tooltip(tooltip(compose_tip))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|_, _, _, cx| {
+            cx.stop_propagation();
+            cx.emit(AgentSignal::Compose);
+        }));
         let review = pill(
             "toolbelt-review",
             "Review Turn",
@@ -229,52 +234,72 @@ impl TerminalView {
             None,
             has_turns,
         )
+        .role(Role::Button)
+        .aria_label("Review Turn")
+        .tooltip(tooltip(if has_turns {
+            "Review files changed in the last turn"
+        } else {
+            "No turns recorded yet"
+        }))
         .when(has_turns, |d| {
-            d.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| {
+            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|_, _, _, cx| {
                     cx.stop_propagation();
                     cx.emit(AgentSignal::ReviewTurn(None));
-                }),
-            )
+                }))
         });
-        let view = cx.entity().downgrade();
-        let pane = id.clone();
-        let turns_menu = Button::new("toolbelt-turns")
-            .ghost()
-            .compact()
-            .small()
-            .icon(gpui_kit::component::Icon::empty().path("icons/history.svg"))
-            .label("Turns")
-            .tooltip("Turns this agent took: review one, or restore the files to before it")
-            .dropdown(move |_, _| {
-                let turns = crate::agent_checkpoints::turns(&pane);
-                if turns.is_empty() {
-                    return MenuSpec::new().item_enabled("No turns yet", false, |_, _| {});
-                }
-                let mut menu = MenuSpec::new();
-                for (index, turn) in turns.iter().enumerate().rev().take(12) {
-                    // Only the newest turn of an agent that's mid-turn is
-                    // running; one restored from an earlier session isn't.
-                    let running = busy && index + 1 == turns.len() && turn.end.is_none();
-                    let label = turn_label(index, turn.start.date, running);
-                    let (review, restore) = (view.clone(), view.clone());
-                    menu = menu
-                        .separator()
-                        .item(format!("Review {label}"), move |_, cx| {
-                            let _ = review
-                                .update(cx, |_, cx| cx.emit(AgentSignal::ReviewTurn(Some(index))));
-                        })
-                        .item(
-                            format!("Restore Files to Before {label}…"),
-                            move |_, cx| {
-                                let _ = restore
-                                    .update(cx, |_, cx| cx.emit(AgentSignal::RestoreTurn(index)));
-                            },
-                        );
-                }
-                menu
-            });
+        let turns_menu = if has_turns {
+            let view = cx.entity().downgrade();
+            let pane = id.clone();
+            Button::new("toolbelt-turns")
+                .ghost()
+                .compact()
+                .small()
+                .icon(gpui_kit::component::Icon::empty().path("icons/history.svg"))
+                .label("Turns")
+                .tooltip("Turns this agent took: review one, or restore the files to before it")
+                .dropdown(move |_, _| {
+                    let turns = crate::agent_checkpoints::turns(&pane);
+                    if turns.is_empty() {
+                        return MenuSpec::new().item_enabled("No turns yet", false, |_, _| {});
+                    }
+                    let mut menu = MenuSpec::new();
+                    for (index, turn) in turns.iter().enumerate().rev().take(12) {
+                        // Only the newest turn of an agent that's mid-turn is
+                        // running; one restored from an earlier session isn't.
+                        let running = busy && index + 1 == turns.len() && turn.end.is_none();
+                        let label = turn_label(index, turn.start.date, running);
+                        let (review, restore) = (view.clone(), view.clone());
+                        menu = menu
+                            .separator()
+                            .item(format!("Review {label}"), move |_, cx| {
+                                let _ = review.update(cx, |_, cx| {
+                                    cx.emit(AgentSignal::ReviewTurn(Some(index)))
+                                });
+                            })
+                            .item(
+                                format!("Restore Files to Before {label}…"),
+                                move |_, cx| {
+                                    let _ = restore.update(cx, |_, cx| {
+                                        cx.emit(AgentSignal::RestoreTurn(index))
+                                    });
+                                },
+                            );
+                    }
+                    menu
+                })
+        } else {
+            Button::new("toolbelt-turns")
+                .ghost()
+                .compact()
+                .small()
+                .disabled(true)
+                .opacity(0.5)
+                .icon(gpui_kit::component::Icon::empty().path("icons/history.svg"))
+                .label("Turns")
+                .tooltip("No turns recorded yet")
+                .into_any_element()
+        };
         let subagents = self.subagents_menu(cx);
         // Another agent's message, waiting for the user's draft.
         let held = crate::agent_messages::held_for_draft(&id).map(|sender| {
@@ -316,6 +341,8 @@ impl TerminalView {
             .id("agent-toolbelt")
             .flex()
             .flex_none()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(8.))
             .px(px(12.))
@@ -324,33 +351,52 @@ impl TerminalView {
             .border_t_1()
             .border_color(hsla(c(&self.theme.border)))
             .font_family(crate::workbench::UI_FONT)
-            .child(crate::agent_views::agent_glyph(state, 12., &p))
             .child(
                 div()
-                    .flex_none()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(p.text))
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(11.))
-                    .text_color(hsla(p.text_secondary))
-                    .child(status),
-            )
-            .children(self.agent.status_message.clone().map(|message| {
-                div()
+                    .flex()
+                    .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(11.))
-                    .text_color(hsla(p.text_tertiary))
-                    .child(message)
-            }))
-            .child(div().flex_1().min_w(px(8.)))
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(crate::agent_views::agent_glyph(state, 12., &p)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(p.text))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_secondary))
+                            .child(status),
+                    )
+                    .children(self.agent.status_message.clone().map(|message| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(message)
+                    })),
+            )
             .children(held)
             .children(subagents)
             .child(compose)
