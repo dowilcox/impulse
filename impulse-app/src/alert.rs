@@ -194,10 +194,12 @@ struct Colors {
     button_text: Hsla,
     default: Hsla,
     default_hover: Hsla,
+    default_pressed: Hsla,
     default_text: Hsla,
     /// A destructive button's fill and title: tinted with the theme's red.
     danger_fill: Hsla,
     danger_fill_hover: Hsla,
+    danger_fill_pressed: Hsla,
     danger_text: Hsla,
 }
 
@@ -216,9 +218,11 @@ impl Colors {
             button_text: hsla(p.text),
             default: hsla(p.accent),
             default_hover: hsla(p.accent.mix(p.text, 0.12)),
+            default_pressed: hsla(p.accent.mix(p.text, 0.2)),
             default_text: hsla(p.text_on_accent),
             danger_fill: hsla(surface.mix(p.danger, 0.22)),
             danger_fill_hover: hsla(surface.mix(p.danger, 0.3)),
+            danger_fill_pressed: hsla(surface.mix(p.danger, 0.38)),
             danger_text: hsla(p.danger),
         }
     }
@@ -265,6 +269,8 @@ fn body(
         |text: &SharedString, weight: gpui_kit::FontWeight| text_width(text, weight, window);
     let text = |content: SharedString| {
         div()
+            .min_w_0()
+            .overflow_hidden()
             .text_size(px(13.))
             .line_height(px(16.))
             .text_color(colors.text)
@@ -285,26 +291,31 @@ fn body(
             let action = action.clone();
             let destructive = index == 0 && alert.destructive;
             let default = index == 0 && !destructive;
-            let (fill, hover) = if default {
-                (colors.default, colors.default_hover)
+            let (fill, hover, pressed) = if default {
+                (colors.default, colors.default_hover, colors.default_pressed)
             } else if destructive {
-                (colors.danger_fill, colors.danger_fill_hover)
+                (
+                    colors.danger_fill,
+                    colors.danger_fill_hover,
+                    colors.danger_fill_pressed,
+                )
             } else {
-                (colors.button, colors.button_hover)
+                (colors.button, colors.button_hover, colors.button_pressed)
             };
             div()
                 .id(("alert-button", index))
+                .role(gpui_kit::Role::Button)
+                .aria_label(title.clone())
                 .h(px(28.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .px(px(14.))
                 .rounded_full()
+                .cursor_pointer()
                 .bg(fill)
                 .hover(move |s| s.bg(hover))
-                .when(!default && !destructive, |d| {
-                    d.active(move |s| s.bg(colors.button_pressed))
-                })
+                .active(move |s| s.bg(pressed))
                 .text_size(px(13.))
                 .text_color(if default {
                     colors.default_text
@@ -337,6 +348,7 @@ fn body(
         .pb(px(16.))
         .child(
             div()
+                .min_w_0()
                 .px(px(inset))
                 .flex()
                 .flex_col()

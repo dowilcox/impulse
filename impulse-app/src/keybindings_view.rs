@@ -20,7 +20,7 @@ use impulse_kit::settings::CustomKeybinding;
 use crate::settings_store::SettingsStore;
 use crate::settings_view::{add_button, icon_button, mono_field, set_unless_editing, MONO_FONT};
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind, ChromeCheckbox};
+use crate::workbench_chrome::{chrome_button, hsla, icon, tooltip, ButtonKind, ChromeCheckbox};
 use crate::workspace::Surface;
 
 /// What the next key press is recorded for.
@@ -548,105 +548,14 @@ impl KeybindingsView {
     ) -> impl IntoElement {
         let p = &self.palette;
         let searching = self.is_searching(cx);
+        let has_query = !self.search.read(cx).value().is_empty();
         let recording_search = self.recording.as_deref() == Some(SEARCH);
         let conflict_count = self.total_conflicts(conflicts, cx);
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .w(px(210.))
-            .flex_none()
-            .h_full()
-            .p(px(12.))
-            .bg(hsla(p.panel))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .h(px(28.))
-                    .pl(px(8.))
-                    .mb(px(6.))
-                    .rounded(px(metrics::RADIUS))
-                    .bg(hsla(p.raised))
-                    .border_1()
-                    .border_color(hsla(
-                        if self.search.read(cx).focus_handle(cx).is_focused(window) {
-                            p.focus_ring
-                        } else {
-                            p.raised
-                        },
-                    ))
-                    .child(icon("search", 12., p.text_tertiary))
-                    .children(self.key_filter.clone().map(|filter| {
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hsla(p.accent))
-                                    .child(filter),
-                            )
-                            .child(
-                                div()
-                                    .id("clear-key-filter")
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.key_filter = None;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("x", 10., p.text_tertiary)),
-                            )
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.5))
-                            .child(Input::new(&self.search).appearance(false).small()),
-                    ),
-            )
-            .child(
-                div()
-                    .id("search-by-keys")
-                    .mb(px(8.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _, window, cx| {
-                            cx.stop_propagation();
-                            view.start_recording(SEARCH.into(), window, cx);
-                        }),
-                    )
-                    .child(
-                        chrome_button(
-                            "search-by-keys-button",
-                            if recording_search {
-                                "Press keys\u{2026}"
-                            } else {
-                                "Search by keys"
-                            },
-                            Some("keyboard"),
-                            if recording_search {
-                                ButtonKind::Primary
-                            } else {
-                                ButtonKind::Secondary
-                            },
-                            false,
-                            &self.palette,
-                        )
-                        .w_full()
-                        .justify_center(),
-                    ),
-            );
+        let mut categories = div().flex().flex_col().gap(px(2.));
         for (index, category) in ShortcutCategory::all_entries().into_iter().enumerate() {
             let selected = !searching && self.category == category;
             let modified = self.modified_count(category, cx);
-            column = column.child(
+            categories = categories.child(
                 div()
                     .id(("kb-category", index))
                     .flex()
@@ -701,35 +610,173 @@ impl KeybindingsView {
         } else {
             "Only conflicts".into()
         };
-        column.child(div().flex_1()).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .pt(px(6.))
-                .child(
-                    ChromeCheckbox::new("keybindings-only-modified")
-                        .checked(self.only_modified)
-                        .label("Only modified")
-                        .small()
-                        .label_style(11.5, p.text_secondary)
-                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                            view.only_modified = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    ChromeCheckbox::new("keybindings-only-conflicts")
-                        .checked(self.only_conflicts)
-                        .label(conflict_label)
-                        .small()
-                        .label_style(11.5, p.text_secondary)
-                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                            view.only_conflicts = *checked;
-                            cx.notify();
-                        })),
-                ),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .w(px(210.))
+            .flex_none()
+            .h_full()
+            .p(px(12.))
+            .bg(hsla(p.panel))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(28.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .mb(px(6.))
+                    .rounded(px(metrics::RADIUS))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(
+                        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+                            p.focus_ring
+                        } else {
+                            p.raised
+                        },
+                    ))
+                    .child(icon("search", 12., p.text_tertiary))
+                    .children(self.key_filter.clone().map(|filter| {
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(p.accent))
+                                    .child(filter),
+                            )
+                            .child(
+                                div()
+                                    .id("clear-key-filter")
+                                    .role(gpui_kit::Role::Button)
+                                    .aria_label("Clear key filter")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(18.))
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(p.hover)))
+                                    .tooltip(tooltip("Clear key filter"))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.key_filter = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icon("x", 10., p.text_tertiary)),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.5))
+                            .child(Input::new(&self.search).appearance(false).small()),
+                    )
+                    .when(has_query, |d| {
+                        d.child(
+                            div()
+                                .id("clear-keybindings-search")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label("Clear search")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .tooltip(tooltip("Clear search"))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.search
+                                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 10., p.text_tertiary)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("search-by-keys")
+                    .flex_none()
+                    .mb(px(8.))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.start_recording(SEARCH.into(), window, cx);
+                        }),
+                    )
+                    .child(
+                        chrome_button(
+                            "search-by-keys-button",
+                            if recording_search {
+                                "Press keys\u{2026}"
+                            } else {
+                                "Search by keys"
+                            },
+                            Some("keyboard"),
+                            if recording_search {
+                                ButtonKind::Primary
+                            } else {
+                                ButtonKind::Secondary
+                            },
+                            false,
+                            &self.palette,
+                        )
+                        .w_full()
+                        .justify_center(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("keybindings-categories")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(categories),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(6.))
+                    .pt(px(6.))
+                    .child(
+                        ChromeCheckbox::new("keybindings-only-modified")
+                            .checked(self.only_modified)
+                            .label("Only modified")
+                            .small()
+                            .label_style(11.5, p.text_secondary)
+                            .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                view.only_modified = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ChromeCheckbox::new("keybindings-only-conflicts")
+                            .checked(self.only_conflicts)
+                            .label(conflict_label)
+                            .small()
+                            .label_style(11.5, p.text_secondary)
+                            .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                view.only_conflicts = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     /// The recorded (or recording) shortcut; click to record.
@@ -767,8 +814,11 @@ impl KeybindingsView {
         } else {
             p.text
         };
+        let hover_bg = hsla(p.raised.mix(p.text, 0.06));
+        let hover_border = hsla(p.hairline_strong);
         div()
             .id(id)
+            .role(gpui_kit::Role::Button)
             .flex()
             .flex_none()
             .items_center()
@@ -785,6 +835,9 @@ impl KeybindingsView {
                 p.raised
             }))
             .border_color(hsla(if recording { p.accent } else { p.hairline }))
+            .when(!recording, |d| {
+                d.hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            })
             .text_color(hsla(color))
             .when(recording || unbound, |d| d.text_size(px(11.5)))
             .when(!(recording || unbound), |d| {
@@ -883,15 +936,17 @@ impl KeybindingsView {
             )
             .children(self.conflict_badge(("conflict", index), id, shown.as_ref(), conflicts, cx))
             .child(self.chip(("chip", index), id.to_string(), shown, cx))
-            .child(
+            .child(if modified {
                 icon_button(("reset", index), "rotate-ccw", "Reset to default", p)
-                    .when(!modified, |d| d.invisible())
                     .on_click(move |_, _, cx| {
                         SettingsStore::update(cx, |s| {
                             s.keybinding_overrides.remove(id);
                         })
-                    }),
-            )
+                    })
+                    .into_any_element()
+            } else {
+                div().size(px(22.)).flex_none().into_any_element()
+            })
     }
 
     fn custom_section(
