@@ -1,4 +1,4 @@
-//! Parity of the workbench modules (command palette, file tree, Monaco and
+//! Parity of the workbench modules (command palette, file tree, and
 //! Markdown themes) with the golden fixtures (`tests/fixtures/`). Never
 //! regenerate the fixtures from this code's output.
 
@@ -14,7 +14,6 @@ use impulse_kit::file_tree::{
     build_patch_batch_from_filesystem_with, stable_node_id, FileTreeWatchEvent,
 };
 use impulse_kit::markdown_theme::theme_to_markdown_colors;
-use impulse_kit::monaco_theme::theme_to_monaco;
 use impulse_kit::theme::{builtin_theme, builtin_theme_names, theme_display_name};
 use serde::Deserialize;
 use serde_json::Value;
@@ -68,7 +67,8 @@ fn fixtures_are_present_and_parse() {
         "file_tree_patch.json",
         "path_to_uri.json",
         "language_from_uri.json",
-        "themes/nord.monaco.json",
+        "themes/nord.theme.json",
+        "themes/nord.markdown.json",
         "themes/display_names.json",
     ] {
         assert!(paths.iter().any(|p| p == name), "missing fixture {name}");
@@ -76,14 +76,14 @@ fn fixtures_are_present_and_parse() {
     for path in &paths {
         fixture_json(path);
     }
-    let monaco = paths
+    let markdown = paths
         .iter()
-        .filter(|p| p.starts_with("themes/") && p.ends_with(".monaco.json"))
+        .filter(|p| p.starts_with("themes/") && p.ends_with(".markdown.json"))
         .count();
     assert_eq!(
-        monaco,
+        markdown,
         builtin_theme_names().len(),
-        "expected one Monaco fixture per built-in theme"
+        "expected one Markdown fixture per built-in theme"
     );
 }
 
@@ -308,16 +308,6 @@ fn builtin_theme_names_match_display_names_fixture() {
     );
     for (id, want) in &display_names {
         assert_eq!(&theme_display_name(id), want, "display name for {id}");
-    }
-}
-
-#[test]
-fn monaco_themes_match_fixtures() {
-    for id in builtin_theme_names() {
-        let theme = builtin_theme(id).unwrap();
-        let actual = serde_json::to_value(theme_to_monaco(&theme)).unwrap();
-        let expected = fixture_json(&format!("themes/{id}.monaco.json"));
-        assert_eq!(actual, expected, "Monaco theme {id}");
     }
 }
 

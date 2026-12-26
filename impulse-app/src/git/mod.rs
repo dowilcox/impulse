@@ -1,0 +1,9 @@
+pub(crate) mod actions;
+pub(crate) mod branch_manager;
+pub(crate) mod changes_panel;
+pub(crate) mod history_actions;
+pub(crate) mod history_panel;
+pub(crate) mod history_view;
+pub(crate) mod repository_state;
+pub(crate) mod review_view;
+pub(crate) mod workbench_review;

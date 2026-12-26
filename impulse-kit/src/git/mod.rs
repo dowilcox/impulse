@@ -13,7 +13,6 @@ pub mod diff_scope;
 pub mod diff_view;
 pub mod editor_marks;
 pub mod ended_tasks;
-pub mod history_query;
 pub mod refs;
 pub mod server_message;
 pub mod task_overlap;

@@ -12,7 +12,7 @@ use impulse_git::{snapshot, DiffOptions, DiffScope};
 
 /// "git snapshot refresh, 50k-file repo, warm < 150 ms".
 #[test]
-#[ignore]
+#[ignore = "requires IMPULSE_PERF_REPO pointing to a large repository"]
 fn warm_snapshot_of_a_large_repository() {
     let Ok(root) = std::env::var("IMPULSE_PERF_REPO") else {
         return;
@@ -36,7 +36,7 @@ fn warm_snapshot_of_a_large_repository() {
 /// for 200 files and 20k changed lines): the file list, then the first
 /// screenful of diffs.
 #[test]
-#[ignore]
+#[ignore = "requires IMPULSE_PERF_REPO pointing to a large repository"]
 fn review_data_for_many_changed_files() {
     let Ok(root) = std::env::var("IMPULSE_PERF_REPO") else {
         return;

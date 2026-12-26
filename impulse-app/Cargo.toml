@@ -1,14 +1,18 @@
 [package]
 name = "impulse-app"
-version = "1.9.0"
-edition = "2021"
-description = "The Impulse app in Rust on GPUI, for macOS and Linux (exploration)"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Impulse terminal IDE desktop application on GPUI, for macOS and Linux"
+
+[lints]
+workspace = true
 
 [dependencies]
 # GPUI Kit (Longbridge's GPUI component library) re-exports the GPUI snapshot
 # it was built against, so this one pin decides both.
-# The grammars for the languages Monaco colors in the Swift app.
 gpui-kit = { version = "=0.8.0", features = [
     "tree-sitter",
     "tree-sitter-bash",
@@ -39,33 +43,32 @@ gpui-kit = { version = "=0.8.0", features = [
     "tree-sitter-typescript",
     "tree-sitter-yaml",
 ] }
-# JSON and HTML re-registered with Monaco's own token colors (base_rules.rs),
+# JSON and HTML re-registered with custom highlight queries (base_rules.rs),
 # at the versions GPUI Kit links.
 tree-sitter = "0.26.13"
 tree-sitter-json = "0.24.8"
 tree-sitter-html = "0.23.2"
-serde = { workspace = true }
-serde_json = { workspace = true }
-impulse-terminal = { path = "../impulse-terminal" }
-impulse-kit = { path = "../impulse-kit" }
-impulse-git = { path = "../impulse-git" }
+serde.workspace = true
+serde_json.workspace = true
+impulse-terminal.workspace = true
+impulse-kit.workspace = true
+impulse-git.workspace = true
 env_logger = "0.11"
-log = { workspace = true }
-impulse-protocol = { path = "../impulse-protocol" }
-libc = "0.2"
-sha2 = "0.10"
-impulse-lsp = { path = "../impulse-lsp" }
-lsp-types = { version = "0.97", features = ["proposed"] }
-futures = "0.3"
-async-channel = "2"
+log.workspace = true
+impulse-protocol.workspace = true
+libc.workspace = true
+sha2.workspace = true
+impulse-lsp.workspace = true
+lsp-types.workspace = true
+futures.workspace = true
+async-channel.workspace = true
 # Editors follow their files on disk (FSEvents on macOS, inotify on Linux).
-notify = "8"
+notify.workspace = true
 anyhow = "1"
-chrono = "0.4"
-# Deleting files a workspace edit removes: to the Trash, as the Swift app does.
+chrono.workspace = true
+# Deleting files a workspace edit removes: to the Trash.
 trash = "5"
-# The Quick Terminal's system-wide shortcut (Carbon on macOS, as the Swift
-# app does; XGrabKey on X11).
+# The Quick Terminal's system-wide shortcut (Carbon on macOS; XGrabKey on X11).
 global-hotkey = "=0.7.0"
 # GPUI's image type, for the images programs show in terminals
 # (terminal_images.rs), at the version GPUI links.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# package-macos.sh: the Rust app (rust branch) as a macOS app.
+# package-macos.sh: build and bundle Impulse for macOS.
 #
 # Builds impulse-app and the impulse CLI in release mode and bundles them
 # into dist/Impulse.app: the app in Contents/MacOS, the CLI in
@@ -160,7 +160,7 @@ for bin in impulse-app impulse; do
 done
 # The binaries carry their crate's version (CARGO_PKG_VERSION: About, the
 # update check); a release must not ship one that disagrees with VERSION.
-CRATE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' impulse-app/Cargo.toml | head -1)"
+CRATE_VERSION="$(awk '/^\[workspace\.package\]/{p=1} /^\[/ && !/^\[workspace\.package\]/{p=0} p && /^version = "/{gsub(/^version = "|"$/, ""); print; exit}' Cargo.toml)"
 if [[ "$CRATE_VERSION" != "$VERSION" ]]; then
     echo "Error: impulse-app is $CRATE_VERSION but VERSION is $VERSION." >&2
     exit 1

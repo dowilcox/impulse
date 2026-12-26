@@ -1,122 +1,21 @@
-//! Impulse in Rust on GPUI: one codebase for macOS and Linux. This is the
-//! migration spike (docs/plans/rust-migration.md): the workbench chrome
-//! drawn from the theme the way `ChromePalette` draws it, with a live
-//! terminal from `impulse-terminal`.
+//! Impulse desktop application on GPUI, for macOS and Linux.
 //!
 //! `impulse-app [--theme <id>] [--cwd <dir>] [--run <command>]... [--open <file>]... [--trust]`
 //! (`--install-lsp-servers` installs the managed language servers and
 //! quits; debug builds take `debug_snapshot`'s `--impulse-snapshot` flags)
 
-mod agent_activity;
-mod agent_checkpoints;
-mod agent_composer;
-mod agent_hooks;
-mod agent_integration;
-mod agent_messages;
-mod agent_notify;
-mod agent_process;
-mod agent_requests;
-mod agent_send;
-mod agent_tasks;
-mod agent_toolbelt;
-mod agent_tracker;
-mod agent_views;
-mod alert;
-mod badge;
-mod base_rules;
-mod bell;
-mod branch_manager;
-mod changes_panel;
-mod close_flow;
-mod command_editor;
-mod command_history;
-mod commands;
-mod component_gallery;
-mod context_menu;
-mod control_commands;
-mod control_review;
-mod control_server;
-mod control_window;
+mod agents;
+mod control;
 #[cfg(debug_assertions)]
 mod debug_snapshot;
-mod dependency_prompts;
-mod display_options;
-mod editor_actions;
-mod editor_brackets;
-mod editor_diff;
-mod editor_find;
-mod editor_git;
-mod editor_inlay;
-mod editor_keys;
-mod editor_links;
-mod editor_minimap;
-mod editor_peek;
-mod editor_tab;
-mod editor_vim;
-mod editor_watch;
-mod file_icons;
-mod file_tree_actions;
-mod find_bar;
-mod fonts;
-mod git_actions;
-mod history_actions;
-mod history_panel;
-mod history_view;
-mod image_files;
-mod image_view;
-mod instance;
-mod keybindings_view;
-mod kit_theme;
-mod links;
-mod lsp_hub;
-mod markdown_text;
-mod markdown_view;
-mod menus;
-mod notification_sound;
-mod overlays;
-mod palette;
-mod port_scan;
-mod problems_view;
-mod project_actions;
-mod project_setup;
-mod project_setup_model;
-mod quick_terminal;
-mod repository_state;
-mod resources;
-mod review_view;
-mod save_pipeline;
-mod search_panel;
-mod session;
-mod settings_json;
-mod settings_store;
-mod settings_view;
-mod shell_launch;
-mod task_cleanup;
-mod task_finish;
-mod task_sheet;
-mod task_sidebar;
+mod editor;
+mod git;
+mod settings;
 mod tasks;
-mod terminal_blocks;
-mod terminal_find_bar;
-mod terminal_glyphs;
-mod terminal_images;
-mod terminal_input_bar;
-mod terminal_view;
-mod theme_watch;
-mod toasts;
-mod tree_watch;
-mod untitled;
-mod update_check;
-mod window_frame;
+mod terminal;
+mod ui;
+mod util;
 mod workbench;
-mod workbench_chrome;
-mod workbench_panes;
-mod workbench_review;
-mod workbench_search;
-mod workbench_trust;
-mod workbench_workspaces;
-mod workspace;
-mod workspace_edits;
 
 use std::borrow::Cow;
 
@@ -131,17 +30,17 @@ use gpui_kit::{
 };
 
 /// Icons from the vendored lucide set, by name (`icons/<name>.svg`), with
-/// Impulse's own in the same style (`resources::own_icon`), and the
+/// Impulse's own in the same style (`settings::resources::own_icon`), and the
 /// material file icons (`material/<file>.svg`).
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
-        let resources = resources::get();
+        let resources = settings::resources::get();
         let file = if let Some(name) = path.strip_prefix("material/") {
             resources.material.join(name)
         } else if let Some(name) = path.strip_prefix("icons/") {
-            if let Some(svg) = resources::own_icon(name) {
+            if let Some(svg) = settings::resources::own_icon(name) {
                 return Ok(Some(Cow::Borrowed(svg)));
             }
             resources.lucide.join(name)
@@ -170,7 +69,7 @@ impl AssetSource for Assets {
 /// faces: GPUI doesn't slant a face itself, so without them italic text
 /// (preview tabs, a terminal's italic cells) would draw upright.
 fn bundled_fonts() -> Vec<Cow<'static, [u8]>> {
-    let fonts = &resources::get().fonts;
+    let fonts = &settings::resources::get().fonts;
     [
         "inter/Inter-Regular.ttf",
         "inter/Inter-Italic.ttf",
@@ -223,7 +122,7 @@ fn parse_args() -> (Args, Launch) {
         cwd: std::env::current_dir()
             .ok()
             .filter(|p| p.parent().is_some())
-            .unwrap_or_else(crate::workspace::home)
+            .unwrap_or_else(crate::workbench::workspace::home)
             .to_string_lossy()
             .into_owned(),
         commands: Vec::new(),
@@ -274,7 +173,7 @@ fn parse_args() -> (Args, Launch) {
             _ => {}
         }
     }
-    workbench_trust::share_trust(args.trust_store.clone());
+    workbench::trust::share_trust(args.trust_store.clone());
     let launch = Launch {
         cwd: cwd_given.then(|| args.cwd.clone()),
         commands: args.commands.clone(),
@@ -341,15 +240,15 @@ fn main() {
         #[cfg(not(debug_assertions))]
         let snapshot = false;
         if !snapshot {
-            let request = instance::Request {
+            let request = workbench::instance::Request {
                 cwd: launch.cwd.clone(),
                 open: launch.open.iter().map(|p| absolute(&args.cwd, p)).collect(),
                 commands: launch.commands.clone(),
             };
-            if instance::forward(&request) {
+            if workbench::instance::forward(&request) {
                 return;
             }
-            instance::listen();
+            workbench::instance::listen();
         }
     }
     let app = gpui_kit::application().with_assets(Assets);
@@ -370,7 +269,7 @@ fn main() {
             .map(|path| impulse_kit::uri::uri_to_file_path(&format!("file://{path}")))
             .collect();
         if !open.is_empty() {
-            instance::send(instance::Request {
+            workbench::instance::send(workbench::instance::Request {
                 open,
                 ..Default::default()
             });
@@ -378,38 +277,38 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        links::init(cx);
-        base_rules::register();
-        settings_store::SettingsStore::init(cx);
-        display_options::init(cx);
-        theme_watch::init(cx);
+        ui::links::init(cx);
+        settings::base_rules::register();
+        settings::store::SettingsStore::init(cx);
+        settings::display_options::init(cx);
+        settings::theme_watch::init(cx);
         workbench::bind_keys(cx);
-        editor_keys::bind_keys(cx);
-        editor_vim::bind_keys(cx);
-        terminal_view::bind_keys(cx);
-        palette::bind_keys(cx);
-        command_editor::bind_keys(cx);
+        editor::keys::bind_keys(cx);
+        editor::vim::bind_keys(cx);
+        terminal::view::bind_keys(cx);
+        ui::palette::bind_keys(cx);
+        terminal::command_editor::bind_keys(cx);
         cx.text_system()
             .add_fonts(bundled_fonts())
             .expect("bundled fonts");
-        fonts::init(cx);
-        let settings = settings_store::SettingsStore::get(cx).clone();
-        commands::bind_keys(&settings, cx);
-        commands::rebind_on_change(cx);
-        menus::init(cx);
-        session::init(cx);
-        notification_sound::preview_on_change(cx);
-        quick_terminal::init(cx);
-        repository_state::start_auto_fetch(cx);
-        update_check::start(cx);
-        control_server::start(cx, control_commands::dispatch);
-        instance::serve(cx);
+        settings::fonts::init(cx);
+        let settings = settings::store::SettingsStore::get(cx).clone();
+        workbench::commands::bind_keys(&settings, cx);
+        workbench::commands::rebind_on_change(cx);
+        workbench::menus::init(cx);
+        workbench::session::init(cx);
+        settings::notification_sound::preview_on_change(cx);
+        terminal::quick_terminal::init(cx);
+        git::repository_state::start_auto_fetch(cx);
+        settings::update_check::start(cx);
+        control::server::start(cx, control::commands::dispatch);
+        workbench::instance::serve(cx);
         cx.on_app_quit(|cx| {
-            control_server::stop();
+            control::server::stop();
             #[cfg(target_os = "linux")]
-            instance::stop();
-            shell_launch::remove_private_dir();
-            let servers = workbench_trust::shutdown_servers(cx);
+            workbench::instance::stop();
+            terminal::shell_launch::remove_private_dir();
+            let servers = workbench::trust::shutdown_servers(cx);
             // Polled once the windows are gone, every terminal closed with
             // them: their shells hang up together, so quitting waits for the
             // slowest rather than all of them in turn. It blocks past
@@ -424,7 +323,7 @@ fn main() {
         // The saved session comes back even when launched to open
         // something, which then opens on top of it (as the Swift app
         // does): otherwise the next quit would save over it.
-        let saved = session::saved(cx);
+        let saved = workbench::session::saved(cx);
         // A snapshot opens its own session file, or the default window.
         #[cfg(debug_assertions)]
         let saved = match debug_snapshot::is_active() {
@@ -452,9 +351,10 @@ fn main() {
                         front = opened;
                     }
                 }
-                let target = front.or_else(|| session::workbenches(cx).first().map(|w| w.1));
+                let target =
+                    front.or_else(|| workbench::session::workbenches(cx).first().map(|w| w.1));
                 if let Some(workbench) = target.and_then(|handle| {
-                    session::workbenches(cx)
+                    workbench::session::workbenches(cx)
                         .into_iter()
                         .find(|(_, h)| *h == handle)
                         .map(|(w, _)| w)
@@ -478,9 +378,9 @@ fn main() {
                 // No session: the files that were open last time
                 // (`open_files`, as the Swift app reopens them).
                 let reopen: Vec<String> = if launch.open.is_empty()
-                    && settings_store::SettingsStore::get(cx).restore_session
+                    && settings::store::SettingsStore::get(cx).restore_session
                 {
-                    settings_store::SettingsStore::get(cx)
+                    settings::store::SettingsStore::get(cx)
                         .open_files
                         .iter()
                         .filter(|p| std::path::Path::new(p).is_file())
@@ -530,13 +430,13 @@ pub fn open_window<V: gpui_kit::Render>(
 
 /// A main window, sized from the settings, or where a restored one was.
 pub fn open_main_window(args: Args, cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
-    let settings = settings_store::SettingsStore::get(cx);
+    let settings = settings::store::SettingsStore::get(cx);
     let (width, height) = (settings.window_width as f32, settings.window_height as f32);
     let saved = args
         .session
         .as_ref()
         .and_then(|s| s.frame.as_deref())
-        .and_then(|frame| session::saved_bounds(frame, cx));
+        .and_then(|frame| workbench::session::saved_bounds(frame, cx));
     #[allow(unused_mut)]
     let mut bounds =
         saved.unwrap_or_else(|| Bounds::centered(None, size(px(width), px(height)), cx));

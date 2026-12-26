@@ -1,0 +1,12 @@
+pub mod branches;
+pub mod git_blame;
+pub mod history_query;
+pub mod ignored;
+pub(crate) mod left_out;
+pub mod log;
+pub(crate) mod plain_index;
+pub(crate) mod raw;
+pub mod reader;
+pub mod repo_cache;
+pub mod snapshot;
+pub mod status;

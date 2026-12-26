@@ -1,0 +1,14 @@
+mod blocks_integration;
+mod child_env_integration;
+mod close_integration;
+mod damage_integration;
+mod exit_integration;
+mod images_integration;
+mod left_behind_integration;
+mod password_input_integration;
+mod replies_integration;
+mod restore_integration;
+mod shell_integration_nonce;
+mod shutdown_integration;
+mod start_integration;
+mod sync_update_integration;

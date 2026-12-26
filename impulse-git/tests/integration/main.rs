@@ -1,0 +1,19 @@
+mod common;
+
+mod change_move;
+mod cli;
+mod core;
+mod fixture_parity;
+mod history;
+mod ignored_files;
+mod log_decorations;
+mod operation_abort;
+mod reader;
+mod remote;
+mod safety_snapshots;
+mod scenarios;
+mod scope_diffs;
+mod search;
+mod stash_undo;
+mod task_landing;
+mod watcher;

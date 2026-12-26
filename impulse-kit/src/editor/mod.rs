@@ -1,0 +1,10 @@
+pub mod bracket_pairs;
+pub mod document_symbols;
+pub mod line_edits;
+pub mod linked_tags;
+pub mod minimap;
+pub mod occurrences;
+pub mod save_command;
+pub mod sticky_scroll;
+pub mod text_file;
+pub mod word_completions;

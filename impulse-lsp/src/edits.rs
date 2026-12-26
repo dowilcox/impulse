@@ -102,8 +102,10 @@ const BLOCK: usize = 256;
 /// How many bytes `a` and `b` start with in common.
 fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let blocks = a
-        .chunks_exact(BLOCK)
-        .zip(b.chunks_exact(BLOCK))
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<BLOCK>().0)
         .take_while(|(a, b)| a == b)
         .count()
         * BLOCK;

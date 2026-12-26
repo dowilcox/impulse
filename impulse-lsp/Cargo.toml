@@ -1,19 +1,24 @@
 [package]
 name = "impulse-lsp"
-version = "1.9.0"
-edition = "2021"
-description = "Impulse's language-server client (the Rust port of ImpulseLSP): no UI, any executor"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Impulse's executor-agnostic language-server client"
+
+[lints]
+workspace = true
 
 [dependencies]
 # The version GPUI Kit's editor providers take, so values pass through.
-lsp-types = { version = "0.97", features = ["proposed"] }
-serde = { workspace = true }
-serde_json = { workspace = true }
-log = { workspace = true }
-futures = "0.3"
-async-channel = "2"
-impulse-kit = { path = "../impulse-kit" }
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+futures.workspace = true
+async-channel.workspace = true
+impulse-kit.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

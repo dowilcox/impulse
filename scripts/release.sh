@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# release.sh — Build, and from main publish, a release of the Rust app.
+# release.sh — Build, and from main publish, a release of Impulse.
 #
 # Usage:
-#   ./scripts/release.sh 0.37.0          # build this platform's release into dist/
-#   ./scripts/release.sh 0.37.0 --push   # macOS, on main: also commit, tag, push
+#   ./scripts/release.sh 1.10.0          # build this platform's release into dist/
+#   ./scripts/release.sh 1.10.0 --push   # macOS, on main: also commit, tag, push
 #                                        # and create the GitHub release
 #
 # Without --push it runs on any branch, on macOS or Linux, and builds
@@ -106,15 +106,8 @@ if [[ "$PUSH" == true ]]; then
     fi
 fi
 
-# VERSION, the lock file and every workspace member's Cargo.toml.
-MEMBERS=()
-while IFS= read -r member; do
-    MEMBERS+=("$member")
-done < <(sed -n '/^members = \[/,/^\]/p' Cargo.toml | sed -n 's/^ *"\([^"]*\)",*$/\1/p')
-VERSION_FILES=(VERSION Cargo.lock)
-for member in "${MEMBERS[@]}"; do
-    VERSION_FILES+=("$member/Cargo.toml")
-done
+# VERSION, the workspace Cargo.toml, and the lock file.
+VERSION_FILES=(VERSION Cargo.toml Cargo.lock)
 
 # ── Clean tree, before anything is written ─────────────────────────────
 
@@ -161,11 +154,13 @@ fi
 echo "Setting version to ${VERSION}..."
 echo "$VERSION" > VERSION
 
-# The first `version = ` line of each crate is its package's (BSD-sed-free).
-for member in "${MEMBERS[@]}"; do
-    toml="$member/Cargo.toml"
-    awk -v ver="$VERSION" '!done && /^version = "/ { sub(/^version = ".*"/, "version = \"" ver "\""); done=1 } 1' "$toml" > "$toml.tmp" && mv "$toml.tmp" "$toml"
-done
+# Update `[workspace.package]` version in root Cargo.toml (BSD-sed-free).
+awk -v ver="$VERSION" '
+    /^\[workspace\.package\]/ { in_pkg=1 }
+    /^\[/ && !/^\[workspace\.package\]/ { in_pkg=0 }
+    in_pkg && !done && /^version = "/ { sub(/^version = ".*"/, "version = \"" ver "\""); done=1 }
+    1
+' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
 # The lock file's entries for the workspace's own crates, nothing else.
 cargo update --workspace --offline --quiet
 

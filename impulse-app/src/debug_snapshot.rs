@@ -38,8 +38,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AsyncApp, Context, Entity, Window};
 use serde_json::{json, Map, Value};
 
+use crate::workbench::workspace::{Kind, Surface};
 use crate::workbench::Workbench;
-use crate::workspace::{Kind, Surface};
 
 /// The snapshot's arguments.
 pub struct Config {
@@ -83,7 +83,7 @@ pub(crate) fn drawing_afresh() -> bool {
 
 fn expand(path: &str) -> String {
     match path.strip_prefix("~/") {
-        Some(rest) => crate::workspace::home()
+        Some(rest) => crate::workbench::workspace::home()
             .join(rest)
             .to_string_lossy()
             .into_owned(),
@@ -138,9 +138,11 @@ pub fn configure() {
 /// The window to open: the session file's, read only.
 pub fn session(cx: &App) -> Option<impulse_kit::session::SessionState> {
     let path = config()?.session.as_ref()?;
-    let home = crate::workspace::home().to_string_lossy().into_owned();
+    let home = crate::workbench::workspace::home()
+        .to_string_lossy()
+        .into_owned();
     let mut state = impulse_kit::session::SessionState::load(path, &home)?;
-    if crate::settings_store::SettingsStore::get(cx).restore_scrollback {
+    if crate::settings::store::SettingsStore::get(cx).restore_scrollback {
         let dir = impulse_kit::session::scrollback_dir(cfg!(debug_assertions));
         for window in &mut state.windows {
             if let Some(workspaces) = window.workspaces.as_mut() {
@@ -175,8 +177,8 @@ struct State {
     results: Map<String, Value>,
     failures: Vec<String>,
     sheet: Option<Sheet>,
-    task_sheet: Option<gpui_kit::WeakEntity<crate::task_sheet::TaskSheet>>,
-    agent_sheet: Option<gpui_kit::WeakEntity<crate::agent_integration::AgentIntegration>>,
+    task_sheet: Option<gpui_kit::WeakEntity<crate::tasks::sheet::TaskSheet>>,
+    agent_sheet: Option<gpui_kit::WeakEntity<crate::agents::integration::AgentIntegration>>,
     /// The action running now (for the log).
     current: String,
     /// Pause between actions (seconds); defaults to 0.6 when unset.
@@ -362,13 +364,13 @@ pub(crate) fn note_sheet(texts: Vec<String>, buttons: Vec<(&str, Press)>) {
     with_state(|s| s.sheet = Some(Sheet { texts, buttons }));
 }
 
-pub(crate) fn note_task_sheet(sheet: &Entity<crate::task_sheet::TaskSheet>) {
+pub(crate) fn note_task_sheet(sheet: &Entity<crate::tasks::sheet::TaskSheet>) {
     if is_active() {
         with_state(|s| s.task_sheet = Some(sheet.downgrade()));
     }
 }
 
-pub(crate) fn note_agent_sheet(sheet: &Entity<crate::agent_integration::AgentIntegration>) {
+pub(crate) fn note_agent_sheet(sheet: &Entity<crate::agents::integration::AgentIntegration>) {
     if is_active() {
         with_state(|s| s.agent_sheet = Some(sheet.downgrade()));
     }
@@ -423,7 +425,11 @@ fn time_frames(spec: &str, cx: &mut gpui_kit::AsyncApp) {
             .unwrap_or(20)
             .max(1),
     };
-    let window = cx.update(|cx| crate::session::workbenches(cx).into_iter().next());
+    let window = cx.update(|cx| {
+        crate::workbench::session::workbenches(cx)
+            .into_iter()
+            .next()
+    });
     let Some((workbench, handle)) = window else {
         return fail(format!("frames={spec}: no window"));
     };
@@ -602,7 +608,10 @@ fn report(label: &str, value: Value) {
 /// Scroll by `points` over the middle of the first window.
 fn wheel(points: f32, cx: &mut App) {
     use gpui_kit::{point, px, PlatformInput, ScrollDelta, ScrollWheelEvent};
-    let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() else {
+    let Some((_, handle)) = crate::workbench::session::workbenches(cx)
+        .into_iter()
+        .next()
+    else {
         return;
     };
     let _ = handle.update(cx, |_, window, cx| {
@@ -621,7 +630,9 @@ fn with_workbench<R>(
     cx: &mut App,
     f: impl FnOnce(&mut Workbench, &mut Window, &mut Context<Workbench>) -> R,
 ) -> Option<R> {
-    let (workbench, handle) = crate::session::workbenches(cx).into_iter().next()?;
+    let (workbench, handle) = crate::workbench::session::workbenches(cx)
+        .into_iter()
+        .next()?;
     handle
         .update(cx, |_, window, cx| {
             workbench.update(cx, |workbench, cx| f(workbench, window, cx))
@@ -1021,7 +1032,10 @@ fn perform_now(action: &str, cx: &mut App) {
         let Some((x, y)) = point else {
             return unknown();
         };
-        if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
+        if let Some((_, handle)) = crate::workbench::session::workbenches(cx)
+            .into_iter()
+            .next()
+        {
             let _ = handle.update(cx, |_, window, cx| click(window, x, y, cx));
         }
         return;
@@ -1038,16 +1052,19 @@ fn perform_now(action: &str, cx: &mut App) {
         let Some(preview) = preview.flatten() else {
             return fail(format!("preview-do={label}: no preview is open"));
         };
-        if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
+        if let Some((_, handle)) = crate::workbench::session::workbenches(cx)
+            .into_iter()
+            .next()
+        {
             let _ = handle.update(cx, |_, window, cx| {
                 for command in script.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if let Err(error) =
-                        crate::markdown_view::debug_preview(&preview, command, window, cx)
+                        crate::editor::markdown_view::debug_preview(&preview, command, window, cx)
                     {
                         fail(error);
                     }
                 }
-                let shown = crate::markdown_view::debug_shown(&preview, window, cx);
+                let shown = crate::editor::markdown_view::debug_shown(&preview, window, cx);
                 report(label, shown);
             });
         }
@@ -1201,7 +1218,7 @@ fn perform_now(action: &str, cx: &mut App) {
                     .flatten()
                     .collect();
                 workbench.apply_workspace_edit(
-                    crate::workspace_edits::PendingEdit {
+                    crate::editor::workspace_edits::PendingEdit {
                         edit: impulse_lsp::workspace_edit::WorkspaceEdit {
                             operations,
                             versions: Default::default(),
@@ -1250,7 +1267,7 @@ fn perform_now(action: &str, cx: &mut App) {
                 } else {
                     None
                 };
-                crate::component_gallery::show(light, options.contains("contrast"), cx);
+                crate::ui::component_gallery::show(light, options.contains("contrast"), cx);
             }
             ("history-all", None) => {
                 // Every History open shows all branches.
@@ -1570,7 +1587,7 @@ fn perform_now(action: &str, cx: &mut App) {
             }
             ("theme", Some(theme)) => {
                 let theme = theme.to_string();
-                crate::settings_store::SettingsStore::update(cx, |s| s.color_scheme = theme)
+                crate::settings::store::SettingsStore::update(cx, |s| s.color_scheme = theme)
             }
             ("setting-on", Some(key)) => set_setting(key, Value::Bool(true), cx),
             ("setting", Some(spec)) => {
@@ -1579,7 +1596,9 @@ fn perform_now(action: &str, cx: &mut App) {
             }
             ("trust-on", None) => {
                 workbench.trust.set_enabled(true);
-                crate::settings_store::SettingsStore::update(cx, |s| s.ask_to_trust_folders = true);
+                crate::settings::store::SettingsStore::update(cx, |s| {
+                    s.ask_to_trust_folders = true
+                });
                 cx.notify();
             }
             ("trust-project-settings", None) => {
@@ -1599,8 +1618,8 @@ fn perform_now(action: &str, cx: &mut App) {
             ("agents-menu", None) => workbench.toggle_agents_menu(window, cx),
             ("activity-pin", Some(to)) => {
                 let pin = match to {
-                    "tab" => crate::agent_activity::Pin::Tab,
-                    _ => crate::agent_activity::Pin::Split,
+                    "tab" => crate::agents::activity::Pin::Tab,
+                    _ => crate::agents::activity::Pin::Split,
                 };
                 workbench.pin_agent_activity(pin, window, cx);
             }
@@ -1620,18 +1639,18 @@ fn perform_now(action: &str, cx: &mut App) {
                 let items = workbench.pending_inbox_items(cx);
                 let found = items.into_iter().find(|item| match (filter, item) {
                     (None, _) => true,
-                    (Some(q), crate::agent_requests::InboxPendingItem::Request(r)) => {
+                    (Some(q), crate::agents::requests::InboxPendingItem::Request(r)) => {
                         r.title.contains(q) || r.kind.as_str().contains(q)
                     }
-                    (Some(q), crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                    (Some(q), crate::agents::requests::InboxPendingItem::FinishReady(f)) => {
                         f.info.task_name.contains(q) || q == "finish_ready"
                     }
                 });
                 match found {
-                    Some(crate::agent_requests::InboxPendingItem::Request(r)) => {
+                    Some(crate::agents::requests::InboxPendingItem::Request(r)) => {
                         workbench.review_agent_request(r.id, window, cx);
                     }
-                    Some(crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                    Some(crate::agents::requests::InboxPendingItem::FinishReady(f)) => {
                         workbench.reveal_finish_tab(&f.view, window, cx);
                     }
                     None => fail(format!(
@@ -1643,15 +1662,15 @@ fn perform_now(action: &str, cx: &mut App) {
                 let items = workbench.pending_inbox_items(cx);
                 let found = items.into_iter().find(|item| match (filter, item) {
                     (None, _) => true,
-                    (Some(q), crate::agent_requests::InboxPendingItem::Request(r)) => {
+                    (Some(q), crate::agents::requests::InboxPendingItem::Request(r)) => {
                         r.title.contains(q) || r.kind.as_str().contains(q)
                     }
-                    (Some(q), crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                    (Some(q), crate::agents::requests::InboxPendingItem::FinishReady(f)) => {
                         f.info.task_name.contains(q) || q == "finish_ready"
                     }
                 });
                 match found {
-                    Some(crate::agent_requests::InboxPendingItem::Request(r)) => {
+                    Some(crate::agents::requests::InboxPendingItem::Request(r)) => {
                         if !workbench.approve_agent_request(r.id, window, cx) {
                             fail(format!(
                                 "request-approve: request “{}” has no 1-click approve action",
@@ -1659,7 +1678,7 @@ fn perform_now(action: &str, cx: &mut App) {
                             ));
                         }
                     }
-                    Some(crate::agent_requests::InboxPendingItem::FinishReady(f)) => {
+                    Some(crate::agents::requests::InboxPendingItem::FinishReady(f)) => {
                         if f.info.one_click_label.is_some() {
                             workbench.start_finish_in_background(f.view, window, cx);
                         } else {
@@ -1699,9 +1718,9 @@ fn perform_now(action: &str, cx: &mut App) {
                 let agent = parts.next().unwrap_or_default().to_string();
                 let project = parts.next() == Some("project");
                 let part = if part == "mcp" {
-                    crate::agent_integration::Part::Mcp
+                    crate::agents::integration::Part::Mcp
                 } else {
-                    crate::agent_integration::Part::Hooks
+                    crate::agents::integration::Part::Hooks
                 };
                 with_state(|s| s.agent_sheet = None);
                 workbench.present_agent_integration(part, window, cx);
@@ -1763,7 +1782,7 @@ fn perform_now(action: &str, cx: &mut App) {
             }
             ("save-session", None) => {
                 return Some(Rc::new(|_: &mut Window, cx: &mut App| {
-                    crate::session::save(cx)
+                    crate::workbench::session::save(cx)
                 }));
             }
             ("dump", Some(name)) => dump(name, workbench, window, cx),
@@ -1833,7 +1852,10 @@ fn perform_now(action: &str, cx: &mut App) {
 }
 
 fn with_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
-    if let Some((_, handle)) = crate::session::workbenches(cx).into_iter().next() {
+    if let Some((_, handle)) = crate::workbench::session::workbenches(cx)
+        .into_iter()
+        .next()
+    {
         let _ = handle.update(cx, |_, window, cx| f(window, cx));
     }
 }
@@ -1872,7 +1894,7 @@ fn click(window: &mut Window, x: f32, y: f32, cx: &mut App) {
 /// save no settings unless they persist).
 fn set_setting(key: &str, value: Value, cx: &mut App) {
     let mut changed = false;
-    crate::settings_store::SettingsStore::update(cx, |s| {
+    crate::settings::store::SettingsStore::update(cx, |s| {
         let current = s.get(key);
         // Numbers and booleans from text, as the setting's type wants.
         let value = match (&current, &value) {
@@ -1977,7 +1999,7 @@ fn holds(condition: &str, cx: &mut App) -> bool {
             "pending-request" | "pending-requests" => {
                 workbench.pending_inbox_items(cx).len() >= count
             }
-            "no-pending-requests" => workbench.pending_inbox_items(cx).len() == 0,
+            "no-pending-requests" => workbench.pending_inbox_items(cx).is_empty(),
             "activity" => workbench
                 .debug_activity()
                 .is_some_and(|v| argument.is_empty() || v.read(cx).debug_says(argument, cx)),
@@ -2127,7 +2149,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
         .pending_inbox_items(cx)
         .into_iter()
         .map(|item| match item {
-            crate::agent_requests::InboxPendingItem::Request(req) => json!({
+            crate::agents::requests::InboxPendingItem::Request(req) => json!({
                 "id": req.id,
                 "kind": req.kind.as_str(),
                 "title": req.title,
@@ -2138,7 +2160,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
                 "reviewLabel": req.review_label,
                 "declineLabel": req.decline_label,
             }),
-            crate::agent_requests::InboxPendingItem::FinishReady(finish) => json!({
+            crate::agents::requests::InboxPendingItem::FinishReady(finish) => json!({
                 "kind": "finish_ready",
                 "task": finish.info.task_name,
                 "repository": finish.info.repository,
@@ -2151,7 +2173,7 @@ fn dump(name: &str, workbench: &mut Workbench, window: &mut Window, cx: &mut Con
             }),
         })
         .collect();
-    let settings = crate::settings_store::SettingsStore::get(cx);
+    let settings = crate::settings::store::SettingsStore::get(cx);
     let state = json!({
         "workspaces": workspaces,
         "trustEnabled": workbench.trust.is_enabled(),
@@ -2424,7 +2446,7 @@ fn keep_drawing(cx: &mut App) {
         };
         cx.update(|cx| {
             #[cfg(feature = "snapshot")]
-            let main_id = crate::session::workbenches(cx)
+            let main_id = crate::workbench::session::workbenches(cx)
                 .into_iter()
                 .next()
                 .map(|(_, h)| h.window_id());
@@ -2519,7 +2541,7 @@ fn capture(cx: &mut App) {
     let mut written = Vec::new();
     let mut frames = String::new();
     let mut notes = String::new();
-    let main: Vec<_> = crate::session::workbenches(cx)
+    let main: Vec<_> = crate::workbench::session::workbenches(cx)
         .iter()
         .map(|(_, handle)| handle.window_id())
         .collect();
@@ -2595,7 +2617,7 @@ fn next_image(handle: gpui_kit::AnyWindowHandle, cx: &mut App) -> Option<image::
 #[cfg(all(target_os = "macos", feature = "snapshot"))]
 async fn hold_still(cx: &mut AsyncApp) {
     let images = |cx: &mut App| -> Vec<_> {
-        let mut windows = crate::session::workbenches(cx);
+        let mut windows = crate::workbench::session::workbenches(cx);
         windows.retain(|(_, handle)| {
             let dialog = handle.update(cx, |_, window, cx| window.has_active_dialog(cx));
             dialog.unwrap_or(false)
@@ -2629,7 +2651,7 @@ fn check_kept(cx: &mut App) {
     let Some(config) = config() else {
         return;
     };
-    for (workbench, handle) in crate::session::workbenches(cx) {
+    for (workbench, handle) in crate::workbench::session::workbenches(cx) {
         // Settled first: what the last frames asked for is drawn.
         draw_frame(handle, cx);
         let kept = next_image(handle, cx);

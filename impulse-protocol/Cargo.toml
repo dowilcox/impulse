@@ -1,14 +1,19 @@
 [package]
 name = "impulse-protocol"
-version = "1.9.0"
-edition = "2021"
-description = "Impulse's control socket, `impulse mcp` and the agents' tool answers (the Rust port of ImpulseProtocol)"
-license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Impulse's control socket protocol, MCP server, and agent tool responses"
+
+[lints]
+workspace = true
 
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-base64 = "0.22"
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

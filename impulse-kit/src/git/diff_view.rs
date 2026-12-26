@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(diff.buffer_rows[5], Some(9));
         assert_eq!(diff.buffer_rows[9], None);
         // A revealed run stays.
-        let shown = hide_unchanged(inline(&new, &hunks), &[2..3]);
+        let shown = hide_unchanged(inline(&new, &hunks), std::slice::from_ref(&(2..3)));
         assert_eq!(shown.hidden.len(), 1);
         assert_eq!(shown.hidden[0].buffer_rows, 13..21);
     }
