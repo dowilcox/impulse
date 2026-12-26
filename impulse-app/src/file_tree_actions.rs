@@ -522,27 +522,6 @@ pub(crate) fn can_drop_path_on_dir(source: &Path, target_dir: &Path) -> bool {
     !target_dir.starts_with(source) && source.parent() != Some(target_dir)
 }
 
-/// What follows the pointer while a row is dragged: its name.
-pub(crate) struct DragPreview(pub String);
-
-impl gpui_kit::Render for DragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
-        use gpui_kit::component::ActiveTheme as _;
-        use gpui_kit::{div, prelude::*, px};
-        let theme = cx.theme();
-        div()
-            .px(px(8.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .bg(theme.popover)
-            .border_1()
-            .border_color(theme.border)
-            .text_size(px(12.))
-            .text_color(theme.popover_foreground)
-            .child(self.0.clone())
-    }
-}
-
 /// Lifted file-tree row preview: shows the row's Material icon and name
 /// styled with `ChromePalette`.
 pub(crate) struct TreeDragPreview {
