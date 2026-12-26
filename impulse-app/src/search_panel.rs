@@ -59,6 +59,18 @@ fn tabular_figures() -> gpui_kit::FontFeatures {
         .clone()
 }
 
+fn header_scope_badge(all_workspaces: bool, workspace_label: &str, scope_count: usize) -> String {
+    if all_workspaces {
+        if scope_count == 1 {
+            "1 workspace".to_string()
+        } else {
+            format!("{scope_count} workspaces")
+        }
+    } else {
+        workspace_label.to_string()
+    }
+}
+
 /// A workspace root registered for multi-workspace search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceRoot {
@@ -398,7 +410,10 @@ impl SearchPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. *.rs, src/**"));
         let exclude_globs =
             cx.new(|cx| InputState::new(window, cx).placeholder("e.g. tests/**, *.lock"));
+        let list_focus = cx.focus_handle();
         let subscriptions = vec![
+            cx.on_focus(&list_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&list_focus, window, |_, _, cx| cx.notify()),
             cx.subscribe(&query, |panel, _, event: &InputEvent, cx| match event {
                 InputEvent::Change => panel.schedule(Duration::from_millis(250), cx),
                 InputEvent::PressEnter { .. } => panel.schedule(Duration::ZERO, cx),
@@ -453,7 +468,7 @@ impl SearchPanel {
             visible_files: 0,
             visible_matches: 0,
             selected: None,
-            list_focus: cx.focus_handle(),
+            list_focus,
             searching: false,
             searched: String::new(),
             searched_options: ReplaceOptions::default(),
@@ -750,6 +765,19 @@ impl SearchPanel {
         self.dismissed_matches.insert((path, line, col));
         self.rebuild_rows();
         cx.notify();
+    }
+
+    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.case_sensitive = false;
+        self.whole_word = false;
+        self.regex = false;
+        self.include_globs
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.exclude_globs
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.dismissed_files.clear();
+        self.dismissed_matches.clear();
+        self.schedule(Duration::ZERO, cx);
     }
 
     /// Search again after `delay` (typing coalesces).
@@ -1109,12 +1137,18 @@ impl SearchPanel {
         &self,
         index: usize,
         replacement: Option<&str>,
+        list_focused: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let p = &self.palette;
         let secondary = p.text_secondary;
         let tertiary = p.text_tertiary;
         let is_selected = self.selected == Some(index);
+        let row_bg = if is_selected {
+            Some(if list_focused { p.selection } else { p.raised })
+        } else {
+            None
+        };
         let row = self.rows.get(index)?;
         let group = SharedString::from(format!("search-row-{index}"));
         match row {
@@ -1128,9 +1162,12 @@ impl SearchPanel {
             } => {
                 let toggle_path = path.clone();
                 let dismiss_path = path.clone();
+                let file_tip = path.clone();
                 let el = div().w_full().h(px(ROW_HEIGHT)).px(px(4.)).child(
                     div()
                         .id(("search-file", index))
+                        .role(Role::ListItem)
+                        .aria_selected(is_selected)
                         .group(group.clone())
                         .w_full()
                         .h_full()
@@ -1140,7 +1177,8 @@ impl SearchPanel {
                         .px(px(6.))
                         .rounded(px(metrics::RADIUS_SMALL))
                         .cursor_pointer()
-                        .when(is_selected, |d| d.bg(hsla(p.raised)))
+                        .tooltip(tooltip(file_tip))
+                        .when_some(row_bg, |d, bg| d.bg(hsla(bg)))
                         .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                         .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.selected = Some(index);
@@ -1172,6 +1210,10 @@ impl SearchPanel {
                             d.child(
                                 div()
                                     .flex_none()
+                                    .max_w(px(90.))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .px(px(4.))
                                     .rounded(px(metrics::RADIUS_SMALL))
                                     .bg(hsla(p.raised))
@@ -1246,9 +1288,17 @@ impl SearchPanel {
                     column_start.unwrap_or(0),
                 );
                 let can_dismiss = line_number.is_some() && column_start.is_some();
+                let match_tip = match line {
+                    Some(l) if !line_content.is_empty() => format!("Line {l}: {line_content}"),
+                    Some(l) => format!("{path}:{l}"),
+                    None if !line_content.is_empty() => line_content.clone(),
+                    None => path.clone(),
+                };
                 let el = div().w_full().h(px(ROW_HEIGHT)).px(px(4.)).child(
                     div()
                         .id(("search-match", index))
+                        .role(Role::ListItem)
+                        .aria_selected(is_selected)
                         .group(group.clone())
                         .w_full()
                         .h_full()
@@ -1259,7 +1309,8 @@ impl SearchPanel {
                         .pr(px(6.))
                         .rounded(px(metrics::RADIUS_SMALL))
                         .cursor_pointer()
-                        .when(is_selected, |d| d.bg(hsla(p.raised)))
+                        .tooltip(tooltip(match_tip))
+                        .when_some(row_bg, |d, bg| d.bg(hsla(bg)))
                         .when(!is_selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                         .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.selected = Some(index);
@@ -1306,9 +1357,13 @@ impl SearchPanel {
                             d.child(
                                 div()
                                     .id(("dismiss-match", index))
+                                    .role(Role::Button)
+                                    .aria_label("Dismiss match")
                                     .flex_none()
                                     .p(px(2.))
                                     .rounded(px(3.))
+                                    .cursor_pointer()
+                                    .tooltip(tooltip("Dismiss match"))
                                     .invisible()
                                     .group_hover(group, |s| s.visible())
                                     .hover(|s| s.bg(hsla(p.hover)))
@@ -1361,6 +1416,18 @@ impl Render for SearchPanel {
             .contains_focused(window, cx);
         let workspace_label = self.active_workspace_label();
         let all_ws = self.all_workspaces;
+        let scope_count = self
+            .scope_roots
+            .len()
+            .max(usize::from(!self.root.is_empty()));
+        let header_badge = header_scope_badge(all_ws, &workspace_label, scope_count);
+        let list_focused = self.list_focus.is_focused(window);
+        let has_filters = has_globs
+            || self.case_sensitive
+            || self.whole_word
+            || self.regex
+            || !self.dismissed_files.is_empty()
+            || !self.dismissed_matches.is_empty();
         let toggle_pill = |id: &'static str, help: &'static str, on: bool| {
             div()
                 .id(id)
@@ -1409,9 +1476,9 @@ impl Render for SearchPanel {
         } else {
             None
         };
-        let mut list = div().into_any_element();
+        let mut list = div().flex_1().min_h_0().into_any_element();
         if self.regex_error.is_some() {
-            list = div().into_any_element();
+            list = div().flex_1().min_h_0().into_any_element();
         } else if empty {
             list = div()
                 .flex_1()
@@ -1456,12 +1523,68 @@ impl Render for SearchPanel {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .justify_center()
+                .flex_col()
                 .items_center()
-                .p(px(16.))
-                .text_size(px(12.))
-                .text_color(hsla(secondary))
-                .child("No results")
+                .justify_center()
+                .gap(px(8.))
+                .px(px(16.))
+                .child(icon("search", 20., tertiary))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(secondary))
+                        .child("No results"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id("search-empty-clear")
+                                .role(Role::Button)
+                                .aria_label("Clear search")
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.raised))
+                                .border_1()
+                                .border_color(hsla(p.hairline))
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.query.update(cx, |q, cx| q.set_value("", window, cx));
+                                    panel.schedule(Duration::ZERO, cx);
+                                }))
+                                .child("Clear search"),
+                        )
+                        .when(has_filters, |d| {
+                            d.child(
+                                div()
+                                    .id("search-empty-clear-filters")
+                                    .role(Role::Button)
+                                    .aria_label("Clear filters")
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .bg(hsla(p.raised))
+                                    .border_1()
+                                    .border_color(hsla(p.hairline))
+                                    .text_size(px(11.))
+                                    .text_color(hsla(p.text))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hsla(p.hover)))
+                                    .on_click(cx.listener(|panel, _, window, cx| {
+                                        panel.clear_filters(window, cx);
+                                    }))
+                                    .child("Clear filters"),
+                            )
+                        }),
+                )
                 .into_any_element();
         } else if !self.rows.is_empty() {
             // Only the rows on screen are built.
@@ -1482,7 +1605,9 @@ impl Render for SearchPanel {
                                 .replace_visible
                                 .then(|| panel.replacement.read(cx).value().to_string());
                             range
-                                .filter_map(|index| panel.row(index, replacement.as_deref(), cx))
+                                .filter_map(|index| {
+                                    panel.row(index, replacement.as_deref(), list_focused, cx)
+                                })
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -1504,14 +1629,14 @@ impl Render for SearchPanel {
             .flex_col()
             .flex_1()
             .min_h_0()
-            // 1. Workspace-Scoped Search Header (36px, 1px bottom hairline)
+            // 1. Workspace-Scoped Search Header (DRAWER_HEADER_HEIGHT, 1px bottom hairline)
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(36.))
+                    .h(px(metrics::DRAWER_HEADER_HEIGHT))
                     .px(px(10.))
                     .border_b_1()
                     .border_color(hsla(p.hairline))
@@ -1525,20 +1650,21 @@ impl Render for SearchPanel {
                     )
                     .child(
                         div()
+                            .max_w(px(100.))
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .px(px(6.))
+                            .px(px(5.))
                             .py(px(1.))
                             .rounded(px(metrics::RADIUS_SMALL))
                             .bg(hsla(p.raised))
                             .border_1()
                             .border_color(hsla(p.hairline))
                             .font_family("JetBrains Mono")
-                            .text_size(px(12.))
+                            .text_size(px(10.5))
                             .text_color(hsla(secondary))
-                            .child(workspace_label),
+                            .child(header_badge),
                     )
                     .child(div().flex_1().min_w(px(4.)))
                     .child(
@@ -1710,6 +1836,8 @@ impl Render for SearchPanel {
                                 .child(
                                     div()
                                         .id("replace-all")
+                                        .role(Role::Button)
+                                        .aria_label("Replace All")
                                         .flex_none()
                                         .px(px(7.))
                                         .py(px(3.))
@@ -1724,10 +1852,23 @@ impl Render for SearchPanel {
                                         } else {
                                             tertiary
                                         }))
-                                        .when(can_replace, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                                        .on_click(
-                                            cx.listener(|panel, _, _, cx| panel.replace_all(cx)),
-                                        )
+                                        .tooltip(tooltip(if can_replace {
+                                            "Replace all matches across shown files"
+                                        } else if self.searching {
+                                            "Waiting for search to finish"
+                                        } else if self.regex_error.is_some() {
+                                            "Fix the regular expression error first"
+                                        } else {
+                                            "No matches to replace"
+                                        }))
+                                        .when(!can_replace, |d| d.opacity(0.45))
+                                        .when(can_replace, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(hsla(p.hover)))
+                                                .on_click(cx.listener(|panel, _, _, cx| {
+                                                    panel.replace_all(cx)
+                                                }))
+                                        })
                                         .child("Replace All"),
                                 ),
                         )
@@ -1924,7 +2065,7 @@ impl Render for SearchPanel {
                     ),
             )
             // 3. Grouped Results List
-            .when(!empty, |d| d.child(list))
+            .child(list)
     }
 }
 
@@ -1942,6 +2083,13 @@ mod tests {
             column_end: Some(col + 4),
             match_type: "content".to_string(),
         }
+    }
+
+    #[test]
+    fn header_scope_badge_switches_between_workspace_name_and_count() {
+        assert_eq!(header_scope_badge(false, "impulse", 3), "impulse");
+        assert_eq!(header_scope_badge(true, "impulse", 3), "3 workspaces");
+        assert_eq!(header_scope_badge(true, "impulse", 1), "1 workspace");
     }
 
     #[test]

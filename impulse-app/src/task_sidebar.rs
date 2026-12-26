@@ -451,6 +451,54 @@ impl Workbench {
         )
     }
 
+    /// Collapse/expand chevron button for a workspace accordion card.
+    /// When `force_expand` is active (e.g. search filter or sidebar tabs mode),
+    /// renders dimmed with no click handler and an explanatory tooltip.
+    fn ws_toggle_button(
+        &self,
+        id: u64,
+        collapsed: bool,
+        force_expand: bool,
+        toggle_key: String,
+        force_reason: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .id(("ws-toggle", id))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(16.))
+            .rounded(px(3.))
+            .when(force_expand, |d| {
+                d.opacity(0.35).tooltip(tooltip(force_reason))
+            })
+            .when(!force_expand, |d| {
+                let label = if collapsed { "Expand" } else { "Collapse" };
+                d.role(gpui_kit::Role::Button)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .tooltip(tooltip(label))
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        cx.stop_propagation();
+                        w.toggle_repository(&toggle_key, cx);
+                    }))
+            })
+            .child(icon(
+                if collapsed {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                },
+                12.,
+                p.text_tertiary,
+            ))
+            .into_any_element()
+    }
+
     /// Render a single nested agent row inside an expanded workspace card.
     fn drawer_agent_row(
         &self,
@@ -461,8 +509,13 @@ impl Workbench {
         let p = &self.palette;
         let terminal = agent.terminal.clone();
         let eid = terminal.entity_id().as_u64();
+        let is_focused = self
+            .focused_surface()
+            .and_then(Surface::terminal)
+            .is_some_and(|t| t.entity_id() == terminal.entity_id());
         if agent.needs_you {
             let answer_terminal = terminal.clone();
+            let needs_tip = format!("{} · waits for answer\n{}", agent.agent_name, agent.summary);
             return div()
                 .id(("ws-agent-needs", eid))
                 .flex()
@@ -471,11 +524,18 @@ impl Workbench {
                 .px(px(8.))
                 .py(px(6.))
                 .rounded(px(metrics::RADIUS - 1.))
-                .bg(hsla(p.panel))
                 .border_1()
-                .border_color(hsla(p.hairline))
-                .hover(|s| s.border_color(hsla(p.hairline_strong)))
+                .when(is_focused, |d| {
+                    d.bg(hsla(p.selection))
+                        .border_color(hsla(p.accent.opacity(0.60)))
+                })
+                .when(!is_focused, |d| {
+                    d.bg(hsla(p.panel))
+                        .border_color(hsla(p.hairline))
+                        .hover(|s| s.border_color(hsla(p.hairline_strong)))
+                })
                 .cursor_pointer()
+                .tooltip(tooltip(needs_tip))
                 .on_click(cx.listener(move |w, _, window, cx| {
                     w.reveal_terminal(&terminal, window, cx);
                 }))
@@ -576,6 +636,8 @@ impl Workbench {
             } else {
                 format!("{} · working", agent.agent_name)
             };
+            let elapsed = format_elapsed_compact(agent.elapsed_secs);
+            let work_tip = format!("{sub_meta} ({elapsed})\n{}", agent.summary);
             return div()
                 .id(("ws-agent-work", eid))
                 .flex()
@@ -584,8 +646,10 @@ impl Workbench {
                 .px(px(6.))
                 .py(px(5.))
                 .rounded(px(metrics::RADIUS_SMALL))
-                .hover(|s| s.bg(hsla(p.hover)))
+                .when(is_focused, |d| d.bg(hsla(p.selection)))
+                .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
                 .cursor_pointer()
+                .tooltip(tooltip(work_tip))
                 .on_click(cx.listener(move |w, _, window, cx| {
                     w.reveal_terminal(&terminal, window, cx);
                 }))
@@ -613,7 +677,7 @@ impl Workbench {
                                 .font_family("JetBrains Mono")
                                 .text_size(px(10.5))
                                 .text_color(hsla(p.text_tertiary))
-                                .child(format_elapsed_compact(agent.elapsed_secs)),
+                                .child(elapsed),
                         ),
                 )
                 .child(
@@ -640,10 +704,6 @@ impl Workbench {
 
         // Idle agent: compact single-line row (avoiding noisy raw terminal
         // titles like `~/Code/impulse: agy - agy` above `Antigravity · idle`).
-        let is_focused = self
-            .focused_surface()
-            .and_then(Surface::terminal)
-            .is_some_and(|t| t.entity_id() == terminal.entity_id());
         if agent.state == AgentState::Idle {
             return div()
                 .id(("ws-agent-idle", eid))
@@ -822,9 +882,11 @@ impl Workbench {
         if let Some(waiting) = agents.iter().find(|a| a.needs_you) {
             let mut card = div()
                 .id(("ws-child-task", id))
+                .relative()
+                .overflow_hidden()
                 .rounded(px(metrics::RADIUS - 1.))
                 .when(dragging_self, |d| d.opacity(0.35))
-                .when(selected, |d| d.border_l_2().border_color(hsla(p.accent)))
+                .when(selected, |d| d.bg(hsla(p.selection)))
                 .on_drag(
                     DraggedWorkspace {
                         id,
@@ -862,6 +924,17 @@ impl Workbench {
                 .child(self.drawer_agent_row(waiting, chips, cx));
             if let Some(badge) = port_badge {
                 card = card.child(div().px(px(8.)).pb(px(4.)).child(badge));
+            }
+            if selected {
+                card = card.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(hsla(p.accent)),
+                );
             }
             return card
                 .right_click_menu(self.workspace_menu(index, cx))
@@ -954,14 +1027,7 @@ impl Workbench {
                                     FontWeight::NORMAL
                                 })
                                 .text_color(hsla(p.text))
-                                .child(
-                                    workspace
-                                        .task
-                                        .summary
-                                        .clone()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or_else(|| workspace.name()),
-                                ),
+                                .child(workspace.name()),
                         )
                         .children(port_badge)
                         .child(
@@ -1010,11 +1076,11 @@ impl Workbench {
                 .into_any_element();
         }
 
-        // Finished / Idle worktree task row with `check` icon, diff delta, and inline `Finish` button.
-        let can_finish = workspace.task.is_task && !workspace.task.merged;
-        let is_done = workspace.task.merged
+        // Finished / Idle worktree task row with `check`/`git-branch` icon, diff delta, and inline `Finish` button.
+        let has_work = workspace.task.merged
             || agents.iter().any(|a| a.state == AgentState::Done)
             || repo.as_ref().is_some_and(|r| r.changed > 0);
+        let can_finish = workspace.task.is_task && !workspace.task.merged && has_work;
         let label = workspace.name();
         div()
             .id(("ws-child-task", id))
@@ -1070,9 +1136,9 @@ impl Workbench {
                     .gap(px(6.))
                     .min_w_0()
                     .child(icon(
-                        "check",
+                        if has_work { "check" } else { "git-branch" },
                         12.,
-                        if is_done { p.success } else { p.text_tertiary },
+                        if has_work { p.success } else { p.text_tertiary },
                     ))
                     .child(
                         div()
@@ -1165,9 +1231,13 @@ impl Workbench {
 
         let dragging_id = dragging_workspace_id(cx);
         let workbench_weak = cx.entity().downgrade();
+        let drop_color = hsla(p.selection);
+        let drop_accent = hsla(p.accent);
+        let groups = self.workspace_groups();
+        let last_group_idx = groups.len().saturating_sub(1);
 
         let mut cards: Vec<AnyElement> = Vec::new();
-        for (group_idx, (_, group)) in self.workspace_groups().into_iter().enumerate() {
+        for (group_idx, (_, group)) in groups.into_iter().enumerate() {
             let primary_idx = group[0];
             let child_tasks: Vec<(usize, usize)> =
                 group.iter().copied().enumerate().skip(1).collect();
@@ -1243,14 +1313,16 @@ impl Workbench {
 
             let group_key = tasks::group_key(primary_ws);
             let group_active = group.contains(&self.active);
-            let force_expand = !query.trim().is_empty()
-                || needs_you_only
-                || (self.tabs_in_sidebar(cx) && group_active);
+            let filter_active = !query.trim().is_empty() || needs_you_only;
+            let force_expand = filter_active || (self.tabs_in_sidebar(cx) && group_active);
+            let force_reason = if filter_active {
+                "Expanded while filter is active"
+            } else {
+                "Expanded while showing active workspace tabs"
+            };
             let collapsed = !force_expand && self.repository_collapsed(&group_key);
             let id = primary_ws.id;
             let dragging_self = dragging_id == Some(id);
-            let drop_color = hsla(p.selection);
-            let drop_accent = hsla(p.accent);
             let tab_filter_query = if primary_matches { "" } else { query.as_str() };
             let repo = crate::repository_state::RepositoryStore::summary(&primary_ws.root, cx);
 
@@ -1331,22 +1403,7 @@ impl Workbench {
                             w.drop_workspace(dragged.id, id, cx);
                         }))
                         .tooltip(tooltip(self.workspace_help(primary_idx)))
-                        .child(
-                            div()
-                                .id(("ws-toggle", id))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(16.))
-                                .rounded(px(3.))
-                                .hover(|s| s.bg(hsla(p.hover)))
-                                .on_click(cx.listener(move |w, _, _, cx| {
-                                    cx.stop_propagation();
-                                    w.toggle_repository(&toggle_key, cx);
-                                }))
-                                .child(icon("chevron-right", 12., p.text_tertiary)),
-                        )
+                        .child(self.ws_toggle_button(id, true, false, toggle_key, force_reason, cx))
                         .child(icon(
                             "square-terminal",
                             13.,
@@ -1490,22 +1547,14 @@ impl Workbench {
                                 },
                             )
                             .tooltip(tooltip(self.workspace_help(primary_idx)))
-                            .child(
-                                div()
-                                    .id(("ws-toggle", id))
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(16.))
-                                    .rounded(px(3.))
-                                    .hover(|s| s.bg(hsla(p.hover)))
-                                    .on_click(cx.listener(move |w, _, _, cx| {
-                                        cx.stop_propagation();
-                                        w.toggle_repository(&toggle_key, cx);
-                                    }))
-                                    .child(icon("chevron-down", 12., p.text_tertiary)),
-                            )
+                            .child(self.ws_toggle_button(
+                                id,
+                                false,
+                                force_expand,
+                                toggle_key,
+                                force_reason,
+                                cx,
+                            ))
                             .child(icon(
                                 "square-terminal",
                                 13.,
@@ -1640,22 +1689,7 @@ impl Workbench {
                         w.drop_workspace(dragged.id, id, cx);
                     }))
                     .tooltip(tooltip(self.workspace_help(primary_idx)))
-                    .child(
-                        div()
-                            .id(("ws-toggle", id))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(px(16.))
-                            .rounded(px(3.))
-                            .hover(|s| s.bg(hsla(p.hover)))
-                            .on_click(cx.listener(move |w, _, _, cx| {
-                                cx.stop_propagation();
-                                w.toggle_repository(&toggle_key, cx);
-                            }))
-                            .child(icon("chevron-right", 12., p.text_tertiary)),
-                    )
+                    .child(self.ws_toggle_button(id, true, false, toggle_key, force_reason, cx))
                     .child(icon(
                         if repo.is_some() {
                             "folder-git-2"
@@ -1787,22 +1821,14 @@ impl Workbench {
                         .items_center()
                         .gap(px(5.))
                         .min_w_0()
-                        .child(
-                            div()
-                                .id(("ws-toggle", id))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .size(px(16.))
-                                .rounded(px(3.))
-                                .hover(|s| s.bg(hsla(p.hover)))
-                                .on_click(cx.listener(move |w, _, _, cx| {
-                                    cx.stop_propagation();
-                                    w.toggle_repository(&toggle_key, cx);
-                                }))
-                                .child(icon("chevron-down", 12., p.text_tertiary)),
-                        )
+                        .child(self.ws_toggle_button(
+                            id,
+                            false,
+                            force_expand,
+                            toggle_key,
+                            force_reason,
+                            cx,
+                        ))
                         .child(icon(
                             if repo.is_some() {
                                 "folder-git-2"
@@ -2011,13 +2037,34 @@ impl Workbench {
                     .pb(px(6.))
                     .border_b_1()
                     .border_color(hsla(p.hairline))
-                    .child(drawer_filter_input(
-                        "workspaces-filter-clear",
-                        &self.workspaces_filter,
-                        p,
-                        window,
-                        cx,
-                    ))
+                    .child(
+                        div()
+                            .capture_key_down(cx.listener(
+                                |w, event: &gpui_kit::KeyDownEvent, window, cx| {
+                                    if !event.keystroke.modifiers.modified()
+                                        && event.keystroke.key == "escape"
+                                    {
+                                        let has_text =
+                                            !w.workspaces_filter.read(cx).value().is_empty();
+                                        if has_text {
+                                            w.workspaces_filter
+                                                .update(cx, |state, cx| state.clean(window, cx));
+                                        } else {
+                                            w.focus_active(window, cx);
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(drawer_filter_input(
+                                "workspaces-filter-clear",
+                                &self.workspaces_filter,
+                                p,
+                                window,
+                                cx,
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -2052,6 +2099,7 @@ impl Workbench {
                                         .px(px(7.))
                                         .rounded_full()
                                         .bg(hsla(p.attention))
+                                        .hover(|s| s.bg(hsla(p.attention.opacity(0.88))))
                                         .when(needs_you_only, |d| {
                                             d.border_1().border_color(hsla(p.text))
                                         })
@@ -2097,14 +2145,82 @@ impl Workbench {
                                 w.drop_workspace_at_end(dragged.id, cx);
                             }))
                             .children(cards)
-                            .when(empty, |d| {
+                            .when(!empty, |d| {
                                 d.child(
                                     div()
+                                        .id("workspaces-drop-tail")
+                                        .flex_1()
+                                        .min_h(px(24.))
+                                        .w_full()
+                                        .rounded(px(metrics::RADIUS_SMALL))
+                                        .drag_over::<DraggedWorkspace>(
+                                            move |style, dragged, _, _| {
+                                                if dragged.group_index == last_group_idx {
+                                                    return style;
+                                                }
+                                                style
+                                                    .border_t_2()
+                                                    .border_color(drop_accent)
+                                                    .bg(drop_color)
+                                            },
+                                        )
+                                        .on_drop(cx.listener(
+                                            |w, dragged: &DraggedWorkspace, _, cx| {
+                                                cx.stop_propagation();
+                                                w.drop_workspace_at_end(dragged.id, cx);
+                                            },
+                                        )),
+                                )
+                            })
+                            .when(empty, |d| {
+                                let has_filter =
+                                    !query.trim().is_empty() || self.workspaces_needs_you_only;
+                                d.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(8.))
+                                        .px(px(16.))
                                         .py(px(16.))
-                                        .px(px(8.))
-                                        .text_size(px(11.5))
-                                        .text_color(hsla(p.text_tertiary))
-                                        .child("No matching workspaces or tasks"),
+                                        .child(icon("search", 20., p.text_tertiary))
+                                        .child(
+                                            div()
+                                                .text_center()
+                                                .text_size(px(12.))
+                                                .text_color(hsla(p.text_secondary))
+                                                .child("No matching workspaces or tasks"),
+                                        )
+                                        .when(has_filter, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("workspaces-clear-filter")
+                                                    .role(gpui_kit::Role::Button)
+                                                    .aria_label("Clear Filter")
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded(px(metrics::RADIUS_SMALL))
+                                                    .bg(hsla(p.raised))
+                                                    .border_1()
+                                                    .border_color(hsla(p.hairline))
+                                                    .text_size(px(11.))
+                                                    .text_color(hsla(p.text))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(hsla(p.hover)))
+                                                    .on_click(cx.listener(|w, _, window, cx| {
+                                                        w.workspaces_filter
+                                                            .update(cx, |state, cx| {
+                                                                state.clean(window, cx)
+                                                            });
+                                                        w.workspaces_needs_you_only = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Clear Filter"),
+                                            )
+                                        }),
                                 )
                             }),
                     )
@@ -2132,10 +2248,13 @@ impl Workbench {
         let drop_accent = hsla(p.accent);
         let dragging_id = dragging_workspace_id(cx);
         let workbench_weak = cx.entity().downgrade();
-        for (group_idx, (_, group)) in self.workspace_groups().into_iter().enumerate() {
+        let groups = self.workspace_groups();
+        let last_group_idx = groups.len().saturating_sub(1);
+        for (group_idx, (_, group)) in groups.into_iter().enumerate() {
             for (in_group_idx, idx) in group.into_iter().enumerate() {
                 let ws = &self.workspaces[idx];
                 let id = ws.id;
+                let is_child_task = in_group_idx > 0;
                 let dragging_self = dragging_id == Some(id);
                 let drag_wb = workbench_weak.clone();
                 let ws_name = ws.name();
@@ -2148,10 +2267,14 @@ impl Workbench {
                 let working = ws_counts.working;
                 let finished = ws_counts.finished;
                 let port_badge = self.workspace_port_badge(("activity-ws-port", id), ws);
-                let ws_icon = match (ws.kind, repo.is_some()) {
-                    (Kind::Scratch, _) => "square-terminal",
-                    (Kind::Folder, true) => "folder-git-2",
-                    (Kind::Folder, false) => "folder",
+                let ws_icon = if is_child_task {
+                    "git-branch"
+                } else {
+                    match (ws.kind, repo.is_some()) {
+                        (Kind::Scratch, _) => "square-terminal",
+                        (Kind::Folder, true) => "folder-git-2",
+                        (Kind::Folder, false) => "folder",
+                    }
                 };
 
                 let status_row = if waiting > 0 || working > 0 || finished > 0 {
@@ -2210,10 +2333,13 @@ impl Workbench {
                         .id(("activity-ws", id))
                         .role(gpui_kit::Role::ListItem)
                         .aria_label(ws_name.clone())
+                        .relative()
+                        .overflow_hidden()
                         .flex()
                         .flex_none()
                         .flex_col()
                         .gap(px(4.))
+                        .when(is_child_task, |d| d.ml(px(12.)))
                         .px(px(9.))
                         .py(px(7.))
                         .rounded(px(metrics::RADIUS))
@@ -2226,9 +2352,21 @@ impl Workbench {
                         .when(!card_selected, |d| {
                             d.bg(hsla(p.chrome.opacity(0.60)))
                                 .border_color(hsla(p.hairline))
+                                .hover(|s| s.bg(hsla(p.hover)))
                         })
-                        .hover(|s| s.bg(hsla(p.hover)))
+                        .when(card_selected, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(2.))
+                                    .bg(hsla(p.accent)),
+                            )
+                        })
                         .cursor_pointer()
+                        .tooltip(tooltip(self.workspace_help(idx)))
                         .on_click(cx.listener(move |w, _, window, cx| {
                             if w.activity_shown().1 {
                                 for view in w.activity_views() {
@@ -2366,8 +2504,8 @@ impl Workbench {
                     .when(!(activity_open && active_filter.is_none()), |d| {
                         d.bg(hsla(p.chrome.opacity(0.60)))
                             .border_color(hsla(p.hairline))
+                            .hover(|s| s.bg(hsla(p.hover)))
                     })
-                    .hover(|s| s.bg(hsla(p.hover)))
                     .cursor_pointer()
                     .when(activity_open && active_filter.is_none(), |d| {
                         d.child(
@@ -2479,7 +2617,27 @@ impl Workbench {
                             .on_drop(cx.listener(|w, dragged: &DraggedWorkspace, _, cx| {
                                 w.drop_workspace_at_end(dragged.id, cx);
                             }))
-                            .children(ws_cards),
+                            .children(ws_cards)
+                            .child(
+                                div()
+                                    .id("activity-workspaces-drop-tail")
+                                    .flex_1()
+                                    .min_h(px(24.))
+                                    .w_full()
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                                        if dragged.group_index == last_group_idx {
+                                            return style;
+                                        }
+                                        style.border_t_2().border_color(drop_accent).bg(drop_color)
+                                    })
+                                    .on_drop(cx.listener(
+                                        |w, dragged: &DraggedWorkspace, _, cx| {
+                                            cx.stop_propagation();
+                                            w.drop_workspace_at_end(dragged.id, cx);
+                                        },
+                                    )),
+                            ),
                     )
                     .vertical_scrollbar(&self.workspaces_scroll),
             )
@@ -3260,12 +3418,7 @@ impl Workbench {
                 is_child: true,
                 is_activity: false,
                 icon_name,
-                name: ws
-                    .task
-                    .summary
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| ws.name()),
+                name: ws.name(),
                 inline_subtitle: None,
                 second_line: (!ws.branch.is_empty()).then(|| ws.branch.clone()),
                 port_label,
