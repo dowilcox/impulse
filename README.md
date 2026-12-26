@@ -20,7 +20,7 @@
 ---
 
 <p align="center">
-  <img src="assets/screenshot-mac.png" width="800" alt="Impulse with two workspaces in the sidebar, a terminal of command blocks, and the editor beside it">
+  <img src="docs/images/getting-started-window-tour.png" width="800" alt="Impulse with workspaces in the sidebar, a terminal of command blocks, and the editor beside it">
 </p>
 
 Impulse is a terminal IDE: a fast terminal with Warp-style command blocks, a code editor with language servers, deep git integration, and first-class support for the coding agents you run in your terminals. It's built for developers who live in the terminal but want editing, review and project awareness next to it.
@@ -68,8 +68,8 @@ The app is written in Rust on [GPUI](https://www.gpui.rs/), drawn on the GPU (Me
 
 <table>
   <tr>
-    <td width="50%"><img src="assets/screenshot-review.png" alt="Review: a file list beside a unified diff with a comment on a line"></td>
-    <td width="50%"><img src="assets/screenshot-history.png" alt="History: a commit graph across branches with the selected commit's diff below"></td>
+    <td width="50%"><img src="docs/images/review-overview.png" alt="Review: a file list beside a unified diff with a comment on a line"></td>
+    <td width="50%"><img src="docs/images/history-overview.png" alt="History: a commit graph across branches with the selected commit's diff below"></td>
   </tr>
   <tr>
     <td align="center">Review, with a comment for the agent</td>
@@ -104,7 +104,7 @@ Linux needs glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 or newer, or
 
 ## Building from Source
 
-Requires [Rust](https://rustup.rs/) (stable). On macOS, Xcode (GPUI compiles its Metal shaders with it); `rsvg-convert` draws the app icon and `create-dmg` makes the disk image (`brew install librsvg create-dmg`). On Linux, a C toolchain, `pkg-config` and the xcb, xkbcommon and zlib headers (on Debian and Ubuntu: `build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev zlib1g-dev`).
+Requires [Rust](https://rustup.rs/) (stable). On macOS, Xcode (GPUI compiles its Metal shaders with it); `rsvg-convert` draws the app icon and `create-dmg` makes the disk image (`brew install librsvg create-dmg`). On Linux, a C toolchain, `cmake`, `clang`, `pkg-config`, and the xcb, xkbcommon, fontconfig, freetype, Wayland, Vulkan, and zlib headers (on Debian and Ubuntu: `build-essential pkg-config cmake clang libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev zlib1g-dev libfontconfig-dev libfreetype-dev libwayland-dev libvulkan-dev`).
 
 ```bash
 git clone https://github.com/dowilcox/impulse.git
@@ -148,8 +148,8 @@ Much of the logic is checked against golden fixtures generated from an earlier i
 ## Releasing
 
 ```bash
-./scripts/release.sh 0.37.0          # build this platform's release into dist/ (any branch)
-./scripts/release.sh 0.37.0 --push   # macOS, on main: also commit, tag, push, create the release
+./scripts/release.sh 1.10.0          # build this platform's release into dist/ (any branch)
+./scripts/release.sh 1.10.0 --push   # macOS, on main: also commit, tag, push, create the release
 ```
 
 The top-level `VERSION` file is the single source of truth; the script keeps every crate's version equal to it. Without `--push` it builds exactly what a release would ship and leaves the tree as it was. With `--push` it commits the bump, tags, pushes and creates the GitHub release with the disk image; publishing it starts `.github/workflows/release-linux.yml`, which attaches the Linux packages for x86_64 and arm64.

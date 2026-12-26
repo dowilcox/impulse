@@ -1,6 +1,6 @@
 ---
 name: "Impulse"
-version: "1.0.0"
+version: "1.9.0"
 colors:
   # Primary theme: Nord (Impulse default dark theme — exact ChromePalette OKLCH derivation)
   chrome: "#1d232e"
@@ -261,7 +261,7 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
   - Pane / breadcrumb header: `28px` height (`p.panel` subtle tint + `1px` bottom hairline + clickable `• App :PORT ↗` launcher pill + split icon).
   - Status bar: `24px` height, `1px` top hairline.
 - **Left dock:** Far-left `40px` **Activity Rail** (`chrome` surface) + resizable `272px` default **Dedicated Drawer** (`panel` surface).
-  - Rail modes: **Workspaces & Agent Tasks** (`layers`), **Files** (`folder-tree`), **Git Changes** (`git-branch` + count badge), **Search** (`search`), **Agent Activity** (`bot` + `attention` waiting badge), and bottom **Settings** (`settings`).
+  - Rail modes: **Workspaces & Agent Tasks** (`layers`), **Files** (`folder-tree`), **Git Changes** (`git-branch` + count badge), **Git History** (`history`), **Search** (`search`), **Agent Activity** (`bot` + `attention` waiting badge), and bottom **Settings** (`settings`).
   - Files & Search drawers anchor a compact **Agent & App Context Footer** (`• :3000 by agent · N tasks` + clickable `N waiting` pill) at the bottom.
 - **Icons:** Lucide outline icons (`1.5px` stroke visual weight) at `12px` (`ICON_SMALL`), `14px` (`ICON` default), and `16px` (`ICON_LARGE`). File tree uses crisp `14px` Material file-type icons.
 - **Truncation priority:** Workspace and branch names gracefully truncate (`fea...che`) before sibling action pills, diff badges, or agent counters ever wrap or disappear.
@@ -320,7 +320,7 @@ Restrained, crisp corner geometry throughout:
   - Command Palette trigger pill (`Search or run a command` + right-aligned `⇧⌘P` keycap, subtle `raised`/`panel` fill with `1px hairline` border).
   - Git diff summary button (file diff icon + changed file count + `+41` in `success` + `-9` in `danger`).
 
-### 2. Left Sidebar Dock (`260px`)
+### 2. Left Sidebar Dock (`40px` Activity Rail + `272px` Drawer)
 - Sits on `panel` with `1px` right `hairline`.
 - **Workspaces section (top):**
   - Parent repository header row (`git-branch` icon + repo name).
@@ -387,7 +387,7 @@ Restrained, crisp corner geometry throughout:
 ## Do's and Don'ts
 
 ### Do
-- **Do** keep the `40px` titlebar, `260px` sidebar, and `24px` status bar proportions consistent across every full-window screen so new features feel native to Impulse.
+- **Do** keep the `40px` titlebar, `40px` Activity Rail + `272px` default drawer, and `24px` status bar proportions consistent across every full-window screen so new features feel native to Impulse.
 - **Do** use `1px solid hairline` dividers and subtle surface steps (`chrome` → `panel` → `content`) to organize dense information cleanly.
 - **Do** preserve WCAG AA contrast (`>= 4.5:1`) for all primary text, semantic badges, and buttons in both dark (`Nord` / `Harbor Dark`) and light (`Harbor`) themes.
 - **Do** use `Inter` (`12–13px`) for UI chrome and `JetBrains Mono` (`12–14px`) for code, commands, paths, branches, ports, diffs, and setting keys.
