@@ -17,8 +17,8 @@ use gpui_kit::component::input::Position;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
     canvas, deferred, div, prelude::*, px, relative, size, svg, AnyElement, App, Bounds,
-    ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, EntityId, FontFeatures, FontWeight,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Window,
+    ClipboardItem, Context, DragMoveEvent, Entity, EntityId, FontFeatures, FontWeight, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Window,
 };
 use impulse_kit::chrome::metrics;
 use impulse_kit::layout_tree::{
@@ -47,6 +47,32 @@ pub(crate) const PANE_HEADER_HEIGHT: f32 = metrics::PANE_HEADER_HEIGHT;
 const DROP_EDGE_FRACTION: f64 = 0.28;
 /// Max sibling directory entries shown in a breadcrumb folder menu.
 const MAX_BREADCRUMB_ENTRIES: usize = 60;
+/// Max trailing directory segments shown individually in editor breadcrumbs
+/// before collapsing leading ancestors into a clickable `…` segment.
+const MAX_VISIBLE_BREADCRUMB_DIRS: usize = 2;
+/// Width/height of the invisible resize grip straddling a 1px divider.
+const DIVIDER_GRIP: f32 = GAP + 6.0;
+
+thread_local! {
+    static DRAGGING_PANE: std::cell::Cell<Option<(u64, PaneId)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Currently dragged pane `(tab_id, pane_id)`, automatically cleared once no
+/// GPUI drag is active.
+fn dragging_pane_id(cx: &App) -> Option<(u64, PaneId)> {
+    if cx.has_active_drag() {
+        DRAGGING_PANE.with(std::cell::Cell::get)
+    } else {
+        DRAGGING_PANE.with(|c| c.set(None));
+        None
+    }
+}
+
+/// Clear and return the tracked dragged pane, if any.
+fn take_dragging_pane() -> Option<(u64, PaneId)> {
+    DRAGGING_PANE.with(|c| c.replace(None))
+}
 
 /// Where each split of each tab was drawn, for turning a drag into a ratio.
 pub type SplitBounds = Rc<RefCell<HashMap<(u64, Vec<usize>), Bounds<Pixels>>>>;
@@ -61,6 +87,197 @@ pub(crate) struct DraggedPane {
     pub tab_id: u64,
     pub pane_id: PaneId,
     pub title: String,
+}
+
+enum PanePreviewIcon {
+    Agent(impulse_kit::agents::state_machine::AgentState),
+    FileImage(String),
+    Glyph {
+        name: &'static str,
+        color: impulse_kit::chrome::Rgba,
+    },
+}
+
+/// Floating card preview shown while dragging a pane header, mirroring the
+/// actual pane header (icon, title/path, status) rather than a generic pill.
+struct PaneDragPreview {
+    palette: Option<impulse_kit::chrome::ChromePalette>,
+    icon: PanePreviewIcon,
+    primary: String,
+    subtitle: Option<String>,
+    subtitle_is_terminal_cwd: bool,
+    mono_family: Option<SharedString>,
+    dirty: bool,
+    agent_badge: Option<(String, bool)>,
+}
+
+impl PaneDragPreview {
+    fn fallback(title: String) -> Self {
+        Self {
+            palette: None,
+            icon: PanePreviewIcon::Glyph {
+                name: "file",
+                color: impulse_kit::chrome::Rgba::new(0.7, 0.7, 0.7, 1.0),
+            },
+            primary: title,
+            subtitle: None,
+            subtitle_is_terminal_cwd: false,
+            mono_family: None,
+            dirty: false,
+            agent_badge: None,
+        }
+    }
+}
+
+fn spawn_pane_drag_preview(
+    workbench: &gpui_kit::WeakEntity<Workbench>,
+    dragged: &DraggedPane,
+    cx: &mut App,
+) -> Entity<PaneDragPreview> {
+    DRAGGING_PANE.with(|c| c.set(Some((dragged.tab_id, dragged.pane_id))));
+    let preview = workbench
+        .update(cx, |w, cx| {
+            cx.notify();
+            w.build_pane_drag_preview(dragged, cx)
+        })
+        .unwrap_or_else(|_| PaneDragPreview::fallback(dragged.title.clone()));
+    cx.new(|_| preview)
+}
+
+impl gpui_kit::Render for PaneDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        let Some(p) = self.palette.as_ref() else {
+            use gpui_kit::component::ActiveTheme as _;
+            let theme = cx.theme();
+            return div()
+                .px(px(10.))
+                .h(px(PANE_HEADER_HEIGHT + 2.))
+                .flex()
+                .items_center()
+                .rounded(px(metrics::RADIUS))
+                .bg(theme.popover)
+                .border_1()
+                .border_color(theme.accent)
+                .shadow_lg()
+                .opacity(0.94)
+                .text_size(px(12.))
+                .text_color(theme.popover_foreground)
+                .child(self.primary.clone())
+                .into_any_element();
+        };
+
+        let leading_icon: AnyElement = match &self.icon {
+            PanePreviewIcon::Agent(state) => crate::agent_views::agent_glyph(*state, 12., p),
+            PanePreviewIcon::FileImage(path) => gpui_kit::img(path.clone())
+                .size(px(13.))
+                .flex_none()
+                .into_any_element(),
+            PanePreviewIcon::Glyph { name, color } => icon(name, 12., *color).into_any_element(),
+        };
+
+        let mono = self.mono_family.clone();
+
+        div()
+            .min_w(px(180.))
+            .max_w(px(340.))
+            .h(px(PANE_HEADER_HEIGHT + 2.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(metrics::RADIUS))
+            .overflow_hidden()
+            .bg(hsla(p.overlay))
+            .border_1()
+            .border_color(hsla(p.accent.opacity(0.65)))
+            .shadow_lg()
+            .opacity(0.94)
+            .font_family(crate::workbench::UI_FONT)
+            .text_size(px(12.))
+            .text_color(hsla(p.text))
+            .child(drag_grip(p))
+            .child(leading_icon)
+            .child(
+                div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .max_w(px(180.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(p.text))
+                    .child(self.primary.clone()),
+            )
+            .when_some(self.subtitle.clone(), |d, sub| {
+                if self.subtitle_is_terminal_cwd {
+                    let mono = mono.clone().unwrap_or_else(|| "JetBrains Mono".into());
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child("/"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .font_family(mono)
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(sub),
+                    )
+                } else {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .text_size(px(11.5))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(sub),
+                    )
+                }
+            })
+            .when(self.dirty, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(px(5.))
+                        .rounded_full()
+                        .bg(hsla(p.accent)),
+                )
+            })
+            .when_some(self.agent_badge.clone(), |d, (label, attention)| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .h(px(18.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .bg(hsla(p.raised))
+                        .whitespace_nowrap()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(if attention {
+                            p.attention
+                        } else {
+                            p.text_secondary
+                        }))
+                        .child(label),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 /// A tab with terminals not sized to their panes yet.
@@ -124,6 +341,53 @@ fn should_show_pane_header(
         "never" => false,
         "always" => true,
         _ => pane_count > 1 || (is_terminal && has_ports),
+    }
+}
+
+/// Whether dragging a pane header should be advertised and enabled. Single-pane
+/// tabs cannot rearrange splits or extract into another tab, so dragging is
+/// only enabled when the header is shown on a genuinely split tab.
+fn should_enable_pane_drag(show_pane_header: bool, is_split: bool) -> bool {
+    show_pane_header && is_split
+}
+
+/// Action label shown on the centered hint badge of a pane drop-zone overlay.
+fn drop_zone_label(zone: PaneDropZone) -> &'static str {
+    match zone {
+        PaneDropZone::Center => "Swap",
+        PaneDropZone::Edge(PaneDirection::Left) => "Split Left",
+        PaneDropZone::Edge(PaneDirection::Right) => "Split Right",
+        PaneDropZone::Edge(PaneDirection::Up) => "Split Top",
+        PaneDropZone::Edge(PaneDirection::Down) => "Split Bottom",
+    }
+}
+
+/// Partition breadcrumb `path_segments` into `(collapsed_dirs, visible_dirs, file)`
+/// so deep directory trees collapse leading ancestors into a single `…` menu
+/// while preserving the trailing parent directories and filename.
+#[allow(clippy::type_complexity)]
+fn split_breadcrumb_segments(
+    segments: Vec<(String, PathBuf, bool)>,
+) -> (
+    Vec<(String, PathBuf)>,
+    Vec<(String, PathBuf)>,
+    Option<(String, PathBuf)>,
+) {
+    let mut dirs = Vec::new();
+    let mut file = None;
+    for (label, path, is_dir) in segments {
+        if is_dir {
+            dirs.push((label, path));
+        } else {
+            file = Some((label, path));
+        }
+    }
+    if dirs.len() > MAX_VISIBLE_BREADCRUMB_DIRS {
+        let split_at = dirs.len() - MAX_VISIBLE_BREADCRUMB_DIRS;
+        let visible = dirs.split_off(split_at);
+        (dirs, visible, file)
+    } else {
+        (Vec::new(), dirs, file)
     }
 }
 
@@ -518,12 +782,32 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let horizontal = axis == SplitAxis::Horizontal;
+        let dragging = self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.tab == tab && d.index == index && d.axis == axis && d.path == path);
+        let group_name: SharedString = format!("divider-{tab}-{path:?}-{index}").into();
+        let bar_offset = DIVIDER_GRIP / 2. - 1.;
+        let accent = hsla(self.palette.accent.opacity(0.8));
         let drag = DividerDrag {
             tab,
-            path: path.clone(),
+            path,
             index,
             axis,
         };
+        let accent_bar = div()
+            .absolute()
+            .when(horizontal, |d| {
+                d.top_0().bottom_0().left(px(bar_offset)).w(px(2.))
+            })
+            .when(!horizontal, |d| {
+                d.left_0().right_0().top(px(bar_offset)).h(px(2.))
+            })
+            .bg(accent)
+            .when(!dragging, |d| {
+                d.invisible()
+                    .group_hover(group_name.clone(), |s| s.visible())
+            });
         div()
             .flex_none()
             .relative()
@@ -537,22 +821,21 @@ impl Workbench {
                 // hide.
                 deferred(
                     div()
-                        .id(gpui_kit::ElementId::Name(
-                            format!("divider-{tab}-{path:?}-{index}").into(),
-                        ))
+                        .id(gpui_kit::ElementId::Name(group_name.clone()))
+                        .group(group_name)
                         .absolute()
                         .when(horizontal, |d| {
                             d.top_0()
                                 .bottom_0()
                                 .left(px(-3.))
-                                .w(px(GAP + 6.))
+                                .w(px(DIVIDER_GRIP))
                                 .cursor_col_resize()
                         })
                         .when(!horizontal, |d| {
                             d.left_0()
                                 .right_0()
                                 .top(px(-3.))
-                                .h(px(GAP + 6.))
+                                .h(px(DIVIDER_GRIP))
                                 .cursor_row_resize()
                         })
                         .on_mouse_down(
@@ -563,9 +846,11 @@ impl Workbench {
                                     workbench.even_out(drag.tab, &drag.path, cx);
                                 } else {
                                     workbench.drag = Some(drag.clone());
+                                    cx.notify();
                                 }
                             }),
-                        ),
+                        )
+                        .child(accent_bar),
                 )
                 .with_priority(1),
             )
@@ -640,6 +925,7 @@ impl Workbench {
             // and the scrollbar beside them.
             Surface::AgentActivity(a) => a.clone().into_any_element(),
         };
+        let dragging_self = dragging_pane_id(cx) == Some((tab_id, id));
         let drop_overlay = self
             .pane_drop
             .filter(|(t, target, _)| *t == tab_id && *target == id && cx.has_active_drag())
@@ -654,6 +940,7 @@ impl Workbench {
             .size_full()
             .overflow_hidden()
             .bg(hsla(p.content))
+            .when(dragging_self, |d| d.opacity(0.45))
             .on_any_mouse_down(cx.listener(move |workbench, _, _, cx| {
                 workbench.note_pane_focus(tab_id, id, cx);
             }))
@@ -700,12 +987,34 @@ impl Workbench {
         let p = &self.palette;
         let fill = hsla(p.accent.opacity(0.20));
         let border = hsla(p.accent.opacity(0.75));
+        let badge = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(metrics::RADIUS_SMALL))
+            .bg(hsla(p.overlay.opacity(0.95)))
+            .border_1()
+            .border_color(border)
+            .shadow_md()
+            .font_family(crate::workbench::UI_FONT)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(p.text))
+            .whitespace_nowrap()
+            .child(drop_zone_label(zone));
         let mut rect = div()
             .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded(px(4.))
             .bg(fill)
             .border_2()
-            .border_color(border);
+            .border_color(border)
+            .child(badge);
         rect = match zone {
             PaneDropZone::Center => rect.inset(px(4.)),
             PaneDropZone::Edge(PaneDirection::Left) => rect
@@ -728,6 +1037,107 @@ impl Workbench {
                 .h(relative(0.5)),
         };
         div().absolute().inset_0().child(rect).into_any_element()
+    }
+
+    /// Build a live visual snapshot of the pane header being dragged.
+    fn build_pane_drag_preview(&self, dragged: &DraggedPane, cx: &App) -> PaneDragPreview {
+        let ws = self.workspace();
+        let Some(surface) = ws
+            .tabs
+            .iter()
+            .find(|t| t.id == dragged.tab_id)
+            .and_then(|t| t.panes.get(&dragged.pane_id))
+        else {
+            return PaneDragPreview::fallback(dragged.title.clone());
+        };
+        let p = self.palette.clone();
+        let ws_root = &ws.root;
+
+        if let Surface::Terminal(t) = surface {
+            let view = t.read(cx);
+            let cwd = terminal_header_cwd(&view.cwd, ws_root);
+            let mono = crate::fonts::family(&SettingsStore::get(cx).terminal_font_family);
+            let icon = if let Some(state) = view.agent.state() {
+                PanePreviewIcon::Agent(state)
+            } else {
+                PanePreviewIcon::Glyph {
+                    name: if view.takes_grid() {
+                        "square-terminal"
+                    } else {
+                        "terminal"
+                    },
+                    color: p.text_secondary,
+                }
+            };
+            let agent_badge = match (&view.agent.agent, view.agent.state()) {
+                (Some(agent), Some(state)) => Some((
+                    format!(
+                        "{} · {}",
+                        agent.display_name,
+                        crate::agent_views::state_label(state)
+                    ),
+                    view.agent.needs_attention,
+                )),
+                _ => None,
+            };
+            return PaneDragPreview {
+                palette: Some(p),
+                icon,
+                primary: ws.name(),
+                subtitle: (!cwd.is_empty()).then_some(cwd),
+                subtitle_is_terminal_cwd: true,
+                mono_family: Some(mono),
+                dirty: false,
+                agent_badge,
+            };
+        }
+
+        let icon = match surface.file_icon(cx) {
+            Some(path) => PanePreviewIcon::FileImage(path),
+            None => PanePreviewIcon::Glyph {
+                name: surface.icon(),
+                color: p.text_secondary,
+            },
+        };
+        let dirty = surface.is_dirty(cx);
+
+        let (primary, subtitle) = match surface {
+            Surface::Editor(e) => {
+                let ed = e.read(cx);
+                if ed.untitled.is_some() || ed.path.as_os_str().is_empty() {
+                    (ed.title.clone(), None)
+                } else {
+                    let rel = workspace_relative_path(&ed.path, ws_root);
+                    let primary = ed
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| ed.title.clone());
+                    let parent = Path::new(&rel)
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    (primary, parent)
+                }
+            }
+            Surface::Settings(_) => ("Settings".into(), None),
+            Surface::Keybindings(_) => ("Keyboard Shortcuts".into(), None),
+            Surface::Problems(_) => ("Problems".into(), None),
+            Surface::ProjectSetup(_) => ("Project Setup".into(), None),
+            Surface::AgentActivity(_) => ("Agent Activity".into(), None),
+            _ => (surface.name(cx), None),
+        };
+
+        PaneDragPreview {
+            palette: Some(p),
+            icon,
+            primary,
+            subtitle,
+            subtitle_is_terminal_cwd: false,
+            mono_family: None,
+            dirty,
+            agent_badge: None,
+        }
     }
 
     /// Live running-app pill (`• App :PORT ↗`) for the workspace's primary
@@ -886,9 +1296,10 @@ impl Workbench {
         let tab_id = tab.id;
         let ws_root = &self.workspace().root;
         let is_editor_or_terminal = matches!(surface, Surface::Editor(_) | Surface::Terminal(_));
-        let drag_enabled = show_pane_header && show_split_chrome;
+        let show_pane_actions = show_pane_header && show_split_chrome;
+        let drag_enabled = should_enable_pane_drag(show_pane_header, tab.is_split());
         let group_name: Option<SharedString> =
-            drag_enabled.then(|| format!("pane-hdr-{tab_id}-{id}").into());
+            show_pane_actions.then(|| format!("pane-hdr-{tab_id}-{id}").into());
 
         let left = match surface {
             Surface::Editor(editor) if show_breadcrumbs => {
@@ -1015,16 +1426,19 @@ impl Workbench {
             .text_color(hsla(if focused { p.text } else { p.text_secondary }));
 
         if let Some(group_name) = group_name {
+            bar = bar.group(group_name);
+        }
+
+        if drag_enabled {
             let drag_title = surface.name(cx);
-            bar = bar.group(group_name).cursor_grab().on_drag(
+            let workbench = cx.entity().downgrade();
+            bar = bar.cursor_grab().on_drag(
                 DraggedPane {
                     tab_id,
                     pane_id: id,
                     title: drag_title,
                 },
-                |dragged, _, _, cx| {
-                    cx.new(|_| crate::file_tree_actions::DragPreview(dragged.title.clone()))
-                },
+                move |dragged, _, _, cx| spawn_pane_drag_preview(&workbench, dragged, cx),
             );
         }
 
@@ -1093,37 +1507,51 @@ impl Workbench {
                 .items_center()
                 .gap(px(6.))
                 .overflow_hidden()
-                .child(leading_icon)
                 .child(
                     div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla(title_color))
-                        .child(workspace_name),
+                        .flex()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .overflow_hidden()
+                        .child(leading_icon)
+                        .child(
+                            div()
+                                .flex_shrink(1.)
+                                .min_w(px(48.))
+                                .max_w(px(160.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(title_color))
+                                .child(workspace_name),
+                        )
+                        .when(!cwd.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(px(12.))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child("/"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink(1.)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .font_family(mono)
+                                    .text_size(px(12.))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child(cwd),
+                            )
+                        }),
                 )
-                .when(!cwd.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .font_family(mono.clone())
-                            .text_size(px(12.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child("/"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_middle()
-                            .font_family(mono)
-                            .text_size(px(12.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(cwd),
-                    )
-                })
                 .when_some(agent_meta, |d, (agent_name, state_label)| {
                     d.child(
                         div()
@@ -1134,6 +1562,7 @@ impl Workbench {
                             .items_center()
                             .rounded(px(metrics::RADIUS_SMALL))
                             .bg(hsla(p.raised))
+                            .whitespace_nowrap()
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(if attention {
@@ -1321,6 +1750,11 @@ impl Workbench {
         if segments.is_empty() {
             row = row.child(icon("file-code", 12., p.text_secondary)).child(
                 div()
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla(if focused { p.text } else { p.text_secondary }))
@@ -1330,22 +1764,108 @@ impl Workbench {
             return row.into_any_element();
         }
 
-        for (seg_idx, (label, seg_path, is_dir)) in segments.into_iter().enumerate() {
-            if seg_idx > 0 {
-                row = row.child(icon("chevron-right", 10., p.text_tertiary));
+        let (collapsed_dirs, visible_dirs, file_segment) = split_breadcrumb_segments(segments);
+        let has_dirs = !collapsed_dirs.is_empty() || !visible_dirs.is_empty();
+
+        if has_dirs {
+            let mut dir_row = div()
+                .flex()
+                .flex_shrink(4.)
+                .min_w_0()
+                .items_center()
+                .gap(px(2.))
+                .overflow_hidden();
+
+            if !collapsed_dirs.is_empty() {
+                let collapsed_tip = collapsed_dirs
+                    .iter()
+                    .map(|(label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let highlight = path.clone();
+                let wb = workbench.clone();
+                let btn_id: SharedString = format!("bc-collapsed-{tab_id}-{pane_id}").into();
+                let ellipsis_btn = Button::new(btn_id)
+                    .ghost()
+                    .compact()
+                    .xsmall()
+                    .h(px(20.))
+                    .px(px(4.))
+                    .text_size(px(12.))
+                    .text_color(hsla(p.text_tertiary))
+                    .tooltip(collapsed_tip)
+                    .label("\u{2026}");
+                dir_row = dir_row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(ellipsis_btn.dropdown(move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            for (label, dir_path) in &collapsed_dirs {
+                                let sub = directory_menu(
+                                    dir_path,
+                                    Some(&highlight),
+                                    show_hidden,
+                                    wb.clone(),
+                                    1,
+                                );
+                                menu = menu.submenu(format!("{label}/"), sub);
+                            }
+                            menu
+                        })),
+                );
+                if !visible_dirs.is_empty() {
+                    dir_row = dir_row.child(icon("chevron-right", 10., p.text_tertiary));
+                }
             }
-            let menu_dir = if is_dir {
-                seg_path.clone()
-            } else {
-                seg_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| ws_root.to_path_buf())
-            };
+
+            for (dir_idx, (label, seg_path)) in visible_dirs.into_iter().enumerate() {
+                if dir_idx > 0 {
+                    dir_row = dir_row.child(icon("chevron-right", 10., p.text_tertiary));
+                }
+                let highlight = path.clone();
+                let wb = workbench.clone();
+                let btn_id: SharedString = format!("bc-dir-{tab_id}-{pane_id}-{dir_idx}").into();
+                let button = Button::new(btn_id)
+                    .ghost()
+                    .compact()
+                    .xsmall()
+                    .h(px(20.))
+                    .px(px(4.))
+                    .max_w(px(120.))
+                    .text_size(px(12.))
+                    .text_color(hsla(p.text_secondary))
+                    .label(label);
+                dir_row = dir_row.child(
+                    div()
+                        .flex()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(button.dropdown(move |_, _| {
+                            directory_menu(&seg_path, Some(&highlight), show_hidden, wb.clone(), 0)
+                        })),
+                );
+            }
+
+            if file_segment.is_some() {
+                dir_row = dir_row.child(icon("chevron-right", 10., p.text_tertiary));
+            }
+            row = row.child(dir_row);
+        }
+
+        if let Some((label, seg_path)) = file_segment {
+            let menu_dir = seg_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| ws_root.to_path_buf());
             let highlight = path.clone();
             let wb = workbench.clone();
-            let btn_id: SharedString = format!("bc-seg-{tab_id}-{pane_id}-{seg_idx}").into();
-            let is_file = !is_dir;
+            let btn_id: SharedString = format!("bc-file-{tab_id}-{pane_id}").into();
             let mut button = Button::new(btn_id)
                 .ghost()
                 .compact()
@@ -1353,21 +1873,17 @@ impl Workbench {
                 .h(px(20.))
                 .px(px(4.))
                 .text_size(px(12.))
-                .text_color(hsla(if is_file && focused {
-                    p.text
-                } else {
-                    p.text_secondary
-                }))
+                .text_color(hsla(if focused { p.text } else { p.text_secondary }))
                 .label(label);
-            if is_file {
-                if let Some(ref fi) = file_icon {
-                    button = button.icon(gpui_kit::component::Icon::empty().path(fi.clone()));
-                }
+            if let Some(ref fi) = file_icon {
+                button = button.icon(gpui_kit::component::Icon::empty().path(fi.clone()));
             }
             let seg = div()
                 .flex()
-                .flex_none()
+                .flex_shrink(1.)
+                .min_w(px(64.))
                 .items_center()
+                .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(button.dropdown(move |_, _| {
                     directory_menu(&menu_dir, Some(&highlight), show_hidden, wb.clone(), 0)
@@ -1377,82 +1893,97 @@ impl Workbench {
 
         row = status_badges(row);
 
-        for (sym_idx, (name, kind, line, col, depth, container)) in chain.into_iter().enumerate() {
-            row = row.child(icon("chevron-right", 10., p.text_tertiary));
-            let editor_weak = editor.downgrade();
-            let sym_name_for_match = name.clone();
-            let sym_container = container.clone();
-            let btn_id: SharedString = format!("bc-sym-{tab_id}-{pane_id}-{sym_idx}").into();
-            let sym_icon_path = format!("icons/{}.svg", symbol_icon(kind));
-            let sym_button = Button::new(btn_id)
-                .ghost()
-                .compact()
-                .xsmall()
-                .h(px(18.))
-                .px(px(4.))
-                .text_size(px(11.5))
-                .text_color(hsla(if focused { p.text } else { p.text_secondary }))
-                .icon(gpui_kit::component::Icon::empty().path(sym_icon_path))
-                .label(name)
-                .dropdown(move |_, cx| {
-                    let mut menu = MenuSpec::new();
-                    let Some(ed_entity) = editor_weak.upgrade() else {
-                        return menu;
-                    };
-                    let siblings: Vec<(String, usize, usize, bool)> = {
-                        let ed = ed_entity.read(cx);
-                        let target = impulse_kit::document_symbols::OutlineSymbol {
-                            name: sym_name_for_match.clone(),
-                            detail: None,
-                            kind,
-                            line,
-                            column: col,
-                            range_start_line: None,
-                            range_start_column: None,
-                            end_line: None,
-                            end_column: None,
-                            depth,
-                            container: sym_container.clone(),
+        if !chain.is_empty() {
+            let mut sym_row = div()
+                .flex()
+                .flex_shrink(4.)
+                .min_w_0()
+                .items_center()
+                .gap(px(2.))
+                .overflow_hidden();
+            for (sym_idx, (name, kind, line, col, depth, container)) in
+                chain.into_iter().enumerate()
+            {
+                sym_row = sym_row.child(icon("chevron-right", 10., p.text_tertiary));
+                let editor_weak = editor.downgrade();
+                let sym_name_for_match = name.clone();
+                let sym_container = container.clone();
+                let btn_id: SharedString = format!("bc-sym-{tab_id}-{pane_id}-{sym_idx}").into();
+                let sym_icon_path = format!("icons/{}.svg", symbol_icon(kind));
+                let sym_button = Button::new(btn_id)
+                    .ghost()
+                    .compact()
+                    .xsmall()
+                    .h(px(18.))
+                    .px(px(4.))
+                    .max_w(px(140.))
+                    .text_size(px(11.5))
+                    .text_color(hsla(if focused { p.text } else { p.text_secondary }))
+                    .icon(gpui_kit::component::Icon::empty().path(sym_icon_path))
+                    .label(name)
+                    .dropdown(move |_, cx| {
+                        let mut menu = MenuSpec::new();
+                        let Some(ed_entity) = editor_weak.upgrade() else {
+                            return menu;
                         };
-                        impulse_kit::document_symbols::siblings_at(&ed.symbols, &target)
-                            .into_iter()
-                            .map(|s| {
-                                let active = s.name == sym_name_for_match
-                                    && s.line == line
-                                    && s.column == col;
-                                (s.name.clone(), s.line, s.column, active)
-                            })
-                            .collect()
-                    };
-                    if siblings.is_empty() {
-                        return menu.item_enabled("No symbols", false, |_, _| {});
-                    }
-                    for (sib_name, sib_line, sib_col, active) in siblings {
-                        let ed_weak = editor_weak.clone();
-                        menu = menu.item_checked(sib_name, active, move |window, cx| {
-                            let _ = ed_weak.update(cx, |e, cx| {
-                                e.go_to(
-                                    Position::new(
-                                        sib_line.saturating_sub(1) as u32,
-                                        sib_col.saturating_sub(1) as u32,
-                                    ),
-                                    window,
-                                    cx,
-                                );
-                                e.focus(window, cx);
+                        let siblings: Vec<(String, usize, usize, bool)> = {
+                            let ed = ed_entity.read(cx);
+                            let target = impulse_kit::document_symbols::OutlineSymbol {
+                                name: sym_name_for_match.clone(),
+                                detail: None,
+                                kind,
+                                line,
+                                column: col,
+                                range_start_line: None,
+                                range_start_column: None,
+                                end_line: None,
+                                end_column: None,
+                                depth,
+                                container: sym_container.clone(),
+                            };
+                            impulse_kit::document_symbols::siblings_at(&ed.symbols, &target)
+                                .into_iter()
+                                .map(|s| {
+                                    let active = s.name == sym_name_for_match
+                                        && s.line == line
+                                        && s.column == col;
+                                    (s.name.clone(), s.line, s.column, active)
+                                })
+                                .collect()
+                        };
+                        if siblings.is_empty() {
+                            return menu.item_enabled("No symbols", false, |_, _| {});
+                        }
+                        for (sib_name, sib_line, sib_col, active) in siblings {
+                            let ed_weak = editor_weak.clone();
+                            menu = menu.item_checked(sib_name, active, move |window, cx| {
+                                let _ = ed_weak.update(cx, |e, cx| {
+                                    e.go_to(
+                                        Position::new(
+                                            sib_line.saturating_sub(1) as u32,
+                                            sib_col.saturating_sub(1) as u32,
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                    e.focus(window, cx);
+                                });
                             });
-                        });
-                    }
-                    menu
-                });
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(sym_button),
-            );
+                        }
+                        menu
+                    });
+                sym_row = sym_row.child(
+                    div()
+                        .flex()
+                        .flex_shrink(1.)
+                        .min_w_0()
+                        .items_center()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(sym_button),
+                );
+            }
+            row = row.child(sym_row);
         }
 
         row.into_any_element()
@@ -1480,12 +2011,14 @@ impl Workbench {
             |btn_id: (&'static str, u64), glyph: &'static str, tip: &'static str, active: bool| {
                 div()
                     .id(btn_id)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(tip)
                     .flex()
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(18.))
-                    .rounded(px(3.))
+                    .size(px(20.))
+                    .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
                     .when(active, |d| d.bg(hsla(p.raised)))
                     .hover(|s| s.bg(hsla(p.hover)))
@@ -1495,7 +2028,7 @@ impl Workbench {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(icon(
                         glyph,
-                        11.5,
+                        12.,
                         if active { p.accent } else { p.text_secondary },
                     ))
             };
@@ -1621,6 +2154,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let drop = self.pane_drop.take();
+        take_dragging_pane();
         if dragged.tab_id != tab_id || dragged.pane_id == target_pane {
             cx.notify();
             return;
@@ -1661,6 +2195,7 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         self.pane_drop = None;
+        take_dragging_pane();
         let surface = {
             let Some(tab) = self
                 .workspace_mut()
@@ -1702,6 +2237,23 @@ impl Workbench {
                 let id = editor.entity_id();
                 let bounds = self.preview_bounds.clone();
                 let drag_editor = editor.clone();
+                let dragging = self
+                    .preview_drag
+                    .as_ref()
+                    .is_some_and(|e| e.entity_id() == id);
+                let group_name: SharedString = format!("preview-divider-{id:?}").into();
+                let bar_offset = DIVIDER_GRIP / 2. - 1.;
+                let accent_bar = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(bar_offset))
+                    .w(px(2.))
+                    .bg(hsla(self.palette.accent.opacity(0.8)))
+                    .when(!dragging, |d| {
+                        d.invisible()
+                            .group_hover(group_name.clone(), |s| s.visible())
+                    });
                 div()
                     .flex()
                     .relative()
@@ -1735,15 +2287,14 @@ impl Workbench {
                             .child(
                                 deferred(
                                     div()
-                                        .id(gpui_kit::ElementId::Name(
-                                            format!("preview-divider-{id:?}").into(),
-                                        ))
+                                        .id(gpui_kit::ElementId::Name(group_name.clone()))
+                                        .group(group_name)
                                         .absolute()
                                         .top_0()
                                         .bottom_0()
                                         .left(px(-3.))
-                                        .w(px(GAP + 6.))
-                                        .cursor(CursorStyle::ResizeLeftRight)
+                                        .w(px(DIVIDER_GRIP))
+                                        .cursor_col_resize()
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(
@@ -1762,10 +2313,12 @@ impl Workbench {
                                                     } else {
                                                         workbench.preview_drag =
                                                             Some(drag_editor.clone());
+                                                        cx.notify();
                                                     }
                                                 },
                                             ),
-                                        ),
+                                        )
+                                        .child(accent_bar),
                                 )
                                 .with_priority(1),
                             ),
@@ -1814,6 +2367,7 @@ impl Workbench {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.drag = None;
+            cx.notify();
             return;
         }
         let Some(container) = self
@@ -1860,6 +2414,7 @@ impl Workbench {
         };
         if event.pressed_button != Some(MouseButton::Left) {
             self.preview_drag = None;
+            cx.notify();
             return true;
         }
         let Some(container) = self
@@ -1880,11 +2435,17 @@ impl Workbench {
     }
 
     pub(crate) fn end_drag(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.drag = None;
-        self.preview_drag = None;
-        self.pane_drop = None;
-        self.workspaces_drag = None;
-        self.end_sidebar_drag(cx);
+        let had_drag = self.drag.take().is_some();
+        let had_preview = self.preview_drag.take().is_some();
+        let had_drop = self.pane_drop.take().is_some();
+        let had_workspaces = self.workspaces_drag.take().is_some();
+        let had_dragging_pane = take_dragging_pane().is_some();
+        let had_sidebar = self.end_sidebar_drag(cx);
+        if (had_drag || had_preview || had_drop || had_workspaces || had_dragging_pane)
+            && !had_sidebar
+        {
+            cx.notify();
+        }
     }
 
     /// Double-click on a divider: every child of that split the same size.
@@ -2108,6 +2669,84 @@ mod tests {
         assert!(should_show_pane_header("splits", 2, true, false));
         assert!(should_show_pane_header("splits", 2, false, false));
         assert!(!should_show_pane_header("splits", 1, false, true));
+    }
+
+    #[test]
+    fn single_pane_drag_gating_disables_drag_without_split() {
+        // When pane_headers == "always" on a 1-pane tab, header is shown but
+        // dragging stays disabled so no dead drag affordance is advertised.
+        let always_single = should_show_pane_header("always", 1, false, false);
+        assert!(always_single);
+        assert!(!should_enable_pane_drag(always_single, false));
+
+        // Single terminal with active ports also shows header but cannot drag.
+        let ports_single = should_show_pane_header("splits", 1, true, true);
+        assert!(ports_single);
+        assert!(!should_enable_pane_drag(ports_single, false));
+
+        // Hidden header ("never") cannot drag even when split.
+        let never_split = should_show_pane_header("never", 2, true, false);
+        assert!(!never_split);
+        assert!(!should_enable_pane_drag(never_split, true));
+
+        // Split tab with visible header enables dragging.
+        let visible_split = should_show_pane_header("splits", 2, true, false);
+        assert!(should_enable_pane_drag(visible_split, true));
+        assert!(should_enable_pane_drag(true, true));
+    }
+
+    #[test]
+    fn drop_zone_label_matches_each_drop_action() {
+        assert_eq!(drop_zone_label(PaneDropZone::Center), "Swap");
+        assert_eq!(
+            drop_zone_label(PaneDropZone::Edge(PaneDirection::Left)),
+            "Split Left"
+        );
+        assert_eq!(
+            drop_zone_label(PaneDropZone::Edge(PaneDirection::Right)),
+            "Split Right"
+        );
+        assert_eq!(
+            drop_zone_label(PaneDropZone::Edge(PaneDirection::Up)),
+            "Split Top"
+        );
+        assert_eq!(
+            drop_zone_label(PaneDropZone::Edge(PaneDirection::Down)),
+            "Split Bottom"
+        );
+    }
+
+    #[test]
+    fn split_breadcrumb_segments_collapses_deep_leading_directories() {
+        let shallow = path_segments(
+            Path::new("/repo/impulse-app/src/workbench_panes.rs"),
+            Path::new("/repo"),
+        );
+        let (collapsed, visible, file) = split_breadcrumb_segments(shallow);
+        assert!(collapsed.is_empty());
+        assert_eq!(
+            visible.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["impulse-app", "src"]
+        );
+        assert_eq!(
+            file.as_ref().map(|(l, _)| l.as_str()),
+            Some("workbench_panes.rs")
+        );
+
+        let deep = path_segments(Path::new("/repo/a/b/c/d/file.rs"), Path::new("/repo"));
+        let (collapsed, visible, file) = split_breadcrumb_segments(deep);
+        assert_eq!(
+            collapsed
+                .iter()
+                .map(|(l, _)| l.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            visible.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+        assert_eq!(file.as_ref().map(|(l, _)| l.as_str()), Some("file.rs"));
     }
 
     #[test]
