@@ -440,7 +440,12 @@ pub mod metrics {
     pub const ICON: f32 = 14.0;
     pub const ICON_LARGE: f32 = 16.0;
 
-    pub const LEFT_DOCK_DEFAULT_WIDTH: f32 = 260.0;
+    /// Width of the far-left vertical Activity Rail.
+    pub const ACTIVITY_RAIL_WIDTH: f32 = 40.0;
+    /// Height of a dedicated sidebar drawer's top header band.
+    pub const DRAWER_HEADER_HEIGHT: f32 = 36.0;
+    /// Default width of the sidebar drawer beside the Activity Rail.
+    pub const LEFT_DOCK_DEFAULT_WIDTH: f32 = 272.0;
 }
 
 /// How tall a sidebar section that scrolls (the Workspaces list) is drawn.
@@ -475,6 +480,13 @@ pub fn snapped_section_height(content: f32, height: f32, max: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_rail_and_drawer_metrics_match_spec() {
+        assert_eq!(metrics::ACTIVITY_RAIL_WIDTH, 40.0);
+        assert_eq!(metrics::DRAWER_HEADER_HEIGHT, 36.0);
+        assert_eq!(metrics::LEFT_DOCK_DEFAULT_WIDTH, 272.0);
+    }
 
     #[test]
     fn a_section_that_fits_gets_its_whole_height() {

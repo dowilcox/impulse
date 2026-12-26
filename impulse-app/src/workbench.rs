@@ -79,12 +79,14 @@ enum Closed {
 /// How many closed items are remembered.
 const MAX_CLOSED: usize = 20;
 
-/// What the sidebar shows below the workspaces.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which dedicated drawer is open beside the far-left Activity Rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SidebarPanel {
+    Workspaces,
     Files,
     Changes,
     Search,
+    Activity,
 }
 
 pub struct Workbench {
@@ -172,6 +174,16 @@ pub struct Workbench {
     pub(crate) collapse_follows: Option<u64>,
     pub(crate) workspaces_drag: Option<(f32, f32)>,
     pub(crate) workspaces_scroll: gpui_kit::ScrollHandle,
+    /// Filter input for the Workspaces & Tasks drawer.
+    pub(crate) workspaces_filter: Entity<gpui_kit::component::input::InputState>,
+    /// Whether the Workspaces drawer filters to workspaces/tasks needing user input.
+    pub(crate) workspaces_needs_you_only: bool,
+    /// Periodic refresh for live elapsed seconds on Working rows in the Workspaces drawer.
+    pub(crate) workspaces_elapsed_tick: Option<gpui_kit::Task<()>>,
+    /// Filter input for the Files drawer.
+    pub(crate) files_filter: Entity<gpui_kit::component::input::InputState>,
+    /// Workspace name last applied to `files_filter`'s placeholder.
+    pub(crate) files_filter_workspace: String,
     pub(crate) split_bounds: crate::workbench_panes::SplitBounds,
     pub(crate) preview_bounds: crate::workbench_panes::PreviewBounds,
     /// The size of the area a tab's panes share, as last drawn.
@@ -323,12 +335,32 @@ impl Workbench {
         .detach();
         let search =
             cx.new(|cx| crate::search_panel::SearchPanel::new(palette.clone(), window, cx));
+        let workspaces_filter = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx)
+                .placeholder("Filter workspaces & tasks...")
+        });
+        let files_filter = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).placeholder("Filter files...")
+        });
+        cx.observe(&workspaces_filter, |workbench, _, cx| {
+            workbench.refresh_part(Part::Workspaces, cx);
+        })
+        .detach();
+        cx.observe(&files_filter, |workbench, _, cx| {
+            workbench.refresh_part(Part::Panel, cx);
+        })
+        .detach();
         cx.observe_self(|workbench, cx| workbench.refresh_chrome(cx))
             .detach();
         cx.subscribe_in(&search, window, |workbench, panel, event, window, cx| {
             workbench.search_event(panel.clone(), event, window, cx)
         })
         .detach();
+        let initial_drawer_px = if settings.sidebar_width == 260 {
+            metrics::LEFT_DOCK_DEFAULT_WIDTH
+        } else {
+            settings.sidebar_width as f32
+        };
         Self {
             search,
             palette: palette.clone(),
@@ -341,14 +373,14 @@ impl Workbench {
             notice: None,
             trust: args.trust_store.clone(),
             trust_answers: Default::default(),
-            panel: SidebarPanel::Files,
+            panel: SidebarPanel::Workspaces,
             tree_focus: cx.focus_handle(),
             tree_selection: None,
             tree_scroll: gpui_kit::UniformListScrollHandle::new(),
             task_refresh: None,
             task_states_running: None,
             sidebar_shown: settings.sidebar_visible,
-            sidebar_px: settings.sidebar_width as f32,
+            sidebar_px: initial_drawer_px,
             sidebar_seen: (settings.sidebar_visible, settings.sidebar_width),
             recent_workspaces: Vec::new(),
             subagent_worktrees: Default::default(),
@@ -372,6 +404,11 @@ impl Workbench {
             collapse_follows: None,
             workspaces_drag: None,
             workspaces_scroll: gpui_kit::ScrollHandle::new(),
+            workspaces_filter,
+            workspaces_needs_you_only: false,
+            workspaces_elapsed_tick: None,
+            files_filter,
+            files_filter_workspace: String::new(),
             split_bounds: Default::default(),
             preview_bounds: Default::default(),
             content_size: Default::default(),
@@ -554,7 +591,11 @@ impl Workbench {
         if sidebar != self.sidebar_seen {
             self.sidebar_seen = sidebar;
             self.sidebar_shown = sidebar.0;
-            self.sidebar_px = sidebar.1 as f32;
+            self.sidebar_px = if sidebar.1 == 260 {
+                metrics::LEFT_DOCK_DEFAULT_WIDTH
+            } else {
+                sidebar.1 as f32
+            };
             cx.notify();
         }
         crate::workspace::SCRATCH.with(|s| *s.borrow_mut() = settings.scratch_directory.clone());
@@ -1712,8 +1753,10 @@ impl Workbench {
                 let prefix = crate::palette::prefix_for(palette).unwrap_or_default();
                 self.show_palette(prefix, window, cx)
             }
-            "show_files" | "show_changes" | "project_search" => {
+            "show_workspaces" | "show_files" | "show_changes" | "project_search"
+            | "show_search" => {
                 let panel = match id {
+                    "show_workspaces" => SidebarPanel::Workspaces,
                     "show_files" => SidebarPanel::Files,
                     "show_changes" => SidebarPanel::Changes,
                     _ => SidebarPanel::Search,
@@ -1728,11 +1771,17 @@ impl Workbench {
                 self.panel = panel;
                 self.sidebar_shown = true;
                 match self.panel {
+                    SidebarPanel::Workspaces => {
+                        use gpui_kit::Focusable as _;
+                        let focus = self.workspaces_filter.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    }
                     SidebarPanel::Search => self
                         .search
                         .update(cx, |search, cx| search.focus(window, cx)),
                     SidebarPanel::Changes => self.focus_changes_list(window, cx),
                     SidebarPanel::Files => self.focus_tree(window, cx),
+                    SidebarPanel::Activity => self.focus_active(window, cx),
                 }
                 cx.notify();
             }

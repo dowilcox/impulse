@@ -7,7 +7,7 @@
 //! `/proc`, macOS asks libproc, for every workspace in one go and in the
 //! background.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::{Context, Window};
@@ -21,11 +21,19 @@ const INTERVAL: Duration = Duration::from_secs(3);
 /// The most intervals between scans while nothing changes.
 const SLOWEST: u32 = 4;
 
-/// Each terminal's shell and whether a command is running in it.
-type Commands = Vec<(i32, bool)>;
+/// Each terminal's shell, whether a command is running, and whether an agent owns it.
+type Commands = Vec<(i32, bool, bool)>;
 
-/// What a scan saw: each workspace's processes, and its ports.
-type Scan = HashMap<u64, (Vec<i32>, Vec<ListeningPort>)>;
+/// A workspace terminal shell paired with whether it is running or opened by an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellEntry {
+    pid: i32,
+    is_agent: bool,
+}
+
+/// What a scan saw: each workspace's processes, its listening ports, and the
+/// subset of ports attributed to agent-owned terminals.
+type Scan = HashMap<u64, (Vec<i32>, Vec<ListeningPort>, HashSet<u16>)>;
 
 /// When to scan: every interval while the terminals' commands, processes or
 /// ports change, and twice as seldom each time nothing has.
@@ -243,16 +251,45 @@ mod libproc {
     }
 }
 
-/// The processes under each workspace's shells, and the ports they listen
-/// on.
-fn scan(shells: Vec<(u64, Vec<i32>)>) -> Scan {
+/// Merge listening ports across a workspace's shells and record which ports
+/// belong to at least one agent-owned shell.
+fn collect_workspace_ports(
+    shell_ports: impl IntoIterator<Item = (bool, Vec<ListeningPort>)>,
+) -> (Vec<ListeningPort>, HashSet<u16>) {
+    let mut all = Vec::new();
+    let mut agent_ports = HashSet::new();
+    for (is_agent, ports) in shell_ports {
+        if is_agent {
+            agent_ports.extend(ports.iter().map(|p| p.port));
+        }
+        all.extend(ports);
+    }
+    let merged = listening_ports::merge(all);
+    let live: HashSet<u16> = merged.iter().map(|p| p.port).collect();
+    agent_ports.retain(|port| live.contains(port));
+    (merged, agent_ports)
+}
+
+/// The processes under each workspace's shells, the ports they listen on, and
+/// which of those ports come from agent-owned terminals.
+fn scan(shells: Vec<(u64, Vec<ShellEntry>)>) -> Scan {
     let listeners = Listeners::new();
     shells
         .into_iter()
         .map(|(id, shells)| {
-            let pids: Vec<i32> = shells.into_iter().flat_map(tree).collect();
-            let ports = listening_ports::merge(pids.iter().flat_map(|pid| listeners.of(*pid)));
-            (id, (pids, ports))
+            let mut pids = Vec::new();
+            let mut per_shell = Vec::with_capacity(shells.len());
+            for shell in shells {
+                let shell_pids = tree(shell.pid);
+                let shell_ports: Vec<ListeningPort> = shell_pids
+                    .iter()
+                    .flat_map(|pid| listeners.of(*pid))
+                    .collect();
+                pids.extend(shell_pids);
+                per_shell.push((shell.is_agent, shell_ports));
+            }
+            let (ports, agent_ports) = collect_workspace_ports(per_shell);
+            (id, (pids, ports, agent_ports))
         })
         .collect()
 }
@@ -296,14 +333,19 @@ impl Workbench {
     }
 
     /// Each workspace's shells, by workspace id.
-    fn shells(&self, cx: &gpui_kit::App) -> Vec<(u64, Vec<i32>)> {
+    fn shells(&self, cx: &gpui_kit::App) -> Vec<(u64, Vec<ShellEntry>)> {
         self.workspaces
             .iter()
             .map(|workspace| {
                 let shells = workspace
                     .all_surfaces()
                     .filter_map(|s| s.terminal())
-                    .filter_map(|t| t.read(cx).shell_pid())
+                    .filter_map(|t| {
+                        let view = t.read(cx);
+                        let pid = view.shell_pid()?;
+                        let is_agent = view.agent.agent.is_some() || view.opened_by.is_some();
+                        Some(ShellEntry { pid, is_agent })
+                    })
                     .collect();
                 (workspace.id, shells)
             })
@@ -315,18 +357,24 @@ impl Workbench {
             .iter()
             .flat_map(|w| w.all_surfaces())
             .filter_map(|s| s.terminal())
-            .filter_map(|t| Some((t.read(cx).shell_pid()?, t.read(cx).command_running)))
+            .filter_map(|t| {
+                let view = t.read(cx);
+                let is_agent = view.agent.agent.is_some() || view.opened_by.is_some();
+                Some((view.shell_pid()?, view.command_running, is_agent))
+            })
             .collect()
     }
 
     fn set_ports(&mut self, mut found: Scan, cx: &mut Context<Self>) {
         let mut changed = false;
         for workspace in &mut self.workspaces {
-            let next = found
-                .remove(&workspace.id)
-                .map_or_else(Vec::new, |(_, ports)| ports);
-            if workspace.ports != next {
-                workspace.ports = next;
+            let (next_ports, next_agent_ports) = found.remove(&workspace.id).map_or_else(
+                || (Vec::new(), HashSet::new()),
+                |(_, ports, agent_ports)| (ports, agent_ports),
+            );
+            if workspace.ports != next_ports || workspace.agent_ports != next_agent_ports {
+                workspace.ports = next_ports;
+                workspace.agent_ports = next_agent_ports;
                 changed = true;
             }
         }
@@ -357,7 +405,7 @@ mod tests {
     #[test]
     fn scans_slow_down_until_something_changes() {
         let mut pace = Pace::default();
-        let idle = vec![(7, false)];
+        let idle = vec![(7, false, false)];
         let mut run = |commands: &Commands, scan: &Scan, intervals: u32| -> Vec<u32> {
             (0..intervals)
                 .filter(|_| {
@@ -369,11 +417,42 @@ mod tests {
                 })
                 .collect()
         };
-        let quiet = Scan::from([(1, (vec![7], Vec::new()))]);
+        let quiet = Scan::from([(1, (vec![7], Vec::new(), HashSet::new()))]);
         assert_eq!(run(&idle, &quiet, 16), [0, 1, 3, 7, 11, 15]);
         // A command starts: looked at once, and again as its processes come.
-        let running = vec![(7, true)];
-        let server = Scan::from([(1, (vec![7, 8], Vec::new()))]);
+        let running = vec![(7, true, false)];
+        let server = Scan::from([(1, (vec![7, 8], Vec::new(), HashSet::new()))]);
         assert_eq!(run(&running, &server, 4), [0, 1, 3]);
+        // An agent attaches to the shell: triggers an immediate re-scan.
+        let with_agent = vec![(7, true, true)];
+        assert!(pace.is_due(with_agent));
+    }
+
+    #[test]
+    fn attributes_listening_ports_to_agent_shells() {
+        let user_port = ListeningPort {
+            port: 5173,
+            pid: 101,
+            process: "vite".into(),
+        };
+        let agent_port = ListeningPort {
+            port: 3000,
+            pid: 202,
+            process: "node".into(),
+        };
+        let dup_agent_port = ListeningPort {
+            port: 3000,
+            pid: 203,
+            process: "node".into(),
+        };
+        let (merged, agent_ports) = collect_workspace_ports([
+            (false, vec![user_port.clone()]),
+            (true, vec![agent_port.clone(), dup_agent_port]),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|p| p.port == 3000));
+        assert!(merged.iter().any(|p| p.port == 5173));
+        assert!(agent_ports.contains(&3000));
+        assert!(!agent_ports.contains(&5173));
     }
 }

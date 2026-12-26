@@ -52,21 +52,8 @@ pub(crate) fn with_shortcut(help: &str, command: &str, cx: &gpui_kit::App) -> St
     }
 }
 
-/// The flex shrink of a label that gives way before its siblings shrink at
-/// all (SwiftUI's lower `layoutPriority`). Flexbox shares the shortfall by
-/// shrink times width, so against a sibling's 1 this leaves the sibling less
-/// than a float's precision; once the label reaches its minimum, the
-/// sibling takes the rest.
-pub(crate) const GIVES_WAY: f32 = 1e8;
-
-/// The Workspaces section's rows: a workspace, a tab listed under it, and
-/// the space between rows and above and below them.
-const WORKSPACE_ROW_HEIGHT: f32 = 26.;
+/// Height of a tab row listed inside a workspace card when `sidebar_tabs` is on.
 const WORKSPACE_TAB_ROW_HEIGHT: f32 = 24.;
-const WORKSPACES_GAP: f32 = 1.;
-/// The row over the sidebar's panel.
-const PANEL_HEADER_HEIGHT: f32 = metrics::PANE_HEADER_HEIGHT + 6.;
-const WORKSPACES_PADDING: f32 = 6.;
 
 /// How wide `text` is, shaped as the chrome draws it (no ligatures).
 pub(crate) fn shaped_width(
@@ -538,6 +525,97 @@ pub(crate) fn row_background(
         .when(!selected, |d| d.group_hover(group, move |s| s.bg(hover)))
 }
 
+/// A drawer filter input (`p.chrome` bg, `1px p.hairline_strong` border,
+/// leading `search` icon, trailing clear `x` button).
+pub(crate) fn drawer_filter_input(
+    clear_id: &'static str,
+    state: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+    p: &impulse_kit::chrome::ChromePalette,
+    window: &Window,
+    cx: &gpui_kit::App,
+) -> gpui_kit::Div {
+    use gpui_kit::component::input::Input;
+    use gpui_kit::component::Sizable as _;
+    use gpui_kit::Focusable as _;
+    let focused = state.read(cx).focus_handle(cx).is_focused(window);
+    let empty = state.read(cx).value().is_empty();
+    let clear = state.clone();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(metrics::RADIUS - 1.))
+        .bg(hsla(p.chrome))
+        .border_1()
+        .border_color(hsla(if focused {
+            p.focus_ring
+        } else {
+            p.hairline_strong
+        }))
+        .child(icon("search", 12., p.text_tertiary))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(state).small().appearance(false).px_0()),
+        )
+        .when(!empty, |field| {
+            field.child(
+                div()
+                    .id(clear_id)
+                    .flex_none()
+                    .cursor_pointer()
+                    .tooltip(tooltip("Clear"))
+                    .on_click(move |_, window, cx| {
+                        clear.update(cx, |state, cx| state.clean(window, cx))
+                    })
+                    .child(icon("x", 10., p.text_tertiary)),
+            )
+        })
+}
+
+/// Filter flattened file-tree rows by a case-insensitive multi-token query,
+/// preserving ancestor directory rows of any matching entry.
+pub(crate) fn filter_tree_rows(rows: &[TreeRow], query: &str) -> Vec<TreeRow> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return rows.to_vec();
+    }
+    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+    let mut keep = vec![false; rows.len()];
+    for (idx, row) in rows.iter().enumerate() {
+        let name = row.name.to_lowercase();
+        let path_text = row.path.to_string_lossy().to_lowercase();
+        let matched = tokens
+            .iter()
+            .all(|token| name.contains(token) || path_text.contains(token));
+        if !matched {
+            continue;
+        }
+        keep[idx] = true;
+        // Walk backwards to retain every ancestor directory of this row.
+        let mut needed_depth = row.depth;
+        if needed_depth > 0 {
+            for back in (0..idx).rev() {
+                if rows[back].is_dir && rows[back].depth + 1 == needed_depth {
+                    keep[back] = true;
+                    needed_depth = rows[back].depth;
+                    if needed_depth == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    rows.iter()
+        .enumerate()
+        .filter(|&(i, _)| keep[i])
+        .map(|(_, row)| row.clone())
+        .collect()
+}
+
 /// A filter field as Swift's `ChromeTextField`: 24 high, the icon inside,
 /// the content color with a hairline that turns into the focus ring.
 pub(crate) fn chrome_text_field(
@@ -719,10 +797,35 @@ pub(crate) fn abbreviate_home(path: &str) -> String {
 impl Workbench {
     /// The sidebar's current panel has the keyboard.
     pub(crate) fn panel_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        use gpui_kit::Focusable as _;
         match self.panel {
-            SidebarPanel::Files => self.tree_focus.contains_focused(window, cx),
+            SidebarPanel::Workspaces => self
+                .workspaces_filter
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            SidebarPanel::Files => {
+                self.tree_focus.contains_focused(window, cx)
+                    || self
+                        .files_filter
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+            }
             SidebarPanel::Changes => self.changes_list_focused(window, cx),
             SidebarPanel::Search => self.search.read(cx).is_focused(window, cx),
+            SidebarPanel::Activity => false,
+        }
+    }
+
+    /// Visible file-tree rows after applying the Files drawer's filter input.
+    fn filtered_tree_rows(&mut self, cx: &mut Context<Self>) -> Vec<TreeRow> {
+        let query = self.files_filter.read(cx).value().to_string();
+        let rows = self.tree_rows(cx);
+        if query.trim().is_empty() {
+            (*rows).clone()
+        } else {
+            filter_tree_rows(&rows, &query)
         }
     }
 
@@ -730,7 +833,7 @@ impl Workbench {
     /// (else its first row).
     pub(crate) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.tree_focus, cx);
-        let rows = self.tree_rows(cx);
+        let rows = self.filtered_tree_rows(cx);
         let open = self.active_editor().map(|e| e.read(cx).path.clone());
         let current = self.tree_selection.clone().or(open);
         if !rows.iter().any(|r| Some(&r.path) == current.as_ref()) {
@@ -750,7 +853,7 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.tree_rows(cx);
+        let rows = self.filtered_tree_rows(cx);
         if rows.is_empty() {
             return;
         }
@@ -1211,6 +1314,61 @@ impl Workbench {
         let repo = crate::repository_state::RepositoryStore::summary(&workspace.root, cx);
         let menu_button = crate::menus::menu_button(cx);
         let sync = self.branch_sync_text(cx);
+        let titlebar_port = workspace.ports.first().map(|first| {
+            let port = first.port;
+            let extra = workspace.ports.len().saturating_sub(1);
+            let label = if extra > 0 {
+                format!(":{port} +{extra}")
+            } else {
+                format!(":{port}")
+            };
+            let help = workspace
+                .ports
+                .iter()
+                .map(|lp| {
+                    if workspace.is_agent_port(lp.port) {
+                        format!(":{} {} (by agent) — open in browser", lp.port, lp.process)
+                    } else {
+                        format!(":{} {} — open in browser", lp.port, lp.process)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let pill_width = 6.
+                + 5.
+                + 14.
+                + shaped_width(&label, "JetBrains Mono", FontWeight::NORMAL, 10.5, window).ceil()
+                + 6.;
+            let pill = div()
+                .id(("titlebar-port", port as usize))
+                .block_mouse_except_scroll()
+                .role(gpui_kit::Role::Button)
+                .aria_label(format!("Open localhost port {port}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .h(px(20.))
+                .px(px(7.))
+                .rounded_full()
+                .bg(hsla(p.panel))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(|s| s.bg(hsla(p.hover)))
+                .cursor_pointer()
+                .tooltip(tooltip(help))
+                .on_click(move |_, _, cx| cx.open_url(&format!("http://localhost:{port}")))
+                .child(div().size(px(6.)).rounded_full().bg(hsla(p.success)))
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
+                        .text_color(hsla(p.text_secondary))
+                        .child(label),
+                );
+            (pill, pill_width)
+        });
+        let port_budget = titlebar_port.as_ref().map_or(0., |(_, w)| *w);
         // Over the sidebar the branch gets what's left of its width and is
         // cut to fit here, so the ahead/behind count follows the drawn text
         // ("fe…che ↑2") instead of the room GPUI's ellipsis keeps. Without
@@ -1231,8 +1389,9 @@ impl Workbench {
                     4. + shaped_width(s, "JetBrains Mono", FontWeight::NORMAL, 10.5, window).ceil()
                 });
                 // The inset and its 6, the toggle and its 6, the name and
-                // its 5, the branch icon and its 4, and the fill's 8.
-                let budget = width - (leading + 6.) - 30. - name - 5. - 15. - sync - 8.;
+                // its 5, the branch icon and its 4, the port pill, and the fill's 8.
+                let budget =
+                    width - (leading + 6.) - 30. - name - 5. - 15. - sync - port_budget - 8.;
                 truncate_middle(&workspace.branch, budget.max(0.), |text| {
                     // Whole points, as the text's box rounds up.
                     shaped_width(
@@ -1340,6 +1499,7 @@ impl Workbench {
                     // Swift's breadcrumb puts 5 between the name and the branch.
                     d.child(space(5.)).child(branch)
                 })
+                .when_some(titlebar_port, |d, (pill, _)| d.child(space(6.)).child(pill))
                 // What's left of the sidebar's width, at least its 8 of padding.
                 .child(div().flex_1().min_w(px(8.)).h_full());
         let diff_pill = repo.filter(|r| r.changed > 0).map(|r| {
@@ -1689,408 +1849,147 @@ impl Workbench {
         .size_0()
     }
 
-    /// A workspace's row, with its tabs under it while they're listed (their
-    /// heights: `workspace_row_heights`).
-    fn workspace_row(&self, index: usize, indented: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Tabs listed inside a workspace card when `sidebar_tabs` is enabled or
+    /// the workspace has `expanded` toggled via "Show Tabs".
+    pub(crate) fn workspace_tab_rows(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let p = &self.palette;
         let workspace = &self.workspaces[index];
         let selected = index == self.active;
         let id = workspace.id;
         let tabs_in_sidebar = self.tabs_in_sidebar(cx);
-        // Listed tabs stay open for the active workspace.
-        let expanded = workspace.expanded || tabs_in_sidebar && selected;
-        let drop_color = hsla(p.selection);
-        let repo = crate::repository_state::RepositoryStore::summary(&workspace.root, cx);
-        let attention = workspace
+        let ws_paths: Vec<Option<std::path::PathBuf>> = workspace
             .tabs
             .iter()
-            .filter(|tab| Self::tab_needs_attention(tab, cx))
-            .count();
-        // Not shrunk when the section overflows (see `repository_header`).
-        let mut column = div().flex().flex_col().flex_none();
-        let row = div()
-            .id(("workspace", id))
-            .role(gpui_kit::Role::ListItem)
-            .aria_label(match workspace.branch.as_str() {
-                "" => workspace.name(),
-                branch => format!("{}, {branch}", workspace.name()),
+            .map(|tab| {
+                tab.focused_surface()
+                    .editor()
+                    .map(|e| e.read(cx).path.clone())
+                    .filter(|p| !p.as_os_str().is_empty())
             })
-            .aria_selected(selected)
-            .group("workspace")
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(WORKSPACE_ROW_HEIGHT))
-            .pl(px(if indented { 16. } else { 8. }))
-            .pr(px(6.))
-            .relative()
-            // When its tabs are listed, the selected tab carries the highlight.
-            .child(row_background(selected && !expanded, "workspace", p))
-            .when(selected, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(3.))
-                        .top(px(6.))
-                        .w(px(2.))
-                        .h(px(14.))
-                        .rounded_full()
-                        .bg(hsla(p.accent)),
-                )
-            })
-            .on_click(cx.listener(move |w, _, window, cx| w.activate_workspace(index, window, cx)))
-            .on_drag(
-                crate::task_sidebar::DraggedWorkspace {
-                    id,
-                    name: workspace.name(),
-                },
-                |dragged, _, _, cx| {
-                    cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
-                },
-            )
-            .drag_over::<crate::task_sidebar::DraggedWorkspace>(move |style, _, _, _| {
-                style.bg(drop_color)
-            })
-            .on_drop(cx.listener(
-                move |w, dragged: &crate::task_sidebar::DraggedWorkspace, _, cx| {
-                    w.drop_workspace(dragged.id, id, cx)
-                },
-            ))
-            .child(
+            .collect();
+        let ws_refs: Vec<Option<&Path>> = ws_paths.iter().map(|p| p.as_deref()).collect();
+        let ws_disambig = impulse_kit::path_labels::disambiguate_paths(&ws_refs);
+        let mut rows = Vec::new();
+        for (t, tab) in workspace.tabs.iter().enumerate() {
+            let surface = tab.focused_surface();
+            let active_tab = selected && t == workspace.active;
+            let menu = self.tab_menu(index, t, cx);
+            let title = surface_tab_title(surface, cx);
+            let disambig = ws_disambig.get(t).cloned().flatten();
+            let attention = !active_tab && Self::tab_needs_attention(tab, cx);
+            let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
+            rows.push(
                 div()
-                    .id(("expand", id))
-                    .w(px(12.))
-                    .flex_none()
-                    // Shown on hover or while the tabs are listed, as Swift's.
-                    .when(!expanded, |d| {
-                        d.invisible().group_hover("workspace", |s| s.visible())
-                    })
-                    .when(tabs_in_sidebar && selected, |d| d.invisible())
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(ws) = w.workspaces.get_mut(index) {
-                            ws.expanded = !ws.expanded;
-                        }
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if expanded {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        },
-                        10.,
-                        p.text_tertiary,
-                    )),
-            )
-            // A progress ring while a program in one of its terminals
-            // reports progress.
-            .child(
-                match workspace
-                    .all_surfaces()
-                    .filter_map(Surface::terminal)
-                    .find_map(|t| {
-                        let (state, percent) = t.read(cx).progress?;
-                        Some(
-                            (state != impulse_terminal::osc_scanner::ProgressState::Indeterminate)
-                                .then(|| percent.map(|p| p as f32 / 100.))
-                                .flatten(),
-                        )
-                    }) {
-                    Some(fraction) => div()
-                        .size(px(13.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .child(progress_ring(fraction, p.working, 12., 1.6, 0.))
-                        .into_any_element(),
-                    None => icon(
-                        match (workspace.kind, repo.is_some()) {
-                            (Kind::Scratch, _) => "square-terminal",
-                            (Kind::Folder, true) => "folder-git-2",
-                            (Kind::Folder, false) => "folder",
-                        },
-                        13.,
-                        if selected { p.accent } else { p.text_tertiary },
-                    )
-                    .into_any_element(),
-                },
-            )
-            // The name and branch give way to the badges, the branch first
-            // (Swift's `layoutPriority(-1)`): it shrinks so many times faster
-            // that the name keeps its whole width until the branch is gone.
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_shrink(1.)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis_middle()
-                    .text_size(px(12.))
-                    .text_color(hsla(if selected { p.text } else { p.text_secondary }))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(workspace.name()),
-            )
-            .when(
-                !workspace.branch.is_empty() && workspace.branch != workspace.name(),
-                |d| {
-                    d.child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink(GIVES_WAY)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_middle()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.5))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(workspace.branch.clone()),
-                    )
-                },
-            )
-            .when(workspace.kind == Kind::Scratch, |d| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .flex_shrink(GIVES_WAY)
-                        .truncate()
-                        .text_size(px(10.5))
-                        .text_color(hsla(p.text_tertiary))
-                        .child("follows tab"),
-                )
-            })
-            .child(div().flex_1().min_w(px(4.)))
-            // The badges keep their size; the name and branch truncate.
-            .child(
-                div()
+                    .id(("workspace-tab", tab.id))
+                    .group("workspace-tab")
+                    .relative()
                     .flex()
-                    .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .children(self.task_chips(index, cx))
-                    .children(
-                        impulse_kit::listening_ports::chip(&workspace.ports).map(|chip| {
-                            let help = workspace
-                                .ports
-                                .iter()
-                                .map(|p| format!(":{} {}", p.port, p.process))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            div()
-                                .id(("ports", id))
-                                .font_family("JetBrains Mono")
-                                .text_size(px(10.))
-                                .text_color(hsla(p.text_tertiary))
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(help.clone())
-                                        .build(window, cx)
-                                })
-                                .child(chip)
+                    .h(px(WORKSPACE_TAB_ROW_HEIGHT))
+                    .pl(px(14.))
+                    .pr(px(6.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .text_size(px(11.5))
+                    .text_color(hsla(if active_tab { p.text } else { p.text_secondary }))
+                    .when(active_tab, |d| d.bg(hsla(p.selection)))
+                    .when(!active_tab, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .on_click(
+                        cx.listener(move |w, event: &gpui_kit::ClickEvent, window, cx| {
+                            if w.active != index {
+                                w.workspaces[index].active = t;
+                                w.activate_workspace(index, window, cx);
+                            } else {
+                                w.active = index;
+                            }
+                            if event.click_count() >= 2 {
+                                w.keep_tab(t, cx);
+                            }
+                            w.activate_tab(t, window, cx);
                         }),
                     )
-                    .children(self.workspace_agent_counts(index, cx))
-                    .children(repo.as_ref().filter(|r| r.behind > 0).map(|r| {
-                        let behind = r.behind;
-                        let upstream = r.upstream.clone().unwrap_or_default();
-                        let root = r.root.clone();
+                    .child(self.tab_icon(
+                        tab,
+                        surface.icon(),
+                        metrics::ICON_SMALL,
+                        p.text_tertiary,
+                        cx,
+                    ))
+                    .child(
                         div()
-                            .id(("behind", id))
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.))
-                            .text_color(hsla(p.text_tertiary))
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(format!(
-                                    "{behind} commit{} behind {upstream}: click to pull",
-                                    if behind == 1 { "" } else { "s" }
-                                ))
-                                .build(window, cx)
-                            })
-                            .on_click(cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation();
-                                let repo =
-                                    crate::repository_state::RepositoryStore::state(&root, cx);
-                                w.git_pull(&repo, None, window, cx);
-                            }))
-                            .child(format!("\u{2193}{behind}"))
-                    }))
-                    .children(
-                        repo.as_ref()
-                            .filter(|r| r.changed > 0)
-                            .map(|r| crate::workbench_chrome::diff_stat(r.added, r.removed, p)),
-                    )
-                    .when(attention > 0, |d| {
-                        // The Swift `Badge`: the count on the attention color.
-                        d.child(
-                            div()
-                                .min_w(px(16.))
-                                .h(px(15.))
-                                .px(px(5.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(hsla(p.attention))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(hsla(p.attention.readable_text()))
-                                .child(attention.to_string()),
-                        )
-                    })
-                    .when(
-                        attention == 0 && !expanded && workspace.tabs.len() > 1,
-                        |d| {
-                            d.child(
-                                div()
-                                    .font_family("JetBrains Mono")
-                                    .text_size(px(10.))
-                                    .text_color(hsla(p.text_tertiary))
-                                    .child(workspace.tabs.len().to_string()),
-                            )
-                        },
-                    ),
-            )
-            .child(self.new_workspace_button(index, cx))
-            .tooltip({
-                let help = self.workspace_help(index);
-                move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
-                }
-            });
-        column = column.child(row.right_click_menu(self.workspace_menu(index, cx)));
-        if expanded {
-            let ws_paths: Vec<Option<std::path::PathBuf>> = workspace
-                .tabs
-                .iter()
-                .map(|tab| {
-                    tab.focused_surface()
-                        .editor()
-                        .map(|e| e.read(cx).path.clone())
-                        .filter(|p| !p.as_os_str().is_empty())
-                })
-                .collect();
-            let ws_refs: Vec<Option<&Path>> = ws_paths.iter().map(|p| p.as_deref()).collect();
-            let ws_disambig = impulse_kit::path_labels::disambiguate_paths(&ws_refs);
-            for (t, tab) in workspace.tabs.iter().enumerate() {
-                let surface = tab.focused_surface();
-                let active_tab = selected && t == workspace.active;
-                let menu = self.tab_menu(index, t, cx);
-                let title = surface_tab_title(surface, cx);
-                let disambig = ws_disambig.get(t).cloned().flatten();
-                let attention = !active_tab && Self::tab_needs_attention(tab, cx);
-                let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
-                column = column.child(
-                    div()
-                        .id(("workspace-tab", tab.id))
-                        .group("workspace-tab")
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(WORKSPACE_TAB_ROW_HEIGHT))
-                        .pl(px(40.))
-                        .pr(px(8.))
-                        .text_size(px(11.5))
-                        .text_color(hsla(if active_tab { p.text } else { p.text_secondary }))
-                        .child(row_background(active_tab, "workspace-tab", p))
-                        .on_click(cx.listener(
-                            move |w, event: &gpui_kit::ClickEvent, window, cx| {
-                                // Another workspace's tab: that workspace comes
-                                // up as itself (trust, language servers, branch).
-                                if w.active != index {
-                                    w.workspaces[index].active = t;
-                                    w.activate_workspace(index, window, cx);
-                                } else {
-                                    w.active = index;
-                                }
-                                if event.click_count() >= 2 {
-                                    w.keep_tab(t, cx);
-                                }
-                                w.activate_tab(t, window, cx);
-                            },
-                        ))
-                        .child(self.tab_icon(
-                            tab,
-                            surface.icon(),
-                            metrics::ICON_SMALL,
-                            p.text_tertiary,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .when(tab.preview, |d| d.italic())
-                                .when_some(disambig, |d, dir| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink(1.)
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis_start()
-                                            .text_color(hsla(p.text_tertiary))
-                                            .child(dir),
-                                    )
-                                })
-                                .child(
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .when(tab.preview, |d| d.italic())
+                            .when_some(disambig, |d, dir| {
+                                d.child(
                                     div()
-                                        .flex_shrink(0.)
+                                        .flex_shrink(1.)
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .whitespace_nowrap()
-                                        .text_ellipsis_middle()
-                                        .child(title.clone()),
-                                ),
-                        )
-                        // As the titlebar's tab has it, but smaller.
-                        .child(self.tab_close_slot(
-                            ("workspace-tab-close", tab.id),
-                            "workspace-tab",
-                            &title,
-                            10.,
-                            6.,
-                            (attention, dirty, tab.pinned),
-                            cx.listener(move |w, _, window, cx| {
-                                cx.stop_propagation();
-                                w.active = index;
-                                w.close_tab_at(t, window, cx)
-                            }),
-                        ))
-                        .right_click_menu(menu),
-                );
-            }
-            if tabs_in_sidebar && selected {
-                column = column.child(
-                    div()
-                        .id(("workspace-new-tab", id))
-                        .group("workspace-new-tab")
-                        .relative()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(metrics::ROW_HEIGHT))
-                        .pl(px(40.))
-                        .text_size(px(11.5))
-                        .text_color(hsla(p.text_tertiary))
-                        .child(row_background(false, "workspace-new-tab", p))
-                        .tooltip(tooltip(with_shortcut("New Tab", "new_tab", cx)))
-                        .on_click(
-                            cx.listener(|w, _, window, cx| w.run_command("new_tab", window, cx)),
-                        )
-                        .child(icon("plus", metrics::ICON_SMALL, p.text_tertiary))
-                        .child("New Tab"),
-                );
-            }
+                                        .text_ellipsis_start()
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(dir),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink(0.)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .child(title.clone()),
+                            ),
+                    )
+                    .child(self.tab_close_slot(
+                        ("workspace-tab-close", tab.id),
+                        "workspace-tab",
+                        &title,
+                        10.,
+                        6.,
+                        (attention, dirty, tab.pinned),
+                        cx.listener(move |w, _, window, cx| {
+                            cx.stop_propagation();
+                            w.active = index;
+                            w.close_tab_at(t, window, cx)
+                        }),
+                    ))
+                    .right_click_menu(menu)
+                    .into_any_element(),
+            );
         }
-        column.into_any_element()
+        if tabs_in_sidebar && selected {
+            rows.push(
+                div()
+                    .id(("workspace-new-tab", id))
+                    .group("workspace-new-tab")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(metrics::ROW_HEIGHT))
+                    .pl(px(14.))
+                    .pr(px(6.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .text_size(px(11.5))
+                    .text_color(hsla(p.text_tertiary))
+                    .tooltip(tooltip(with_shortcut("New Tab", "new_tab", cx)))
+                    .on_click(cx.listener(|w, _, window, cx| w.run_command("new_tab", window, cx)))
+                    .child(icon("plus", metrics::ICON_SMALL, p.text_tertiary))
+                    .child("New Tab")
+                    .into_any_element(),
+            );
+        }
+        rows
     }
 
     /// One row of the file tree.
@@ -2123,6 +2022,7 @@ impl Workbench {
         let row_element =
             div()
                 .id(("file", index))
+                .relative()
                 .role(gpui_kit::Role::TreeItem)
                 .aria_label(row.name.clone())
                 .aria_level(row.depth + 1)
@@ -2132,19 +2032,25 @@ impl Workbench {
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                // Swift's FlatFileRowView: 22 pt rows, 16 pt a level, 8 in
-                // from each side, the background (rounded 5) the list's
-                // full width.
-                .h(px(22.))
+                .h(px(24.))
                 .w_full()
                 .pl(px(8. + 16. * row.depth as f32))
                 .pr(px(8.))
                 .rounded(px(5.))
                 .text_size(px(13.))
                 .map(|d| match (active, tree_selected) {
-                    (true, _) => d.bg(hsla(p.accent.opacity(0.2))),
+                    (true, _) => d.bg(hsla(p.raised)).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(2.))
+                            .bottom(px(2.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(hsla(p.accent)),
+                    ),
                     (false, true) => d.bg(hsla(ink.opacity(0.08))),
-                    (false, false) => d.hover(|style| style.bg(hsla(ink.opacity(0.06)))),
+                    (false, false) => d.hover(|style| style.bg(hsla(p.hover))),
                 })
                 .on_click(
                     cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
@@ -2254,57 +2160,563 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The file tree's rows are on show: in its own panel, and under
-    /// Search's field until there's a query (Swift's LeftDockView).
-    fn tree_under_search(&self, cx: &gpui_kit::App) -> bool {
-        self.panel == SidebarPanel::Search && self.search.read(cx).query_is_empty(cx)
+    /// Keep the Files drawer filter placeholder in sync with the active workspace.
+    pub(crate) fn sync_files_filter_placeholder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.workspace().name();
+        if self.files_filter_workspace != name {
+            self.files_filter_workspace = name.clone();
+            let placeholder = format!("Filter files in {name}...");
+            self.files_filter.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
     }
 
-    /// The sidebar, around the parts it keeps as drawn (`parts`).
+    /// Keep live elapsed seconds ticking on Working agent rows in the Workspaces
+    /// drawer while it is visible and the window is active.
+    pub(crate) fn sync_workspaces_elapsed_tick(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(debug_assertions)]
+        if crate::debug_snapshot::checks_kept() {
+            self.workspaces_elapsed_tick = None;
+            return;
+        }
+        let has_working = self.sidebar_shown
+            && self.panel == SidebarPanel::Workspaces
+            && window.is_window_active()
+            && self.agent_counts(cx).working > 0;
+        if !has_working {
+            self.workspaces_elapsed_tick = None;
+            return;
+        }
+        if self.workspaces_elapsed_tick.is_some() {
+            return;
+        }
+        self.workspaces_elapsed_tick = Some(cx.spawn_in(window, async move |workbench, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let keep_going = workbench.update_in(cx, |w, window, cx| {
+                let active = w.sidebar_shown
+                    && w.panel == SidebarPanel::Workspaces
+                    && window.is_window_active()
+                    && w.agent_counts(cx).working > 0;
+                if active {
+                    w.refresh_part(Part::Workspaces, cx);
+                } else {
+                    w.workspaces_elapsed_tick = None;
+                }
+                active
+            });
+            if !matches!(keep_going, Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    /// Far-left `40px` vertical Activity Rail (`p.chrome` bg, `1px` right `p.hairline`).
+    pub(crate) fn activity_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = &self.palette;
+        let workspace = self.workspace();
+        let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
+            .map_or(0, |r| r.changed);
+        let waiting = self.agent_counts(cx).needs_you();
+
+        let rail_btn = |id: &'static str,
+                        icon_name: &'static str,
+                        help: String,
+                        active: bool,
+                        badge: Option<(String, KitRgba, KitRgba, bool)>| {
+            div()
+                .id(id)
+                .role(gpui_kit::Role::Button)
+                .aria_label(help.clone())
+                .aria_selected(active)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(28.))
+                .rounded(px(metrics::RADIUS))
+                .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(hsla(p.raised))
+                        .border_1()
+                        .border_color(hsla(p.hairline))
+                })
+                .when(!active, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                .tooltip(tooltip(help))
+                .child(icon(
+                    icon_name,
+                    15.,
+                    if active { p.accent } else { p.text_secondary },
+                ))
+                .when_some(badge, |d, (text, bg, fg, bordered)| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-3.))
+                            .right(px(-4.))
+                            .min_w(px(14.))
+                            .h(px(14.))
+                            .px(px(3.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(hsla(bg))
+                            .when(bordered, |b| b.border_1().border_color(hsla(p.hairline)))
+                            .font_family("JetBrains Mono")
+                            .text_size(px(9.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(hsla(fg))
+                            .child(text),
+                    )
+                })
+        };
+
+        let changes_badge = (changed > 0).then(|| (changed.to_string(), p.raised, p.text, true));
+        let waiting_badge =
+            (waiting > 0).then(|| (waiting.to_string(), p.attention, p.text_on_accent, false));
+
+        div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .items_center()
+            .size_full()
+            .py(px(6.))
+            .bg(hsla(p.chrome))
+            .border_r_1()
+            .border_color(hsla(p.hairline))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        rail_btn(
+                            "rail-workspaces",
+                            "layers",
+                            with_shortcut("Workspaces & Tasks", "show_workspaces", cx),
+                            self.panel == SidebarPanel::Workspaces,
+                            None,
+                        )
+                        .on_click(cx.listener(|w, _, _, cx| {
+                            w.panel = SidebarPanel::Workspaces;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        rail_btn(
+                            "rail-files",
+                            "folder-tree",
+                            with_shortcut("Files", "show_files", cx),
+                            self.panel == SidebarPanel::Files,
+                            None,
+                        )
+                        .on_click(cx.listener(|w, _, _, cx| {
+                            w.panel = SidebarPanel::Files;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        rail_btn(
+                            "rail-changes",
+                            "git-branch",
+                            with_shortcut("Git Changes", "show_changes", cx),
+                            self.panel == SidebarPanel::Changes,
+                            changes_badge,
+                        )
+                        .on_click(cx.listener(|w, _, _, cx| {
+                            w.panel = SidebarPanel::Changes;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        rail_btn(
+                            "rail-search",
+                            "search",
+                            with_shortcut("Search", "project_search", cx),
+                            self.panel == SidebarPanel::Search,
+                            None,
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.panel = SidebarPanel::Search;
+                            w.search.update(cx, |s, cx| s.focus(window, cx));
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        rail_btn(
+                            "rail-activity",
+                            "bot",
+                            with_shortcut("Agent Activity", "agent_activity", cx),
+                            self.panel == SidebarPanel::Activity,
+                            waiting_badge,
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            if w.panel == SidebarPanel::Activity {
+                                w.toggle_agent_activity(window, cx);
+                            } else {
+                                w.panel = SidebarPanel::Activity;
+                                w.open_agent_activity(window, cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rail-settings")
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Settings")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(metrics::RADIUS))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .tooltip(tooltip(with_shortcut("Settings", "open_settings", cx)))
+                    .on_click(
+                        cx.listener(|w, _, window, cx| w.run_command("open_settings", window, cx)),
+                    )
+                    .child(icon("settings", 15., p.text_tertiary)),
+            )
+    }
+
+    /// Dispatches `Part::Workspaces` between the Workspaces accordion drawer
+    /// and the Activity Workspaces scope drawer.
+    pub(crate) fn workspaces_or_activity_drawer(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match self.panel {
+            SidebarPanel::Activity => self.activity_scope_drawer(cx),
+            _ => self.workspaces_drawer(window, cx),
+        }
+    }
+
+    /// Compact Agent & App Context Footer shown at the bottom of the Files and
+    /// Search drawers.
+    fn context_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let active_ws = self.workspace();
+        let port_info = active_ws
+            .ports
+            .first()
+            .map(|lp| {
+                (
+                    lp.port,
+                    active_ws.is_agent_port(lp.port),
+                    lp.process.clone(),
+                )
+            })
+            .or_else(|| {
+                self.workspaces.iter().find_map(|ws| {
+                    let lp = ws.ports.first()?;
+                    Some((lp.port, ws.is_agent_port(lp.port), lp.process.clone()))
+                })
+            });
+        let worktree_tasks = self.workspaces.iter().filter(|w| w.task.is_task).count();
+        let counts = self.agent_counts(cx);
+        let active_tasks = worktree_tasks.max(counts.working + counts.needs_you());
+        let waiting = counts.needs_you();
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .text_size(px(11.))
+            .text_color(hsla(p.text_secondary));
+
+        let mut has_left = false;
+        if let Some((port, by_agent, process)) = port_info {
+            has_left = true;
+            let help = if by_agent {
+                format!(":{port} {process} (by agent) — open in browser")
+            } else {
+                format!(":{port} {process} — open in browser")
+            };
+            left = left.child(
+                div()
+                    .id("context-footer-port")
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(format!("Open localhost port {port}"))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(hsla(p.text)))
+                    .tooltip(tooltip(help))
+                    .on_click(move |_, _, cx| cx.open_url(&format!("http://localhost:{port}")))
+                    .child(div().size(px(6.)).rounded_full().bg(hsla(p.success)))
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(10.5))
+                            .child(format!(":{port}")),
+                    )
+                    .when(by_agent, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(hsla(p.text_tertiary))
+                                .child("by agent"),
+                        )
+                    }),
+            );
+        }
+        if active_tasks > 0 {
+            if has_left {
+                left = left.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+            }
+            has_left = true;
+            left = left.child(
+                div()
+                    .id("context-footer-tasks")
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Show Workspaces & Tasks")
+                    .min_w_0()
+                    .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(hsla(p.text)))
+                    .on_click(cx.listener(|w, _, _, cx| {
+                        w.panel = SidebarPanel::Workspaces;
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "{active_tasks} task{}",
+                        if active_tasks == 1 { "" } else { "s" }
+                    )),
+            );
+        }
+        if !has_left && waiting == 0 {
+            left = left.child(
+                div()
+                    .text_color(hsla(p.text_tertiary))
+                    .child("No active apps"),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .h(px(30.))
+            .px(px(10.))
+            .bg(hsla(p.chrome.opacity(0.60)))
+            .border_t_1()
+            .border_color(hsla(p.hairline))
+            .child(left)
+            .when(waiting > 0, |d| {
+                d.child(
+                    div()
+                        .id("context-footer-waiting")
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(format!("{waiting} waiting, open Agent Activity"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(18.))
+                        .px(px(7.))
+                        .rounded_full()
+                        .bg(hsla(p.attention))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(p.text_on_accent))
+                        .tooltip(tooltip("Jump to agents waiting for you"))
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.panel = SidebarPanel::Activity;
+                            w.open_agent_activity(window, cx);
+                            cx.notify();
+                        }))
+                        .child(format!("{waiting} waiting")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The sidebar: far-left 40px Activity Rail + Dedicated Drawer (`p.panel` bg)
+    /// + right-edge resize divider.
     pub(crate) fn sidebar(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.panel == SidebarPanel::Search {
             let root = self.tree_root(cx).to_string_lossy().into_owned();
             self.search
                 .update(cx, |search, cx| search.set_root(root, cx));
         }
-        let height = self.workspaces_section_height(window, cx);
-        let panel = self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window);
         let p = &self.palette;
+        let rail = self.chrome_part(
+            Part::ActivityRail,
+            |s| s.w(px(metrics::ACTIVITY_RAIL_WIDTH)).flex_none().h_full(),
+            window,
+        );
+        let drawer_body: AnyElement = match self.panel {
+            SidebarPanel::Workspaces | SidebarPanel::Activity => {
+                self.chrome_part(Part::Workspaces, |s| s.w_full().flex_1().min_h_0(), window)
+            }
+            SidebarPanel::Files | SidebarPanel::Changes => {
+                self.chrome_part(Part::Panel, |s| s.w_full().flex_1().min_h_0(), window)
+            }
+            SidebarPanel::Search => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.search.clone()),
+                )
+                .child(self.context_footer(cx))
+                .into_any_element(),
+        };
         div()
             .relative()
             .flex()
-            .flex_col()
+            .flex_row()
             .flex_none()
             .w(px(self.sidebar_width(cx)))
             .h_full()
-            // The dock is the chrome's color (Swift's LeftDockView), and
-            // clipped to its width as Swift's DockContainer is.
-            .bg(hsla(p.chrome))
+            .bg(hsla(p.panel))
             .overflow_hidden()
             .border_r_1()
             .border_color(hsla(p.hairline))
-            .child(self.sidebar_divider(cx))
-            .child(self.bar(Part::Workspaces, height, window))
-            .child(self.workspaces_handle(cx))
-            .child(self.bar(Part::PanelHeader, PANEL_HEADER_HEIGHT, window))
-            .child(match self.panel {
-                SidebarPanel::Search if self.tree_under_search(cx) => div()
+            .child(rail)
+            .child(
+                div()
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .child(self.search.clone())
-                    .child(panel)
-                    .into_any_element(),
-                SidebarPanel::Search => self.search.clone().into_any_element(),
-                SidebarPanel::Files | SidebarPanel::Changes => panel,
-            })
+                    .min_w_0()
+                    .h_full()
+                    .bg(hsla(p.panel))
+                    .overflow_hidden()
+                    .child(drawer_body),
+            )
+            .child(self.sidebar_divider(cx))
     }
 
-    /// The file tree.
-    fn files_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.tree_rows(cx);
+    /// Enhanced Files Drawer: 36px header (`FILES` + workspace badge pill + 4
+    /// tree actions), live file-tree filter input, virtualized tree, and
+    /// Compact Agent & App Context Footer.
+    pub(crate) fn files_drawer(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette.clone();
         let root = self.tree_root(cx);
+        let ws_name = self.workspace().name();
+        let (new_file_root, new_folder_root) = (root.clone(), root);
+        let tree_action = |id: &'static str, name: &'static str, help: &'static str| {
+            icon_button(id, name, help, 22., 13., false, &p)
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .h(px(metrics::DRAWER_HEADER_HEIGHT))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
+            .child(
+                tracked("FILES")
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(p.text_tertiary)),
+            )
+            .child(
+                div()
+                    .max_w(px(100.))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(10.5))
+                    .text_color(hsla(p.text_secondary))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(ws_name),
+            )
+            .child(div().flex_1().min_w(px(4.)))
+            .child(
+                tree_action("files-new-file", "file-plus", "New File").on_click(cx.listener(
+                    move |w, _, window, cx| w.tree_new(&new_file_root, false, window, cx),
+                )),
+            )
+            .child(
+                tree_action("files-new-folder", "folder-plus", "New Folder").on_click(cx.listener(
+                    move |w, _, window, cx| w.tree_new(&new_folder_root, true, window, cx),
+                )),
+            )
+            .child(
+                tree_action("files-collapse", "chevrons-down-up", "Collapse All Folders").on_click(
+                    cx.listener(|w, _, _, cx| w.change_open_folders(|open| open.clear(), cx)),
+                ),
+            )
+            .child(
+                tree_action("files-refresh", "refresh-cw", "Refresh File Tree")
+                    .on_click(cx.listener(|w, _, _, cx| w.reload_tree(cx))),
+            );
+        let filter_bar = div()
+            .flex_none()
+            .px(px(8.))
+            .py(px(6.))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
+            .child(drawer_filter_input(
+                "files-filter-clear",
+                &self.files_filter,
+                &p,
+                window,
+                cx,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(hsla(p.panel))
+            .child(header)
+            .child(filter_bar)
+            .child(self.files_panel(cx))
+            .child(self.context_footer(cx))
+    }
+
+    /// The file tree (filtered live by `files_filter`).
+    fn files_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = std::rc::Rc::new(self.filtered_tree_rows(cx));
+        let empty = rows.is_empty();
+        let has_query = !self.files_filter.read(cx).value().trim().is_empty();
+        let root = self.tree_root(cx);
+        let p = &self.palette;
         let (root_drop, root_external) = (root.clone(), root);
         div()
             .id("files")
@@ -2325,369 +2737,35 @@ impl Workbench {
             .flex_col()
             .flex_1()
             .min_h_0()
-            // Only the rows on screen are built (Swift's LazyVStack).
-            .child(
-                gpui_kit::uniform_list(
-                    "file-rows",
-                    rows.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                        let open_path = this.active_editor().map(|e| e.read(cx).path.clone());
-                        range
-                            .map(|index| {
-                                this.tree_row(&rows[index], index, open_path.as_deref(), cx)
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.tree_scroll)
-                // Right under the header, as Swift's LazyVStack starts.
-                .flex_1(),
-            )
-            .vertical_scrollbar(&self.tree_scroll)
-    }
-
-    /// The row over the sidebar's panel: its segments, and the file tree's
-    /// actions.
-    fn panel_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &self.palette;
-        let settings = SettingsStore::get(cx).clone();
-        let root = self.tree_root(cx);
-        let workspace = self.workspace();
-        let changed = crate::repository_state::RepositoryStore::summary(&workspace.root, cx)
-            .map_or(0, |r| r.changed);
-        let changes_badge = (changed > 0).then(|| changed.to_string());
-        let changes_aria = if changed > 0 {
-            format!("Changes {changed}")
-        } else {
-            "Changes".to_string()
-        };
-        let segments = [
-            (
-                "panel-files",
-                SidebarPanel::Files,
-                "folder-tree",
-                "Files".to_string(),
-                "Files".to_string(),
-                None,
-            ),
-            (
-                "panel-changes",
-                SidebarPanel::Changes,
-                "git-branch",
-                "Changes".to_string(),
-                changes_aria,
-                changes_badge,
-            ),
-            (
-                "panel-search",
-                SidebarPanel::Search,
-                "search",
-                "Search".to_string(),
-                "Search".to_string(),
-                None,
-            ),
-        ];
-        // Swift's DockSegmentedTabs (a ViewThatFits): every label if they
-        // fit, else the selected one's, else none, the label then the
-        // tooltip. A segment is 7 each side, the 12 icon, then 5 and its
-        // label (and 5 + badge width when Changes has a count); segments
-        // are 2 apart.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Labels {
-            All,
-            Selected,
-            None,
-        }
-        let shows_label = |labels: Labels, selected: bool| {
-            labels == Labels::All || labels == Labels::Selected && selected
-        };
-        let label_width = |label: &str, selected: bool| {
-            let run = gpui_kit::TextRun {
-                len: label.len(),
-                font: gpui_kit::Font {
-                    weight: if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    },
-                    ..gpui_kit::font(crate::workbench::UI_FONT)
-                },
-                color: hsla(p.text),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(label.to_string().into(), px(11.5), &[run], None)
-                    .width,
-            )
-        };
-        let badge_width = |count: &str| {
-            let run = gpui_kit::TextRun {
-                len: count.len(),
-                font: gpui_kit::Font {
-                    weight: FontWeight::MEDIUM,
-                    ..gpui_kit::font("JetBrains Mono")
-                },
-                color: hsla(p.text),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let text_w = f32::from(
-                window
-                    .text_system()
-                    .shape_line(count.to_string().into(), px(10.), &[run], None)
-                    .width,
-            );
-            // 4pt horizontal padding on each side.
-            text_w.ceil() + 8.
-        };
-        let row_width = |labels: Labels| {
-            segments
-                .iter()
-                .map(|(_, panel, _, label, _, badge)| {
-                    let selected = self.panel == *panel;
-                    14. + 12.
-                        + if shows_label(labels, selected) {
-                            5. + label_width(label, selected)
-                        } else {
-                            0.
-                        }
-                        + badge.as_deref().map_or(0., |b| 5. + badge_width(b))
-                })
-                .sum::<f32>()
-                + 2. * (segments.len() - 1) as f32
-        };
-        // The sidebar less its edge, the header's 8 each side, the spacer's
-        // 4 and the 2 before it, and the Files panel's five 22-point
-        // actions, each 2 after the last.
-        let room = self.sidebar_width(cx)
-            - 1.
-            - 16.
-            - 6.
-            - if self.panel == SidebarPanel::Files {
-                5. * 24.
-            } else {
-                0.
-            };
-        let labels = [Labels::All, Labels::Selected]
-            .into_iter()
-            .find(|&labels| row_width(labels) <= room)
-            .unwrap_or(Labels::None);
-        let mut segment_row = div().flex().flex_none().items_center().gap(px(2.));
-        for (id, panel, name, label, aria, badge) in segments {
-            let selected = self.panel == panel;
-            let labelled = shows_label(labels, selected);
-            let color = if selected { p.text } else { p.text_tertiary };
-            segment_row = segment_row.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(5.))
-                    .px(px(7.))
-                    .h(px(24.))
-                    .rounded(px(metrics::RADIUS_SMALL + 1.))
-                    .text_size(px(11.5))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(hsla(color))
-                    .whitespace_nowrap()
-                    .when(selected, |d| d.bg(hsla(p.raised)))
-                    .role(gpui_kit::Role::Tab)
-                    .aria_label(aria.clone())
-                    .aria_selected(selected)
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        w.panel = panel;
-                        cx.notify();
-                    }))
-                    .child(icon(name, 12., color))
-                    .map(|d| {
-                        if labelled {
-                            d.child(label)
-                        } else {
-                            d.tooltip(tooltip(aria))
-                        }
-                    })
-                    .children(badge.map(|count| {
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .h(px(15.))
-                            .px(px(4.))
-                            .rounded(px(4.))
-                            .bg(hsla(if selected { p.accent_soft } else { p.raised }))
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(if selected { p.accent } else { p.text_secondary }))
-                            .child(count)
-                    })),
-            );
-        }
-        let show_hidden = settings.sidebar_show_hidden;
-        // Swift's 22-point `ChromeIconButton`s with 13-point icons.
-        let tree_action =
-            |id: &'static str, name: &'static str, help: &'static str, active: bool| {
-                icon_button(id, name, help, 22., 13., active, p)
-            };
-        // Swift's LeftDockView.header: everything 2 apart.
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .h(px(PANEL_HEADER_HEIGHT))
-            .px(px(8.))
-            .child(segment_row)
-            .child(div().flex_1().min_w(px(4.)))
-            .when(self.panel == SidebarPanel::Files, |d| {
-                let (new_file_root, new_folder_root) = (root.clone(), root.clone());
+            .when(empty && has_query, |d| {
                 d.child(
-                    tree_action("tree-new-file", "file-plus", "New File", false).on_click(
-                        cx.listener(move |w, _, window, cx| {
-                            w.tree_new(&new_file_root, false, window, cx)
-                        }),
-                    ),
-                )
-                .child(
-                    tree_action("tree-new-folder", "folder-plus", "New Folder", false).on_click(
-                        cx.listener(move |w, _, window, cx| {
-                            w.tree_new(&new_folder_root, true, window, cx)
-                        }),
-                    ),
-                )
-                .child(
-                    tree_action("tree-refresh", "refresh-cw", "Refresh File Tree", false)
-                        .on_click(cx.listener(|w, _, _, cx| w.reload_tree(cx))),
-                )
-                .child(
-                    tree_action(
-                        "tree-collapse",
-                        "chevrons-down-up",
-                        "Collapse All Folders",
-                        false,
-                    )
-                    .on_click(
-                        cx.listener(|w, _, _, cx| w.change_open_folders(|open| open.clear(), cx)),
-                    ),
-                )
-                .child(
-                    tree_action(
-                        "tree-hidden",
-                        if show_hidden { "eye" } else { "eye-off" },
-                        if show_hidden {
-                            "Hide Hidden Files"
-                        } else {
-                            "Show Hidden Files"
-                        },
-                        show_hidden,
-                    )
-                    .on_click(cx.listener(|w, _, _, cx| {
-                        SettingsStore::update(cx, |s| {
-                            s.sidebar_show_hidden = !s.sidebar_show_hidden
-                        });
-                        w.reload_tree(cx);
-                    })),
+                    div()
+                        .px(px(12.))
+                        .py(px(14.))
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.text_tertiary))
+                        .child("No matching files"),
                 )
             })
-    }
-
-    /// The heights of workspace `index`'s row and the rows of its listed
-    /// tabs.
-    fn workspace_row_heights(&self, index: usize, tabs_in_sidebar: bool) -> Vec<f32> {
-        let workspace = &self.workspaces[index];
-        let own_tabs = tabs_in_sidebar && index == self.active;
-        let mut heights = vec![WORKSPACE_ROW_HEIGHT];
-        if workspace.expanded || own_tabs {
-            heights.extend(workspace.tabs.iter().map(|_| WORKSPACE_TAB_ROW_HEIGHT));
-        }
-        if own_tabs {
-            heights.push(metrics::ROW_HEIGHT);
-        }
-        heights
-    }
-
-    /// How tall the Workspaces section is: as dragged, else to fit its
-    /// rows, each one's top and height taken to choose it.
-    fn workspaces_section_height(&self, window: &Window, cx: &gpui_kit::App) -> f32 {
-        let tabs_in_sidebar = self.tabs_in_sidebar(cx);
-        let mut rows = Vec::new();
-        let mut top = WORKSPACES_PADDING;
-        let mut add = |heights: &[f32]| {
-            for height in heights {
-                rows.push((top, *height));
-                top += height;
-            }
-            top += WORKSPACES_GAP;
-        };
-        for (name, group) in self.workspace_groups() {
-            if name.is_some() {
-                add(&[crate::task_sidebar::REPOSITORY_HEADER_HEIGHT]);
-                if self.group_collapsed(&group) {
-                    continue;
-                }
-            }
-            for index in group {
-                add(&self.workspace_row_heights(index, tabs_in_sidebar));
-            }
-        }
-        let content = top - if rows.is_empty() { 0. } else { WORKSPACES_GAP } + WORKSPACES_PADDING;
-        match self.workspaces_height {
-            Some(height) => impulse_kit::chrome::snapped_section_height(
-                content,
-                self.clamped_workspaces_height(height, window),
-                self.workspaces_height_limit(window),
-            ),
-            None => impulse_kit::chrome::section_height(
-                content,
-                &rows,
-                self.fitted_workspaces_limit(window),
-            ),
-        }
-    }
-
-    fn group_collapsed(&self, group: &[usize]) -> bool {
-        self.repository_collapsed(&crate::tasks::group_key(&self.workspaces[group[0]]))
-    }
-
-    /// Swift's WorkspacesSection: rows 1 pt apart, 6 pt above and below, a
-    /// repository's workspaces (its tasks) under its name.
-    fn workspaces_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut children = Vec::new();
-        for (name, group) in self.workspace_groups() {
-            let indented = name.is_some();
-            if let Some(name) = name {
-                let collapsed = self.group_collapsed(&group);
-                children.push(self.repository_header(name, &group, collapsed, cx));
-                if collapsed {
-                    continue;
-                }
-            }
-            for index in group {
-                children.push(self.workspace_row(index, indented, cx));
-            }
-        }
-        div()
-            .id("workspaces")
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.workspaces_scroll)
-            .py(px(WORKSPACES_PADDING))
-            .gap(px(WORKSPACES_GAP))
-            .children(children)
+            .when(!(empty && has_query), |d| {
+                d.child(
+                    gpui_kit::uniform_list(
+                        "file-rows",
+                        rows.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let open_path = this.active_editor().map(|e| e.read(cx).path.clone());
+                            range
+                                .map(|index| {
+                                    this.tree_row(&rows[index], index, open_path.as_deref(), cx)
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.tree_scroll)
+                    .flex_1(),
+                )
+                .vertical_scrollbar(&self.tree_scroll)
+            })
     }
 
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3032,6 +3110,40 @@ impl Workbench {
             // Review, History and tools have no shell or cursor, but the
             // folder still follows the tab (Swift's `currentCwd`).
             Some(surface) => {
+                if matches!(surface, Surface::AgentActivity(_)) {
+                    let waiting = self.agent_counts(cx).needs_you();
+                    let apps = self.total_running_ports();
+                    let apps_text = crate::task_sidebar::apps_running_label(apps);
+                    right.push(
+                        status_item(
+                            "status-activity-summary",
+                            None,
+                            "Agent activity summary",
+                            None,
+                            &p,
+                        )
+                        .child(
+                            div()
+                                .text_color(hsla(if waiting > 0 {
+                                    p.attention
+                                } else {
+                                    p.text_secondary
+                                }))
+                                .child(format!("{waiting} waiting")),
+                        )
+                        .child(div().text_color(hsla(p.text_tertiary)).child("·"))
+                        .child(
+                            div()
+                                .text_color(hsla(if apps > 0 {
+                                    p.success
+                                } else {
+                                    p.text_secondary
+                                }))
+                                .child(apps_text),
+                        )
+                        .into_any_element(),
+                    );
+                }
                 let folder = surface.directory(cx).or_else(|| {
                     (self.workspace().kind == Kind::Folder).then(|| self.workspace().root.clone())
                 });
@@ -3146,71 +3258,24 @@ pub(crate) fn chrome_button(
         .child(div().whitespace_nowrap().child(title))
 }
 
-impl Workbench {
-    /// The row's + on hover (Swift's `newWorkspaceItems`): a task from its
-    /// repository, named for the main checkout, or another folder.
-    fn new_workspace_button(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::context_menu::DropdownMenuButton as _;
-        use gpui_kit::component::button::ButtonVariants as _;
-        use gpui_kit::component::Sizable as _;
-        let workspace = &self.workspaces[index];
-        let (id, workbench) = (workspace.id, cx.entity().downgrade());
-        let in_repository = workspace.task.common_dir.is_some();
-        let (root, name) = (workspace.root.clone(), workspace.name());
-        div()
-            .flex_none()
-            .invisible()
-            .group_hover("workspace", |s| s.visible())
-            .child(
-                gpui_kit::component::button::Button::new(("workspace-new", id as usize))
-                    .ghost()
-                    .xsmall()
-                    .icon(gpui_kit::component::Icon::empty().path("icons/plus.svg"))
-                    .dropdown(move |_, _| {
-                        let mut menu = MenuSpec::new();
-                        if in_repository {
-                            // Looked up as the menu opens: it opens the
-                            // repository, too slow for every row drawn.
-                            let main = crate::tasks::main_checkout_root(&root.to_string_lossy());
-                            let repository = Path::new(&main)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| name.clone());
-                            let workbench = workbench.clone();
-                            menu = menu.item(
-                                format!("New Task from {repository}…"),
-                                move |window, cx| {
-                                    let _ = workbench.update(cx, |w, cx| {
-                                        let index = w.workspaces.iter().position(|ws| ws.id == id);
-                                        w.present_new_task(index, false, window, cx)
-                                    });
-                                },
-                            );
-                        }
-                        let workbench = workbench.clone();
-                        menu.item("Open Folder as Workspace…", move |window, cx| {
-                            let _ = workbench
-                                .update(cx, |w, cx| w.run_command("open_workspace", window, cx));
-                        })
-                    }),
-            )
-    }
-}
-
-/// The sidebar's width while dragging its edge, and the limits Swift's
-/// `WorkbenchView.leftDockRange` keeps it to.
+/// The sidebar drawer's width limits while dragging its right edge.
 const SIDEBAR_WIDTHS: std::ops::RangeInclusive<f32> = 180.0..=520.0;
 /// Swift's `DockDivider.hitThickness`.
 const DIVIDER_GRIP: f32 = 7.;
 
 impl Workbench {
-    /// The sidebar's width: the one being dragged, else this window's.
-    pub(crate) fn sidebar_width(&self, _: &gpui_kit::App) -> f32 {
+    /// Width of the dedicated drawer beside the Activity Rail.
+    pub(crate) fn drawer_width(&self) -> f32 {
         let width = self
             .sidebar_drag
             .map(|d| d.width)
             .unwrap_or(self.sidebar_px);
         width.clamp(*SIDEBAR_WIDTHS.start(), *SIDEBAR_WIDTHS.end())
+    }
+
+    /// Total width of the left sidebar (40px Activity Rail + Dedicated Drawer).
+    pub(crate) fn sidebar_width(&self, _: &gpui_kit::App) -> f32 {
+        metrics::ACTIVITY_RAIL_WIDTH + self.drawer_width()
     }
 
     /// The sidebar's edge (Swift's `DockDivider`): drag to resize, double-
@@ -3247,9 +3312,10 @@ impl Workbench {
                             cx.notify();
                             return;
                         }
+                        let width = w.drawer_width();
                         w.sidebar_drag = Some(SidebarDrag {
-                            width: w.sidebar_width(cx),
-                            start_width: w.sidebar_width(cx),
+                            width,
+                            start_width: width,
                             start_x: f32::from(event.position.x),
                         });
                         cx.notify();
@@ -3290,107 +3356,19 @@ impl Workbench {
         cx.notify();
         true
     }
-}
 
-impl Workbench {
-    /// The sidebar's height under the titlebar and over the status bar.
-    fn dock_height(window: &Window) -> f32 {
-        f32::from(crate::window_frame::visible(window).size.height)
-            - metrics::TITLEBAR_HEIGHT
-            - metrics::STATUS_BAR_HEIGHT
-    }
-
-    /// The tallest the Workspaces section gets: the dock less the Files
-    /// panel's 120 (Swift's `heightLimit`).
-    fn workspaces_height_limit(&self, window: &Window) -> f32 {
-        (Self::dock_height(window) - 120.).max(0.)
-    }
-
-    /// The Workspaces section's height kept between nothing and its limit.
-    fn clamped_workspaces_height(&self, height: f32, window: &Window) -> f32 {
-        height.clamp(0., self.workspaces_height_limit(window))
-    }
-
-    /// How tall the Workspaces section grows to fit its rows before it
-    /// scrolls: half the dock, or 280 (Swift's fixed limit) in a short
-    /// window.
-    fn fitted_workspaces_limit(&self, window: &Window) -> f32 {
-        (Self::dock_height(window) / 2.)
-            .max(280.)
-            .min(self.workspaces_height_limit(window))
-    }
-
-    /// The hairline under the workspaces, with a taller grab band (Swift's
-    /// `SectionResizeHandle`): drag to resize, double-click to fit again;
-    /// accent while hovered or dragged.
-    fn workspaces_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &self.palette;
-        let dragging = self.workspaces_drag.is_some();
-        div()
-            .relative()
-            .flex_none()
-            .h(px(1.))
-            .group("workspaces-handle")
-            .bg(hsla(p.hairline))
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-0.5))
-                    .h(px(2.))
-                    .bg(hsla(p.accent.opacity(0.8)))
-                    .when(!dragging, |d| {
-                        d.invisible()
-                            .group_hover("workspaces-handle", |s| s.visible())
-                    }),
-            )
-            .child(
-                div()
-                    .id("workspaces-handle")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-(DIVIDER_GRIP / 2.)))
-                    .h(px(DIVIDER_GRIP))
-                    .cursor_row_resize()
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Left,
-                        cx.listener(|w, event: &gpui_kit::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            if event.click_count == 2 {
-                                w.workspaces_height = None;
-                                w.workspaces_drag = None;
-                            } else {
-                                let height = w.workspaces_height.unwrap_or_else(|| {
-                                    f32::from(w.workspaces_scroll.bounds().size.height)
-                                });
-                                w.workspaces_drag = Some((height, f32::from(event.position.y)));
-                            }
-                            cx.notify();
-                        }),
-                    ),
-            )
-    }
-
-    /// The pointer moved while the Workspaces section's handle is held.
+    /// Legacy workspaces-section resize hook kept for `workbench_panes::drag_divider`.
     pub(crate) fn drag_workspaces(
         &mut self,
-        event: &gpui_kit::MouseMoveEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
+        _event: &gpui_kit::MouseMoveEvent,
+        _window: &Window,
+        _cx: &mut Context<Self>,
     ) -> bool {
-        let Some((height, y)) = self.workspaces_drag else {
-            return false;
-        };
-        if event.pressed_button != Some(gpui_kit::MouseButton::Left) {
+        if self.workspaces_drag.is_some() {
             self.workspaces_drag = None;
             return true;
         }
-        let wanted = height + f32::from(event.position.y) - y;
-        self.workspaces_height = Some(self.clamped_workspaces_height(wanted, window));
-        cx.notify();
-        true
+        false
     }
 }
 
@@ -3852,5 +3830,56 @@ mod tests {
             "fea…che"
         );
         assert_eq!(truncate_middle("abc", 0., width), "…");
+    }
+
+    #[test]
+    fn file_tree_filter_preserves_ancestors_and_handles_empty_query() {
+        use super::filter_tree_rows;
+        use crate::tree_watch::file_tree::TreeRow;
+        use std::path::PathBuf;
+
+        let rows = vec![
+            TreeRow {
+                path: PathBuf::from("/repo/src"),
+                name: "src".into(),
+                is_dir: true,
+                depth: 0,
+            },
+            TreeRow {
+                path: PathBuf::from("/repo/src/chrome"),
+                name: "chrome".into(),
+                is_dir: true,
+                depth: 1,
+            },
+            TreeRow {
+                path: PathBuf::from("/repo/src/chrome/rail.rs"),
+                name: "rail.rs".into(),
+                is_dir: false,
+                depth: 2,
+            },
+            TreeRow {
+                path: PathBuf::from("/repo/src/main.rs"),
+                name: "main.rs".into(),
+                is_dir: false,
+                depth: 1,
+            },
+            TreeRow {
+                path: PathBuf::from("/repo/README.md"),
+                name: "README.md".into(),
+                is_dir: false,
+                depth: 0,
+            },
+        ];
+
+        assert_eq!(filter_tree_rows(&rows, "").len(), rows.len());
+        let matched = filter_tree_rows(&rows, "rail");
+        let names: Vec<&str> = matched.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "chrome", "rail.rs"]);
+
+        let multi = filter_tree_rows(&rows, "src main");
+        let multi_names: Vec<&str> = multi.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(multi_names, vec!["src", "main.rs"]);
+
+        assert!(filter_tree_rows(&rows, "nonexistent").is_empty());
     }
 }

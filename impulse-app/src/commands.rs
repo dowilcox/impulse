@@ -39,6 +39,13 @@ pub struct AppCommand {
 /// title, category, keywords, icon).
 const WORKBENCH: &[(&str, &str, &str, &[&str], &str)] = &[
     (
+        "show_workspaces",
+        "Show Workspaces",
+        "Navigation",
+        &["workspaces", "tasks", "agents", "sidebar", "projects"],
+        "layers",
+    ),
+    (
         "show_changes",
         "Show Changes",
         "Git",
