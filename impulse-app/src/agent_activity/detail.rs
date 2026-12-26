@@ -18,11 +18,11 @@ use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
 use super::prose::{self, Prose};
-use super::render::{action_button, line, status_color};
-use super::rows::{Act, AgentEntry, Row, RowKey, SubagentEntry};
+use super::render::{action_button, line, status_color, tabular_nums};
+use super::rows::{Act, AgentEntry, AppRunnerEntry, Row, RowKey, SubagentEntry};
 use super::{ActivityScrollbar, AgentActivityView};
 use crate::markdown_view::{MarkdownColors, MONO};
-use crate::workbench_chrome::{diff_stat, hsla, icon_button};
+use crate::workbench_chrome::{diff_stat, hsla, icon, icon_button};
 
 const FILES_SHOWN: usize = 8;
 
@@ -82,8 +82,8 @@ enum Piece {
 /// the heights it passes.
 const OVERDRAW: f32 = 2000.;
 /// Around the rows, and over a section.
-const MARGIN: f32 = 14.;
-const SECTION_GAP: f32 = 18.;
+const MARGIN: f32 = 16.;
+const SECTION_GAP: f32 = 16.;
 const HEADING_GAP: f32 = 6.;
 
 /// What `data` shows, with the texts `old` has parsed already.
@@ -114,7 +114,9 @@ fn pieces(data: &DetailData, old: &[Piece]) -> Vec<Piece> {
                 write(&mut pieces, "Reply", reply);
             }
         }
-        (Some(Row::Request { .. } | Row::Finish { .. }), _) | (_, None) => pieces.push(Piece::Rest),
+        (Some(Row::Request { .. } | Row::Finish { .. } | Row::AppRunner { .. }), _) | (_, None) => {
+            pieces.push(Piece::Rest)
+        }
         (_, Some(agent)) => {
             if let Some(said @ Says::Message { .. }) = says(agent) {
                 write(&mut pieces, said.title(), said.text());
@@ -291,31 +293,75 @@ impl ActivityDetail {
             .child(text.into())
     }
 
+    fn framed_mono_box(&self, text: impl Into<SharedString>) -> Div {
+        let p = &self.palette;
+        div()
+            .min_w_0()
+            .w_full()
+            .p(px(12.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.chrome))
+            .border_1()
+            .border_color(hsla(p.hairline))
+            .font_family(MONO)
+            .font_features(gpui_kit::FontFeatures::disable_ligatures())
+            .text_size(px(12.))
+            .line_height(relative(prose::LINE))
+            .text_color(hsla(p.text))
+            .child(text.into())
+    }
+
     /// Row `n` of the list.
     fn piece(&mut self, n: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (Some(piece), Some(row)) = (self.pieces.get(n), &self.data.row) else {
             return div().into_any_element();
         };
+        let p = &self.palette;
+        let is_last = n + 1 == self.pieces.len();
+        if let Piece::Prose(prose, part) = piece {
+            let colors = *cx.global::<MarkdownColors>();
+            let first_part = *part == 0;
+            let last_part = *part + 1 == prose.parts();
+            let top_pad = if first_part { 10. } else { prose.gap(*part) };
+            let card_slice = div()
+                .w_full()
+                .px(px(12.))
+                .pt(px(top_pad))
+                .when(last_part, |d| d.pb(px(10.)))
+                .bg(hsla(p.chrome))
+                .border_l_1()
+                .border_r_1()
+                .when(first_part, |d| {
+                    d.border_t_1().rounded_t(px(metrics::RADIUS))
+                })
+                .when(last_part, |d| d.border_b_1().rounded_b(px(metrics::RADIUS)))
+                .border_color(hsla(p.hairline))
+                .child(prose.part(*part, hsla(p.text), colors));
+            return div()
+                .id(("act-piece", n))
+                .w_full()
+                .px(px(16.))
+                .when(first_part, |d| d.pt(px(HEADING_GAP)))
+                .when(is_last, |d| d.pb(px(MARGIN)))
+                .child(card_slice)
+                .into_any_element();
+        }
         let above = match piece {
             _ if n == 0 => MARGIN,
             Piece::Heading(_) | Piece::Rest => SECTION_GAP,
-            Piece::Prose(_, 0) => HEADING_GAP,
-            Piece::Prose(prose, part) => prose.gap(*part),
+            Piece::Prose(_, _) => unreachable!(),
         };
         let inside = match piece {
             Piece::Heading(title) => self.heading(title),
-            Piece::Prose(prose, part) => {
-                let colors = *cx.global::<MarkdownColors>();
-                prose.part(*part, hsla(self.palette.text), colors)
-            }
             Piece::Rest => self.body(row),
+            Piece::Prose(_, _) => unreachable!(),
         };
         div()
             .id(("act-piece", n))
             .w_full()
             .px(px(16.))
             .pt(px(above))
-            .when(n + 1 == self.pieces.len(), |d| d.pb(px(MARGIN)))
+            .when(is_last, |d| d.pb(px(MARGIN)))
             .child(inside)
             .into_any_element()
     }
@@ -324,6 +370,9 @@ impl ActivityDetail {
     fn head(&self, row: &Row, cx: &mut Context<Self>) -> Div {
         let p = &self.palette;
         let (title, under, color) = match (row, &self.data.agent) {
+            (Row::AppRunner { app, uptime, .. }, _) => {
+                (app.title(), format!("Running · {uptime}"), p.success)
+            }
             (
                 Row::Subagent {
                     subagent, duration, ..
@@ -332,16 +381,26 @@ impl ActivityDetail {
             ) => (
                 subagent.label.clone(),
                 format!("{} · {duration}", subagent_kind(subagent)),
-                p.text_secondary,
+                if subagent.running {
+                    p.working
+                } else {
+                    p.text_secondary
+                },
             ),
             (Row::Request { request, age, .. }, _) => (
                 request.title.clone(),
                 format!("{} · {age}", request.requester),
-                p.text_secondary,
+                p.attention,
             ),
-            (Row::Finish { finish, .. }, _) => {
-                (finish.headline(), finish.place(), p.text_secondary)
-            }
+            (Row::Finish { finish, .. }, _) => (
+                finish.headline(),
+                finish.place(),
+                if finish.failed {
+                    p.warning
+                } else {
+                    p.attention
+                },
+            ),
             (Row::Message { message, age, .. }, _) => (
                 format!("{} → {}", message.sender_label, message.target_label),
                 format!("{} · {age}", message.status.label()),
@@ -354,10 +413,11 @@ impl ActivityDetail {
                     Some(AgentNeed::HeldMessages) => agent.headline(),
                     None => crate::agent_views::state_label(agent.state).to_string(),
                 },
-                if agent.need().is_some() {
-                    p.attention
-                } else {
-                    p.text_secondary
+                match agent.need() {
+                    Some(_) => p.attention,
+                    None if agent.state == AgentState::Working => p.working,
+                    None if agent.state == AgentState::Done => p.success,
+                    None => p.text_secondary,
                 },
             ),
             _ => (String::new(), String::new(), p.text_secondary),
@@ -372,13 +432,16 @@ impl ActivityDetail {
         };
         // Answer goes to the terminal: one button for it is enough.
         let answers = actions.iter().any(|a| a.act == Act::Answer);
+        let emphasize_first = row.needs_you() || matches!(row, Row::AppRunner { .. });
         let buttons = key.map(|key| {
             div().flex().flex_wrap().gap(px(6.)).children(
                 actions
                     .iter()
                     .filter(|a| !(answers && a.act == Act::Open))
                     .enumerate()
-                    .map(|(n, action)| action_button(&key, action, n == 0, &self.host, p)),
+                    .map(|(n, action)| {
+                        action_button(&key, action, n == 0 && emphasize_first, &self.host, p)
+                    }),
             )
         });
         let bottom = self.bottom.clone();
@@ -387,9 +450,8 @@ impl ActivityDetail {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(8.))
-            .px(px(16.))
-            .py(px(12.))
+            .gap(px(10.))
+            .p(px(16.))
             .child(
                 gpui_kit::canvas(
                     move |bounds, _, _| bottom.set(f32::from(bounds.bottom())),
@@ -435,7 +497,7 @@ impl ActivityDetail {
                             .min_w_0()
                             .gap(px(2.))
                             .child(line(title, 13., p.text).font_weight(FontWeight::SEMIBOLD))
-                            .child(line(under, 11.5, color)),
+                            .child(line(under, 12., color)),
                     ),
             )
             .children(buttons)
@@ -443,15 +505,18 @@ impl ActivityDetail {
 
     fn changes(&self, agent: &AgentEntry) -> Option<Div> {
         let files = &self.changes.files;
-        if agent.turn_count == 0 || !self.changes.read {
-            return None;
-        }
         let p = &self.palette;
         let title = if matches!(agent.state, AgentState::Working | AgentState::NeedsInput) {
             "Changed this turn"
         } else {
             "Changed in the last turn"
         };
+        if agent.turn_count == 0 {
+            return Some(self.block(title, self.paragraph("No files.", p.text_secondary)));
+        }
+        if !self.changes.read {
+            return Some(self.block(title, self.paragraph("Loading…", p.text_tertiary)));
+        }
         if files.is_empty() {
             return Some(self.block(title, self.paragraph("No files.", p.text_secondary)));
         }
@@ -541,66 +606,164 @@ impl ActivityDetail {
         Some(self.block("Messages", list))
     }
 
-    /// What the row leaves out, one to a line.
+    fn meta_row(&self, label: &'static str, value: AnyElement) -> Div {
+        let p = &self.palette;
+        div()
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(80.))
+                    .text_color(hsla(p.text_tertiary))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(MONO)
+                    .font_features(tabular_nums())
+                    .child(value),
+            )
+    }
+
+    fn mono_value(&self, text: impl Into<SharedString>, color: KitRgba) -> AnyElement {
+        div()
+            .min_w_0()
+            .text_color(hsla(color))
+            .child(text.into())
+            .into_any_element()
+    }
+
+    /// What the row leaves out, in an aligned 2-column metadata grid.
     fn facts(&self, agent: &AgentEntry) -> Div {
         let p = &self.palette;
         let w = &agent.workspace;
-        let mut facts: Vec<(&'static str, String, KitRgba)> = Vec::new();
+        let mut rows: Vec<Div> = Vec::new();
         if !w.branch.is_empty() {
-            facts.push(("Branch", w.branch.clone(), p.text));
+            rows.push(self.meta_row("Branch", self.mono_value(w.branch.clone(), p.text)));
         }
-        facts.push((
+        rows.push(self.meta_row(
             "Folder",
-            crate::workbench_chrome::abbreviate_home(&w.root.to_string_lossy()),
-            p.text,
+            self.mono_value(
+                crate::workbench_chrome::abbreviate_home(&w.root.to_string_lossy()),
+                p.text,
+            ),
         ));
-        if agent.turn_count > 0 {
-            facts.push(("Turns", agent.turn_count.to_string(), p.text));
+        if !w.listening_ports.is_empty() {
+            let mut app_links = div().flex().flex_wrap().gap(px(8.));
+            for (ix, lp) in w.listening_ports.iter().enumerate() {
+                let port = lp.port;
+                let url = format!("http://localhost:{port}");
+                let hover_bg = hsla(p.hover);
+                app_links = app_links.child(
+                    div()
+                        .id(("act-detail-app-port", ix))
+                        .role(Role::Button)
+                        .aria_label(format!("Open {url} in browser"))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(4.))
+                        .mx(px(-4.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .text_color(hsla(p.success))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .child(format!(":{port} (running)"))
+                        .child(icon("external-link", 10., p.success)),
+                );
+            }
+            rows.push(self.meta_row("App", app_links.into_any_element()));
+        } else if !w.ports.is_empty() {
+            rows.push(self.meta_row("App", self.mono_value(w.ports.clone(), p.success)));
         }
-        if !w.ports.is_empty() {
-            facts.push(("Listening", w.ports.clone(), p.text));
-        }
+        rows.push(self.meta_row(
+            "Turns",
+            self.mono_value(agent.turn_count.to_string(), p.text),
+        ));
         if w.errors > 0 {
             let s = if w.errors == 1 { "" } else { "s" };
-            facts.push(("Problems", format!("{} error{s}", w.errors), p.danger));
+            rows.push(self.meta_row(
+                "Problems",
+                self.mono_value(format!("{} error{s}", w.errors), p.danger),
+            ));
         }
         if w.overlaps > 0 {
-            facts.push(("Overlaps", w.overlaps_with.clone(), p.warning));
+            rows.push(self.meta_row(
+                "Overlaps",
+                self.mono_value(w.overlaps_with.clone(), p.warning),
+            ));
         }
         let running = self.data.subagents.iter().filter(|s| s.running).count();
         if !self.data.subagents.is_empty() {
             let finished = self.data.subagents.len() - running;
-            facts.push((
+            rows.push(self.meta_row(
                 "Subagents",
-                format!("{running} running, {finished} finished"),
-                p.text,
+                self.mono_value(format!("{running} running, {finished} finished"), p.text),
             ));
         }
-        let list = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(facts.into_iter().map(|(name, value, color)| {
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .text_size(px(12.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(72.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(hsla(color))
-                            .child(value),
-                    )
-            }));
+        let list = div().flex().flex_col().gap(px(6.)).children(rows);
         self.block("Workspace", list)
+    }
+
+    fn app_runner_body(&self, app: &AppRunnerEntry, uptime: &SharedString) -> Div {
+        let p = &self.palette;
+        let url = app.url();
+        let click_url = url.clone();
+        let hover_border = hsla(p.hairline_strong);
+        let url_box = div()
+            .id("act-app-runner-url")
+            .role(Role::Button)
+            .aria_label(format!("Open {url} in browser"))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .p(px(12.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.chrome))
+            .border_1()
+            .border_color(hsla(p.hairline))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(hover_border))
+            .on_click(move |_, _, cx| cx.open_url(&click_url))
+            .child(icon("globe", 13., p.info))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(hsla(p.text))
+                    .child(url),
+            )
+            .child(icon("external-link", 12., p.text_tertiary));
+        let mut rows = vec![
+            self.meta_row(
+                "Workspace",
+                self.mono_value(app.workspace_name.clone(), p.text),
+            ),
+            self.meta_row("Port", self.mono_value(format!(":{}", app.port), p.success)),
+        ];
+        if !app.process.trim().is_empty() {
+            rows.push(self.meta_row("Process", self.mono_value(app.process.clone(), p.text)));
+        }
+        if app.pid > 0 {
+            rows.push(self.meta_row("PID", self.mono_value(app.pid.to_string(), p.text)));
+        }
+        rows.push(self.meta_row(
+            "Status",
+            self.mono_value(format!("Running · {uptime}"), p.success),
+        ));
+        body().child(self.block("URL", url_box)).child(self.block(
+            "App Runner",
+            div().flex().flex_col().gap(px(6.)).children(rows),
+        ))
     }
 
     fn agent_body(&self, agent: &AgentEntry) -> Div {
@@ -610,7 +773,7 @@ impl ActivityDetail {
                 says(agent)
                     .filter(|said| matches!(said, Says::Question(_)))
                     .map(|said| {
-                        self.block(said.title(), self.paragraph(said.text().clone(), p.text))
+                        self.block(said.title(), self.framed_mono_box(said.text().clone()))
                     }),
             )
             .children(self.changes(agent))
@@ -630,10 +793,11 @@ impl ActivityDetail {
     fn body(&self, row: &Row) -> Div {
         let p = &self.palette;
         match row {
+            Row::AppRunner { app, uptime, .. } => self.app_runner_body(app, uptime),
             Row::Request { request, .. } => body()
                 .children(request.summary.clone().filter(|s| !s.is_empty()).map(|s| {
                     // Whole, with what would hide in it written out.
-                    self.paragraph(revealed_lines(&s), p.text)
+                    self.block("Request", self.framed_mono_box(revealed_lines(&s)))
                 }))
                 .children(request.repository.clone().map(|r| {
                     self.block(
@@ -788,7 +952,7 @@ impl Render for ActivityDetail {
             .flex()
             .flex_col()
             .size_full()
-            .bg(hsla(p.content))
+            .bg(hsla(p.panel.opacity(0.40)))
             .font_family(crate::workbench::UI_FONT)
             .text_color(hsla(p.text))
             .when(self.active && !self.narrow, |d| {
@@ -909,5 +1073,33 @@ mod tests {
             revealed_lines("First \u{202E}line\nSecond \u{200B}line"),
             "First \\u{202E}line\nSecond \\u{200B}line"
         );
+    }
+
+    #[test]
+    fn app_runner_detail_uses_rest_piece() {
+        let app = AppRunnerEntry {
+            workspace_id: 1,
+            workspace_name: "trailhead".into(),
+            canonical_root: "/repo/trailhead".into(),
+            repo_key: "repo".into(),
+            repo_name: "trailhead".into(),
+            is_task: false,
+            requested_from: None,
+            port: 3000,
+            pid: 1234,
+            process: "vite".into(),
+            has_agent: true,
+            started: std::time::Instant::now(),
+        };
+        let data = DetailData {
+            row: Some(Row::AppRunner {
+                app,
+                indent: 0,
+                uptime: "12m".into(),
+                selected: true,
+            }),
+            ..DetailData::default()
+        };
+        assert!(pieces(&data, &[]) == [Piece::Rest]);
     }
 }
