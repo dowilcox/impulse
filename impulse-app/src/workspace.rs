@@ -316,6 +316,8 @@ pub struct Workspace {
     pub task: crate::tasks::TaskInfo,
     /// TCP ports its terminals' processes listen on (`port_scan`).
     pub ports: Vec<impulse_kit::listening_ports::ListeningPort>,
+    /// Subset of `ports` owned by a terminal running an agent or spawned by an agent.
+    pub agent_ports: HashSet<u16>,
     /// Listed for a subagent working in this worktree.
     pub subagent: Option<SubagentLink>,
     /// The id of the terminal whose agent opened it (open_workspace), for
@@ -349,6 +351,7 @@ impl Workspace {
             declined: false,
             task,
             ports: Vec::new(),
+            agent_ports: HashSet::new(),
             subagent: None,
             opened_by_agent: None,
             viewed_editor: None,
@@ -442,6 +445,18 @@ impl Workspace {
     /// Every surface in every tab.
     pub fn all_surfaces(&self) -> impl Iterator<Item = &Surface> {
         self.tabs.iter().flat_map(|t| t.panes.values())
+    }
+
+    /// Whether `port` is listening under a terminal running or opened by an agent.
+    pub fn is_agent_port(&self, port: u16) -> bool {
+        self.agent_ports.contains(&port)
+    }
+
+    /// Whether any listening port in this workspace is owned by an agent terminal.
+    pub fn has_agent_port(&self) -> bool {
+        self.ports
+            .iter()
+            .any(|p| self.agent_ports.contains(&p.port))
     }
 }
 

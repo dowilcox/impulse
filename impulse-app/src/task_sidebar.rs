@@ -12,16 +12,21 @@ use std::rc::Rc;
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::{div, prelude::*, px, AnyElement, Context, FontWeight, Window};
+use gpui_kit::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Window};
+use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::git::task_overlap::Pair;
 use impulse_kit::git::task_registry;
 
+use crate::agent_views::working_ring;
 use crate::context_menu::{MenuSpec, RightClickMenu as _};
 use crate::tasks;
+use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{chrome_button, hsla, icon, ButtonKind};
-use crate::workspace::{Kind, Workspace};
+use crate::workbench_chrome::{
+    chrome_button, diff_stat, drawer_filter_input, hsla, icon, tooltip, tracked, ButtonKind,
+};
+use crate::workspace::{Kind, Surface, Workspace};
 
 /// A context menu entry: a title and what it does to the workspace (by id),
 /// or a separator.
@@ -33,8 +38,1811 @@ fn action(
     Some(Rc::new(f))
 }
 
-/// The height of a repository's name over its workspaces.
-pub(crate) const REPOSITORY_HEADER_HEIGHT: f32 = 22.;
+/// Compact elapsed time label for Working rows in the Workspaces drawer (`"15s"`, `"3m"`, `"1h"`).
+pub(crate) fn format_elapsed_compact(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// Pluralized label for running app ports (`"1 app running"`, `"2 apps running"`).
+pub(crate) fn apps_running_label(count: usize) -> String {
+    if count == 1 {
+        "1 app running".into()
+    } else {
+        format!("{count} apps running")
+    }
+}
+
+/// Case-insensitive multi-token substring match against a set of candidate text fields.
+pub(crate) fn matches_filter_query(query: &str, fields: &[&str]) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lowered_fields: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_empty())
+        .map(|f| f.to_lowercase())
+        .collect();
+    trimmed.split_whitespace().all(|token| {
+        let token = token.to_lowercase();
+        lowered_fields.iter().any(|field| field.contains(&token))
+    })
+}
+
+/// Pick a concise single-line summary for an agent row in the Workspaces drawer.
+pub(crate) fn agent_summary_text(
+    asks: Option<&str>,
+    requested_tool: Option<&str>,
+    status_message: Option<&str>,
+    task_summary: Option<&str>,
+    tab_title: &str,
+    agent_name: &str,
+) -> String {
+    let first_line = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .to_string()
+    };
+    for candidate in [
+        asks,
+        status_message,
+        requested_tool,
+        task_summary,
+        Some(tab_title),
+        Some(agent_name),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let clean = first_line(candidate);
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    agent_name.to_string()
+}
+
+/// An agent terminal snapshot rendered inside a Workspace accordion card.
+struct DrawerAgent {
+    terminal: Entity<TerminalView>,
+    agent_name: String,
+    state: AgentState,
+    needs_you: bool,
+    summary: String,
+    subagents_running: usize,
+    last_tool: Option<String>,
+    elapsed_secs: u64,
+}
+
+impl Workbench {
+    /// Collect live (non-exited) agents in workspace `index`, most urgent first.
+    fn drawer_agents_in(&self, index: usize, cx: &gpui_kit::App) -> Vec<DrawerAgent> {
+        let Some(workspace) = self.workspaces.get(index) else {
+            return Vec::new();
+        };
+        let task_summary = workspace.task.summary.as_deref();
+        let mut agents: Vec<DrawerAgent> = workspace
+            .all_surfaces()
+            .filter_map(Surface::terminal)
+            .filter_map(|terminal| {
+                let view = terminal.read(cx);
+                let tracker = &view.agent;
+                let agent_name = tracker.agent.as_ref()?.display_name.clone();
+                let state = tracker.state().filter(|s| *s != AgentState::Exited)?;
+                let held = crate::agent_messages::held_for_draft(&tracker.id).is_some();
+                let needs_you = state == AgentState::NeedsInput || held;
+                let title = view.display_title();
+                let summary = agent_summary_text(
+                    tracker.last_permission_detail.as_deref(),
+                    tracker.requested_tool(),
+                    tracker.status_message.as_deref(),
+                    task_summary,
+                    &title,
+                    &agent_name,
+                );
+                Some(DrawerAgent {
+                    terminal: terminal.clone(),
+                    agent_name,
+                    state,
+                    needs_you,
+                    summary,
+                    subagents_running: tracker.subagents.running_count(),
+                    last_tool: tracker.last_tool.clone(),
+                    elapsed_secs: tracker.machine.since().elapsed().as_secs(),
+                })
+            })
+            .collect();
+        agents.sort_by(|a, b| {
+            b.needs_you
+                .cmp(&a.needs_you)
+                .then_with(|| {
+                    crate::agent_tracker::urgency(b.state)
+                        .cmp(&crate::agent_tracker::urgency(a.state))
+                })
+                .then_with(|| a.elapsed_secs.cmp(&b.elapsed_secs))
+        });
+        agents
+    }
+
+    /// Total number of listening ports across all workspaces in the window.
+    pub(crate) fn total_running_ports(&self) -> usize {
+        self.workspaces.iter().map(|w| w.ports.len()).sum()
+    }
+
+    /// Drawer header shared by the Workspaces accordion drawer and the Activity
+    /// Workspaces scope drawer (`36px` tall: `WORKSPACES` + count + `+ New Task`).
+    fn workspaces_drawer_header(
+        &self,
+        new_task_id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .h(px(metrics::DRAWER_HEADER_HEIGHT))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        tracked("WORKSPACES")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(p.text_tertiary)),
+                    )
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(self.workspaces.len().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(new_task_id)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("New Task")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .rounded(px(metrics::RADIUS - 1.))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline_strong))
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(p.text))
+                    .tooltip(tooltip("Create a new worktree task"))
+                    .on_click(cx.listener(|w, _, window, cx| w.run_command("new_task", window, cx)))
+                    .child(icon("plus", 12., p.accent))
+                    .child("New Task"),
+            )
+            .into_any_element()
+    }
+
+    /// Full-width secondary `New Workspace` footer button shared by the
+    /// Workspaces and Activity Scope drawers.
+    fn new_workspace_footer(&self, button_id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        div()
+            .flex_none()
+            .p(px(8.))
+            .border_t_1()
+            .border_color(hsla(p.hairline))
+            .bg(hsla(p.panel))
+            .child(
+                div()
+                    .id(button_id)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("New Workspace")
+                    .w_full()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .rounded(px(metrics::RADIUS))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline_strong))
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(p.text))
+                    .tooltip(tooltip("Open Folder as Workspace"))
+                    .on_click(
+                        cx.listener(|w, _, window, cx| w.run_command("open_workspace", window, cx)),
+                    )
+                    .child(icon("folder-plus", 13., p.accent))
+                    .child("New Workspace"),
+            )
+            .into_any_element()
+    }
+
+    /// Clickable live port pill (`6px` green dot + `:PORT`) shown in workspace cards.
+    fn workspace_port_badge(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        workspace: &Workspace,
+    ) -> Option<AnyElement> {
+        let first = workspace.ports.first()?;
+        let p = &self.palette;
+        let port = first.port;
+        let extra = workspace.ports.len().saturating_sub(1);
+        let label = if extra > 0 {
+            format!(":{port} +{extra}")
+        } else {
+            format!(":{port}")
+        };
+        let help = workspace
+            .ports
+            .iter()
+            .map(|lp| {
+                if workspace.is_agent_port(lp.port) {
+                    format!(":{} {} (by agent) — click to open", lp.port, lp.process)
+                } else {
+                    format!(":{} {} — click to open", lp.port, lp.process)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(
+            div()
+                .id(id)
+                .role(gpui_kit::Role::Button)
+                .aria_label(format!("Open localhost port {port}"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(5.))
+                .h(px(18.))
+                .rounded_full()
+                .bg(hsla(p.panel))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(|s| s.bg(hsla(p.hover)))
+                .cursor_pointer()
+                .tooltip(tooltip(help))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    cx.open_url(&format!("http://localhost:{port}"));
+                })
+                .child(div().size(px(6.)).rounded_full().bg(hsla(p.success)))
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
+                        .text_color(hsla(p.text_secondary))
+                        .child(label),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Render a single nested agent row inside an expanded workspace card.
+    fn drawer_agent_row(
+        &self,
+        agent: &DrawerAgent,
+        extra_chips: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let terminal = agent.terminal.clone();
+        let eid = terminal.entity_id().as_u64();
+        if agent.needs_you {
+            let answer_terminal = terminal.clone();
+            return div()
+                .id(("ws-agent-needs", eid))
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(metrics::RADIUS - 1.))
+                .bg(hsla(p.panel))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(|s| s.border_color(hsla(p.hairline_strong)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.reveal_terminal(&terminal, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(hsla(p.attention)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text))
+                                .child(agent.summary.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.))
+                                        .text_color(hsla(p.attention))
+                                        .child(format!("{} · waits for answer", agent.agent_name)),
+                                )
+                                .children(extra_chips),
+                        )
+                        .child(
+                            div()
+                                .id(("ws-answer", eid))
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Answer {}", agent.agent_name))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(20.))
+                                .px(px(8.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.accent))
+                                .hover(|s| s.bg(hsla(p.accent.opacity(0.88))))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text_on_accent))
+                                .on_click(cx.listener(move |w, _, window, cx| {
+                                    cx.stop_propagation();
+                                    w.reveal_terminal(&answer_terminal, window, cx);
+                                }))
+                                .child("Answer"),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        if agent.state == AgentState::Working {
+            let sub_meta = if agent.subagents_running > 0 {
+                format!(
+                    "{} · {} subagent{}",
+                    agent.agent_name,
+                    agent.subagents_running,
+                    if agent.subagents_running == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            } else if let Some(tool) = &agent.last_tool {
+                format!("{} · {tool}", agent.agent_name)
+            } else {
+                format!("{} · working", agent.agent_name)
+            };
+            return div()
+                .id(("ws-agent-work", eid))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(6.))
+                .py(px(5.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .hover(|s| s.bg(hsla(p.hover)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.reveal_terminal(&terminal, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(working_ring(11., 1.5, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .text_color(hsla(p.text))
+                                .child(agent.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(format_elapsed_compact(agent.elapsed_secs)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(17.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(sub_meta),
+                        )
+                        .children(extra_chips),
+                )
+                .into_any_element();
+        }
+
+        // Done or Idle agent
+        let state_text = if agent.state == AgentState::Done {
+            format!("{} · finished", agent.agent_name)
+        } else {
+            format!("{} · idle", agent.agent_name)
+        };
+        div()
+            .id(("ws-agent-done", eid))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(metrics::RADIUS_SMALL))
+            .hover(|s| s.bg(hsla(p.hover)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |w, _, window, cx| {
+                w.reveal_terminal(&terminal, window, cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(icon(
+                        if agent.state == AgentState::Done {
+                            "check"
+                        } else {
+                            "bot"
+                        },
+                        11.,
+                        if agent.state == AgentState::Done {
+                            p.success
+                        } else {
+                            p.text_tertiary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_secondary))
+                            .child(agent.summary.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(17.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(state_text),
+                    )
+                    .children(extra_chips),
+            )
+            .into_any_element()
+    }
+
+    /// Render a child worktree task row inside its repository's accordion card.
+    fn drawer_child_task_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let workspace = &self.workspaces[index];
+        let id = workspace.id;
+        let selected = index == self.active;
+        let drop_color = hsla(p.selection);
+        let repo = crate::repository_state::RepositoryStore::summary(&workspace.root, cx);
+        let agents = self.drawer_agents_in(index, cx);
+        let chips = self.task_chips(index, cx);
+        let port_badge = self.workspace_port_badge(("ws-child-port", id), workspace);
+
+        // If a child worktree task has an agent waiting for input, render it as
+        // a Needs You card with inline Answer button, preserving drag & menu.
+        if let Some(waiting) = agents.iter().find(|a| a.needs_you) {
+            let mut card = div()
+                .id(("ws-child-task", id))
+                .rounded(px(metrics::RADIUS - 1.))
+                .when(selected, |d| d.border_l_2().border_color(hsla(p.accent)))
+                .on_drag(
+                    DraggedWorkspace {
+                        id,
+                        name: workspace.name(),
+                    },
+                    |dragged, _, _, cx| {
+                        cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
+                    },
+                )
+                .drag_over::<DraggedWorkspace>(move |style, _, _, _| style.bg(drop_color))
+                .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                    w.drop_workspace(dragged.id, id, cx)
+                }))
+                .tooltip(tooltip(self.workspace_help(index)))
+                .child(self.drawer_agent_row(waiting, chips, cx));
+            if let Some(badge) = port_badge {
+                card = card.child(div().px(px(8.)).pb(px(4.)).child(badge));
+            }
+            return card
+                .right_click_menu(self.workspace_menu(index, cx))
+                .into_any_element();
+        }
+
+        // If a child worktree task has a Working agent, show working ring + subagent count + elapsed.
+        if let Some(working) = agents.iter().find(|a| a.state == AgentState::Working) {
+            let sub_meta = if working.subagents_running > 0 {
+                format!(
+                    "{} · {} subagent{}",
+                    working.agent_name,
+                    working.subagents_running,
+                    if working.subagents_running == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            } else {
+                format!("{} · working", working.agent_name)
+            };
+            return div()
+                .id(("ws-child-task", id))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .px(px(6.))
+                .py(px(5.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .when(selected, |d| d.bg(hsla(p.selection)))
+                .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |w, _, window, cx| w.activate_workspace(index, window, cx)),
+                )
+                .on_drag(
+                    DraggedWorkspace {
+                        id,
+                        name: workspace.name(),
+                    },
+                    |dragged, _, _, cx| {
+                        cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
+                    },
+                )
+                .drag_over::<DraggedWorkspace>(move |style, _, _, _| style.bg(drop_color))
+                .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                    w.drop_workspace(dragged.id, id, cx)
+                }))
+                .tooltip(tooltip(self.workspace_help(index)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(working_ring(11., 1.5, p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(hsla(p.text))
+                                .child(
+                                    workspace
+                                        .task
+                                        .summary
+                                        .clone()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or_else(|| workspace.name()),
+                                ),
+                        )
+                        .children(port_badge)
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(format_elapsed_compact(working.elapsed_secs)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .pl(px(17.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(sub_meta),
+                                )
+                                .children(chips),
+                        )
+                        .children(
+                            repo.as_ref()
+                                .filter(|r| r.changed > 0)
+                                .map(|r| diff_stat(r.added, r.removed, p)),
+                        ),
+                )
+                .right_click_menu(self.workspace_menu(index, cx))
+                .into_any_element();
+        }
+
+        // Finished / Idle worktree task row with `check` icon, diff delta, and inline `Finish` button.
+        let can_finish = workspace.task.is_task && !workspace.task.merged;
+        let is_done = workspace.task.merged
+            || agents.iter().any(|a| a.state == AgentState::Done)
+            || repo.as_ref().is_some_and(|r| r.changed > 0);
+        let label = workspace
+            .task
+            .summary
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| workspace.name());
+        div()
+            .id(("ws-child-task", id))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px(px(6.))
+            .py(px(5.))
+            .rounded(px(metrics::RADIUS_SMALL))
+            .when(selected, |d| d.bg(hsla(p.selection)))
+            .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+            .cursor_pointer()
+            .on_click(cx.listener(move |w, _, window, cx| w.activate_workspace(index, window, cx)))
+            .on_drag(
+                DraggedWorkspace {
+                    id,
+                    name: workspace.name(),
+                },
+                |dragged, _, _, cx| {
+                    cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
+                },
+            )
+            .drag_over::<DraggedWorkspace>(move |style, _, _, _| style.bg(drop_color))
+            .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                w.drop_workspace(dragged.id, id, cx)
+            }))
+            .tooltip(tooltip(self.workspace_help(index)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(icon(
+                        "check",
+                        12.,
+                        if is_done { p.success } else { p.text_tertiary },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(hsla(if selected { p.text } else { p.text_secondary }))
+                            .child(label),
+                    )
+                    .children(port_badge)
+                    .children(
+                        repo.as_ref()
+                            .filter(|r| r.changed > 0)
+                            .map(|r| diff_stat(r.added, r.removed, p)),
+                    )
+                    .when(can_finish, |d| {
+                        d.child(
+                            div()
+                                .id(("ws-finish-task", id))
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Finish {}", workspace.name()))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(20.))
+                                .px(px(6.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.raised))
+                                .border_1()
+                                .border_color(hsla(p.hairline_strong))
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text))
+                                .on_click(cx.listener(move |w, _, window, cx| {
+                                    cx.stop_propagation();
+                                    w.open_finish_task(Some(index), window, cx);
+                                }))
+                                .child("Finish"),
+                        )
+                    }),
+            )
+            .when(!workspace.branch.is_empty() || !chips.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .pl(px(18.))
+                        .min_w_0()
+                        .when(!workspace.branch.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(10.5))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child(workspace.branch.clone()),
+                            )
+                        })
+                        .children(chips),
+                )
+            })
+            .right_click_menu(self.workspace_menu(index, cx))
+            .into_any_element()
+    }
+
+    /// Agent-First Workspaces & Tasks Accordion Drawer (`SidebarPanel::Workspaces`).
+    pub(crate) fn workspaces_drawer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let counts = self.agent_counts(cx);
+        let total_apps = self.total_running_ports();
+        let total_working = counts.working;
+        let total_needs_you = counts.needs_you();
+        let needs_you_only = self.workspaces_needs_you_only && total_needs_you > 0;
+        let query = self.workspaces_filter.read(cx).value().to_string();
+
+        let mut cards: Vec<AnyElement> = Vec::new();
+        for (_, group) in self.workspace_groups() {
+            let primary_pos = group
+                .iter()
+                .position(|&i| !self.workspaces[i].task.is_task)
+                .unwrap_or(0);
+            let primary_idx = group[primary_pos];
+            let child_tasks: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|&i| i != primary_idx)
+                .collect();
+
+            let primary_ws = &self.workspaces[primary_idx];
+            let primary_agents = self.drawer_agents_in(primary_idx, cx);
+
+            // Filter by search query
+            let primary_name = primary_ws.name();
+            let mut group_fields: Vec<String> = vec![
+                primary_name.clone(),
+                primary_ws.branch.clone(),
+                primary_ws.task.summary.clone().unwrap_or_default(),
+            ];
+            for agent in &primary_agents {
+                group_fields.push(agent.agent_name.clone());
+                group_fields.push(agent.summary.clone());
+            }
+            let primary_matches = {
+                let refs: Vec<&str> = group_fields.iter().map(String::as_str).collect();
+                matches_filter_query(&query, &refs)
+            };
+
+            let matching_children: Vec<usize> = child_tasks
+                .iter()
+                .copied()
+                .filter(|&ci| {
+                    let cws = &self.workspaces[ci];
+                    let c_agents = self.drawer_agents_in(ci, cx);
+                    let mut c_fields = vec![
+                        cws.name(),
+                        cws.branch.clone(),
+                        cws.task.summary.clone().unwrap_or_default(),
+                    ];
+                    for a in &c_agents {
+                        c_fields.push(a.agent_name.clone());
+                        c_fields.push(a.summary.clone());
+                    }
+                    let refs: Vec<&str> = c_fields.iter().map(String::as_str).collect();
+                    let query_ok = primary_matches || matches_filter_query(&query, &refs);
+                    let needs_ok = !needs_you_only
+                        || c_agents.iter().any(|a| a.needs_you)
+                        || self.workspace_counts(ci, cx).needs_you() > 0;
+                    query_ok && needs_ok
+                })
+                .collect();
+
+            let primary_has_needs_you = primary_agents.iter().any(|a| a.needs_you)
+                || self.workspace_counts(primary_idx, cx).needs_you() > 0;
+            let group_matches_query = primary_matches || !matching_children.is_empty();
+            let group_matches_needs =
+                !needs_you_only || primary_has_needs_you || !matching_children.is_empty();
+            if !group_matches_query || !group_matches_needs {
+                continue;
+            }
+
+            let shown_primary_agents: Vec<&DrawerAgent> = primary_agents
+                .iter()
+                .filter(|a| {
+                    let q_ok = primary_matches
+                        || matches_filter_query(&query, &[&a.agent_name, &a.summary]);
+                    let n_ok = !needs_you_only || a.needs_you;
+                    q_ok && n_ok
+                })
+                .collect();
+
+            let group_key = tasks::group_key(primary_ws);
+            let group_active = group.contains(&self.active);
+            let force_expand = !query.trim().is_empty() || needs_you_only;
+            let collapsed = !force_expand && self.repository_collapsed(&group_key);
+            let id = primary_ws.id;
+            let drop_color = hsla(p.selection);
+            let repo = crate::repository_state::RepositoryStore::summary(&primary_ws.root, cx);
+
+            // Scratch workspace card (preserves `follows tab`, drag, menu, and nested agents if any).
+            if primary_ws.kind == Kind::Scratch {
+                let mut nested = Vec::new();
+                for agent in &shown_primary_agents {
+                    nested.push(self.drawer_agent_row(agent, Vec::new(), cx));
+                }
+                if self.tabs_in_sidebar(cx) && primary_idx == self.active || primary_ws.expanded {
+                    nested.extend(self.workspace_tab_rows(primary_idx, cx));
+                }
+                let card = div()
+                    .id(("ws-card", id))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(metrics::RADIUS))
+                    .overflow_hidden()
+                    .border_1()
+                    .when(group_active, |d| {
+                        d.bg(hsla(p.accent.opacity(0.10)))
+                            .border_color(hsla(p.accent.opacity(0.40)))
+                    })
+                    .when(!group_active, |d| {
+                        d.bg(hsla(p.chrome.opacity(0.60)))
+                            .border_color(hsla(p.hairline))
+                    })
+                    .when(group_active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(hsla(p.accent)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("ws-header", id))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(hsla(p.hover)))
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                w.activate_workspace(primary_idx, window, cx)
+                            }))
+                            .on_drag(
+                                DraggedWorkspace {
+                                    id,
+                                    name: primary_name.clone(),
+                                },
+                                |dragged, _, _, cx| {
+                                    cx.new(|_| {
+                                        crate::file_tree_actions::DragPreview(dragged.name.clone())
+                                    })
+                                },
+                            )
+                            .drag_over::<DraggedWorkspace>(move |style, _, _, _| {
+                                style.bg(drop_color)
+                            })
+                            .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                                w.drop_workspace(dragged.id, id, cx)
+                            }))
+                            .tooltip(tooltip(self.workspace_help(primary_idx)))
+                            .child(icon(
+                                "square-terminal",
+                                13.,
+                                if group_active {
+                                    p.accent
+                                } else {
+                                    p.text_tertiary
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(if group_active {
+                                        p.text
+                                    } else {
+                                        p.text_secondary
+                                    }))
+                                    .child(primary_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child("follows tab"),
+                            )
+                            .children(self.workspace_port_badge(("ws-port", id), primary_ws))
+                            .right_click_menu(self.workspace_menu(primary_idx, cx)),
+                    )
+                    .when(!nested.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .p(px(6.))
+                                .border_t_1()
+                                .border_color(hsla(p.hairline))
+                                .bg(hsla(p.chrome.opacity(0.60)))
+                                .children(nested),
+                        )
+                    });
+                cards.push(card.into_any_element());
+                continue;
+            }
+
+            // Collapsed folder workspace card: compact 1-line row
+            if collapsed {
+                let main = Some(tasks::main_checkout_root(
+                    &primary_ws.root.to_string_lossy(),
+                ));
+                let attention = self.attention_in(&group, main.as_deref(), cx);
+                let toggle_key = group_key.clone();
+                let row = div()
+                    .id(("ws-card", id))
+                    .role(gpui_kit::Role::ListItem)
+                    .aria_label(format!("{primary_name}, collapsed"))
+                    .aria_expanded(false)
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(metrics::RADIUS))
+                    .overflow_hidden()
+                    .border_1()
+                    .cursor_pointer()
+                    .when(group_active, |d| {
+                        d.bg(hsla(p.accent.opacity(0.10)))
+                            .border_color(hsla(p.accent.opacity(0.40)))
+                    })
+                    .when(!group_active, |d| {
+                        d.bg(hsla(p.chrome.opacity(0.45)))
+                            .border_color(hsla(p.hairline))
+                            .hover(|s| s.bg(hsla(p.hover)))
+                    })
+                    .when(group_active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(hsla(p.accent)),
+                        )
+                    })
+                    .on_click(cx.listener(move |w, _, window, cx| {
+                        w.activate_workspace(primary_idx, window, cx)
+                    }))
+                    .on_drag(
+                        DraggedWorkspace {
+                            id,
+                            name: primary_name.clone(),
+                        },
+                        |dragged, _, _, cx| {
+                            cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
+                        },
+                    )
+                    .drag_over::<DraggedWorkspace>(move |style, _, _, _| style.bg(drop_color))
+                    .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                        w.drop_workspace(dragged.id, id, cx)
+                    }))
+                    .tooltip(tooltip(self.workspace_help(primary_idx)))
+                    .child(
+                        div()
+                            .id(("ws-toggle", id))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(16.))
+                            .rounded(px(3.))
+                            .hover(|s| s.bg(hsla(p.hover)))
+                            .on_click(cx.listener(move |w, _, _, cx| {
+                                cx.stop_propagation();
+                                w.toggle_repository(&toggle_key, cx);
+                            }))
+                            .child(icon("chevron-right", 12., p.text_tertiary)),
+                    )
+                    .child(icon(
+                        if repo.is_some() {
+                            "folder-git-2"
+                        } else {
+                            "folder"
+                        },
+                        13.,
+                        if group_active {
+                            p.accent
+                        } else {
+                            p.text_tertiary
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(if group_active {
+                                p.text
+                            } else {
+                                p.text_secondary
+                            }))
+                            .child(primary_name),
+                    )
+                    .when(!primary_ws.branch.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_shrink(1.)
+                                .max_w(px(96.))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.5))
+                                .text_color(hsla(p.text_tertiary))
+                                .child(primary_ws.branch.clone()),
+                        )
+                    })
+                    .children(self.workspace_agent_counts(primary_idx, cx))
+                    .when(attention > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .min_w(px(16.))
+                                .h(px(15.))
+                                .px(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(hsla(p.attention))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(hsla(p.text_on_accent))
+                                .child(attention.to_string()),
+                        )
+                    })
+                    .right_click_menu(self.workspace_menu(primary_idx, cx));
+                cards.push(row.into_any_element());
+                continue;
+            }
+
+            // Expanded Workspace Accordion Card
+            let toggle_key = group_key.clone();
+            let primary_chips = self.task_chips(primary_idx, cx);
+            let has_agent_port = primary_ws.has_agent_port();
+            let port_badge = self.workspace_port_badge(("ws-port", id), primary_ws);
+            let show_line_2 =
+                !primary_ws.branch.is_empty() || has_agent_port || !primary_chips.is_empty();
+
+            let mut nested_rows: Vec<AnyElement> = Vec::new();
+            for agent in &shown_primary_agents {
+                nested_rows.push(self.drawer_agent_row(agent, Vec::new(), cx));
+            }
+            for ci in &matching_children {
+                nested_rows.push(self.drawer_child_task_row(*ci, cx));
+            }
+            if self.tabs_in_sidebar(cx) && primary_idx == self.active || primary_ws.expanded {
+                nested_rows.extend(self.workspace_tab_rows(primary_idx, cx));
+            }
+
+            let header = div()
+                .id(("ws-header", id))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .px(px(8.))
+                .py(px(7.))
+                .cursor_pointer()
+                .hover(|s| s.bg(hsla(p.hover)))
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.activate_workspace(primary_idx, window, cx)
+                }))
+                .on_drag(
+                    DraggedWorkspace {
+                        id,
+                        name: primary_name.clone(),
+                    },
+                    |dragged, _, _, cx| {
+                        cx.new(|_| crate::file_tree_actions::DragPreview(dragged.name.clone()))
+                    },
+                )
+                .drag_over::<DraggedWorkspace>(move |style, _, _, _| style.bg(drop_color))
+                .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                    w.drop_workspace(dragged.id, id, cx)
+                }))
+                .tooltip(tooltip(self.workspace_help(primary_idx)))
+                // Line 1: chevron-down, folder-git-2, workspace name, live port badge, git diff
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id(("ws-toggle", id))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(16.))
+                                .rounded(px(3.))
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .on_click(cx.listener(move |w, _, _, cx| {
+                                    cx.stop_propagation();
+                                    w.toggle_repository(&toggle_key, cx);
+                                }))
+                                .child(icon("chevron-down", 12., p.text_tertiary)),
+                        )
+                        .child(icon(
+                            if repo.is_some() {
+                                "folder-git-2"
+                            } else {
+                                "folder"
+                            },
+                            13.,
+                            if group_active {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text))
+                                .child(primary_name),
+                        )
+                        .children(port_badge)
+                        .children(repo.as_ref().filter(|r| r.behind > 0).map(|r| {
+                            let behind = r.behind;
+                            let upstream = r.upstream.clone().unwrap_or_default();
+                            let root = r.root.clone();
+                            div()
+                                .id(("ws-behind", id))
+                                .flex_none()
+                                .font_family("JetBrains Mono")
+                                .text_size(px(10.))
+                                .text_color(hsla(p.text_tertiary))
+                                .hover(|s| s.text_color(hsla(p.text)))
+                                .cursor_pointer()
+                                .tooltip(tooltip(format!(
+                                    "{behind} commit{} behind {upstream}: click to pull",
+                                    if behind == 1 { "" } else { "s" }
+                                )))
+                                .on_click(cx.listener(move |w, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let repo =
+                                        crate::repository_state::RepositoryStore::state(&root, cx);
+                                    w.git_pull(&repo, None, window, cx);
+                                }))
+                                .child(format!("\u{2193}{behind}"))
+                        }))
+                        .children(
+                            repo.as_ref()
+                                .filter(|r| r.changed > 0)
+                                .map(|r| diff_stat(r.added, r.removed, p)),
+                        ),
+                )
+                // Line 2: indented monospace branch name + task chips on left; `app by agent` on right
+                .when(show_line_2, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .pl(px(21.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .when(!primary_ws.branch.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis_middle()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(11.))
+                                                .text_color(hsla(p.text_tertiary))
+                                                .child(primary_ws.branch.clone()),
+                                        )
+                                    })
+                                    .children(primary_chips),
+                            )
+                            .when(has_agent_port, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10.5))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child("app by agent"),
+                                )
+                            }),
+                    )
+                })
+                .right_click_menu(self.workspace_menu(primary_idx, cx));
+
+            let card = div()
+                .id(("ws-card", id))
+                .role(gpui_kit::Role::ListItem)
+                .aria_expanded(true)
+                .relative()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .rounded(px(metrics::RADIUS))
+                .overflow_hidden()
+                .border_1()
+                .when(group_active, |d| {
+                    d.bg(hsla(p.accent.opacity(0.10)))
+                        .border_color(hsla(p.accent.opacity(0.40)))
+                })
+                .when(!group_active, |d| {
+                    d.bg(hsla(p.chrome.opacity(0.60)))
+                        .border_color(hsla(p.hairline))
+                })
+                .when(group_active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(hsla(p.accent)),
+                    )
+                })
+                .child(header)
+                .when(!nested_rows.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .p(px(6.))
+                            .border_t_1()
+                            .border_color(hsla(p.hairline))
+                            .bg(hsla(p.chrome.opacity(0.60)))
+                            .children(nested_rows),
+                    )
+                });
+            cards.push(card.into_any_element());
+        }
+
+        let summary_text = format!(
+            "{} · {} working",
+            apps_running_label(total_apps),
+            total_working
+        );
+        let empty = cards.is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(hsla(p.panel))
+            .child(self.workspaces_drawer_header("workspaces-new-task", cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(hsla(p.hairline))
+                    .child(drawer_filter_input(
+                        "workspaces-filter-clear",
+                        &self.workspaces_filter,
+                        p,
+                        window,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .px(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child(summary_text),
+                            )
+                            .when(total_needs_you > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("workspaces-needs-you-toggle")
+                                        .role(gpui_kit::Role::Button)
+                                        .aria_label(format!(
+                                            "{total_needs_you} needs you, click to filter"
+                                        ))
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px(18.))
+                                        .px(px(7.))
+                                        .rounded_full()
+                                        .bg(hsla(p.attention))
+                                        .when(needs_you_only, |d| {
+                                            d.border_1().border_color(hsla(p.text))
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(p.text_on_accent))
+                                        .tooltip(tooltip(if needs_you_only {
+                                            "Showing items needing you (click to show all)"
+                                        } else {
+                                            "Filter to workspaces & tasks needing you"
+                                        }))
+                                        .on_click(cx.listener(|w, _, _, cx| {
+                                            w.workspaces_needs_you_only =
+                                                !w.workspaces_needs_you_only;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{total_needs_you} needs you")),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("workspaces")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.workspaces_scroll)
+                            .px(px(8.))
+                            .py(px(8.))
+                            .gap(px(6.))
+                            .children(cards)
+                            .when(empty, |d| {
+                                d.child(
+                                    div()
+                                        .py(px(16.))
+                                        .px(px(8.))
+                                        .text_size(px(11.5))
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child("No matching workspaces or tasks"),
+                                )
+                            }),
+                    )
+                    .vertical_scrollbar(&self.workspaces_scroll),
+            )
+            .child(self.new_workspace_footer("workspaces-new-workspace", cx))
+            .into_any_element()
+    }
+
+    /// Workspaces Scope Drawer shown beside Agent Activity (`SidebarPanel::Activity`).
+    pub(crate) fn activity_scope_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let counts = self.agent_counts(cx);
+        let total_waiting = counts.needs_you();
+        let total_working = counts.working;
+        let total_apps = self.total_running_ports();
+        let activity_open = self.activity_shown().1;
+
+        let mut ws_cards: Vec<AnyElement> = Vec::new();
+        for (idx, ws) in self.workspaces.iter().enumerate() {
+            let id = ws.id;
+            let is_active = idx == self.active;
+            let repo = crate::repository_state::RepositoryStore::summary(&ws.root, cx);
+            let ws_counts = self.workspace_counts(idx, cx);
+            let waiting = ws_counts.needs_you();
+            let working = ws_counts.working;
+            let port_badge = self.workspace_port_badge(("activity-ws-port", id), ws);
+            let ws_icon = match (ws.kind, repo.is_some()) {
+                (Kind::Scratch, _) => "square-terminal",
+                (Kind::Folder, true) => "folder-git-2",
+                (Kind::Folder, false) => "folder",
+            };
+
+            let status_row = if waiting > 0 || working > 0 {
+                let mut parts = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .text_size(px(11.));
+                if waiting > 0 {
+                    parts = parts.child(
+                        div()
+                            .text_color(hsla(p.attention))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{waiting} waiting")),
+                    );
+                }
+                if waiting > 0 && working > 0 {
+                    parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                }
+                if working > 0 {
+                    parts = parts.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(hsla(p.working))
+                            .child(working_ring(9., 1.4, p))
+                            .child(format!("{working} working")),
+                    );
+                }
+                parts.into_any_element()
+            } else {
+                div()
+                    .text_size(px(11.))
+                    .text_color(hsla(p.text_tertiary))
+                    .child("Idle")
+                    .into_any_element()
+            };
+
+            ws_cards.push(
+                div()
+                    .id(("activity-ws", id))
+                    .role(gpui_kit::Role::ListItem)
+                    .aria_label(ws.name())
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(9.))
+                    .py(px(7.))
+                    .rounded(px(metrics::RADIUS))
+                    .border_1()
+                    .when(is_active && !activity_open, |d| {
+                        d.bg(hsla(p.accent.opacity(0.08)))
+                            .border_color(hsla(p.accent.opacity(0.35)))
+                    })
+                    .when(!(is_active && !activity_open), |d| {
+                        d.bg(hsla(p.chrome.opacity(0.60)))
+                            .border_color(hsla(p.hairline))
+                    })
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |w, _, window, cx| w.activate_workspace(idx, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(icon(
+                                ws_icon,
+                                13.,
+                                if is_active { p.accent } else { p.text_tertiary },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text))
+                                    .child(ws.name()),
+                            )
+                            .children(port_badge),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .pl(px(19.))
+                            .min_w_0()
+                            .child(status_row)
+                            .children(
+                                repo.as_ref()
+                                    .filter(|r| r.changed > 0)
+                                    .map(|r| diff_stat(r.added, r.removed, p)),
+                            ),
+                    )
+                    .right_click_menu(self.workspace_menu(idx, cx))
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(hsla(p.panel))
+            .child(self.workspaces_drawer_header("activity-new-task", cx))
+            .child(
+                div()
+                    .id("activity-all-workspaces")
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("All Workspaces")
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .mx(px(8.))
+                    .mt(px(8.))
+                    .mb(px(6.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(metrics::RADIUS))
+                    .overflow_hidden()
+                    .border_1()
+                    .when(activity_open, |d| {
+                        d.bg(hsla(p.accent.opacity(0.10)))
+                            .border_color(hsla(p.accent.opacity(0.40)))
+                    })
+                    .when(!activity_open, |d| {
+                        d.bg(hsla(p.chrome.opacity(0.60)))
+                            .border_color(hsla(p.hairline))
+                    })
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .cursor_pointer()
+                    .when(activity_open, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(hsla(p.accent)),
+                        )
+                    })
+                    .on_click(cx.listener(|w, _, window, cx| {
+                        w.open_agent_activity(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon("layers", 13., p.accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hsla(p.text))
+                                            .child("All Workspaces"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(19.))
+                                    .text_size(px(11.))
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child(format!(
+                                        "{} · {} working",
+                                        apps_running_label(total_apps),
+                                        total_working
+                                    )),
+                            ),
+                    )
+                    .when(total_waiting > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .h(px(18.))
+                                .px(px(7.))
+                                .rounded_full()
+                                .bg(hsla(p.attention))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla(p.text_on_accent))
+                                .child(format!("{total_waiting} waiting")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("activity-workspaces")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.workspaces_scroll)
+                            .px(px(8.))
+                            .pb(px(8.))
+                            .gap(px(5.))
+                            .children(ws_cards),
+                    )
+                    .vertical_scrollbar(&self.workspaces_scroll),
+            )
+            .child(self.new_workspace_footer("activity-new-workspace", cx))
+            .into_any_element()
+    }
+}
 
 impl Workbench {
     /// The task commands from the palette, menus and keys.
@@ -164,168 +1972,6 @@ impl Workbench {
             self.collapsed_repositories.insert(key.to_string());
         }
         cx.notify();
-    }
-
-    /// A repository's header over its workspaces; a click collapses or
-    /// expands them. `group` is its workspaces, `collapsed` whether they're
-    /// hidden (`repository_collapsed`): a collapsed one says how
-    /// many there are and how many of their terminals need attention, and
-    /// carries the selection mark while the active workspace is one of
-    /// them. A right-click offers Archive Merged Tasks… while the
-    /// repository has some, as Swift's header does.
-    pub(crate) fn repository_header(
-        &self,
-        name: String,
-        group: &[usize],
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = &self.palette;
-        let first = group[0];
-        let key = tasks::group_key(&self.workspaces[first]);
-        let holds_active = collapsed && group.contains(&self.active);
-        let attention: usize = if collapsed {
-            let main = group
-                .iter()
-                .find(|&&i| self.workspaces[i].kind == Kind::Folder)
-                .map(|&i| tasks::main_checkout_root(&self.workspaces[i].root.to_string_lossy()));
-            self.attention_in(group, main.as_deref(), cx)
-        } else {
-            0
-        };
-        let header = div()
-            .id(gpui_kit::SharedString::from(format!("repository-{key}")))
-            .role(gpui_kit::Role::Button)
-            .aria_label(format!("{name}, {} workspaces", group.len()))
-            .aria_expanded(!collapsed)
-            .group("repository")
-            .relative()
-            .flex()
-            // The Workspaces section is a flex column with a height limit:
-            // a shrinkable header is squeezed to its text when the rows
-            // overflow it, and the section scrolls by what's left over.
-            .flex_none()
-            .items_center()
-            .gap(px(5.))
-            // Lined up with the rows' contents and hover tint.
-            .pl(px(8.))
-            .pr(px(6.))
-            .h(px(REPOSITORY_HEADER_HEIGHT))
-            .cursor_pointer()
-            .child(crate::workbench_chrome::row_background(
-                false,
-                "repository",
-                p,
-            ))
-            .when(holds_active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(3.))
-                        .top(px(4.))
-                        .w(px(2.))
-                        .h(px(14.))
-                        .rounded_full()
-                        .bg(hsla(p.accent)),
-                )
-            })
-            .on_click(cx.listener({
-                let key = key.clone();
-                move |w, _, _, cx| w.toggle_repository(&key, cx)
-            }))
-            // Shown on hover or while collapsed, as a workspace row's is
-            // while its tabs are listed.
-            .child(
-                div()
-                    .w(px(12.))
-                    .flex_none()
-                    .when(!collapsed, |d| {
-                        d.invisible().group_hover("repository", |s| s.visible())
-                    })
-                    .child(icon(
-                        if collapsed {
-                            "chevron-right"
-                        } else {
-                            "chevron-down"
-                        },
-                        10.,
-                        p.text_tertiary,
-                    )),
-            )
-            .child(icon(
-                "git-fork",
-                11.,
-                if holds_active {
-                    p.accent
-                } else {
-                    p.text_tertiary
-                },
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(px(11.))
-                    .font_weight(if holds_active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(hsla(if holds_active {
-                        p.text
-                    } else {
-                        p.text_secondary
-                    }))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(name),
-            )
-            .when(collapsed, |d| {
-                d.child(div().flex_1().min_w(px(4.)))
-                    .child(if attention > 0 {
-                        // The workspace rows' attention badge.
-                        div()
-                            .flex_none()
-                            .min_w(px(16.))
-                            .h(px(15.))
-                            .px(px(5.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(hsla(p.attention))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(hsla(p.attention.readable_text()))
-                            .child(attention.to_string())
-                    } else {
-                        div()
-                            .flex_none()
-                            .font_family("JetBrains Mono")
-                            .text_size(px(10.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(group.len().to_string())
-                    })
-            });
-        let Some(workspace) = self
-            .workspaces
-            .get(first)
-            .filter(|w| w.task.repository_has_merged_tasks)
-        else {
-            return header.into_any_element();
-        };
-        let (id, workbench) = (workspace.id, cx.entity().downgrade());
-        header
-            .right_click_menu(move |_, _| {
-                let workbench = workbench.clone();
-                MenuSpec::new().item("Archive Merged Tasks…", move |window, cx| {
-                    let _ = workbench.update(cx, |w, cx| {
-                        if let Some(index) = w.workspaces.iter().position(|ws| ws.id == id) {
-                            w.present_archive_merged_tasks(index, window, cx)
-                        }
-                    });
-                })
-            })
-            .into_any_element()
     }
 
     /// The row's task chips: "Ready to finish", "merged", and the overlap count.
@@ -826,4 +2472,60 @@ impl Render for OverlapList {
 pub(crate) struct DraggedWorkspace {
     pub id: u64,
     pub name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_compact_elapsed_durations() {
+        assert_eq!(format_elapsed_compact(0), "0s");
+        assert_eq!(format_elapsed_compact(15), "15s");
+        assert_eq!(format_elapsed_compact(59), "59s");
+        assert_eq!(format_elapsed_compact(60), "1m");
+        assert_eq!(format_elapsed_compact(3599), "59m");
+        assert_eq!(format_elapsed_compact(3600), "1h");
+        assert_eq!(format_elapsed_compact(86_400), "1d");
+    }
+
+    #[test]
+    fn pluralizes_apps_running_label() {
+        assert_eq!(apps_running_label(0), "0 apps running");
+        assert_eq!(apps_running_label(1), "1 app running");
+        assert_eq!(apps_running_label(3), "3 apps running");
+    }
+
+    #[test]
+    fn matches_multi_token_workspace_filter_case_insensitively() {
+        let fields = ["impulse", "feature/forecast-cache", "Claude Code"];
+        assert!(matches_filter_query("", &fields));
+        assert!(matches_filter_query("   ", &fields));
+        assert!(matches_filter_query("IMPULSE", &fields));
+        assert!(matches_filter_query("forecast claude", &fields));
+        assert!(!matches_filter_query("forecast codex", &fields));
+    }
+
+    #[test]
+    fn picks_most_specific_single_line_agent_summary() {
+        assert_eq!(
+            agent_summary_text(
+                Some("\n  Run cargo test  \nsecond line"),
+                Some("Bash"),
+                Some("Working"),
+                Some("Fix cache"),
+                "zsh",
+                "Claude Code",
+            ),
+            "Run cargo test"
+        );
+        assert_eq!(
+            agent_summary_text(None, None, None, Some("Fix cache"), "zsh", "Claude Code"),
+            "Fix cache"
+        );
+        assert_eq!(
+            agent_summary_text(None, None, None, None, "  ", "Codex"),
+            "Codex"
+        );
+    }
 }

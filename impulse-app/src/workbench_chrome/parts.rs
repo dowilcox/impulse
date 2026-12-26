@@ -26,11 +26,11 @@ use crate::workbench::Workbench;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
     Titlebar,
-    /// The sidebar's Workspaces section.
+    /// The far-left 40px vertical Activity Rail.
+    ActivityRail,
+    /// The Workspaces accordion drawer or the Activity Workspaces scope drawer.
     Workspaces,
-    /// The row over the sidebar's panel: its segments and actions.
-    PanelHeader,
-    /// The file tree or the Changes panel.
+    /// The Files drawer or the Changes panel.
     Panel,
     StatusBar,
 }
@@ -148,8 +148,8 @@ impl Render for ChromePart {
 /// The parts, and what they were last drawn for.
 pub(crate) struct ChromeParts {
     titlebar: Entity<ChromePart>,
+    activity_rail: Entity<ChromePart>,
     workspaces: Entity<ChromePart>,
-    panel_header: Entity<ChromePart>,
     panel: Entity<ChromePart>,
     status_bar: Entity<ChromePart>,
     titlebar_has_rings: Rc<Cell<bool>>,
@@ -195,8 +195,8 @@ impl ChromeParts {
         let workspaces_has_rings = Rc::new(Cell::new(false));
         ChromeParts {
             titlebar: part(Part::Titlebar, titlebar_has_rings.clone()),
+            activity_rail: part(Part::ActivityRail, Rc::new(Cell::new(false))),
             workspaces: part(Part::Workspaces, workspaces_has_rings.clone()),
-            panel_header: part(Part::PanelHeader, Rc::new(Cell::new(false))),
             panel: part(Part::Panel, Rc::new(Cell::new(false))),
             status_bar: part(Part::StatusBar, Rc::new(Cell::new(false))),
             titlebar_has_rings,
@@ -210,8 +210,8 @@ impl ChromeParts {
     pub(crate) fn part(&self, part: Part) -> &Entity<ChromePart> {
         match part {
             Part::Titlebar => &self.titlebar,
+            Part::ActivityRail => &self.activity_rail,
             Part::Workspaces => &self.workspaces,
-            Part::PanelHeader => &self.panel_header,
             Part::Panel => &self.panel,
             Part::StatusBar => &self.status_bar,
         }
@@ -341,14 +341,26 @@ impl Workbench {
     /// on screen.
     pub(crate) fn has_chrome_rings(&self) -> bool {
         self.parts.titlebar_has_rings.get()
-            || (self.sidebar_shown && self.parts.workspaces_has_rings.get())
+            || (self.sidebar_shown
+                && matches!(
+                    self.panel,
+                    crate::workbench::SidebarPanel::Workspaces
+                        | crate::workbench::SidebarPanel::Activity
+                )
+                && self.parts.workspaces_has_rings.get())
     }
 
     /// The working rings of the titlebar and the workspaces' rows, drawn
     /// after them.
     pub(crate) fn ring_layer(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut parts = vec![self.parts.titlebar.clone()];
-        if self.sidebar_shown {
+        if self.sidebar_shown
+            && matches!(
+                self.panel,
+                crate::workbench::SidebarPanel::Workspaces
+                    | crate::workbench::SidebarPanel::Activity
+            )
+        {
             parts.push(self.parts.workspaces.clone());
         }
         self.parts.rings.update(cx, |layer, _| layer.parts = parts);
@@ -364,8 +376,8 @@ impl Workbench {
     fn draw_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match part {
             Part::Titlebar => self.titlebar(window, cx).into_any_element(),
-            Part::Workspaces => self.workspaces_section(cx).into_any_element(),
-            Part::PanelHeader => self.panel_header(window, cx).into_any_element(),
+            Part::ActivityRail => self.activity_rail(cx).into_any_element(),
+            Part::Workspaces => self.workspaces_or_activity_drawer(window, cx),
             Part::Panel => self.panel(window, cx),
             Part::StatusBar => self.status_bar(cx).into_any_element(),
         }
@@ -375,8 +387,8 @@ impl Workbench {
     pub(crate) fn refresh_chrome(&self, cx: &mut Context<Self>) {
         for part in [
             Part::Titlebar,
+            Part::ActivityRail,
             Part::Workspaces,
-            Part::PanelHeader,
             Part::Panel,
             Part::StatusBar,
         ] {
@@ -451,12 +463,18 @@ impl Workbench {
             }
             if refresh.workspaces {
                 workbench.refresh_part(Part::Workspaces, cx);
+                workbench.refresh_part(Part::ActivityRail, cx);
+                if matches!(
+                    workbench.panel,
+                    crate::workbench::SidebarPanel::Files | crate::workbench::SidebarPanel::Search
+                ) {
+                    workbench.refresh_part(Part::Panel, cx);
+                }
             }
-            if refresh.status_bar {
+            if refresh.status_bar || (refresh.titlebar && workbench.activity_shown().1) {
                 workbench.refresh_part(Part::StatusBar, cx);
             }
             if refresh.scratch_panel {
-                workbench.refresh_part(Part::PanelHeader, cx);
                 workbench.refresh_part(Part::Panel, cx);
             }
         })
@@ -532,6 +550,8 @@ impl Workbench {
         }
         self.follow_cursor(cx);
         self.sync_terminal_chip_context(cx);
+        self.sync_files_filter_placeholder(window, cx);
+        self.sync_workspaces_elapsed_tick(window, cx);
         self.start_spinner(window, cx);
     }
 
@@ -606,12 +626,11 @@ impl Workbench {
         });
     }
 
-    /// The sidebar's panel: the file tree, also under Search's field until
-    /// there's a query, or the Changes panel.
+    /// The sidebar's panel: the Changes panel or the Files drawer.
     fn panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.panel {
             crate::workbench::SidebarPanel::Changes => self.changes_panel(window, cx),
-            _ => self.files_panel(cx).into_any_element(),
+            _ => self.files_drawer(window, cx).into_any_element(),
         }
     }
 
