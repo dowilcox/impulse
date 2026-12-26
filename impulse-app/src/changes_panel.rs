@@ -25,8 +25,8 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     actions, div, img, prelude::*, px, AnyElement, App, ClipboardItem, Context, ElementId, Entity,
-    FocusHandle, FontWeight, KeyBinding, KeyDownEvent, ListAlignment, ListState, SharedString,
-    Subscription, WeakEntity, Window,
+    FocusHandle, Focusable as _, FontWeight, KeyBinding, KeyDownEvent, ListAlignment, ListState,
+    SharedString, Subscription, WeakEntity, Window,
 };
 use impulse_git::operations::{self, CommitOptions, OperationAction, StashEntry};
 use impulse_git::{ChangeStatus, FileChange, RepoSnapshot};
@@ -164,8 +164,8 @@ impl GitPanel {
         let events = cx.subscribe_in(
             &message,
             window,
-            |workbench: &mut Workbench, state, event: &InputEvent, _, cx| {
-                if let InputEvent::Change = event {
+            |workbench: &mut Workbench, state, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
                     // Editing a recalled message makes it the user's own.
                     let git = &mut workbench.git;
                     if git.history_index.is_some() && state.read(cx).value() != git.recalled {
@@ -173,6 +173,8 @@ impl GitPanel {
                     }
                     cx.notify();
                 }
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                _ => {}
             },
         );
         GitPanel {
@@ -233,14 +235,33 @@ impl GitPanel {
     }
 }
 
+fn tabular_figures() -> gpui_kit::FontFeatures {
+    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]))
+}
+
 fn status_color(status: ChangeStatus, p: &impulse_kit::chrome::ChromePalette) -> Rgba {
     match status {
-        ChangeStatus::Added | ChangeStatus::Untracked => p.git_added,
+        ChangeStatus::Added => p.git_added,
+        ChangeStatus::Untracked => p.git_untracked,
         ChangeStatus::Deleted => p.git_deleted,
         ChangeStatus::Renamed => p.git_renamed,
         ChangeStatus::Conflicted => p.git_conflict,
         _ => p.git_modified,
     }
+}
+
+/// Staged count and unstaged + untracked count for a repository snapshot.
+#[allow(dead_code)]
+pub(crate) fn staged_unstaged_counts(snapshot: &RepoSnapshot) -> (usize, usize) {
+    (
+        snapshot.staged.len(),
+        snapshot.unstaged.len() + snapshot.untracked.len(),
+    )
+}
+
+/// Total added and removed lines across a repository snapshot.
+pub(crate) fn snapshot_diff_totals(snapshot: &RepoSnapshot) -> (usize, usize) {
+    (snapshot.total_added(), snapshot.total_removed())
 }
 
 fn branch_label(snapshot: Option<&RepoSnapshot>) -> String {
@@ -367,6 +388,15 @@ impl Workbench {
             .and_then(|root| self.git.held.get(root))
             .map(|held| held.state.clone());
         self.load_stashes_if_needed(cx);
+        self.sync_search_roots(cx);
+    }
+
+    /// Staged and unstaged (including untracked) counts for the active
+    /// repository, so the status bar can display `1 staged · 4 unstaged`.
+    #[allow(dead_code)]
+    pub(crate) fn changes_staged_unstaged_counts(&self, cx: &App) -> Option<(usize, usize)> {
+        let snapshot = self.git.active.as_ref()?.read(cx).snapshot.as_ref()?;
+        Some(staged_unstaged_counts(snapshot))
     }
 
     /// Folder workspaces show their repository's branch (the titlebar, the
@@ -686,7 +716,8 @@ impl Workbench {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(self.changes_header(&repo, snapshot.as_ref(), cx))
+            .child(self.changes_drawer_header(&repo, snapshot.as_ref(), cx))
+            .child(self.changes_branch_summary(&repo, snapshot.as_ref(), cx))
             .children(
                 snapshot
                     .as_ref()
@@ -704,6 +735,8 @@ impl Workbench {
                     .gap(px(8.))
                     .h(px(24.))
                     .px(px(12.))
+                    .border_b_1()
+                    .border_color(hsla(p.hairline))
                     .child(Spinner::new().color(hsla(p.accent)))
                     .child(
                         div()
@@ -717,7 +750,6 @@ impl Workbench {
                             .child(detail.unwrap_or(activity)),
                     )
             }))
-            .child(div().h(px(1.)).flex_none().bg(hsla(p.hairline)))
             .child(if clean {
                 let message = snapshot
                     .as_ref()
@@ -728,12 +760,13 @@ impl Workbench {
             } else {
                 list.into_any_element()
             })
-            .child(div().h(px(1.)).flex_none().bg(hsla(p.hairline)))
-            .child(self.commit_composer(snapshot.as_ref(), cx))
+            .child(self.commit_composer(snapshot.as_ref(), window, cx))
             .into_any_element()
     }
 
-    fn changes_header(
+    /// Top `36px` drawer header: `CHANGES` tracked label + workspace badge pill
+    /// on the left, ahead/behind indicator + git actions menu on the right.
+    fn changes_drawer_header(
         &self,
         repo: &Entity<RepositoryState>,
         snapshot: Option<&RepoSnapshot>,
@@ -749,39 +782,40 @@ impl Workbench {
         let can_move = crate::tasks::main_checkout_root(&root) == root
             && snapshot.is_some_and(|s| s.changed_file_count() > 0);
         let review_root = root.clone();
+        let workspace_name = self.workspace().name();
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .h(px(34.))
-            .px(px(8.))
+            .h(px(36.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
             .child(
                 div()
-                    .id("changes-branch")
-                    .flex()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(p.text_tertiary))
+                    .child(crate::workbench_chrome::tracked("CHANGES")),
+            )
+            .child(
+                div()
                     .min_w_0()
-                    .items_center()
-                    .gap(px(5.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .px(px(6.))
-                    .h(px(24.))
-                    .rounded(px(metrics::RADIUS))
-                    .hover(|s| s.bg(hsla(p.hover)))
-                    .on_click(cx.listener(|workbench, _, window, cx| {
-                        workbench.run_command("switch_branch", window, cx)
-                    }))
-                    .child(icon("git-branch", 13., p.text_secondary))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(branch_label(snapshot)),
-                    )
-                    .child(icon("chevron-down", 10., p.text_tertiary)),
+                    .py(px(1.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.))
+                    .text_color(hsla(p.text_secondary))
+                    .child(workspace_name),
             )
             .child(div().flex_1().min_w(px(4.)))
             .children(snapshot.map(|s| self.sync_indicator(repo, s, cx)))
@@ -856,12 +890,89 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Branch & total repository diff summary row (`1px` bottom hairline).
+    fn changes_branch_summary(
+        &self,
+        _repo: &Entity<RepositoryState>,
+        snapshot: Option<&RepoSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let diff_totals = snapshot.and_then(|s| {
+            let (added, removed) = snapshot_diff_totals(s);
+            (added > 0 || removed > 0).then_some((added, removed))
+        });
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .min_h(px(30.))
+            .px(px(8.))
+            .py(px(4.))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
+            .child(
+                div()
+                    .id("changes-branch")
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .hover(|s| s.bg(hsla(p.hover)))
+                    .on_click(cx.listener(|workbench, _, window, cx| {
+                        workbench.run_command("switch_branch", window, cx)
+                    }))
+                    .child(icon("git-branch", metrics::ICON, p.text_secondary))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(p.text))
+                            .child(branch_label(snapshot)),
+                    )
+                    .child(icon("chevron-down", 10., p.text_tertiary)),
+            )
+            .child(div().flex_1().min_w(px(4.)))
+            .when_some(diff_totals, |d, (added, removed)| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .font_family("JetBrains Mono")
+                        .font_features(tabular_figures())
+                        .text_size(px(12.))
+                        .when(added > 0, |d| {
+                            d.child(div().text_color(hsla(p.success)).child(format!("+{added}")))
+                        })
+                        .when(removed > 0, |d| {
+                            d.child(
+                                div()
+                                    .text_color(hsla(p.danger))
+                                    .child(format!("-{removed}")),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn sync_indicator(
         &self,
         repo: &Entity<RepositoryState>,
         snapshot: &RepoSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = &self.palette;
         if snapshot.upstream.is_none() && snapshot.branch.is_some() && !snapshot.is_unborn {
             let repo = repo.clone();
             return self.chrome_button(
@@ -878,28 +989,42 @@ impl Workbench {
             let (pull_repo, push_repo) = (repo.clone(), repo.clone());
             return div()
                 .flex()
+                .flex_none()
+                .items_center()
                 .gap(px(2.))
-                .when(snapshot.behind > 0, |d| {
-                    d.child(self.chrome_button(
-                        "changes-pull",
-                        snapshot.behind.to_string(),
-                        Some("arrow-down"),
-                        ButtonKind::Ghost,
-                        false,
-                        cx,
-                        move |wb, window, cx| wb.git_pull(&pull_repo, None, window, cx),
-                    ))
-                })
+                .font_family("JetBrains Mono")
+                .font_features(tabular_figures())
+                .text_size(px(12.))
+                .text_color(hsla(p.text_secondary))
                 .when(snapshot.ahead > 0, |d| {
-                    d.child(self.chrome_button(
-                        "changes-push",
-                        snapshot.ahead.to_string(),
-                        Some("arrow-up"),
-                        ButtonKind::Ghost,
-                        false,
-                        cx,
-                        move |wb, window, cx| wb.git_push(&push_repo, false, window, cx),
-                    ))
+                    d.child(
+                        div()
+                            .id("changes-push")
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                cx.stop_propagation();
+                                wb.git_push(&push_repo, false, window, cx);
+                            }))
+                            .child(format!("↑{}", snapshot.ahead)),
+                    )
+                })
+                .when(snapshot.behind > 0, |d| {
+                    d.child(
+                        div()
+                            .id("changes-pull")
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                cx.stop_propagation();
+                                wb.git_pull(&pull_repo, None, window, cx);
+                            }))
+                            .child(format!("↓{}", snapshot.behind)),
+                    )
                 })
                 .into_any_element();
         }
@@ -970,6 +1095,8 @@ impl Workbench {
             .px(px(10.))
             .py(px(6.))
             .bg(hsla(p.warning.opacity(0.12)))
+            .border_b_1()
+            .border_color(hsla(p.hairline))
             .child(icon("triangle-alert", 13., p.warning))
             .child(
                 div()
@@ -1041,19 +1168,20 @@ impl Workbench {
                 } else {
                     "chevron-right"
                 },
-                11.,
+                metrics::ICON_SMALL,
                 p.text_tertiary,
             ))
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(p.text_tertiary))
                     .child(crate::workbench_chrome::tracked(&title.to_uppercase())),
             )
             .children(count.map(|count| {
                 div()
-                    .text_size(px(10.5))
+                    .font_features(tabular_figures())
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(p.text_tertiary))
                     .child(count.to_string())
@@ -1373,28 +1501,26 @@ impl Workbench {
             Some((dir, name)) => (dir.to_string(), name.to_string()),
             None => (String::new(), change.path.clone()),
         };
+        let has_dir = !dir.is_empty();
         let deleted = change.status == ChangeStatus::Deleted;
         let root = repo.read(cx).root.clone();
         let absolute = std::path::Path::new(&root).join(&change.path);
         let stat: Option<AnyElement> = match (change.added, change.removed) {
-            (Some(added), Some(removed)) => Some(
+            (Some(added), Some(removed)) if added > 0 || removed > 0 => Some(
                 div()
                     .flex()
                     .gap(px(4.))
                     .font_family("JetBrains Mono")
-                    .text_size(px(11.))
-                    .when(added > 0 || removed == 0, |d| {
-                        d.child(
-                            div()
-                                .text_color(hsla(p.git_added))
-                                .child(format!("+{added}")),
-                        )
+                    .font_features(tabular_figures())
+                    .text_size(px(11.5))
+                    .when(added > 0, |d| {
+                        d.child(div().text_color(hsla(p.success)).child(format!("+{added}")))
                     })
                     .when(removed > 0, |d| {
                         d.child(
                             div()
-                                .text_color(hsla(p.git_deleted))
-                                .child(format!("\u{2212}{removed}")),
+                                .text_color(hsla(p.danger))
+                                .child(format!("-{removed}")),
                         )
                     })
                     .into_any_element(),
@@ -1402,7 +1528,7 @@ impl Workbench {
             _ if change.is_binary => Some(
                 div()
                     .font_family("JetBrains Mono")
-                    .text_size(px(10.))
+                    .text_size(px(10.5))
                     .text_color(hsla(p.text_tertiary))
                     .child("bin")
                     .into_any_element(),
@@ -1483,37 +1609,37 @@ impl Workbench {
         let menu_path = absolute.clone();
         let click_key = key.clone();
         let click_path = absolute.clone();
+        let hover_overlay_bg = if selected {
+            p.raised
+        } else {
+            p.chrome.mix(p.hover, p.hover.a)
+        };
+        let _ = focused;
         div()
             .id(SharedString::from(format!("row-{key}")))
             .flex_none()
             .px(px(6.))
+            .py(px(1.))
             .child(
                 div()
                     .group(group.clone())
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(metrics::ROW_HEIGHT))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(metrics::RADIUS_SMALL + 1.))
-                    .when(selected, |d| d.bg(hsla(p.selection)))
-                    // Swift's ring is a stroke over the row, not a border
-                    // that moves its content.
-                    .when(selected && focused, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(metrics::RADIUS_SMALL + 1.))
-                                .border(px(1.5))
-                                .border_color(hsla(p.focus_ring)),
-                        )
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(metrics::RADIUS))
+                    .border_1()
+                    .when(selected, |d| {
+                        d.bg(hsla(p.raised)).border_color(hsla(p.accent))
                     })
-                    .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                    .when(!selected, |d| {
+                        d.border_color(gpui_kit::transparent_black())
+                            .hover(|s| s.bg(hsla(p.hover)))
+                    })
                     .child(
                         img(crate::file_icons::icon_path(&name, false, false))
-                            .size(px(14.))
+                            .size(px(metrics::ICON))
                             .flex_none(),
                     )
                     .child(
@@ -1523,12 +1649,17 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(12.))
+                            .text_size(px(13.))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .text_color(hsla(if deleted { p.text_secondary } else { p.text }))
                             .when(deleted, |d| d.line_through())
                             .child(name),
                     )
-                    .when(!dir.is_empty(), |d| {
+                    .when(has_dir, |d| {
                         d.child(
                             div()
                                 .flex_1()
@@ -1536,12 +1667,13 @@ impl Workbench {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(11.))
+                                .font_family("JetBrains Mono")
+                                .text_size(px(12.))
                                 .text_color(hsla(p.text_tertiary))
                                 .child(dir),
                         )
                     })
-                    .child(div().flex_1().min_w(px(4.)))
+                    .when(!has_dir, |d| d.child(div().flex_1().min_w(px(4.))))
                     .children(stat.map(|stat| {
                         div()
                             .flex_none()
@@ -1553,20 +1685,19 @@ impl Workbench {
                             .flex()
                             .flex_none()
                             .absolute()
-                            .right(px(24.))
+                            .right(px(22.))
                             .invisible()
                             .group_hover(group.clone(), |s| s.visible())
-                            // The row's hover color, opaque, over what it covers
-                            // (the sidebar's chrome color).
-                            .bg(hsla(p.chrome.mix(p.hover, p.hover.a)))
+                            .bg(hsla(hover_overlay_bg))
                             .children(actions),
                     )
                     .child(
                         div()
                             .flex_none()
                             .w(px(12.))
+                            .text_right()
                             .font_family("JetBrains Mono")
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(hsla(status_color(change.status, p)))
                             .child(change.status.letter()),
@@ -1824,7 +1955,7 @@ impl Workbench {
             .checked(on)
             .label(title)
             .small()
-            .label_style(11., self.palette.text_secondary)
+            .label_style(11.5, self.palette.text_secondary)
             .on_change(cx.listener(move |workbench, _: &bool, window, cx| {
                 act(workbench, window, cx);
             }))
@@ -1834,10 +1965,17 @@ impl Workbench {
     fn commit_composer(
         &self,
         snapshot: Option<&RepoSnapshot>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = &self.palette;
         let value = self.git.message.read(cx).value().to_string();
+        let message_focused = self
+            .git
+            .message
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
         let subject = value.split('\n').next().unwrap_or("").chars().count();
         let push = self.pushes_by_default(cx);
         let staged = snapshot.map(|s| s.staged.len()).unwrap_or(0);
@@ -1861,27 +1999,55 @@ impl Workbench {
                 format!("Commit{files}")
             }
         };
-        let commit_button = self.chrome_button(
-            "commit",
-            title,
-            Some(if push { "arrow-up" } else { "check" }),
-            ButtonKind::Primary,
-            self.git.committing,
-            cx,
-            move |wb, window, cx| wb.commit_from_composer(push, window, cx),
-        );
+        let commit_icon = if push { "arrow-up" } else { "check" };
+        let commit_button = div()
+            .id("commit")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.accent))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(p.text_on_accent))
+            .role(gpui_kit::Role::Button)
+            .aria_label(title.clone())
+            .when(self.git.committing, |d| d.opacity(0.45))
+            .when(!self.git.committing, |d| {
+                d.hover(|s| s.bg(hsla(p.accent.opacity(0.88))))
+                    .on_click(cx.listener(move |wb, _, window, cx| {
+                        cx.stop_propagation();
+                        wb.commit_from_composer(push, window, cx);
+                    }))
+            })
+            .child(icon(commit_icon, metrics::ICON_SMALL, p.text_on_accent))
+            .child(
+                div()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(title),
+            );
         let workbench = cx.entity().downgrade();
         let key_hint = if cfg!(target_os = "macos") {
-            "⌘↩"
+            "⌘↵"
         } else {
-            "Ctrl+↩"
+            "Ctrl↵"
         };
         div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(6.))
-            .p(px(10.))
+            .p(px(8.))
+            .bg(hsla(p.chrome.opacity(0.60)))
+            .border_t_1()
+            .border_color(hsla(p.hairline))
             .child(
                 div()
                     .id("commit-message")
@@ -1910,19 +2076,20 @@ impl Workbench {
                         },
                     ))
                     .relative()
-                    // The Textarea keeps insets of its own: with them, the
-                    // text and the box's height are the Swift TextEditor's.
                     .pl(px(0.))
                     .pr(px(6.))
                     .pt(px(0.))
                     .pb(px(3.))
                     .rounded(px(metrics::RADIUS))
-                    .bg(hsla(p.content))
+                    .bg(hsla(p.chrome))
                     .border_1()
-                    .border_color(hsla(p.hairline_strong))
+                    .border_color(hsla(if message_focused {
+                        p.accent
+                    } else {
+                        p.hairline_strong
+                    }))
                     .text_size(px(12.))
                     .child(
-                        // The Swift TextEditor's minimum height.
                         Textarea::new(&self.git.message)
                             .appearance(false)
                             .min_h(px(40.)),
@@ -1935,6 +2102,7 @@ impl Workbench {
                                 .right(px(0.))
                                 .p(px(5.))
                                 .font_family("JetBrains Mono")
+                                .font_features(tabular_figures())
                                 .text_size(px(10.))
                                 .text_color(hsla(if subject > 72 {
                                     p.danger
@@ -2019,22 +2187,154 @@ impl Workbench {
                                     )
                             }),
                     )
-                    .child(div().flex_1())
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
-                            .h(px(16.))
-                            .px(px(4.))
-                            .rounded(px(3.))
+                            .h(px(22.))
+                            .px(px(5.))
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .bg(hsla(p.raised))
                             .border_1()
-                            .border_color(hsla(p.hairline_strong))
+                            .border_color(hsla(p.hairline))
+                            .font_family("JetBrains Mono")
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(p.text_tertiary))
+                            .text_color(hsla(p.text_secondary))
                             .child(key_hint),
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_snapshot() -> RepoSnapshot {
+        RepoSnapshot {
+            root: "/tmp/repo".into(),
+            git_dir: "/tmp/repo/.git".into(),
+            common_dir: "/tmp/repo/.git".into(),
+            branch: Some("main".into()),
+            head_oid: Some("abcdef1234567890".into()),
+            is_detached: false,
+            is_unborn: false,
+            upstream: Some("origin/main".into()),
+            ahead: 0,
+            behind: 0,
+            operation: None,
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            untracked: Vec::new(),
+            conflicted: Vec::new(),
+            stash_count: 0,
+            untracked_truncated: false,
+        }
+    }
+
+    fn file_change(
+        path: &str,
+        status: ChangeStatus,
+        added: Option<usize>,
+        removed: Option<usize>,
+    ) -> FileChange {
+        FileChange {
+            added,
+            removed,
+            ..FileChange::new(path, status)
+        }
+    }
+
+    #[test]
+    fn staged_unstaged_counts_separates_staged_and_combines_unstaged_and_untracked() {
+        let empty = empty_snapshot();
+        assert_eq!(staged_unstaged_counts(&empty), (0, 0));
+
+        let mut snap = empty_snapshot();
+        snap.staged.push(file_change(
+            "src/lib.rs",
+            ChangeStatus::Modified,
+            Some(10),
+            Some(2),
+        ));
+        snap.unstaged.push(file_change(
+            "src/main.rs",
+            ChangeStatus::Modified,
+            Some(5),
+            Some(1),
+        ));
+        snap.unstaged.push(file_change(
+            "Cargo.toml",
+            ChangeStatus::Modified,
+            Some(1),
+            Some(1),
+        ));
+        snap.untracked.push(file_change(
+            "src/new.rs",
+            ChangeStatus::Untracked,
+            Some(25),
+            Some(0),
+        ));
+        snap.untracked.push(file_change(
+            "README.md",
+            ChangeStatus::Untracked,
+            None,
+            None,
+        ));
+        snap.conflicted.push(file_change(
+            "src/conflict.rs",
+            ChangeStatus::Conflicted,
+            None,
+            None,
+        ));
+
+        assert_eq!(staged_unstaged_counts(&snap), (1, 4));
+    }
+
+    #[test]
+    fn snapshot_diff_totals_sums_known_line_counts() {
+        let mut snap = empty_snapshot();
+        snap.staged.push(file_change(
+            "a.rs",
+            ChangeStatus::Modified,
+            Some(11),
+            Some(3),
+        ));
+        snap.unstaged.push(file_change(
+            "b.rs",
+            ChangeStatus::Modified,
+            Some(20),
+            Some(6),
+        ));
+        snap.untracked
+            .push(file_change("c.rs", ChangeStatus::Untracked, Some(10), None));
+        snap.unstaged.push(FileChange {
+            is_binary: true,
+            ..FileChange::new("logo.png", ChangeStatus::Modified)
+        });
+
+        assert_eq!(snapshot_diff_totals(&snap), (41, 9));
+    }
+
+    #[test]
+    fn branch_label_handles_branch_detached_and_unborn() {
+        assert_eq!(branch_label(None), "…");
+
+        let normal = empty_snapshot();
+        assert_eq!(branch_label(Some(&normal)), "main");
+
+        let mut detached = empty_snapshot();
+        detached.branch = None;
+        detached.is_detached = true;
+        assert_eq!(branch_label(Some(&detached)), "detached at abcdef1");
+
+        let mut unborn = empty_snapshot();
+        unborn.branch = None;
+        unborn.head_oid = None;
+        unborn.is_unborn = true;
+        assert_eq!(branch_label(Some(&unborn)), "no branch");
     }
 }

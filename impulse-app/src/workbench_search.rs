@@ -13,7 +13,7 @@ use impulse_kit::text_file;
 
 use crate::search_panel::{SearchPanel, SearchPanelEvent};
 use crate::workbench::Workbench;
-use crate::workspace::Surface;
+use crate::workspace::{Kind, Surface};
 
 /// A file Replace All rewrote: what it held before, and what it wrote.
 #[derive(Clone)]
@@ -25,6 +25,22 @@ struct Rewritten {
 }
 
 impl Workbench {
+    /// Sync the active workspace label and all open folder workspace roots
+    /// into `SearchPanel` so the header badge and `All workspaces` scope toggle
+    /// stay current.
+    pub(crate) fn sync_search_roots(&mut self, cx: &mut Context<Self>) {
+        let active_name = self.workspace().name();
+        let roots: Vec<(String, PathBuf)> = self
+            .workspaces
+            .iter()
+            .filter(|w| w.kind == Kind::Folder)
+            .map(|w| (w.name(), w.root.clone()))
+            .collect();
+        self.search.update(cx, |search, cx| {
+            search.set_active_workspace_name(active_name, cx);
+            search.set_all_roots(roots, cx);
+        });
+    }
     pub(crate) fn search_event(
         &mut self,
         panel: Entity<SearchPanel>,
