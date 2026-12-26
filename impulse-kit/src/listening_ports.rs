@@ -46,6 +46,60 @@ pub fn socket_inode(link: &str) -> Option<u64> {
         .ok()
 }
 
+/// Whether `process` looks like a user/agent-launched app or dev server rather
+/// than an internal coding-agent CLI, language server, or Impulse itself.
+/// Linux `/proc/<pid>/comm` truncates process names to 15 bytes, so prefix
+/// checks are included for longer names like `language_server` or `typescript-lang`.
+pub fn is_app_process(process: &str) -> bool {
+    let name = process.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return true;
+    }
+    if matches!(
+        name.as_str(),
+        "agy"
+            | "antigravity"
+            | "claude"
+            | "codex"
+            | "opencode"
+            | "pi"
+            | "omp"
+            | "aider"
+            | "amp"
+            | "copilot"
+            | "cursor"
+            | "goose"
+            | "qwen"
+            | "crush"
+            | "gemini"
+            | "impulse"
+            | "impulse-app"
+            | "rust-analyzer"
+            | "tsserver"
+            | "gopls"
+            | "pyright"
+            | "pyright-langser"
+            | "clangd"
+            | "zls"
+            | "sourcekit-lsp"
+            | "svelte-language"
+            | "lua-language-se"
+            | "typescript-lang"
+            | "language_server"
+            | "language-server"
+    ) {
+        return false;
+    }
+    if name.ends_with("-lsp")
+        || name.starts_with("language_server")
+        || name.starts_with("language-server")
+        || name.starts_with("antigravity")
+    {
+        return false;
+    }
+    true
+}
+
 /// One entry per port (the first process found for it), by port.
 pub fn merge(ports: impl IntoIterator<Item = ListeningPort>) -> Vec<ListeningPort> {
     let mut by_port: BTreeMap<u16, ListeningPort> = BTreeMap::new();
@@ -117,5 +171,37 @@ mod tests {
         assert_eq!(chip(&ports).as_deref(), Some(":3000+"));
         assert_eq!(chip(&ports[1..]).as_deref(), Some(":8000"));
         assert_eq!(chip(&[]), None);
+    }
+
+    #[test]
+    fn filters_agent_and_language_server_processes_from_app_ports() {
+        for internal in [
+            "agy",
+            "antigravity",
+            "claude",
+            "codex",
+            "pi",
+            "rust-analyzer",
+            "language_server_linux_x64",
+            "sourcekit-lsp",
+            "impulse-app",
+        ] {
+            assert!(
+                !is_app_process(internal),
+                "expected {internal} to be filtered"
+            );
+        }
+        for app in [
+            "node",
+            "vite",
+            "python3.12",
+            "next-server",
+            "cargo",
+            "ruby",
+            "go",
+            "",
+        ] {
+            assert!(is_app_process(app), "expected {app} to be kept");
+        }
     }
 }

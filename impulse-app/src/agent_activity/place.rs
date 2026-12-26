@@ -658,6 +658,7 @@ impl Workbench {
 
     /// The titlebar's button for Agent Activity itself, without the menu in
     /// between: what its command does.
+    #[allow(dead_code)]
     pub(crate) fn activity_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.visible_activity().is_some();
         icon_button(

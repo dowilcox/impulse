@@ -1597,14 +1597,7 @@ impl Workbench {
             .block_mouse_except_scroll()
             .child(self.agents_button(cx))
             .into_any_element();
-        let activity = div()
-            .flex_none()
-            .block_mouse_except_scroll()
-            .child(self.activity_button(cx))
-            .into_any_element();
-        let actions = [agents, activity, palette_button]
-            .into_iter()
-            .chain(diff_pill);
+        let actions = [agents, palette_button].into_iter().chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
                 trailing = trailing.child(space(4.));
@@ -1850,10 +1843,12 @@ impl Workbench {
     }
 
     /// Tabs listed inside a workspace card when `sidebar_tabs` is enabled or
-    /// the workspace has `expanded` toggled via "Show Tabs".
+    /// the workspace has `expanded` toggled via "Show Tabs", skipping any tab
+    /// whose focused terminal is already shown as an agent row in the card.
     pub(crate) fn workspace_tab_rows(
         &self,
         index: usize,
+        skip_terminals: &std::collections::HashSet<gpui_kit::EntityId>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = &self.palette;
@@ -1876,6 +1871,11 @@ impl Workbench {
         let mut rows = Vec::new();
         for (t, tab) in workspace.tabs.iter().enumerate() {
             let surface = tab.focused_surface();
+            if let Some(term) = surface.terminal() {
+                if skip_terminals.contains(&term.entity_id()) {
+                    continue;
+                }
+            }
             let active_tab = selected && t == workspace.active;
             let menu = self.tab_menu(index, t, cx);
             let title = surface_tab_title(surface, cx);
@@ -3114,38 +3114,41 @@ impl Workbench {
             // folder still follows the tab (Swift's `currentCwd`).
             Some(surface) => {
                 if matches!(surface, Surface::AgentActivity(_)) {
-                    let waiting = self.agent_counts(cx).needs_you();
+                    let counts = self.agent_counts(cx);
+                    let waiting = counts.needs_you();
+                    let finished = counts.finished;
+                    let working = counts.working;
                     let apps = self.total_running_ports();
-                    let apps_text = crate::task_sidebar::apps_running_label(apps);
-                    right.push(
-                        status_item(
-                            "status-activity-summary",
-                            None,
-                            "Agent activity summary",
-                            None,
-                            &p,
-                        )
-                        .child(
-                            div()
-                                .text_color(hsla(if waiting > 0 {
-                                    p.attention
-                                } else {
-                                    p.text_secondary
-                                }))
-                                .child(format!("{waiting} waiting")),
-                        )
-                        .child(div().text_color(hsla(p.text_tertiary)).child("·"))
-                        .child(
-                            div()
-                                .text_color(hsla(if apps > 0 {
-                                    p.success
-                                } else {
-                                    p.text_secondary
-                                }))
-                                .child(apps_text),
-                        )
-                        .into_any_element(),
+                    let mut segments: Vec<(String, KitRgba)> = Vec::new();
+                    if waiting > 0 {
+                        segments.push((format!("{waiting} waiting"), p.attention));
+                    }
+                    if finished > 0 {
+                        segments.push((format!("{finished} finished"), p.success));
+                    }
+                    if working > 0 {
+                        segments.push((format!("{working} working"), p.working));
+                    }
+                    if apps > 0 {
+                        segments.push((crate::task_sidebar::apps_running_label(apps), p.success));
+                    }
+                    if segments.is_empty() {
+                        segments.push(("Idle".to_string(), p.text_secondary));
+                    }
+                    let mut item = status_item(
+                        "status-activity-summary",
+                        None,
+                        "Agent activity summary",
+                        None,
+                        &p,
                     );
+                    for (idx, (text, color)) in segments.into_iter().enumerate() {
+                        if idx > 0 {
+                            item = item.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                        }
+                        item = item.child(div().text_color(hsla(color)).child(text));
+                    }
+                    right.push(item.into_any_element());
                 }
                 let folder = surface.directory(cx).or_else(|| {
                     (self.workspace().kind == Kind::Folder).then(|| self.workspace().root.clone())

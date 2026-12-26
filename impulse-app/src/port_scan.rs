@@ -259,10 +259,15 @@ fn collect_workspace_ports(
     let mut all = Vec::new();
     let mut agent_ports = HashSet::new();
     for (is_agent, ports) in shell_ports {
-        if is_agent {
-            agent_ports.extend(ports.iter().map(|p| p.port));
+        for port in ports
+            .into_iter()
+            .filter(|p| listening_ports::is_app_process(&p.process))
+        {
+            if is_agent {
+                agent_ports.insert(port.port);
+            }
+            all.push(port);
         }
-        all.extend(ports);
     }
     let merged = listening_ports::merge(all);
     let live: HashSet<u16> = merged.iter().map(|p| p.port).collect();
@@ -445,14 +450,24 @@ mod tests {
             pid: 203,
             process: "node".into(),
         };
+        let internal_agent_port = ListeningPort {
+            port: 34729,
+            pid: 204,
+            process: "agy".into(),
+        };
         let (merged, agent_ports) = collect_workspace_ports([
             (false, vec![user_port.clone()]),
-            (true, vec![agent_port.clone(), dup_agent_port]),
+            (
+                true,
+                vec![agent_port.clone(), dup_agent_port, internal_agent_port],
+            ),
         ]);
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|p| p.port == 3000));
         assert!(merged.iter().any(|p| p.port == 5173));
+        assert!(!merged.iter().any(|p| p.port == 34729));
         assert!(agent_ports.contains(&3000));
         assert!(!agent_ports.contains(&5173));
+        assert!(!agent_ports.contains(&34729));
     }
 }

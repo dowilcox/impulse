@@ -352,13 +352,20 @@ impl ActivityContent {
                 trailing.push(self.age(age, age_color));
                 let inline_finish = (agent.state == AgentState::Done && agent.workspace.is_task)
                     .then(|| self.inline_finish_button(agent.terminal));
+                let raw_headline = agent.headline();
+                let (headline, subtitle) =
+                    if agent.state == AgentState::Idle && raw_headline == "Idle" {
+                        (place, "Idle".to_string())
+                    } else {
+                        (raw_headline, place)
+                    };
                 self.two_lines(
                     row,
                     *selected,
                     *indent,
                     self.glyph(agent),
-                    agent.headline().into(),
-                    place.into(),
+                    headline.into(),
+                    subtitle.into(),
                     trailing,
                     inline_finish,
                 )
@@ -1008,10 +1015,14 @@ impl ActivityContent {
                 let _ = host.update(cx, |view, cx| view.clear_messages(window, cx));
             })
         });
+        let is_messages = *key == SectionKey::Messages;
         let inside = div()
             .flex()
             .items_center()
             .gap(px(6.))
+            .when(is_messages, |d| {
+                d.pt(px(4.)).border_t_1().border_color(hsla(p.hairline))
+            })
             .child(icon(
                 if collapsed {
                     "chevron-right"

@@ -122,13 +122,15 @@ struct DrawerAgent {
 }
 
 impl Workbench {
-    /// Collect live (non-exited) agents in workspace `index`, most urgent first.
+    /// Collect live (non-exited) agents in workspace `index` in tab order so
+    /// the workspace card matches the titlebar tab strip without jumping as
+    /// agent states change.
     fn drawer_agents_in(&self, index: usize, cx: &gpui_kit::App) -> Vec<DrawerAgent> {
         let Some(workspace) = self.workspaces.get(index) else {
             return Vec::new();
         };
         let task_summary = workspace.task.summary.as_deref();
-        let mut agents: Vec<DrawerAgent> = workspace
+        workspace
             .all_surfaces()
             .filter_map(Surface::terminal)
             .filter_map(|terminal| {
@@ -139,14 +141,26 @@ impl Workbench {
                 let held = crate::agent_messages::held_for_draft(&tracker.id).is_some();
                 let needs_you = state == AgentState::NeedsInput || held;
                 let title = view.display_title();
-                let summary = agent_summary_text(
-                    tracker.last_permission_detail.as_deref(),
-                    tracker.requested_tool(),
-                    tracker.status_message.as_deref(),
-                    task_summary,
-                    &title,
-                    &agent_name,
-                );
+                let summary = if matches!(state, AgentState::Done | AgentState::Idle) && !needs_you
+                {
+                    agent_summary_text(
+                        tracker.last_turn_message.as_deref(),
+                        None,
+                        tracker.status_message.as_deref(),
+                        None,
+                        "",
+                        &agent_name,
+                    )
+                } else {
+                    agent_summary_text(
+                        tracker.last_permission_detail.as_deref(),
+                        tracker.requested_tool(),
+                        tracker.status_message.as_deref(),
+                        task_summary,
+                        &title,
+                        &agent_name,
+                    )
+                };
                 Some(DrawerAgent {
                     terminal: terminal.clone(),
                     agent_name,
@@ -158,17 +172,7 @@ impl Workbench {
                     elapsed_secs: tracker.machine.since().elapsed().as_secs(),
                 })
             })
-            .collect();
-        agents.sort_by(|a, b| {
-            b.needs_you
-                .cmp(&a.needs_you)
-                .then_with(|| {
-                    crate::agent_tracker::urgency(b.state)
-                        .cmp(&crate::agent_tracker::urgency(a.state))
-                })
-                .then_with(|| a.elapsed_secs.cmp(&b.elapsed_secs))
-        });
-        agents
+            .collect()
     }
 
     /// Total number of listening ports across all workspaces in the window.
@@ -528,12 +532,109 @@ impl Workbench {
                 .into_any_element();
         }
 
-        // Done or Idle agent
-        let state_text = if agent.state == AgentState::Done {
-            format!("{} · finished", agent.agent_name)
-        } else {
-            format!("{} · idle", agent.agent_name)
-        };
+        // Idle agent: compact single-line row (avoiding noisy raw terminal
+        // titles like `~/Code/impulse: agy - agy` above `Antigravity · idle`).
+        let is_focused = self
+            .focused_surface()
+            .and_then(Surface::terminal)
+            .is_some_and(|t| t.entity_id() == terminal.entity_id());
+        if agent.state == AgentState::Idle {
+            return div()
+                .id(("ws-agent-idle", eid))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(metrics::ROW_HEIGHT))
+                .px(px(6.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .when(is_focused, |d| d.bg(hsla(p.selection)))
+                .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                .cursor_pointer()
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.reveal_terminal(&terminal, window, cx);
+                }))
+                .child(icon(
+                    "bot",
+                    12.,
+                    if is_focused {
+                        p.accent
+                    } else {
+                        p.text_tertiary
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .font_weight(if is_focused {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(hsla(if is_focused { p.text } else { p.text_secondary }))
+                        .child(agent.agent_name.clone()),
+                )
+                .children(extra_chips)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(hsla(p.text_tertiary))
+                        .child("idle"),
+                )
+                .into_any_element();
+        }
+
+        // Done agent: compact single-line row when there's no distinct summary,
+        // else 2-line preview with the agent's status below.
+        let has_distinct_summary = !agent.summary.is_empty() && agent.summary != agent.agent_name;
+        if !has_distinct_summary {
+            return div()
+                .id(("ws-agent-done", eid))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(metrics::ROW_HEIGHT))
+                .px(px(6.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .when(is_focused, |d| d.bg(hsla(p.selection)))
+                .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
+                .cursor_pointer()
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    w.reveal_terminal(&terminal, window, cx);
+                }))
+                .child(icon("check", 12., p.success))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .font_weight(if is_focused {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(hsla(if is_focused { p.text } else { p.text_secondary }))
+                        .child(agent.agent_name.clone()),
+                )
+                .children(extra_chips)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(hsla(p.success))
+                        .child("finished"),
+                )
+                .into_any_element();
+        }
+        let state_text = format!("{} · finished", agent.agent_name);
         div()
             .id(("ws-agent-done", eid))
             .flex()
@@ -542,7 +643,8 @@ impl Workbench {
             .px(px(6.))
             .py(px(4.))
             .rounded(px(metrics::RADIUS_SMALL))
-            .hover(|s| s.bg(hsla(p.hover)))
+            .when(is_focused, |d| d.bg(hsla(p.selection)))
+            .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
             .cursor_pointer()
             .on_click(cx.listener(move |w, _, window, cx| {
                 w.reveal_terminal(&terminal, window, cx);
@@ -553,19 +655,7 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
-                    .child(icon(
-                        if agent.state == AgentState::Done {
-                            "check"
-                        } else {
-                            "bot"
-                        },
-                        11.,
-                        if agent.state == AgentState::Done {
-                            p.success
-                        } else {
-                            p.text_tertiary
-                        },
-                    ))
+                    .child(icon("check", 11., p.success))
                     .child(
                         div()
                             .flex_1()
@@ -768,12 +858,7 @@ impl Workbench {
         let is_done = workspace.task.merged
             || agents.iter().any(|a| a.state == AgentState::Done)
             || repo.as_ref().is_some_and(|r| r.changed > 0);
-        let label = workspace
-            .task
-            .summary
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| workspace.name());
+        let label = workspace.name();
         div()
             .id(("ws-child-task", id))
             .flex()
@@ -986,11 +1071,13 @@ impl Workbench {
             // Scratch workspace card (preserves `follows tab`, drag, menu, and nested agents if any).
             if primary_ws.kind == Kind::Scratch {
                 let mut nested = Vec::new();
+                let mut shown_terminals = std::collections::HashSet::new();
                 for agent in &shown_primary_agents {
+                    shown_terminals.insert(agent.terminal.entity_id());
                     nested.push(self.drawer_agent_row(agent, Vec::new(), cx));
                 }
                 if self.tabs_in_sidebar(cx) && primary_idx == self.active || primary_ws.expanded {
-                    nested.extend(self.workspace_tab_rows(primary_idx, cx));
+                    nested.extend(self.workspace_tab_rows(primary_idx, &shown_terminals, cx));
                 }
                 let card = div()
                     .id(("ws-card", id))
@@ -1252,14 +1339,16 @@ impl Workbench {
                 !primary_ws.branch.is_empty() || has_agent_port || !primary_chips.is_empty();
 
             let mut nested_rows: Vec<AnyElement> = Vec::new();
+            let mut shown_terminals = std::collections::HashSet::new();
             for agent in &shown_primary_agents {
+                shown_terminals.insert(agent.terminal.entity_id());
                 nested_rows.push(self.drawer_agent_row(agent, Vec::new(), cx));
             }
             for ci in &matching_children {
                 nested_rows.push(self.drawer_child_task_row(*ci, cx));
             }
             if self.tabs_in_sidebar(cx) && primary_idx == self.active || primary_ws.expanded {
-                nested_rows.extend(self.workspace_tab_rows(primary_idx, cx));
+                nested_rows.extend(self.workspace_tab_rows(primary_idx, &shown_terminals, cx));
             }
 
             let header = div()
@@ -1459,11 +1548,23 @@ impl Workbench {
             cards.push(card.into_any_element());
         }
 
-        let summary_text = format!(
-            "{} · {} working",
-            apps_running_label(total_apps),
-            total_working
-        );
+        let summary_text = {
+            let mut parts: Vec<String> = Vec::new();
+            if total_apps > 0 {
+                parts.push(apps_running_label(total_apps));
+            }
+            if total_working > 0 {
+                parts.push(format!("{total_working} working"));
+            }
+            if counts.finished > 0 {
+                parts.push(format!("{} finished", counts.finished));
+            }
+            if parts.is_empty() {
+                "All idle".to_string()
+            } else {
+                parts.join(" · ")
+            }
+        };
         let empty = cards.is_empty();
 
         div()
@@ -1606,6 +1707,7 @@ impl Workbench {
             let ws_counts = self.workspace_counts(idx, cx);
             let waiting = ws_counts.needs_you();
             let working = ws_counts.working;
+            let finished = ws_counts.finished;
             let port_badge = self.workspace_port_badge(("activity-ws-port", id), ws);
             let ws_icon = match (ws.kind, repo.is_some()) {
                 (Kind::Scratch, _) => "square-terminal",
@@ -1613,13 +1715,14 @@ impl Workbench {
                 (Kind::Folder, false) => "folder",
             };
 
-            let status_row = if waiting > 0 || working > 0 {
+            let status_row = if waiting > 0 || working > 0 || finished > 0 {
                 let mut parts = div()
                     .flex()
                     .items_center()
                     .gap(px(4.))
                     .min_w_0()
                     .text_size(px(11.));
+                let mut added_part = false;
                 if waiting > 0 {
                     parts = parts.child(
                         div()
@@ -1627,11 +1730,12 @@ impl Workbench {
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("{waiting} waiting")),
                     );
-                }
-                if waiting > 0 && working > 0 {
-                    parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                    added_part = true;
                 }
                 if working > 0 {
+                    if added_part {
+                        parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                    }
                     parts = parts.child(
                         div()
                             .flex()
@@ -1640,6 +1744,17 @@ impl Workbench {
                             .text_color(hsla(p.working))
                             .child(working_ring(9., 1.4, p))
                             .child(format!("{working} working")),
+                    );
+                    added_part = true;
+                }
+                if finished > 0 {
+                    if added_part {
+                        parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                    }
+                    parts = parts.child(
+                        div()
+                            .text_color(hsla(p.success))
+                            .child(format!("{finished} finished")),
                     );
                 }
                 parts.into_any_element()
@@ -1812,11 +1927,23 @@ impl Workbench {
                                     .pl(px(19.))
                                     .text_size(px(11.))
                                     .text_color(hsla(p.text_tertiary))
-                                    .child(format!(
-                                        "{} · {} working",
-                                        apps_running_label(total_apps),
-                                        total_working
-                                    )),
+                                    .child({
+                                        let mut parts: Vec<String> = Vec::new();
+                                        if counts.finished > 0 {
+                                            parts.push(format!("{} finished", counts.finished));
+                                        }
+                                        if total_working > 0 {
+                                            parts.push(format!("{total_working} working"));
+                                        }
+                                        if total_apps > 0 {
+                                            parts.push(apps_running_label(total_apps));
+                                        }
+                                        if parts.is_empty() {
+                                            "All idle".to_string()
+                                        } else {
+                                            parts.join(" · ")
+                                        }
+                                    }),
                             ),
                     )
                     .when(total_waiting > 0, |d| {

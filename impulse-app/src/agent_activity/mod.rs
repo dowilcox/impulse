@@ -1674,6 +1674,18 @@ fn selection_after(rows: &[Row], was: Option<usize>) -> Option<RowKey> {
             .then(|| row.key())
             .flatten()
     };
+    if was.is_none() {
+        // On initial open, prefer an actionable agent/request/finish row over
+        // an App Runner card so the inspector starts on agent context.
+        let primary_item = |r: &Row| {
+            (!matches!(r, Row::Section { .. } | Row::AppRunner { .. }))
+                .then(|| r.key())
+                .flatten()
+        };
+        if let Some(key) = rows.iter().find_map(primary_item) {
+            return Some(key);
+        }
+    }
     let from = was.unwrap_or(0).min(rows.len());
     rows[from..]
         .iter()
