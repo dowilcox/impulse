@@ -234,6 +234,7 @@ fn show(cx: &mut App) {
 
 pub struct QuickTerminalView {
     terminal: Entity<TerminalView>,
+    input_shape: crate::window_frame::InputShapeCache,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -329,6 +330,7 @@ impl QuickTerminalView {
         ];
         QuickTerminalView {
             terminal,
+            input_shape: Default::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -346,7 +348,8 @@ impl QuickTerminalView {
 }
 
 impl Render for QuickTerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.input_shape.sync(window);
         // The strip above the grid in the terminal's own background, not
         // the window's black.
         let bg = KitRgba::from_hex(&self.terminal.read(cx).theme.terminal_bg);

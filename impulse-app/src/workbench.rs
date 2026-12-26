@@ -204,6 +204,8 @@ pub struct Workbench {
     /// The window's bounds, for the session (`session::window_frame`).
     pub(crate) bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     _bounds: gpui_kit::Subscription,
+    /// X11 SHAPE input-region cache (`window_frame::InputShapeCache`).
+    input_shape: crate::window_frame::InputShapeCache,
     /// Repositories and the Changes panel (`changes_panel`, `git_actions`).
     pub(crate) git: crate::changes_panel::GitPanel,
     /// Every language server's diagnostics (`problems_view`).
@@ -391,6 +393,7 @@ impl Workbench {
             _theme_generation: theme_generation_subscription,
             bounds: window.bounds(),
             _bounds: bounds_subscription,
+            input_shape: Default::default(),
             git: crate::changes_panel::GitPanel::new(window, cx),
             problems: cx.new(|_| Default::default()),
             editor_watch: crate::editor_watch::EditorWatch::new(),
@@ -2106,6 +2109,7 @@ pub(crate) fn surface_id(surface: &Surface) -> gpui_kit::EntityId {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.input_shape.sync(window);
         if self.pane_drop.is_some() && !cx.has_active_drag() {
             self.pane_drop = None;
         }

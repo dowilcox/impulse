@@ -419,7 +419,9 @@ impulse-app/              the app on GPUI + GPUI Kit for
                           resizing it: window_frame::resize_edges; what the
                           window shows without the frame's shadow:
                           window_frame::visible, for sizes and places instead
-                          of viewport_size),
+                          of viewport_size; click-through shadow margins via
+                          GPUI Kit's Window::set_input_region on Wayland and
+                          window_frame::InputShapeCache X11 SHAPE SK::INPUT),
                           alert.rs (alert sheets in AppKit's NSAlert
                           layout: 260 wide, stacked pill buttons, an accessory, fields
                           and checkboxes; trust prompts, confirmations,

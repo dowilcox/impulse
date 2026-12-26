@@ -291,3 +291,11 @@ because gpui-component builds that struct as a full literal.
 - **Scrollbar gutter** (`input/editor.rs`, `input/input.rs`):
   `Editor::scrollbar_gutter(width)` keeps room between the text and the
   vertical scrollbar, for a minimap there as in Monaco (0 by default).
+- **Click-through client shadow margin** (`window_border.rs`, `root.rs`,
+  `lib.rs`): on Linux with client-side decorations, `WindowBorder` sets
+  `Window::set_input_region` (cached in `WindowState::sync_input_region` so
+  unchanged frames don't call `wl_surface.commit()`) to the visible frame
+  plus the outer resize hit band, so clicks in the transparent shadow margin
+  pass through to windows underneath instead of being absorbed;
+  `window_input_region` exposes the same rectangle for X11 `SHAPE` input
+  clipping.

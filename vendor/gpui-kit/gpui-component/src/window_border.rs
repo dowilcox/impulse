@@ -1,9 +1,9 @@
 // From:
 // https://github.com/zed-industries/zed/blob/56daba28d40301ee4c05546fadb691d070b7b2b6/crates/gpui/examples/window_shadow.rs
 use gpui::{
-    AnyElement, App, CursorStyle, Decorations, Edges, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, RenderOnce, ResizeEdge, Size, Styled as _, Tiling,
-    Window, div, point, prelude::FluentBuilder as _, px,
+    div, point, prelude::FluentBuilder as _, px, AnyElement, App, Bounds, CursorStyle, Decorations,
+    Edges, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Pixels, Point,
+    RenderOnce, ResizeEdge, Size, Styled as _, Tiling, Window,
 };
 
 use crate::ActiveTheme;
@@ -93,6 +93,73 @@ pub fn window_paddings(window: &Window) -> Edges<Pixels> {
     }
 }
 
+/// Surface-local input region covering the visible frame plus the outer resize
+/// hit band on untiled resizable edges, so the rest of the transparent shadow
+/// margin passes pointer events through to windows behind. Returns `None` when
+/// the entire surface should accept input.
+// Impulse: keep client-decorated shadow margins click-through on Linux.
+fn client_input_region(
+    surface_size: Size<Pixels>,
+    visual_shadow: Pixels,
+    resize_hit_size: Pixels,
+    resizable: bool,
+    tiling: &Tiling,
+) -> Option<Bounds<Pixels>> {
+    if visual_shadow <= px(0.0) {
+        return None;
+    }
+    let insets = client_frame_insets(visual_shadow, tiling);
+    let resize_margin = if resizable { resize_hit_size } else { px(0.0) };
+    let left = (insets.left - resize_margin).max(px(0.0));
+    let top = (insets.top - resize_margin).max(px(0.0));
+    let right = (insets.right - resize_margin).max(px(0.0));
+    let bottom = (insets.bottom - resize_margin).max(px(0.0));
+
+    if left <= px(0.0) && top <= px(0.0) && right <= px(0.0) && bottom <= px(0.0) {
+        return None;
+    }
+
+    let x0 = f32::from(left).floor();
+    let y0 = f32::from(top).floor();
+    let x1 = (f32::from(surface_size.width) - f32::from(right)).ceil();
+    let y1 = (f32::from(surface_size.height) - f32::from(bottom)).ceil();
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+
+    Some(Bounds::new(
+        point(px(x0), px(y0)),
+        Size::new(px(width), px(height)),
+    ))
+}
+
+/// Surface-local input region for a client-decorated window: the visible frame
+/// plus the outer resize hit band on untiled resizable edges, excluding the
+/// rest of the transparent shadow margin. Returns `None` when the entire
+/// surface should accept input.
+// Impulse: exposed so platform-specific input shaping (e.g. X11 SHAPE) matches
+// Wayland's `Window::set_input_region`.
+pub fn window_input_region(window: &Window) -> Option<Bounds<Pixels>> {
+    let Decorations::Client { tiling } = window.window_decorations() else {
+        return None;
+    };
+    let shadow_size = window.client_inset().unwrap_or(SHADOW_SIZE);
+    let visual_shadow = if tiling.top && tiling.bottom && tiling.left && tiling.right {
+        px(0.0)
+    } else {
+        shadow_size
+    };
+    client_input_region(
+        window.viewport_size(),
+        visual_shadow,
+        RESIZE_HIT_SIZE,
+        window.is_resizable(),
+        &tiling,
+    )
+}
+
 /// Per-side inset from the window bounds to the visible frame's content area.
 ///
 /// This is [`window_paddings`] plus the frame's own border, which the window
@@ -132,6 +199,8 @@ impl RenderOnce for WindowBorder {
         let decorations = window.window_decorations();
         let mut children = self.children;
         if !uses_client_border(decorations) {
+            // Impulse: clear any prior client input region if decorations switched to server-side.
+            crate::root::WindowState::sync_input_region(window, None, cx);
             return match children.len() {
                 1 => children.pop().unwrap(),
                 _ => div().size_full().children(children).into_any_element(),
@@ -153,6 +222,17 @@ impl RenderOnce for WindowBorder {
         };
         let resize_hit_size = self.resize_hit_size;
         window.set_client_inset(platform_inset);
+        // Impulse: restrict pointer input to the visible frame plus the outer
+        // resize hit band so clicks in the transparent shadow margin pass
+        // through to windows behind on Wayland.
+        let input_region = client_input_region(
+            window.viewport_size(),
+            visual_shadow,
+            resize_hit_size,
+            window.is_resizable(),
+            &tiling,
+        );
+        crate::root::WindowState::sync_input_region(window, input_region, cx);
         let window_size = window.window_bounds().get_bounds().size;
         let is_window_active = window.is_window_active();
         let border_color = if cx.theme().is_dark() {
@@ -302,6 +382,123 @@ mod tests {
         assert!(uses_client_border(Decorations::Client {
             tiling: Tiling::default(),
         }));
+    }
+
+    #[test]
+    fn client_input_region_excludes_outer_shadow_but_keeps_resize_band() {
+        let untiled = Tiling::default();
+        let region = client_input_region(
+            Size::new(px(1040.0), px(840.0)),
+            px(20.0),
+            px(4.0),
+            true,
+            &untiled,
+        );
+        assert_eq!(
+            region,
+            Some(Bounds::new(
+                point(px(16.0), px(16.0)),
+                Size::new(px(1008.0), px(808.0)),
+            ))
+        );
+
+        // Non-resizable windows clip to the exact visible frame.
+        let fixed = client_input_region(
+            Size::new(px(1040.0), px(840.0)),
+            px(20.0),
+            px(4.0),
+            false,
+            &untiled,
+        );
+        assert_eq!(
+            fixed,
+            Some(Bounds::new(
+                point(px(20.0), px(20.0)),
+                Size::new(px(1000.0), px(800.0)),
+            ))
+        );
+
+        // Left-tiled window only clips the untiled right edge's shadow.
+        let left_tiled = Tiling {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        };
+        let half = client_input_region(
+            Size::new(px(980.0), px(1080.0)),
+            px(20.0),
+            px(4.0),
+            true,
+            &left_tiled,
+        );
+        assert_eq!(
+            half,
+            Some(Bounds::new(
+                point(px(0.0), px(0.0)),
+                Size::new(px(964.0), px(1080.0)),
+            ))
+        );
+
+        // Fully tiled or zero shadow leaves the full surface interactive.
+        assert_eq!(
+            client_input_region(
+                Size::new(px(1920.0), px(1080.0)),
+                px(0.0),
+                px(4.0),
+                true,
+                &Tiling::tiled(),
+            ),
+            None
+        );
+        assert_eq!(
+            client_input_region(
+                Size::new(px(1040.0), px(840.0)),
+                px(0.0),
+                px(4.0),
+                true,
+                &untiled,
+            ),
+            None
+        );
+
+        // Transient collapsed viewport never produces an empty input region.
+        assert_eq!(
+            client_input_region(
+                Size::new(px(0.0), px(0.0)),
+                px(20.0),
+                px(4.0),
+                true,
+                &untiled,
+            ),
+            None
+        );
+        assert_eq!(
+            client_input_region(
+                Size::new(px(20.0), px(20.0)),
+                px(20.0),
+                px(4.0),
+                true,
+                &untiled,
+            ),
+            None
+        );
+
+        // Fractional surface dimensions round outward so edges are not clipped.
+        let fractional = client_input_region(
+            Size::new(px(1000.5), px(800.25)),
+            px(20.0),
+            px(4.0),
+            true,
+            &untiled,
+        );
+        assert_eq!(
+            fractional,
+            Some(Bounds::new(
+                point(px(16.0), px(16.0)),
+                Size::new(px(969.0), px(769.0)),
+            ))
+        );
     }
 }
 

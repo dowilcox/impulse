@@ -38,6 +38,9 @@ pub(crate) struct WindowState {
     touch_selection_overlay: Entity<WindowTouchSelectionOverlay>,
     sheet_size: Option<DefiniteLength>,
     pending_focus_restore: Option<WeakFocusHandle>,
+    // Impulse: cache the last client-side input region sent to GPUI so
+    // `WindowBorder` does not call `wl_surface.commit()` on every frame.
+    last_input_region: std::cell::Cell<Option<Option<Bounds<Pixels>>>>,
 }
 
 #[derive(Clone)]
@@ -91,6 +94,7 @@ impl WindowState {
             touch_selection_overlay: cx.new(|cx| WindowTouchSelectionOverlay::new(window, cx)),
             sheet_size: None,
             pending_focus_restore: None,
+            last_input_region: std::cell::Cell::new(None),
         }
     }
 
@@ -541,6 +545,29 @@ impl WindowState {
     ) -> Option<Entity<FallbackMenuOverlay>> {
         let root = Self::entity(window, cx)?;
         Some(root.read(cx).native_menu_overlay.clone())
+    }
+
+    // Impulse: keep the platform input region aligned with `WindowBorder`'s
+    // interactive area without re-committing on unchanged frames.
+    pub(crate) fn sync_input_region(
+        window: &Window,
+        region: Option<Bounds<Pixels>>,
+        cx: &App,
+    ) {
+        if let Some(state) = Self::try_read(window, cx) {
+            let prev = state.last_input_region.get();
+            if prev.is_none() && region.is_none() {
+                state.last_input_region.set(Some(None));
+                return;
+            }
+            if prev == Some(region) {
+                return;
+            }
+            state.last_input_region.set(Some(region));
+            window.set_input_region(region.as_ref().map(std::slice::from_ref));
+        } else if let Some(bounds) = region {
+            window.set_input_region(Some(&[bounds]));
+        }
     }
 }
 

@@ -301,10 +301,124 @@ pub(crate) fn resize_edges(window: &Window) -> Option<AnyElement> {
     Some(layer.into_any_element())
 }
 
+/// Per-window cache for the X11 SHAPE `SK::INPUT` region on Linux.
+///
+/// Wayland click-through is handled directly by GPUI Kit's `WindowBorder` via
+/// `Window::set_input_region`. GPUI's X11 backend leaves `set_input_region` as
+/// a no-op, so we apply the same interactive rectangle (visible frame plus the
+/// outer resize hit band) to the X11 window's input shape so clicks in the
+/// transparent shadow margin pass through to windows underneath.
+#[derive(Default)]
+pub(crate) struct InputShapeCache {
+    #[cfg(target_os = "linux")]
+    last: Option<Option<(i16, i16, u16, u16)>>,
+}
+
+impl InputShapeCache {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn sync(&mut self, window: &Window) {
+        use raw_window_handle::{
+            HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+        };
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::{shape, xproto};
+
+        let (Ok(win), Ok(disp)) = (
+            HasWindowHandle::window_handle(window),
+            HasDisplayHandle::display_handle(window),
+        ) else {
+            return;
+        };
+        let (RawWindowHandle::Xcb(xwin), RawDisplayHandle::Xcb(xdisp)) =
+            (win.as_raw(), disp.as_raw())
+        else {
+            return;
+        };
+        let Some(conn_ptr) = xdisp.connection else {
+            return;
+        };
+
+        let desired = gpui_kit::component::window_input_region(window)
+            .and_then(|region| x11_input_rect(region, window.scale_factor()));
+        if self.last.is_none() && desired.is_none() {
+            self.last = Some(None);
+            return;
+        }
+        if self.last == Some(desired) {
+            return;
+        }
+
+        // SAFETY: `conn_ptr` is the live `xcb_connection_t*` owned by GPUI's
+        // X11 backend on the main thread; `should_drop = false` borrows it
+        // without closing it when `conn` drops at the end of this function.
+        let Ok(conn) = (unsafe {
+            x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr.as_ptr(), false)
+        }) else {
+            return;
+        };
+        let x_window = xwin.window.get();
+        let applied = match desired {
+            Some((x, y, width, height)) => shape::rectangles(
+                &conn,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                xproto::ClipOrdering::YX_BANDED,
+                x_window,
+                0,
+                0,
+                &[xproto::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                }],
+            ),
+            None => shape::mask(
+                &conn,
+                shape::SO::SET,
+                shape::SK::INPUT,
+                x_window,
+                0,
+                0,
+                x11rb::NONE,
+            ),
+        };
+        if applied.is_ok() {
+            let _ = conn.flush();
+            self.last = Some(desired);
+        } else if matches!(
+            applied,
+            Err(x11rb::errors::ConnectionError::UnsupportedExtension)
+        ) {
+            // Don't keep querying an X server that lacks the SHAPE extension.
+            self.last = Some(desired);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn sync(&mut self, _window: &Window) {}
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn x11_input_rect(region: Bounds<Pixels>, scale: f32) -> Option<(i16, i16, u16, u16)> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let left = (f32::from(region.origin.x) * scale).floor();
+    let top = (f32::from(region.origin.y) * scale).floor();
+    let right = (f32::from(region.origin.x + region.size.width) * scale).ceil();
+    let bottom = (f32::from(region.origin.y + region.size.height) * scale).ceil();
+    let x = left.clamp(0.0, i16::MAX as f32) as i16;
+    let y = top.clamp(0.0, i16::MAX as f32) as i16;
+    let w = (right - left).clamp(0.0, u16::MAX as f32) as u16;
+    let h = (bottom - top).clamp(0.0, u16::MAX as f32) as u16;
+    (w > 0 && h > 0).then_some((x, y, w, h))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::visible_bounds;
-    use gpui_kit::{point, px, size, Edges};
+    use super::{visible_bounds, x11_input_rect};
+    use gpui_kit::{point, px, size, Bounds, Edges};
 
     #[test]
     fn visible_bounds_subtracts_shadow_and_never_inverts() {
@@ -328,5 +442,28 @@ mod tests {
         let unpadded = visible_bounds(size(px(0.), px(0.)), Edges::all(px(0.)));
         assert_eq!(unpadded.origin, point(px(0.), px(0.)));
         assert_eq!(unpadded.size, size(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn x11_input_rect_scales_and_rounds_outward() {
+        let region = Bounds::new(point(px(16.), px(16.)), size(px(1008.), px(808.)));
+        assert_eq!(x11_input_rect(region, 1.0), Some((16, 16, 1008, 808)));
+        assert_eq!(x11_input_rect(region, 2.0), Some((32, 32, 2016, 1616)));
+        assert_eq!(x11_input_rect(region, 1.25), Some((20, 20, 1260, 1010)));
+
+        // Fractional device coordinates round outward so edges stay clickable.
+        let frac = Bounds::new(point(px(16.), px(16.)), size(px(1001.), px(801.)));
+        assert_eq!(x11_input_rect(frac, 1.25), Some((20, 20, 1252, 1002)));
+
+        // Invalid scale or collapsed rect produces None.
+        assert_eq!(x11_input_rect(region, 0.0), None);
+        assert_eq!(x11_input_rect(region, f32::NAN), None);
+        assert_eq!(
+            x11_input_rect(
+                Bounds::new(point(px(16.), px(16.)), size(px(0.), px(100.))),
+                1.0
+            ),
+            None
+        );
     }
 }
