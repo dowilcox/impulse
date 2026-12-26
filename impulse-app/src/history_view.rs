@@ -221,6 +221,11 @@ pub struct HistoryView {
     /// The graph's height as you last dragged it (Swift's
     /// `historyGraphHeight`); none for 40% of the view.
     graph_height: Option<f32>,
+    /// True while `GraphDivider` is actively being dragged.
+    dragging_divider: bool,
+    /// Commit SHA recently copied via `sha_chip`, for brief `"Copied"` feedback.
+    copied_sha: Option<String>,
+    _copied_reset: Option<Task<()>>,
     _save_graph_height: Option<Task<()>>,
     _query_reload: Option<Task<()>>,
     _refresh: Option<Task<()>>,
@@ -330,6 +335,9 @@ impl HistoryView {
             error: None,
             reveal: None,
             graph_height: load_graph_height(),
+            dragging_divider: false,
+            copied_sha: None,
+            _copied_reset: None,
             _save_graph_height: None,
             _query_reload: None,
             _refresh: None,
@@ -1019,6 +1027,22 @@ impl HistoryView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    /// Copy a commit SHA and show brief `"Copied"` feedback in the details bar.
+    fn copy_sha(&mut self, sha: String, cx: &mut Context<Self>) {
+        Self::copy(sha.clone(), cx);
+        self.copied_sha = Some(sha);
+        cx.notify();
+        self._copied_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.copied_sha = None;
+                cx.notify();
+            });
+        }));
+    }
+
     // MARK: Drawing
 
     fn lane_colors(&self) -> Vec<KitRgba> {
@@ -1122,6 +1146,7 @@ impl HistoryView {
             .pl(px(if lanes > 0 { 2. } else { 10. }))
             .pr(px(10.))
             .relative()
+            .cursor_pointer()
             .when(selected, |d| d.bg(hsla(p.selection)))
             .when(!selected && is_compare_base, |d| {
                 d.bg(hsla(p.warning.opacity(0.14)))
@@ -1226,6 +1251,7 @@ impl HistoryView {
                 .max_w(px(110.))
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(11.))
                 .text_color(hsla(p.text_tertiary))
                 .child(entry.author.clone()),
@@ -1407,6 +1433,8 @@ impl HistoryView {
         tooltip: &'static str,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let p = &self.palette;
+        let hover_bg = p.raised.mix(p.text, 0.08);
+        let hover_text = p.text;
         div()
             .id(id)
             .flex()
@@ -1418,6 +1446,8 @@ impl HistoryView {
             .rounded(px(4.))
             .bg(hsla(p.raised))
             .text_color(hsla(p.text_secondary))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(hover_bg)).text_color(hsla(hover_text)))
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
             })
@@ -1445,10 +1475,42 @@ impl HistoryView {
             body.lines().take(4).collect::<Vec<_>>().join("\n")
         };
         let sha = details.sha.clone();
-        let mut chips = div().flex().items_center().gap(px(6.)).child(
+        let copied = self.copied_sha.as_deref() == Some(details.sha.as_str());
+        let sha_button = if copied {
+            div()
+                .id(("sha", 0usize))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(3.))
+                .px(px(5.))
+                .h(px(18.))
+                .rounded(px(4.))
+                .bg(hsla(p.success.opacity(0.14)))
+                .text_color(hsla(p.success))
+                .cursor_pointer()
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new("Copied SHA to clipboard")
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(move |view, _, _, cx| view.copy_sha(sha.clone(), cx)))
+                .child(icon("check", 9., p.success))
+                .child(
+                    div()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(10.5))
+                        .child("Copied"),
+                )
+        } else {
             self.sha_chip(("sha", 0), &details.sha, "copy", "Copy SHA")
-                .on_click(move |_, _, cx| Self::copy(sha.clone(), cx)),
-        );
+                .on_click(cx.listener(move |view, _, _, cx| view.copy_sha(sha.clone(), cx)))
+        };
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(sha_button);
         for (n, parent) in details.parents.iter().enumerate() {
             let parent = parent.clone();
             chips = chips.child(
@@ -1460,6 +1522,7 @@ impl HistoryView {
             .flex()
             .flex_none()
             .flex_col()
+            .min_w_0()
             .gap(px(6.))
             .px(px(12.))
             .py(px(10.))
@@ -1468,6 +1531,7 @@ impl HistoryView {
             .border_color(hsla(p.hairline))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla(p.text))
@@ -1476,9 +1540,16 @@ impl HistoryView {
             .when(!body.is_empty(), |d| {
                 d.child(
                     div()
+                        .w_full()
+                        .max_h(px(180.))
                         .text_size(px(12.))
                         .text_color(hsla(p.text_secondary))
-                        .child(shown),
+                        .child(shown)
+                        .overflow_y_scrollbar()
+                        .id(gpui_kit::SharedString::from(format!(
+                            "history-commit-body-{}",
+                            details.sha
+                        ))),
                 )
                 .when(lines > 4, |d| {
                     d.child(
@@ -1502,28 +1573,51 @@ impl HistoryView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap_x(px(6.))
+                    .gap_y(px(4.))
+                    .min_w_0()
                     .text_size(px(11.5))
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(p.text))
-                            .child(details.author.clone()),
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink(1.)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text))
+                                    .child(details.author.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .text_color(hsla(p.text_tertiary))
+                                    .child(dates::local_medium_date_time(details.date)),
+                            )
+                            .when(details.committer != details.author, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink(1.)
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(format!("· committed by {}", details.committer)),
+                                )
+                            }),
                     )
-                    .child(
-                        div()
-                            .text_color(hsla(p.text_tertiary))
-                            .child(dates::local_medium_date_time(details.date)),
-                    )
-                    .when(details.committer != details.author, |d| {
-                        d.child(
-                            div()
-                                .text_color(hsla(p.text_tertiary))
-                                .child(format!("· committed by {}", details.committer)),
-                        )
-                    })
-                    .child(div().flex_1().min_w(px(6.)))
                     .child(chips),
             )
             .into_any_element()
@@ -1598,6 +1692,9 @@ impl Render for HistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.read_if_needed(cx);
         self.age(cx);
+        if self.dragging_divider && !cx.has_active_drag() {
+            self.dragging_divider = false;
+        }
         let p = self.palette.clone();
         let lanes = if self.shows_graph() {
             self.max_lanes
@@ -1608,6 +1705,7 @@ impl Render for HistoryView {
         // While a page loads, a spinner under the rows (Swift's
         // ProgressRing), so an empty list doesn't read as no history.
         let spinner = self.paging && self.error.is_none();
+        let show_empty = self.error.is_none() && self.visible.is_empty() && !self.paging;
         let count = self.visible.len() + usize::from(spinner);
         let view = cx.entity();
         let list: AnyElement = match &self.error {
@@ -1617,6 +1715,50 @@ impl Render for HistoryView {
                 .text_color(hsla(p.danger))
                 .child(error.clone())
                 .into_any_element(),
+            None if show_empty => {
+                let filtered = !self.filter.read(cx).value().trim().is_empty();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_secondary))
+                            .child(if filtered {
+                                "No commits match this filter"
+                            } else {
+                                "No commits yet"
+                            }),
+                    )
+                    .when(filtered, |d| {
+                        d.child(
+                            div()
+                                .id("history-empty-clear-filter")
+                                .flex()
+                                .items_center()
+                                .h(px(24.))
+                                .px(px(10.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(hsla(p.hairline_strong))
+                                .text_size(px(11.5))
+                                .text_color(hsla(p.text))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.set_filter_text(String::new(), window, cx);
+                                }))
+                                .child("Clear Filter"),
+                        )
+                    })
+                    .into_any_element()
+            }
             None => uniform_list("history", count, move |range, _, cx| {
                 view.update(cx, |view, cx| {
                     // The last rows are on screen: read the next page.
@@ -1649,15 +1791,16 @@ impl Render for HistoryView {
             .size_full()
             .into_any_element(),
         };
-        let list = match &self.error {
-            Some(_) => list,
-            None => div()
+        let list = if self.error.is_some() || show_empty {
+            list
+        } else {
+            div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .child(list)
                 .vertical_scrollbar(&self.scroll)
-                .into_any_element(),
+                .into_any_element()
         };
         div()
             .id("history-view")
@@ -1714,45 +1857,67 @@ const CHANGES_MIN_HEIGHT: f32 = 160.;
 const DIVIDER_GRIP: f32 = 7.;
 
 impl HistoryView {
-    /// The hairline under the graph, with a taller grab band (Swift's
+    /// The hairline under the graph, with a deferred 7px grab band (Swift's
     /// split view divider): drag to resize, double-click for 40% again;
-    /// accent while hovered.
+    /// 2px accent indicator while hovered or dragged.
     fn divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let dragging = self.dragging_divider;
+        let view = cx.entity().downgrade();
+        let line = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(DIVIDER_GRIP / 2. - 1.))
+            .h(px(2.))
+            .bg(hsla(p.accent.opacity(0.8)))
+            .when(!dragging, |d| {
+                d.invisible()
+                    .group_hover("history-divider", |s| s.visible())
+            });
         div()
             .relative()
             .flex_none()
             .h(px(1.))
-            .group("history-divider")
             .bg(hsla(p.hairline))
             .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-0.5))
-                    .h(px(2.))
-                    .bg(hsla(p.accent.opacity(0.8)))
-                    .invisible()
-                    .group_hover("history-divider", |s| s.visible()),
-            )
-            .child(
-                div()
-                    .id("history-divider")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-(DIVIDER_GRIP / 2.)))
-                    .h(px(DIVIDER_GRIP))
-                    .cursor_row_resize()
-                    .on_drag(GraphDivider, |_, _, _, cx| cx.new(|_| NoPreview))
-                    .on_click(cx.listener(|view, event: &gpui_kit::ClickEvent, _, cx| {
-                        if event.click_count() == 2 {
-                            view.graph_height = None;
-                            view.save_graph_height(cx);
-                            cx.notify();
-                        }
-                    })),
+                gpui_kit::deferred(
+                    div()
+                        .id("history-divider")
+                        .group("history-divider")
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(-(DIVIDER_GRIP - 1.) / 2.))
+                        .h(px(DIVIDER_GRIP))
+                        .cursor_row_resize()
+                        .on_drag(GraphDivider, move |_, _, _, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                v.dragging_divider = true;
+                                cx.notify();
+                            });
+                            let release_view = view.clone();
+                            cx.new(move |cx| {
+                                cx.on_release(move |_: &mut NoPreview, cx| {
+                                    let _ = release_view.update(cx, |v, cx| {
+                                        v.dragging_divider = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                NoPreview
+                            })
+                        })
+                        .on_click(cx.listener(|view, event: &gpui_kit::ClickEvent, _, cx| {
+                            if event.click_count() == 2 {
+                                view.graph_height = None;
+                                view.save_graph_height(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(line),
+                )
+                .with_priority(1),
             )
     }
 

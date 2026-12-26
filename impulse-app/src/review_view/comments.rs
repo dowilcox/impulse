@@ -190,6 +190,7 @@ pub(super) fn action_button(
         .rounded(px(5.))
         .text_size(px(11.))
         .whitespace_nowrap()
+        .cursor_pointer()
         .text_color(hsla(if kind == ButtonKind::Primary {
             p.text
         } else {
@@ -205,6 +206,37 @@ pub(super) fn action_button(
             } else {
                 text
             }))
+        })
+        .child(title.into())
+}
+
+/// Disabled counterpart to `action_button`: dimmed, default cursor, no hover
+/// highlight or click handler.
+fn disabled_action_button(
+    id: impl Into<gpui_kit::ElementId>,
+    title: impl Into<gpui_kit::SharedString>,
+    kind: ButtonKind,
+    p: &impulse_kit::chrome::ChromePalette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .px(px(8.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .text_size(px(11.))
+        .whitespace_nowrap()
+        .cursor_default()
+        .opacity(0.45)
+        .text_color(hsla(if kind == ButtonKind::Primary {
+            p.text
+        } else {
+            p.text_secondary
+        }))
+        .when(kind == ButtonKind::Primary, |d| {
+            d.border_1().border_color(hsla(p.hairline_strong))
         })
         .child(title.into())
 }
@@ -359,14 +391,18 @@ impl ReviewView {
                 .auto_grow(3, 10)
                 .placeholder("Leave a comment for the agent or yourself…")
         });
-        let events = cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                view.save_composer(window, cx);
-            }
-        });
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |view, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => view.save_composer(window, cx),
+                    _ => {}
+                },
+            );
         input.update(cx, |input, cx| input.focus(window, cx));
         self.composer = Some(Composer {
             path,
@@ -386,21 +422,25 @@ impl ReviewView {
     }
 
     pub(super) fn save_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer.take() else {
+        let Some(composer) = self.composer.as_ref() else {
             return;
         };
         let text = composer.input.read(cx).value().trim().to_string();
-        if !text.is_empty() {
-            self.read_store().add(ReviewComment::new(
-                composer.path,
-                composer.side,
-                composer.line,
-                composer.end_line,
-                composer.snippet,
-                text,
-            ));
-            self.comments_stamp = Self::stamp(self.comments.path());
+        if text.is_empty() {
+            return;
         }
+        let Some(composer) = self.composer.take() else {
+            return;
+        };
+        self.read_store().add(ReviewComment::new(
+            composer.path,
+            composer.side,
+            composer.line,
+            composer.end_line,
+            composer.snippet,
+            text,
+        ));
+        self.comments_stamp = Self::stamp(self.comments.path());
         self.assign_comments();
         self.rebuild_rows();
         window.focus(&self.focus, cx);
@@ -429,14 +469,18 @@ impl ReviewView {
             input.set_value(text, window, cx);
             input.focus(window, cx);
         });
-        let events = cx.subscribe_in(&input, window, |view, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter {
-                secondary: true, ..
-            } = event
-            {
-                view.save_edit(window, cx);
-            }
-        });
+        let events =
+            cx.subscribe_in(
+                &input,
+                window,
+                |view, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => view.save_edit(window, cx),
+                    _ => {}
+                },
+            );
         self.editing = Some(Editing {
             id,
             input,
@@ -656,7 +700,15 @@ impl ReviewView {
                     11.5,
                     p.accent,
                 ))
-                .child(label)
+                .child(
+                    div()
+                        .max_w(px(180.))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
         });
 
         let button = Button::new("review-comments")
@@ -818,45 +870,49 @@ impl ReviewView {
             }
         );
         let mut buttons = div().flex().items_center().gap(px(4.));
-        if editing.is_some() {
+        if let Some(ref input) = editing {
+            let can_save = !input.read(cx).value().trim().is_empty();
+            let save_button = if can_save {
+                action_button("comment-save", "Save", ButtonKind::Primary, &p)
+                    .on_click(cx.listener(|view, _, window, cx| view.save_edit(window, cx)))
+            } else {
+                disabled_action_button("comment-save", "Save", ButtonKind::Primary, &p)
+            };
             buttons = buttons
                 .child(
                     action_button("comment-cancel", "Cancel", ButtonKind::Plain, &p)
                         .on_click(cx.listener(|view, _, window, cx| view.cancel_edit(window, cx))),
                 )
-                .child(
-                    action_button("comment-save", "Save", ButtonKind::Primary, &p)
-                        .on_click(cx.listener(|view, _, window, cx| view.save_edit(window, cx))),
-                );
+                .child(save_button);
         } else if comment.resolution.is_some() {
             let (reopen, accept) = (comment.id.clone(), comment.id.clone());
+            let reopen_id = gpui_kit::SharedString::from(format!("comment-reopen-{}", comment.id));
+            let accept_id = gpui_kit::SharedString::from(format!("comment-accept-{}", comment.id));
             buttons = buttons
                 .child(
-                    action_button(("comment-reopen", f), "Reopen", ButtonKind::Plain, &p).on_click(
+                    action_button(reopen_id, "Reopen", ButtonKind::Plain, &p).on_click(
                         cx.listener(move |view, _, _, cx| view.reopen_comment(&reopen, cx)),
                     ),
                 )
                 .child(
-                    action_button(("comment-accept", f), "Accept", ButtonKind::Primary, &p)
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.delete_comment(&accept, cx)),
-                        ),
+                    action_button(accept_id, "Accept", ButtonKind::Primary, &p).on_click(
+                        cx.listener(move |view, _, _, cx| view.delete_comment(&accept, cx)),
+                    ),
                 );
         } else {
             let (edit, delete) = (comment.id.clone(), comment.id.clone());
+            let edit_id = gpui_kit::SharedString::from(format!("comment-edit-{}", comment.id));
+            let delete_id = gpui_kit::SharedString::from(format!("comment-delete-{}", comment.id));
             buttons = buttons
                 .child(
-                    action_button(("comment-edit", f), "Edit", ButtonKind::Plain, &p).on_click(
-                        cx.listener(move |view, _, window, cx| {
-                            view.edit_comment(edit.clone(), window, cx)
-                        }),
-                    ),
+                    action_button(edit_id, "Edit", ButtonKind::Plain, &p).on_click(cx.listener(
+                        move |view, _, window, cx| view.edit_comment(edit.clone(), window, cx),
+                    )),
                 )
                 .child(
-                    action_button(("comment-delete", f), "Delete", ButtonKind::Danger, &p)
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.delete_comment(&delete, cx)),
-                        ),
+                    action_button(delete_id, "Delete", ButtonKind::Danger, &p).on_click(
+                        cx.listener(move |view, _, _, cx| view.delete_comment(&delete, cx)),
+                    ),
                 );
         }
         let header = div()
@@ -960,6 +1016,13 @@ impl ReviewView {
         } else {
             format!("{}{} {range}", lines[..1].to_uppercase(), &lines[1..])
         };
+        let can_save = !composer.input.read(cx).value().trim().is_empty();
+        let save_button = if can_save {
+            action_button("composer-save", "Comment", ButtonKind::Primary, &p)
+                .on_click(cx.listener(|view, _, window, cx| view.save_composer(window, cx)))
+        } else {
+            disabled_action_button("composer-save", "Comment", ButtonKind::Primary, &p)
+        };
         // Swift's composer row is a fixed 136 (`ReviewMetrics.composerHeight`):
         // a 124 card whose editor scrolls, its text 5 in from the padding.
         let content = div()
@@ -997,12 +1060,7 @@ impl ReviewView {
                             cx.listener(|view, _, window, cx| view.cancel_composer(window, cx)),
                         ),
                     )
-                    .child(
-                        action_button("composer-save", "Comment", ButtonKind::Primary, &p)
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.save_composer(window, cx)),
-                            ),
-                    ),
+                    .child(save_button),
             );
         self.comment_card(self.comment_indent(), CARD_MARGINS, p.accent, content)
             .into_any_element()
@@ -1046,8 +1104,10 @@ impl ReviewView {
             .bottom_0()
             .flex()
             .items_center()
+            .cursor_pointer()
             .opacity(0.)
             .group_hover(super::LINE_GROUP, |s| s.opacity(1.))
+            .tooltip(super::help("Add comment"))
             .on_click(cx.listener(move |view, _, window, cx| {
                 cx.stop_propagation();
                 view.open_composer(f, h, Some(l), window, cx)

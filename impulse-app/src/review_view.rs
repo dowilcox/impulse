@@ -490,6 +490,8 @@ pub struct ReviewView {
     pub(super) navigator_width: f32,
     /// User toggle for showing or collapsing the navigator.
     navigator_open: bool,
+    /// True while `NavDivider` is actively being dragged.
+    dragging_nav: bool,
     /// The view's width in the last frame (whether the navigator fits).
     width: std::rc::Rc<std::cell::Cell<Option<Pixels>>>,
     /// In-diff Find bar (`⌘F`), open on demand.
@@ -616,6 +618,7 @@ impl ReviewView {
             navigator: Default::default(),
             navigator_width: NAVIGATOR_WIDTH,
             navigator_open: true,
+            dragging_nav: false,
             width: Default::default(),
             find: None,
             last_find: Default::default(),
@@ -1651,10 +1654,16 @@ impl ReviewView {
             .flex()
             .items_center()
             .gap(px(5.))
+            .min_w_0()
             .text_color(hsla(p.text))
             .child(icon("file-diff", 13., p.text))
             .child(
                 div()
+                    .max_w(px(180.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(12.))
                     .child(scope_title(&self.scope)),
@@ -1676,6 +1685,7 @@ impl ReviewView {
             .gap(px(8.))
             .h(px(36.))
             .px(px(10.))
+            .overflow_hidden()
             .bg(hsla(p.panel))
             .border_b_1()
             .border_color(hsla(p.hairline))
@@ -1702,6 +1712,8 @@ impl ReviewView {
             .when(count > 0, |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(11.5))
                         .text_color(hsla(p.text_secondary))
                         .child(format!("{count} file{}", if count == 1 { "" } else { "s" })),
@@ -1711,15 +1723,19 @@ impl ReviewView {
             .when(self.loading, |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(11.))
                         .text_color(hsla(p.text_tertiary))
                         .child("Loading…"),
                 )
             })
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .when(count > 0, |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .font_family("JetBrains Mono")
                         .text_size(px(11.))
                         .text_color(hsla(if viewed == count {
@@ -2090,6 +2106,7 @@ impl ReviewView {
             |id: &'static str, label: &'static str, kind: ButtonKind, tip: &'static str| {
                 action_button(id, label, kind, p).tooltip(help(tip))
             };
+        let header_hover = self.colors.header.mix(self.colors.text, 0.04);
         div()
             .id(("file-header", f))
             .w_full()
@@ -2102,6 +2119,8 @@ impl ReviewView {
             .pl(px(9.))
             .pr(px(7.))
             .bg(hsla(self.colors.header))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(header_hover)))
             .border_1()
             .border_color(hsla(self.colors.border))
             // A folded file's header is its whole card.
@@ -2166,6 +2185,8 @@ impl ReviewView {
             .when(file.changed_since_viewed, |d| {
                 d.child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(10.))
                         .text_color(hsla(p.warning))
                         .child("changed since viewed"),
@@ -2174,6 +2195,7 @@ impl ReviewView {
             .child(div().flex_1())
             .child(if file.diff.as_ref().is_some_and(|d| d.is_binary) {
                 div()
+                    .flex_none()
                     .font_family("JetBrains Mono")
                     .text_size(px(10.5))
                     .text_color(hsla(p.text_tertiary))
@@ -2186,11 +2208,13 @@ impl ReviewView {
                 div()
                     .id(("viewed", f))
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(5.))
                     .px(px(6.))
                     .h(px(22.))
                     .rounded(px(metrics::RADIUS_SMALL))
+                    .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .tooltip(help("Mark as viewed (v)"))
                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -2418,6 +2442,7 @@ impl ReviewView {
             );
             if let (Some(l), true) = (*index, selectable) {
                 gutter = gutter
+                    .cursor_pointer()
                     .hover(|d| d.bg(hsla(colors.hover)))
                     .on_click(cx.listener(move |v, event: &gpui_kit::ClickEvent, _, cx| {
                         cx.stop_propagation();
@@ -2779,6 +2804,8 @@ fn status_letter(status: ChangeStatus, p: &ChromePalette) -> impl IntoElement {
 fn diff_stat(added: usize, removed: usize, p: &ChromePalette) -> impl IntoElement {
     div()
         .flex()
+        .flex_none()
+        .whitespace_nowrap()
         .gap(px(4.))
         .font_family("JetBrains Mono")
         .text_size(px(11.))
@@ -2906,6 +2933,9 @@ impl ReviewView {
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_if_stale(cx);
+        if self.dragging_nav && !cx.has_active_drag() {
+            self.dragging_nav = false;
+        }
         let p = self.palette.clone();
         // By the view's own width (the window's until it's been laid out).
         let width = self.width.get().unwrap_or(window.viewport_size().width);
@@ -2998,44 +3028,68 @@ impl Render for NoNavPreview {
 }
 
 impl ReviewView {
-    /// Resizable 1pt hairline with a 7px drag grip between the file navigator
-    /// and the diff body. Double-click resets width to `NAVIGATOR_WIDTH`.
+    /// Resizable 1pt hairline with a deferred 7px drag grip between the file
+    /// navigator and the diff body. Double-click resets width to
+    /// `NAVIGATOR_WIDTH`; the 2px accent indicator stays visible on hover and
+    /// while dragging.
     fn navigator_divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        let dragging = self.dragging_nav;
+        let view = cx.entity().downgrade();
+        let line = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(NAVIGATOR_DIVIDER_GRIP / 2. - 1.))
+            .w(px(2.))
+            .bg(hsla(p.accent.opacity(0.8)))
+            .when(!dragging, |d| {
+                d.invisible()
+                    .group_hover("review-nav-divider", |s| s.visible())
+            });
         div()
             .relative()
             .flex_none()
             .w(px(1.))
             .h_full()
-            .group("review-nav-divider")
             .bg(hsla(p.hairline))
             .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-0.5))
-                    .w(px(2.))
-                    .bg(hsla(p.accent.opacity(0.8)))
-                    .invisible()
-                    .group_hover("review-nav-divider", |s| s.visible()),
-            )
-            .child(
-                div()
-                    .id("review-nav-divider")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-(NAVIGATOR_DIVIDER_GRIP / 2.)))
-                    .w(px(NAVIGATOR_DIVIDER_GRIP))
-                    .cursor_col_resize()
-                    .on_drag(NavDivider, |_, _, _, cx| cx.new(|_| NoNavPreview))
-                    .on_click(cx.listener(|view, event: &gpui_kit::ClickEvent, _, cx| {
-                        if event.click_count() == 2 {
-                            view.navigator_width = NAVIGATOR_WIDTH;
-                            cx.notify();
-                        }
-                    })),
+                gpui_kit::deferred(
+                    div()
+                        .id("review-nav-divider")
+                        .group("review-nav-divider")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(-(NAVIGATOR_DIVIDER_GRIP - 1.) / 2.))
+                        .w(px(NAVIGATOR_DIVIDER_GRIP))
+                        .cursor_col_resize()
+                        .on_drag(NavDivider, move |_, _, _, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                v.dragging_nav = true;
+                                cx.notify();
+                            });
+                            let release_view = view.clone();
+                            cx.new(move |cx| {
+                                cx.on_release(move |_: &mut NoNavPreview, cx| {
+                                    let _ = release_view.update(cx, |v, cx| {
+                                        v.dragging_nav = false;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                NoNavPreview
+                            })
+                        })
+                        .on_click(cx.listener(|view, event: &gpui_kit::ClickEvent, _, cx| {
+                            if event.click_count() == 2 {
+                                view.navigator_width = NAVIGATOR_WIDTH;
+                                cx.notify();
+                            }
+                        }))
+                        .child(line),
+                )
+                .with_priority(1),
             )
     }
 
