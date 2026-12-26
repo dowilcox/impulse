@@ -162,6 +162,7 @@ pub(crate) struct ChromeParts {
     status_bar: Entity<ChromePart>,
     titlebar_has_rings: Rc<Cell<bool>>,
     workspaces_has_rings: Rc<Cell<bool>>,
+    status_bar_has_rings: Rc<Cell<bool>>,
     rings: Entity<RingLayer>,
     /// What `sync_chrome` last saw.
     seen: Option<Seen>,
@@ -205,15 +206,17 @@ impl ChromeParts {
         };
         let titlebar_has_rings = Rc::new(Cell::new(false));
         let workspaces_has_rings = Rc::new(Cell::new(false));
+        let status_bar_has_rings = Rc::new(Cell::new(false));
         ChromeParts {
             titlebar: part(Part::Titlebar, titlebar_has_rings.clone()),
             activity_rail: part(Part::ActivityRail, Rc::new(Cell::new(false))),
             workspaces: part(Part::Workspaces, workspaces_has_rings.clone()),
             panel: part(Part::Panel, Rc::new(Cell::new(false))),
             context_footer: part(Part::ContextFooter, Rc::new(Cell::new(false))),
-            status_bar: part(Part::StatusBar, Rc::new(Cell::new(false))),
+            status_bar: part(Part::StatusBar, status_bar_has_rings.clone()),
             titlebar_has_rings,
             workspaces_has_rings,
+            status_bar_has_rings,
             rings: cx.new(|_| RingLayer { parts: Vec::new() }),
             seen: None,
             editor: None,
@@ -366,6 +369,7 @@ impl Workbench {
     /// on screen.
     pub(crate) fn has_chrome_rings(&self) -> bool {
         self.parts.titlebar_has_rings.get()
+            || self.parts.status_bar_has_rings.get()
             || (self.sidebar_shown
                 && matches!(
                     self.panel,
@@ -375,10 +379,10 @@ impl Workbench {
                 && self.parts.workspaces_has_rings.get())
     }
 
-    /// The working rings of the titlebar and the workspaces' rows, drawn
-    /// after them.
+    /// The working rings of the titlebar, status bar and workspaces' rows,
+    /// drawn after them.
     pub(crate) fn ring_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut parts = vec![self.parts.titlebar.clone()];
+        let mut parts = vec![self.parts.titlebar.clone(), self.parts.status_bar.clone()];
         if self.sidebar_shown
             && matches!(
                 self.panel,

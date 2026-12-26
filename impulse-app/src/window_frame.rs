@@ -105,7 +105,7 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
         return None;
     }
     let supported = window.window_controls();
-    let button = |id: &'static str, name: IconName, danger: bool| {
+    let button = |id: &'static str, label: &'static str, name: IconName, danger: bool| {
         let (hover, pressed, hover_text) = if danger {
             let fg = hsla(p.danger.readable_text());
             (hsla(p.danger), hsla(p.danger.opacity(0.85)), Some(fg))
@@ -114,6 +114,10 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
         };
         div()
             .id(id)
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .tooltip(crate::workbench_chrome::tooltip(label))
             .flex()
             .flex_none()
             .items_center()
@@ -152,26 +156,31 @@ pub(crate) fn controls(window: &Window, p: &ChromePalette) -> Option<AnyElement>
             .ml(px(8.))
             .when(supported.minimize, |d| {
                 d.child(
-                    button("window-minimize", IconName::WindowMinimize, false)
-                        .on_click(|_, window, _| window.minimize_window()),
+                    button(
+                        "window-minimize",
+                        "Minimize",
+                        IconName::WindowMinimize,
+                        false,
+                    )
+                    .on_click(|_, window, _| window.minimize_window()),
                 )
             })
             .when(supported.maximize, |d| {
-                let name = if window.is_maximized() {
-                    IconName::WindowRestore
+                let (label, name) = if window.is_maximized() {
+                    ("Restore", IconName::WindowRestore)
                 } else {
-                    IconName::WindowMaximize
+                    ("Maximize", IconName::WindowMaximize)
                 };
                 d.child(
-                    button("window-maximize", name, false)
+                    button("window-maximize", label, name, false)
                         .on_click(|_, window, _| window.zoom_window()),
                 )
             })
             .child(
                 // Closing goes through the same questions as ⌘W on the window.
-                button("window-close", IconName::WindowClose, true).on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::menus::CloseWindow), cx)
-                }),
+                button("window-close", "Close", IconName::WindowClose, true).on_click(
+                    |_, window, cx| window.dispatch_action(Box::new(crate::menus::CloseWindow), cx),
+                ),
             )
             .into_any_element(),
     )
