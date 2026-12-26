@@ -56,7 +56,7 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
 
       # With no tag, the branch the run was started from.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
@@ -83,6 +83,8 @@ jobs:
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build the packages
         run: scripts/package-linux.sh
@@ -119,7 +121,7 @@ jobs:
       - name: Install makepkg
         run: pacman -Syu --noconfirm --needed base-devel git
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false

@@ -8,6 +8,8 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "!docs/plans/**"
+      - "!docs/architecture/**"
       - "website/**"
       - "CHANGELOG.md"
       - "VERSION"
@@ -20,8 +22,14 @@ on:
   pull_request:
     paths:
       - "docs/**"
+      - "!docs/plans/**"
+      - "!docs/architecture/**"
       - "website/**"
       - "CHANGELOG.md"
+      - "VERSION"
+      - "assets/impulse-logo.svg"
+      - "vendor/fonts/**"
+      - "vendor/highlight/**"
       - "impulse-kit/resources/themes/**"
       - "scripts/build-site.py"
       - ".github/workflows/website.yml"
