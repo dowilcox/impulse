@@ -1,6 +1,6 @@
 //! A tab's panes, as `PaneLayoutView` lays them out: the `LayoutTree`'s
 //! splits side by side with 1pt hairline gaps that can be dragged (a
-//! double-click evens out the split), 24pt per-pane headers (merged cleanly
+//! double-click evens out the split), 28pt per-pane headers (merged cleanly
 //! with Editor breadcrumbs so vertical height is never doubled), drag-to-
 //! rearrange splits and extract-to-tab, inactive panes dimmed, a 2pt accent
 //! bar on the focused one, and a zoomed pane shown alone. Clicking in a
@@ -10,25 +10,29 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Position;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::{
-    canvas, deferred, div, prelude::*, px, relative, size, AnyElement, App, Bounds, ClipboardItem,
-    Context, CursorStyle, DragMoveEvent, Entity, EntityId, FontWeight, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, SharedString, Window,
+    canvas, deferred, div, prelude::*, px, relative, size, svg, AnyElement, App, Bounds,
+    ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, EntityId, FontFeatures, FontWeight,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, Window,
 };
+use impulse_kit::chrome::metrics;
 use impulse_kit::layout_tree::{
     drop_zone, LayoutRect, LayoutTree, PaneDirection, PaneDropZone, SplitAxis,
 };
+use impulse_kit::listening_ports::ListeningPort;
 
 use crate::context_menu::{DropdownMenuButton as _, MenuSpec};
 use crate::editor_tab::EditorTab;
+use crate::repository_state::RepositoryStore;
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::TerminalView;
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{abbreviate_home, hsla, icon, parts::kept};
+use crate::workbench_chrome::{abbreviate_home, hsla, icon, parts::kept, with_shortcut};
 use crate::workspace::{PaneId, Surface, Tab};
 
 /// The 1pt gap between panes.
@@ -38,7 +42,7 @@ const MINIMUM_PANE: f32 = 80.0;
 /// How far one Grow Pane moves an edge, as a share of the split.
 const RESIZE_STEP: f64 = 0.05;
 /// Compact height shared by per-pane headers and editor breadcrumbs.
-pub(crate) const PANE_HEADER_HEIGHT: f32 = 24.0;
+pub(crate) const PANE_HEADER_HEIGHT: f32 = metrics::PANE_HEADER_HEIGHT;
 /// Outer edge fraction of a pane that triggers re-splitting rather than swapping.
 const DROP_EDGE_FRACTION: f64 = 0.28;
 /// Max sibling directory entries shown in a breadcrumb folder menu.
@@ -99,12 +103,132 @@ fn fit_terminals(
     }
 }
 
-/// Whether the pane header bar is enabled for `tab` by the `pane_headers` setting.
-fn pane_header_enabled(tab: &Tab, cx: &App) -> bool {
-    match SettingsStore::get(cx).pane_headers.as_str() {
-        "always" => true,
+/// OpenType tabular numerals (`tnum`) for aligned ports and line badges.
+fn tabular_nums() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
+}
+
+/// Whether the pane header bar is shown for a pane given the `pane_headers`
+/// setting, the tab's pane count, whether the surface is a terminal, and
+/// whether the workspace has any active listening ports.
+fn should_show_pane_header(
+    setting: &str,
+    pane_count: usize,
+    is_terminal: bool,
+    has_ports: bool,
+) -> bool {
+    match setting {
         "never" => false,
-        _ => tab.panes.len() > 1,
+        "always" => true,
+        _ => pane_count > 1 || (is_terminal && has_ports),
+    }
+}
+
+/// Tooltip describing the primary listening port (and any additional ports).
+fn app_port_tooltip(ports: &[ListeningPort]) -> Option<String> {
+    let primary = ports.first()?;
+    let primary_label = if primary.process.is_empty() {
+        format!("Open http://localhost:{}", primary.port)
+    } else {
+        format!(
+            "Open http://localhost:{} ({})",
+            primary.port, primary.process
+        )
+    };
+    if ports.len() == 1 {
+        return Some(primary_label);
+    }
+    let all = ports
+        .iter()
+        .map(|p| {
+            if p.process.is_empty() {
+                format!(":{}", p.port)
+            } else {
+                format!(":{} ({})", p.port, p.process)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("{primary_label}\nListening: {all}"))
+}
+
+/// Abbreviated working directory for a terminal pane header, falling back to
+/// the workspace root when the shell hasn't reported a cwd yet.
+fn terminal_header_cwd(cwd: &str, ws_root: &Path) -> String {
+    if !cwd.is_empty() {
+        abbreviate_home(cwd)
+    } else if !ws_root.as_os_str().is_empty() {
+        abbreviate_home(&ws_root.to_string_lossy())
+    } else {
+        String::new()
+    }
+}
+
+/// Whether `file_path` has any uncommitted modifications in `snapshot`.
+fn snapshot_file_has_modifications(snapshot: &impulse_git::RepoSnapshot, file_path: &Path) -> bool {
+    let Ok(rel) = file_path.strip_prefix(Path::new(&snapshot.root)) else {
+        return false;
+    };
+    let rel = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel.is_empty() {
+        return false;
+    }
+    snapshot.staged.iter().any(|c| c.path == rel)
+        || snapshot.unstaged.iter().any(|c| c.path == rel)
+        || snapshot.untracked.iter().any(|c| c.path == rel)
+        || snapshot.conflicted.iter().any(|c| c.path == rel)
+}
+
+/// Whether `file_path` has uncommitted git modifications in `RepositoryStore`.
+fn file_has_git_modifications(
+    file_path: &Path,
+    ws_root: &Path,
+    ed_git_root: Option<&str>,
+    cx: &App,
+) -> bool {
+    if file_path.as_os_str().is_empty() {
+        return false;
+    }
+    let state = ed_git_root
+        .filter(|r| !r.is_empty())
+        .and_then(|r| RepositoryStore::existing(r, cx))
+        .or_else(|| {
+            let root = ws_root.to_string_lossy();
+            let trimmed = root.trim_end_matches('/');
+            (!trimmed.is_empty())
+                .then(|| RepositoryStore::existing(trimmed, cx))
+                .flatten()
+        });
+    state
+        .and_then(|s| {
+            s.read(cx)
+                .snapshot
+                .as_ref()
+                .map(|snap| snapshot_file_has_modifications(snap, file_path))
+        })
+        .unwrap_or(false)
+}
+
+/// Contextual `Line N` badge shown in the editor breadcrumb header when a
+/// search highlight, peek, or recent jump to a specific line is active.
+fn editor_line_badge(
+    cursor_line: u32,
+    navigated_line: Option<u32>,
+    has_active_find_match: bool,
+    has_active_peek: bool,
+) -> Option<u32> {
+    if cursor_line == 0 {
+        return None;
+    }
+    if has_active_find_match || has_active_peek || navigated_line == Some(cursor_line) {
+        Some(cursor_line)
+    } else {
+        None
     }
 }
 
@@ -464,7 +588,12 @@ impl Workbench {
         let p = &self.palette;
         let dim = if p.is_light { 0.28 } else { 0.34 };
         let tab_id = tab.id;
-        let show_pane_header = pane_header_enabled(tab, cx);
+        let has_ports = !self.workspace().ports.is_empty();
+        let is_terminal = matches!(surface, Surface::Terminal(_));
+        let pane_header_setting = SettingsStore::get(cx).pane_headers.as_str();
+        let show_pane_header =
+            should_show_pane_header(pane_header_setting, tab.panes.len(), is_terminal, has_ports);
+        let show_split_chrome = tab.is_split() || pane_header_setting == "always";
         let show_breadcrumbs =
             matches!(surface, Surface::Editor(_)) && SettingsStore::get(cx).editor_breadcrumbs;
         let header = self.pane_header(
@@ -472,6 +601,7 @@ impl Workbench {
             id,
             surface,
             show_pane_header,
+            show_split_chrome,
             show_breadcrumbs,
             focused,
             cx,
@@ -592,8 +722,133 @@ impl Workbench {
         div().absolute().inset_0().child(rect).into_any_element()
     }
 
-    /// The single 24pt header bar above a pane: either a standalone pane header,
-    /// a standalone editor breadcrumb bar, or both merged cleanly into one row.
+    /// Live running-app pill (`• App :PORT ↗`) for the workspace's primary
+    /// listening port; clicking opens `http://localhost:<port>` in the browser.
+    fn app_port_pill(&self, pane_id: PaneId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ports = &self.workspace().ports;
+        let primary = ports.first()?;
+        let port = primary.port;
+        let tip = app_port_tooltip(ports)?;
+        let p = &self.palette;
+        let mono = crate::fonts::family(&SettingsStore::get(cx).terminal_font_family);
+        let hairline_strong = hsla(p.hairline_strong);
+        Some(
+            div()
+                .id(("pane-app-port", pane_id))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .bg(hsla(p.raised))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(move |s| s.border_color(hairline_strong))
+                .cursor_pointer()
+                .font_family(mono)
+                .font_features(tabular_nums())
+                .text_size(px(12.))
+                .line_height(px(14.))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    crate::links::open(
+                        &format!("http://localhost:{port}"),
+                        "Running app",
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(hsla(p.success)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(p.success))
+                        .child(format!("App :{port}")),
+                )
+                .child(icon("external-link", 12., p.text_secondary))
+                .into_any_element(),
+        )
+    }
+
+    /// Compact 24×24px split-right button (`columns-2`, 14px) with live
+    /// shortcut tooltip, splitting this pane to the right.
+    fn split_right_button(
+        &self,
+        tab_id: u64,
+        pane_id: PaneId,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let tip = with_shortcut("Split Right", "split_right", cx);
+        let hover_bg = hsla(p.hover);
+        let hover_text = hsla(p.text);
+        div()
+            .id(("pane-split-right", pane_id))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(24.))
+            .rounded(px(metrics::RADIUS_SMALL))
+            .cursor_pointer()
+            .text_color(hsla(p.text_secondary))
+            .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |w, _, window, cx| {
+                cx.stop_propagation();
+                w.note_pane_focus(tab_id, pane_id, cx);
+                w.run_command("split_right", window, cx);
+            }))
+            .child(svg().path("icons/columns-2.svg").size(px(14.)).flex_none())
+            .into_any_element()
+    }
+
+    /// Reusable right-side cluster for pane headers / breadcrumb bars:
+    /// live `• App :PORT ↗` pill (when listening ports exist) + `24×24px`
+    /// split-right button (for Editor and Terminal panes).
+    fn pane_header_right_cluster(
+        &self,
+        tab_id: u64,
+        pane_id: PaneId,
+        include_split_right: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let port_pill = self.app_port_pill(pane_id, cx);
+        let split_btn = include_split_right.then(|| self.split_right_button(tab_id, pane_id, cx));
+        if port_pill.is_none() && split_btn.is_none() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .children(port_pill)
+                .children(split_btn)
+                .into_any_element(),
+        )
+    }
+
+    /// The single 28pt header bar above a pane: either a standalone pane header,
+    /// a workspace-scoped terminal header, a standalone editor breadcrumb bar,
+    /// or merged cleanly into one row.
     #[allow(clippy::too_many_arguments)]
     fn pane_header(
         &self,
@@ -601,6 +856,7 @@ impl Workbench {
         id: PaneId,
         surface: &Surface,
         show_pane_header: bool,
+        show_split_chrome: bool,
         show_breadcrumbs: bool,
         focused: bool,
         cx: &mut Context<Self>,
@@ -611,8 +867,10 @@ impl Workbench {
         let p = &self.palette;
         let tab_id = tab.id;
         let ws_root = &self.workspace().root;
+        let is_editor_or_terminal = matches!(surface, Surface::Editor(_) | Surface::Terminal(_));
+        let drag_enabled = show_pane_header && show_split_chrome;
         let group_name: Option<SharedString> =
-            show_pane_header.then(|| format!("pane-hdr-{tab_id}-{id}").into());
+            drag_enabled.then(|| format!("pane-hdr-{tab_id}-{id}").into());
 
         let left = match surface {
             Surface::Editor(editor) if show_breadcrumbs => {
@@ -628,6 +886,8 @@ impl Workbench {
             _ => None,
         };
 
+        let right_cluster = self.pane_header_right_cluster(tab_id, id, is_editor_or_terminal, cx);
+
         let pane_actions = group_name.as_ref().map(|group_name| {
             let group_for_hover = group_name.clone();
             let zoomed = tab.zoomed == Some(id);
@@ -642,8 +902,8 @@ impl Workbench {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(18.))
-                    .rounded(px(3.))
+                    .size(px(20.))
+                    .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
                     .when(active, |d| d.bg(hsla(p.raised)))
                     .hover(|s| s.bg(hsla(p.hover)))
@@ -653,7 +913,7 @@ impl Workbench {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(icon(
                         glyph,
-                        11.,
+                        12.,
                         if active { p.accent } else { p.text_secondary },
                     ))
             };
@@ -679,14 +939,17 @@ impl Workbench {
                         })),
                     )
                 })
-                .child(
-                    header_btn(("pane-split-r", id), "columns-2", "Split Right", false).on_click(
-                        cx.listener(move |w, _, window, cx| {
-                            cx.stop_propagation();
-                            w.split_pane(tab_id, id, SplitAxis::Horizontal, window, cx);
-                        }),
-                    ),
-                )
+                // Non-editor/non-terminal surfaces keep Split Right here so
+                // Editor and Terminal never duplicate the columns-2 button.
+                .when(!is_editor_or_terminal, |d| {
+                    d.child(
+                        header_btn(("pane-split-r", id), "columns-2", "Split Right", false)
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                cx.stop_propagation();
+                                w.split_pane(tab_id, id, SplitAxis::Horizontal, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     header_btn(("pane-split-d", id), "rows-2", "Split Down", false).on_click(
                         cx.listener(move |w, _, window, cx| {
@@ -705,7 +968,8 @@ impl Workbench {
                 )
         });
 
-        let has_both_right = editor_actions.is_some() && pane_actions.is_some();
+        let has_leading_actions = editor_actions.is_some() || right_cluster.is_some();
+        let has_both_right = has_leading_actions && pane_actions.is_some();
         let mut bar = div()
             .id(("pane-header", id))
             .flex()
@@ -713,12 +977,12 @@ impl Workbench {
             .items_center()
             .gap(px(6.))
             .h(px(PANE_HEADER_HEIGHT))
-            .px(px(8.))
-            .bg(hsla(p.chrome))
+            .px(px(10.))
+            .bg(hsla(p.panel.opacity(0.40)))
             .border_b_1()
             .border_color(hsla(p.hairline))
             .font_family(crate::workbench::UI_FONT)
-            .text_size(px(11.5))
+            .text_size(px(12.))
             .text_color(hsla(if focused { p.text } else { p.text_secondary }));
 
         if let Some(group_name) = group_name {
@@ -736,35 +1000,35 @@ impl Workbench {
         }
 
         Some(
-            bar.when(show_pane_header && show_breadcrumbs, |d| {
-                d.child(drag_grip(p))
-            })
-            .child(left)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.))
-                    .children(editor_actions)
-                    .when(has_both_right, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .w(px(1.))
-                                .h(px(12.))
-                                .mx(px(3.))
-                                .bg(hsla(p.hairline_strong)),
-                        )
-                    })
-                    .children(pane_actions),
-            )
-            .into_any_element(),
+            bar.when(drag_enabled && show_breadcrumbs, |d| d.child(drag_grip(p)))
+                .child(left)
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .children(editor_actions)
+                        .children(right_cluster)
+                        .when(has_both_right, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .w(px(1.))
+                                    .h(px(12.))
+                                    .mx(px(2.))
+                                    .bg(hsla(p.hairline_strong)),
+                            )
+                        })
+                        .children(pane_actions),
+                )
+                .into_any_element(),
         )
     }
 
-    /// Left side of a non-breadcrumb pane header: surface icon (or live agent
-    /// glyph), concise title, and dirty / needs-attention indicator.
+    /// Left side of a non-breadcrumb pane header: workspace-scoped path for
+    /// terminals (`<workspace_name> / <~/abbreviated/cwd>`), or surface icon,
+    /// concise title, and dirty indicator for other surfaces.
     fn surface_header_left(
         &self,
         surface: &Surface,
@@ -779,84 +1043,126 @@ impl Workbench {
         } else {
             p.text_tertiary
         };
-        let dirty = surface.is_dirty(cx);
 
-        let leading_icon: AnyElement = match surface {
-            Surface::Terminal(t) => {
-                let view = t.read(cx);
-                if let Some(state) = view.agent.state() {
-                    crate::agent_views::agent_glyph(state, 12., p)
+        if let Surface::Terminal(t) = surface {
+            let view = t.read(cx);
+            let workspace_name = self.workspace().name();
+            let cwd = terminal_header_cwd(&view.cwd, ws_root);
+            let mono = crate::fonts::family(&SettingsStore::get(cx).terminal_font_family);
+            let attention = view.agent.needs_attention;
+            let agent_meta = match (&view.agent.agent, view.agent.state()) {
+                (Some(agent), Some(state)) => Some((
+                    agent.display_name.clone(),
+                    crate::agent_views::state_label(state),
+                )),
+                _ => None,
+            };
+            let leading_icon: AnyElement = if let Some(state) = view.agent.state() {
+                crate::agent_views::agent_glyph(state, 12., p)
+            } else {
+                let glyph = if view.takes_grid() {
+                    "square-terminal"
                 } else {
-                    let glyph = if view.takes_grid() {
-                        "square-terminal"
-                    } else {
-                        "terminal"
-                    };
-                    icon(glyph, 12., icon_color).into_any_element()
-                }
-            }
-            _ => match surface.file_icon(cx) {
-                Some(path) => gpui_kit::img(path)
-                    .size(px(13.))
-                    .flex_none()
-                    .into_any_element(),
-                None => icon(surface.icon(), 12., icon_color).into_any_element(),
-            },
+                    "terminal"
+                };
+                icon(glyph, 12., icon_color).into_any_element()
+            };
+            return div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .child(leading_icon)
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(title_color))
+                        .child(workspace_name),
+                )
+                .when(!cwd.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child("/"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .font_family(mono)
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(cwd),
+                    )
+                })
+                .when_some(agent_meta, |d, (agent_name, state_label)| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .bg(hsla(p.raised))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(if attention {
+                                p.attention
+                            } else {
+                                p.text_secondary
+                            }))
+                            .child(format!("{agent_name} · {state_label}")),
+                    )
+                })
+                .when(attention, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(hsla(p.attention)),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let dirty = surface.is_dirty(cx);
+        let leading_icon: AnyElement = match surface.file_icon(cx) {
+            Some(path) => gpui_kit::img(path)
+                .size(px(13.))
+                .flex_none()
+                .into_any_element(),
+            None => icon(surface.icon(), 12., icon_color).into_any_element(),
         };
 
-        let (primary, secondary, needs_attention): (SharedString, Option<SharedString>, bool) =
-            match surface {
-                Surface::Editor(e) => {
-                    let ed = e.read(cx);
-                    let label = if ed.untitled.is_some() || ed.path.as_os_str().is_empty() {
-                        ed.title.clone()
-                    } else {
-                        workspace_relative_path(&ed.path, ws_root)
-                    };
-                    (label.into(), None, false)
-                }
-                Surface::Terminal(t) => {
-                    let view = t.read(cx);
-                    let attention = view.agent.needs_attention;
-                    if let (Some(agent), Some(state)) = (&view.agent.agent, view.agent.state()) {
-                        let state_str: SharedString = crate::agent_views::state_label(state).into();
-                        (
-                            agent.display_name.clone().into(),
-                            Some(state_str),
-                            attention,
-                        )
-                    } else {
-                        let shell = crate::workspace::shell_name();
-                        let title_has_path_prefix =
-                            view.title.starts_with("~/") || view.title.starts_with('/');
-                        if !view.title.is_empty() && view.title != shell && title_has_path_prefix {
-                            (view.title.clone().into(), Some(shell.into()), attention)
-                        } else {
-                            let cwd = abbreviate_home(&view.cwd);
-                            if !view.title.is_empty() && view.title != shell {
-                                let sub = if view.title == cwd {
-                                    Some(shell.into())
-                                } else if !cwd.is_empty() {
-                                    Some(cwd.into())
-                                } else {
-                                    None
-                                };
-                                (view.title.clone().into(), sub, attention)
-                            } else if !cwd.is_empty() {
-                                (cwd.into(), Some(shell.into()), attention)
-                            } else {
-                                (shell.into(), None, attention)
-                            }
-                        }
-                    }
-                }
-                Surface::Settings(_) => ("Settings".into(), None, false),
-                Surface::Keybindings(_) => ("Keyboard Shortcuts".into(), None, false),
-                Surface::Problems(_) => ("Problems".into(), None, false),
-                Surface::ProjectSetup(_) => ("Project Setup".into(), None, false),
-                Surface::AgentActivity(_) => ("Agent Activity".into(), None, false),
-                _ => (surface.name(cx).into(), None, false),
-            };
+        let primary: SharedString = match surface {
+            Surface::Editor(e) => {
+                let ed = e.read(cx);
+                let label = if ed.untitled.is_some() || ed.path.as_os_str().is_empty() {
+                    ed.title.clone()
+                } else {
+                    workspace_relative_path(&ed.path, ws_root)
+                };
+                label.into()
+            }
+            Surface::Settings(_) => "Settings".into(),
+            Surface::Keybindings(_) => "Keyboard Shortcuts".into(),
+            Surface::Problems(_) => "Problems".into(),
+            Surface::ProjectSetup(_) => "Project Setup".into(),
+            Surface::AgentActivity(_) => "Agent Activity".into(),
+            _ => surface.name(cx).into(),
+        };
 
         div()
             .flex()
@@ -872,7 +1178,7 @@ impl Workbench {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis_middle()
-                    .text_size(px(11.5))
+                    .text_size(px(12.))
                     .font_weight(if focused {
                         FontWeight::MEDIUM
                     } else {
@@ -881,23 +1187,6 @@ impl Workbench {
                     .text_color(hsla(title_color))
                     .child(primary),
             )
-            .when_some(secondary, |d, sec| {
-                d.child(
-                    div()
-                        .flex_shrink(2.)
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(10.5))
-                        .text_color(hsla(if needs_attention {
-                            p.attention
-                        } else {
-                            p.text_tertiary
-                        }))
-                        .child(sec),
-                )
-            })
             .when(dirty, |d| {
                 d.child(
                     div()
@@ -907,20 +1196,12 @@ impl Workbench {
                         .bg(hsla(p.accent)),
                 )
             })
-            .when(needs_attention, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(hsla(p.attention)),
-                )
-            })
             .into_any_element()
     }
 
     /// Left side of the editor breadcrumb bar: clickable workspace-relative
-    /// path segments followed by the enclosing LSP symbol chain.
+    /// path segments, contextual `Modified` / `Line N` status badges, and the
+    /// enclosing LSP symbol chain.
     fn editor_breadcrumbs_left(
         &self,
         tab_id: u64,
@@ -935,6 +1216,21 @@ impl Workbench {
         let path = ed.path.clone();
         let dirty = ed.dirty;
         let title = ed.title.clone();
+        let is_modified =
+            dirty || file_has_git_modifications(&path, ws_root, ed.git.root.as_deref(), cx);
+        let cursor_line = ed.cursor(cx).0;
+        let navigated_line = crate::editor_diff::navigated_line(ed.state.entity_id(), cursor_line);
+        let has_active_find_match = ed
+            .find
+            .as_ref()
+            .is_some_and(|f| !f.query.text.is_empty() && f.stats.total > 0);
+        let has_active_peek = ed.peek.is_some() || ed.git.peek.is_some();
+        let line_badge = editor_line_badge(
+            cursor_line,
+            navigated_line,
+            has_active_find_match,
+            has_active_peek,
+        );
         let file_icon = path
             .file_name()
             .map(|n| crate::file_icons::icon_path(&n.to_string_lossy(), false, false));
@@ -956,6 +1252,45 @@ impl Workbench {
         let show_hidden = SettingsStore::get(cx).sidebar_show_hidden;
         let workbench = cx.entity().downgrade();
 
+        let status_badges = |mut d: gpui_kit::Div| {
+            if is_modified {
+                d = d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .ml(px(4.))
+                        .h(px(18.))
+                        .px(px(6.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .bg(hsla(p.raised))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(p.warning))
+                        .child("Modified"),
+                );
+            }
+            if let Some(line_num) = line_badge {
+                d = d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .ml(px(4.))
+                        .h(px(18.))
+                        .px(px(6.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .bg(hsla(p.raised))
+                        .font_features(tabular_nums())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(p.accent))
+                        .child(format!("Line {line_num}")),
+                );
+            }
+            d
+        };
+
         let mut row = div()
             .flex()
             .flex_1()
@@ -965,24 +1300,14 @@ impl Workbench {
             .overflow_hidden();
 
         if segments.is_empty() {
-            row = row
-                .child(icon("file-code", 12., p.text_secondary))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(hsla(if focused { p.text } else { p.text_secondary }))
-                        .child(title),
-                )
-                .when(dirty, |d| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .ml(px(3.))
-                            .size(px(5.))
-                            .rounded_full()
-                            .bg(hsla(p.accent)),
-                    )
-                });
+            row = row.child(icon("file-code", 12., p.text_secondary)).child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(if focused { p.text } else { p.text_secondary }))
+                    .child(title),
+            );
+            row = status_badges(row);
             return row.into_any_element();
         }
 
@@ -1006,9 +1331,9 @@ impl Workbench {
                 .ghost()
                 .compact()
                 .xsmall()
-                .h(px(18.))
+                .h(px(20.))
                 .px(px(4.))
-                .text_size(px(11.5))
+                .text_size(px(12.))
                 .text_color(hsla(if is_file && focused {
                     p.text
                 } else {
@@ -1031,16 +1356,7 @@ impl Workbench {
             row = row.child(seg);
         }
 
-        if dirty {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .mx(px(2.))
-                    .size(px(5.))
-                    .rounded_full()
-                    .bg(hsla(p.accent)),
-            );
-        }
+        row = status_badges(row);
 
         for (sym_idx, (name, kind, line, col, depth, container)) in chain.into_iter().enumerate() {
             row = row.child(icon("chevron-right", 10., p.text_tertiary));
@@ -1725,5 +2041,133 @@ impl Workbench {
             return;
         }
         self.extract_pane_to_tab(tab.id, tab.focused, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impulse_git::{ChangeStatus, FileChange, RepoSnapshot};
+
+    fn test_snapshot(root: &str) -> RepoSnapshot {
+        RepoSnapshot {
+            root: root.into(),
+            git_dir: format!("{root}/.git"),
+            common_dir: format!("{root}/.git"),
+            branch: Some("main".into()),
+            head_oid: None,
+            is_detached: false,
+            is_unborn: false,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            operation: None,
+            staged: vec![FileChange::new("src/staged.rs", ChangeStatus::Modified)],
+            unstaged: vec![FileChange::new("src/dirty.rs", ChangeStatus::Modified)],
+            untracked: vec![FileChange::new("src/new.rs", ChangeStatus::Untracked)],
+            conflicted: vec![FileChange::new("src/conflict.rs", ChangeStatus::Conflicted)],
+            stash_count: 0,
+            untracked_truncated: false,
+        }
+    }
+
+    #[test]
+    fn pane_header_visibility_respects_setting_splits_and_ports() {
+        // "never" hides even when split or listening on ports.
+        assert!(!should_show_pane_header("never", 2, true, true));
+        assert!(!should_show_pane_header("never", 1, true, true));
+
+        // "always" shows regardless of pane count or ports.
+        assert!(should_show_pane_header("always", 1, false, false));
+        assert!(should_show_pane_header("always", 1, true, false));
+
+        // Default / "splits": shows for splits and for single terminals with active ports.
+        assert!(!should_show_pane_header("splits", 1, true, false));
+        assert!(should_show_pane_header("splits", 1, true, true));
+        assert!(should_show_pane_header("splits", 2, true, false));
+        assert!(should_show_pane_header("splits", 2, false, false));
+        assert!(!should_show_pane_header("splits", 1, false, true));
+    }
+
+    #[test]
+    fn app_port_tooltip_formats_single_and_multiple_ports() {
+        assert_eq!(app_port_tooltip(&[]), None);
+        let one = vec![ListeningPort {
+            port: 3000,
+            pid: 100,
+            process: "node".into(),
+        }];
+        assert_eq!(
+            app_port_tooltip(&one).as_deref(),
+            Some("Open http://localhost:3000 (node)")
+        );
+        let two = vec![
+            ListeningPort {
+                port: 3000,
+                pid: 100,
+                process: "node".into(),
+            },
+            ListeningPort {
+                port: 5173,
+                pid: 101,
+                process: "vite".into(),
+            },
+        ];
+        assert_eq!(
+            app_port_tooltip(&two).as_deref(),
+            Some("Open http://localhost:3000 (node)\nListening: :3000 (node), :5173 (vite)")
+        );
+    }
+
+    #[test]
+    fn terminal_header_cwd_prefers_cwd_and_falls_back_to_workspace_root() {
+        assert_eq!(
+            terminal_header_cwd("/tmp/project/sub", Path::new("/tmp/project")),
+            "/tmp/project/sub"
+        );
+        assert_eq!(
+            terminal_header_cwd("", Path::new("/tmp/project")),
+            "/tmp/project"
+        );
+        assert_eq!(terminal_header_cwd("", Path::new("")), "");
+    }
+
+    #[test]
+    fn editor_line_badge_shows_only_on_jump_find_or_peek() {
+        assert_eq!(editor_line_badge(42, None, false, false), None);
+        assert_eq!(editor_line_badge(42, Some(10), false, false), None);
+        assert_eq!(editor_line_badge(42, Some(42), false, false), Some(42));
+        assert_eq!(editor_line_badge(42, None, true, false), Some(42));
+        assert_eq!(editor_line_badge(42, None, false, true), Some(42));
+        assert_eq!(editor_line_badge(0, Some(0), true, true), None);
+    }
+
+    #[test]
+    fn snapshot_file_modification_detection_covers_all_change_sections() {
+        let snap = test_snapshot("/repo");
+        assert!(snapshot_file_has_modifications(
+            &snap,
+            Path::new("/repo/src/staged.rs")
+        ));
+        assert!(snapshot_file_has_modifications(
+            &snap,
+            Path::new("/repo/src/dirty.rs")
+        ));
+        assert!(snapshot_file_has_modifications(
+            &snap,
+            Path::new("/repo/src/new.rs")
+        ));
+        assert!(snapshot_file_has_modifications(
+            &snap,
+            Path::new("/repo/src/conflict.rs")
+        ));
+        assert!(!snapshot_file_has_modifications(
+            &snap,
+            Path::new("/repo/src/clean.rs")
+        ));
+        assert!(!snapshot_file_has_modifications(
+            &snap,
+            Path::new("/other/src/staged.rs")
+        ));
     }
 }
