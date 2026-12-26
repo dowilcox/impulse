@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, px, Anchor, AnyElement, Context, Entity,
-    FontWeight, Hsla, MouseButton, Pixels, SharedString, Window,
+    FontWeight, Hsla, MouseButton, Pixels, Role, SharedString, Window,
 };
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 use impulse_kit::completion::engine::{self, CompletionContext};
@@ -38,7 +38,9 @@ use crate::command_editor::{CommandEditor, CommandEditorEvent, EditorKey};
 use crate::command_history::CommandHistory;
 use crate::settings_store::SettingsStore;
 use crate::terminal_view::{format_block_duration, TerminalView, TerminalViewEvent};
-use crate::workbench_chrome::{abbreviate_home, chrome_button, hsla, icon_button, ButtonKind};
+use crate::workbench_chrome::{
+    abbreviate_home, chrome_button, hsla, icon_button, tooltip, ButtonKind,
+};
 
 /// How far the bar is from its top edge to the editor's first line, plus
 /// the space under it: padding, the chip row, the gap and the input row's
@@ -1151,8 +1153,17 @@ impl TerminalView {
                         d.child(
                             div()
                                 .id("stop")
+                                .role(Role::Button)
+                                .aria_label("Stop command")
+                                .size(px(20.))
+                                .flex()
                                 .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)))
+                                .tooltip(tooltip("Stop command (Ctrl+C)"))
                                 // SF Symbols' stop.fill at 11 points.
                                 .child(div().size(px(9.)).rounded(px(1.5)).bg(hsla(p.danger)))
                                 .on_mouse_down(
@@ -1232,9 +1243,14 @@ impl TerminalView {
             .flex()
             .items_center()
             .gap(px(8.))
+            .min_w_0()
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(hsla(red))
@@ -1268,6 +1284,7 @@ impl TerminalView {
             div()
                 .flex()
                 .flex_col()
+                .min_w_0()
                 .gap(px(4.))
                 .px(px(10.))
                 .py(px(6.))
@@ -1278,7 +1295,10 @@ impl TerminalView {
                 .child(header)
                 .child(
                     div()
-                        .overflow_hidden()
+                        .id("rejection-message")
+                        .min_w_0()
+                        .w_full()
+                        .overflow_x_scroll()
                         .whitespace_nowrap()
                         .font_family(mono_family(cx))
                         .text_size(px(12.))
@@ -1440,6 +1460,7 @@ impl TerminalView {
         }
         let mono = mono_family(cx);
         let chip_bg = hsla(p.hover);
+        let chip_hover = hsla(p.pressed);
         let row = div()
             .flex()
             .flex_1()
@@ -1455,6 +1476,8 @@ impl TerminalView {
                         };
                         return div()
                             .id("review-chip")
+                            .role(Role::Button)
+                            .aria_label("Review uncommitted changes")
                             .flex()
                             .flex_none()
                             .items_center()
@@ -1464,6 +1487,8 @@ impl TerminalView {
                             .rounded(px(10.))
                             .bg(chip_bg)
                             .cursor_pointer()
+                            .hover(move |s| s.bg(chip_hover))
+                            .tooltip(tooltip("Review uncommitted changes"))
                             .font_family(mono)
                             .text_size(px(11.))
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -1521,12 +1546,17 @@ impl TerminalView {
                         // The branch chip opens the branch switcher (Swift's
                         // context bar).
                         .when(chevron, |d| {
-                            d.cursor_pointer().on_click(|_, window, cx| {
-                                window.dispatch_action(
-                                    Box::new(crate::commands::RunCommand::new("switch_branch")),
-                                    cx,
-                                )
-                            })
+                            d.role(Role::Button)
+                                .aria_label("Switch branch")
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(chip_hover))
+                                .tooltip(tooltip("Switch branch"))
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(
+                                        Box::new(crate::commands::RunCommand::new("switch_branch")),
+                                        cx,
+                                    )
+                                })
                         })
                         // SF Symbols' images are wider than their glyphs:
                         // the text starts about 1.5pt further in.
@@ -1602,6 +1632,7 @@ impl TerminalView {
                     .h(px(MENU_ROW_HEIGHT))
                     .rounded(px(5.))
                     .when(selected, |d| d.bg(hsla(p.selection)))
+                    .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                     .cursor_pointer()
                     .child(
                         div()

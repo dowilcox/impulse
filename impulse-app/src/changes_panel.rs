@@ -36,7 +36,8 @@ use crate::context_menu::{DropdownMenuButton as _, MenuSpec, RightClickMenu as _
 use crate::repository_state::{RepositoryEvent, RepositoryState, RepositoryStore};
 use crate::settings_store::SettingsStore;
 use crate::workbench::Workbench;
-use crate::workbench_chrome::{hsla, icon, ButtonKind};
+use crate::workbench_chrome::parts::Part;
+use crate::workbench_chrome::{hsla, icon, tooltip, ButtonKind};
 use crate::workspace::Kind;
 
 actions!(changes, [CommitDefault, CommitOther]);
@@ -152,6 +153,7 @@ pub(crate) struct GitPanel {
     list_state: ListState,
     list_items: RefCell<Vec<ChangeItem>>,
     _message_events: Subscription,
+    _focus_subs: [Subscription; 2],
 }
 
 impl GitPanel {
@@ -177,6 +179,15 @@ impl GitPanel {
                 _ => {}
             },
         );
+        let list_focus = cx.focus_handle();
+        let focus_subs = [
+            cx.on_focus(&list_focus, window, |workbench, _, cx| {
+                workbench.refresh_part(Part::Panel, cx);
+            }),
+            cx.on_blur(&list_focus, window, |workbench, _, cx| {
+                workbench.refresh_part(Part::Panel, cx);
+            }),
+        ];
         GitPanel {
             active: None,
             held: HashMap::new(),
@@ -193,10 +204,11 @@ impl GitPanel {
             history_index: None,
             recalled: String::new(),
             selection: None,
-            list_focus: cx.focus_handle(),
+            list_focus,
             list_state: ListState::new(0, ListAlignment::Top, px(200.)),
             list_items: RefCell::new(Vec::new()),
             _message_events: events,
+            _focus_subs: focus_subs,
         }
     }
 
@@ -261,6 +273,25 @@ pub(crate) fn staged_unstaged_counts(snapshot: &RepoSnapshot) -> (usize, usize) 
 /// Total added and removed lines across a repository snapshot.
 pub(crate) fn snapshot_diff_totals(snapshot: &RepoSnapshot) -> (usize, usize) {
     (snapshot.total_added(), snapshot.total_removed())
+}
+
+fn can_commit_from_composer(
+    snapshot: Option<&RepoSnapshot>,
+    message: &str,
+    amend: bool,
+    committing: bool,
+) -> bool {
+    if committing {
+        return false;
+    }
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    if amend {
+        return snapshot.head_oid.is_some();
+    }
+    let has_committable = !snapshot.staged.is_empty() || !snapshot.unstaged.is_empty();
+    has_committable && !message.trim().is_empty()
 }
 
 fn branch_label(snapshot: Option<&RepoSnapshot>) -> String {
@@ -608,10 +639,12 @@ impl Workbench {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn icon_button(
         &self,
         id: impl Into<ElementId>,
         name: &str,
+        help: &'static str,
         size: f32,
         icon_size: f32,
         cx: &mut Context<Self>,
@@ -621,6 +654,7 @@ impl Workbench {
         div()
             .id(id)
             .role(gpui_kit::Role::Button)
+            .aria_label(help)
             .flex()
             .flex_none()
             .items_center()
@@ -629,6 +663,7 @@ impl Workbench {
             .h(px(size))
             .rounded(px(metrics::RADIUS_SMALL + 1.))
             .cursor_pointer()
+            .tooltip(tooltip(help))
             .hover(|s| s.bg(hsla(p.hover)))
             .on_click(cx.listener(move |workbench, _, window, cx| {
                 cx.stop_propagation();
@@ -816,7 +851,7 @@ impl Workbench {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .h(px(36.))
+            .h(px(metrics::DRAWER_HEADER_HEIGHT))
             .px(px(10.))
             .border_b_1()
             .border_color(hsla(p.hairline))
@@ -830,18 +865,19 @@ impl Workbench {
             )
             .child(
                 div()
+                    .max_w(px(100.))
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .px(px(6.))
+                    .px(px(5.))
                     .py(px(1.))
                     .rounded(px(metrics::RADIUS_SMALL))
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.hairline))
                     .font_family("JetBrains Mono")
-                    .text_size(px(12.))
+                    .text_size(px(10.5))
                     .text_color(hsla(p.text_secondary))
                     .child(workspace_name),
             )
@@ -930,6 +966,8 @@ impl Workbench {
             let (added, removed) = snapshot_diff_totals(s);
             (added > 0 || removed > 0).then_some((added, removed))
         });
+        let branch = branch_label(snapshot);
+        let branch_tip = format!("{branch} — Switch Branch");
         div()
             .flex()
             .flex_none()
@@ -953,6 +991,7 @@ impl Workbench {
                     .py(px(2.))
                     .rounded(px(metrics::RADIUS_SMALL))
                     .cursor_pointer()
+                    .tooltip(tooltip(branch_tip))
                     .hover(|s| s.bg(hsla(p.hover)))
                     .on_click(cx.listener(|workbench, _, window, cx| {
                         workbench.run_command("switch_branch", window, cx)
@@ -967,7 +1006,7 @@ impl Workbench {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(p.text))
-                            .child(branch_label(snapshot)),
+                            .child(branch),
                     )
                     .child(icon("chevron-down", 10., p.text_tertiary)),
             )
@@ -1028,15 +1067,21 @@ impl Workbench {
                 .text_size(px(12.))
                 .text_color(hsla(p.text_secondary))
                 .when(snapshot.ahead > 0, |d| {
+                    let push_tip = format!(
+                        "Push {} commit{}",
+                        snapshot.ahead,
+                        if snapshot.ahead == 1 { "" } else { "s" }
+                    );
                     d.child(
                         div()
                             .id("changes-push")
                             .role(gpui_kit::Role::Button)
-                            .aria_label(format!("Push {} commits", snapshot.ahead))
+                            .aria_label(push_tip.clone())
                             .px(px(4.))
                             .py(px(2.))
                             .rounded(px(metrics::RADIUS_SMALL))
                             .cursor_pointer()
+                            .tooltip(tooltip(push_tip))
                             .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                             .on_click(cx.listener(move |wb, _, window, cx| {
                                 cx.stop_propagation();
@@ -1046,15 +1091,21 @@ impl Workbench {
                     )
                 })
                 .when(snapshot.behind > 0, |d| {
+                    let pull_tip = format!(
+                        "Pull {} commit{}",
+                        snapshot.behind,
+                        if snapshot.behind == 1 { "" } else { "s" }
+                    );
                     d.child(
                         div()
                             .id("changes-pull")
                             .role(gpui_kit::Role::Button)
-                            .aria_label(format!("Pull {} commits", snapshot.behind))
+                            .aria_label(pull_tip.clone())
                             .px(px(4.))
                             .py(px(2.))
                             .rounded(px(metrics::RADIUS_SMALL))
                             .cursor_pointer()
+                            .tooltip(tooltip(pull_tip))
                             .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
                             .on_click(cx.listener(move |wb, _, window, cx| {
                                 cx.stop_propagation();
@@ -1069,6 +1120,7 @@ impl Workbench {
         self.icon_button(
             "changes-fetch",
             "refresh-cw",
+            "Fetch",
             22.,
             12.,
             cx,
@@ -1196,6 +1248,7 @@ impl Workbench {
             .h(px(26.))
             .px(px(12.))
             .cursor_pointer()
+            .hover(|s| s.bg(hsla(p.hover)))
             .on_click(cx.listener(move |workbench, _, _, cx| {
                 toggle(workbench);
                 workbench.sync_git(cx);
@@ -1456,6 +1509,7 @@ impl Workbench {
                         vec![self.icon_button(
                             "unstage-all",
                             "minus",
+                            "Unstage All",
                             20.,
                             12.,
                             cx,
@@ -1469,6 +1523,7 @@ impl Workbench {
                             self.icon_button(
                                 "discard-all",
                                 "undo-2",
+                                "Discard All Changes",
                                 20.,
                                 12.,
                                 cx,
@@ -1479,6 +1534,7 @@ impl Workbench {
                             self.icon_button(
                                 "stage-all",
                                 "plus",
+                                "Stage All Changes",
                                 20.,
                                 12.,
                                 cx,
@@ -1491,6 +1547,7 @@ impl Workbench {
                         vec![self.icon_button(
                             "stage-untracked",
                             "plus",
+                            "Stage All Untracked",
                             20.,
                             12.,
                             cx,
@@ -1592,27 +1649,31 @@ impl Workbench {
             actions.push(self.icon_button(
                 SharedString::from(format!("open-{key}")),
                 "file-code",
+                "Open File",
                 20.,
                 12.,
                 cx,
                 move |wb, window, cx| wb.open_file(&path, window, cx),
             ));
         }
-        let button = |suffix: &str, name: &str, act: Act, cx: &mut Context<Self>| {
-            self.icon_button(
-                SharedString::from(format!("{suffix}-{key}")),
-                name,
-                20.,
-                12.,
-                cx,
-                move |wb, window, cx| act(wb, window, cx),
-            )
-        };
+        let button =
+            |suffix: &str, name: &str, help: &'static str, act: Act, cx: &mut Context<Self>| {
+                self.icon_button(
+                    SharedString::from(format!("{suffix}-{key}")),
+                    name,
+                    help,
+                    20.,
+                    12.,
+                    cx,
+                    move |wb, window, cx| act(wb, window, cx),
+                )
+            };
         let (r, c) = (repo.clone(), one.clone());
         match section {
             Section::Staged => actions.push(button(
                 "unstage",
                 "minus",
+                "Unstage",
                 Rc::new(move |wb, window, cx| wb.git_unstage(&r, &c, window, cx)),
                 cx,
             )),
@@ -1621,12 +1682,14 @@ impl Workbench {
                 actions.push(button(
                     "discard",
                     "undo-2",
+                    "Discard Changes",
                     Rc::new(move |wb, window, cx| wb.git_discard(&r, c.clone(), false, window, cx)),
                     cx,
                 ));
                 actions.push(button(
                     "stage",
                     "plus",
+                    "Stage",
                     Rc::new(move |wb, window, cx| wb.git_stage(&r2, &c2, window, cx)),
                     cx,
                 ));
@@ -1636,18 +1699,21 @@ impl Workbench {
                 actions.push(button(
                     "ours",
                     "arrow-up",
+                    "Keep Current (HEAD)",
                     Rc::new(move |wb, window, cx| wb.git_resolve(&r, &c, true, window, cx)),
                     cx,
                 ));
                 actions.push(button(
                     "theirs",
                     "arrow-down",
+                    "Take Incoming",
                     Rc::new(move |wb, window, cx| wb.git_resolve(&r2, &c2, false, window, cx)),
                     cx,
                 ));
                 actions.push(button(
                     "resolved",
                     "check",
+                    "Mark Resolved",
                     Rc::new(move |wb, window, cx| wb.git_mark_resolved(&r3, &c3, window, cx)),
                     cx,
                 ));
@@ -1911,6 +1977,7 @@ impl Workbench {
             self.icon_button(
                 SharedString::from(format!("stash-apply-{index}")),
                 "play",
+                "Apply Stash",
                 20.,
                 11.,
                 cx,
@@ -1921,6 +1988,7 @@ impl Workbench {
             self.icon_button(
                 SharedString::from(format!("stash-pop-{index}")),
                 "arrow-up",
+                "Pop Stash",
                 20.,
                 11.,
                 cx,
@@ -1931,6 +1999,7 @@ impl Workbench {
             self.icon_button(
                 SharedString::from(format!("stash-drop-{index}")),
                 "trash-2",
+                "Drop Stash",
                 20.,
                 11.,
                 cx,
@@ -1940,6 +2009,7 @@ impl Workbench {
         // A click shows the stash in Review (its changes against where it
         // was made).
         let root = repo.read(cx).root.clone();
+        let hover_overlay_bg = p.panel.mix(p.hover, p.hover.a);
         div()
             .flex_none()
             .px(px(6.))
@@ -1955,6 +2025,7 @@ impl Workbench {
                     .pl(px(8.))
                     .pr(px(4.))
                     .rounded(px(metrics::RADIUS_SMALL + 1.))
+                    .cursor_pointer()
                     .hover(|s| s.bg(hsla(p.hover)))
                     .on_click(cx.listener(move |wb, _, window, cx| {
                         wb.open_review_of(
@@ -1987,10 +2058,12 @@ impl Workbench {
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .absolute()
                             .right(px(4.))
                             .invisible()
                             .group_hover(group, |s| s.visible())
+                            .bg(hsla(hover_overlay_bg))
                             .children(actions),
                     ),
             )
@@ -2054,6 +2127,17 @@ impl Workbench {
             }
         };
         let commit_icon = if push { "arrow-up" } else { "check" };
+        let can_commit =
+            can_commit_from_composer(snapshot, &value, self.git.amend, self.git.committing);
+        let commit_disabled_help = if self.git.committing {
+            None
+        } else if self.git.amend {
+            Some("No commits yet to amend")
+        } else if snapshot.is_none_or(|s| s.staged.is_empty() && s.unstaged.is_empty()) {
+            Some("Stage or modify files to commit")
+        } else {
+            Some("Enter a commit message")
+        };
         let commit_button = div()
             .id("commit")
             .flex()
@@ -2071,9 +2155,13 @@ impl Workbench {
             .text_color(hsla(p.text_on_accent))
             .role(gpui_kit::Role::Button)
             .aria_label(title.clone())
-            .when(self.git.committing, |d| d.opacity(0.45))
-            .when(!self.git.committing, |d| {
-                d.hover(|s| s.bg(hsla(p.accent.opacity(0.88))))
+            .when(!can_commit, |d| {
+                d.opacity(0.45)
+                    .when_some(commit_disabled_help, |d, help| d.tooltip(tooltip(help)))
+            })
+            .when(can_commit, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(hsla(p.accent.opacity(0.88))))
                     .on_click(cx.listener(move |wb, _, window, cx| {
                         cx.stop_propagation();
                         wb.commit_from_composer(push, window, cx);
@@ -2390,5 +2478,62 @@ mod tests {
         unborn.head_oid = None;
         unborn.is_unborn = true;
         assert_eq!(branch_label(Some(&unborn)), "no branch");
+    }
+
+    #[test]
+    fn can_commit_from_composer_requires_committable_changes_and_message_unless_amending() {
+        let empty = empty_snapshot();
+        assert!(!can_commit_from_composer(None, "msg", false, false));
+        assert!(!can_commit_from_composer(Some(&empty), "msg", false, false));
+        assert!(!can_commit_from_composer(Some(&empty), "", false, false));
+
+        // Untracked-only is not directly committable until staged.
+        let mut untracked_only = empty_snapshot();
+        untracked_only.untracked.push(file_change(
+            "new.rs",
+            ChangeStatus::Untracked,
+            Some(1),
+            Some(0),
+        ));
+        assert!(!can_commit_from_composer(
+            Some(&untracked_only),
+            "Add file",
+            false,
+            false
+        ));
+
+        // Staged or unstaged tracked changes are committable with a non-empty message.
+        let mut unstaged = empty_snapshot();
+        unstaged.unstaged.push(file_change(
+            "a.rs",
+            ChangeStatus::Modified,
+            Some(1),
+            Some(0),
+        ));
+        assert!(!can_commit_from_composer(
+            Some(&unstaged),
+            "   ",
+            false,
+            false
+        ));
+        assert!(can_commit_from_composer(
+            Some(&unstaged),
+            "Fix bug",
+            false,
+            false
+        ));
+        assert!(!can_commit_from_composer(
+            Some(&unstaged),
+            "Fix bug",
+            false,
+            true
+        ));
+
+        // Amend allows empty message and clean tree when HEAD exists, but not on unborn repo.
+        assert!(can_commit_from_composer(Some(&empty), "", true, false));
+        let mut unborn = empty_snapshot();
+        unborn.head_oid = None;
+        unborn.is_unborn = true;
+        assert!(!can_commit_from_composer(Some(&unborn), "", true, false));
     }
 }
