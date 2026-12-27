@@ -26,7 +26,7 @@ use crate::agents::messages as agent_messages;
 use crate::settings::store::SettingsStore;
 use crate::util::tabular_figures;
 use crate::workbench::chrome::parts::Part;
-use crate::workbench::chrome::{hsla, icon, icon_button, tooltip, with_shortcut};
+use crate::workbench::chrome::{hsla, icon, tooltip};
 use crate::workbench::workspace::{PaneId, Surface, Workspace};
 use crate::workbench::Workbench;
 
@@ -72,10 +72,12 @@ pub(crate) struct ActivityPlace {
     menu: Option<Entity<AgentActivityView>>,
     menu_open: bool,
     menu_back: Option<FocusHandle>,
-    /// Where the titlebar's button and the workbench were painted, in the
-    /// window. The workbench isn't at the window's corner where Impulse
-    /// draws the window's frame, with a shadow around it.
+    /// Where the titlebar's Agents button, the Activity Rail's Agent Activity
+    /// button, and the workbench were painted, in the window. The workbench
+    /// isn't at the window's corner where Impulse draws the window's frame,
+    /// with a shadow around it.
     button: Rc<Cell<Bounds<Pixels>>>,
+    pub(crate) rail_button: Rc<Cell<Bounds<Pixels>>>,
     area: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -695,29 +697,6 @@ impl Workbench {
             .child(crate::ui::overlays::probe());
         Some(deferred(panel).with_priority(3).into_any_element())
     }
-
-    /// The titlebar's button for Agent Activity itself, without the menu in
-    /// between: what its command does.
-    #[allow(dead_code)]
-    pub(crate) fn activity_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let shown = self.visible_activity().is_some();
-        icon_button(
-            "activity-button",
-            ACTIVITY_ICON,
-            with_shortcut("Agent Activity", "agent_activity", cx),
-            24.,
-            13.,
-            shown,
-            &self.palette,
-        )
-        .aria_label("Agent Activity")
-        .aria_toggled(shown.into())
-        // The keyboard stays where it is until the view takes it, and comes
-        // back there.
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .on_click(cx.listener(|w, _, window, cx| w.run_command("agent_activity", window, cx)))
-        .into_any_element()
-    }
 }
 
 /// One live status segment shown inside the titlebar's Agents status pill.
@@ -885,16 +864,16 @@ impl Workbench {
 }
 
 impl Workbench {
-    /// The middle of the Agents button, or of Agent Activity's after it, in
-    /// the window.
+    /// The middle of the titlebar's Agents button, or of the Activity Rail's
+    /// Agent Activity button, in the window.
     #[cfg(debug_assertions)]
     pub(crate) fn debug_titlebar_button(&self, activity: bool) -> (f32, f32) {
-        let button = self.activity.button.get();
-        let middle = f32::from(button.center().x);
-        // 4 between them, and half of its 24.
-        let after = f32::from(button.right()) + 4. + 12.;
-        let x = if activity { after } else { middle };
-        (x, f32::from(button.center().y))
+        let button = if activity {
+            self.activity.rail_button.get()
+        } else {
+            self.activity.button.get()
+        };
+        (f32::from(button.center().x), f32::from(button.center().y))
     }
 
     /// Where the open menu and its button are in the window, and whether

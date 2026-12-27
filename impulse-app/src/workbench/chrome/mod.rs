@@ -2988,7 +2988,8 @@ impl Workbench {
                             w.click_sidebar_rail(5, window, cx);
                         })),
                     )
-                    .child(
+                    .child({
+                        let place = self.activity.rail_button.clone();
                         rail_btn(
                             "rail-activity",
                             "bot",
@@ -2996,10 +2997,25 @@ impl Workbench {
                             self.panel == SidebarPanel::Activity,
                             waiting_badge,
                         )
+                        // The keyboard stays where it is until the view takes
+                        // it, so toggling Agent Activity back off returns focus.
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+                            window.prevent_default()
+                        })
                         .on_click(cx.listener(|w, _, window, cx| {
                             w.click_sidebar_rail(6, window, cx);
-                        })),
-                    ),
+                        }))
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _, _| place.set(bounds),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                    }),
             )
             .child(
                 div()

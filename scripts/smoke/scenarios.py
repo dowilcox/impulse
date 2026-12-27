@@ -24,6 +24,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import time
 import zlib
 from pathlib import Path
@@ -2629,7 +2630,8 @@ ANSWER_ACTIONS = [
     "key=a", "sleep=1", "dump=menu-answer",
     "select-workspace=trailhead", "command=agent_activity", "until=10:activity:npm test",
     # The composer keeps what's written for a blocked agent.
-    "activity-select=npm test", "key=m", "sleep=1", "key=1", "key=ctrl-enter", "sleep=2", "dump=refused",
+    "activity-select=npm test", "key=m", "sleep=1", "key=1",
+    "key=cmd-enter" if sys.platform == "darwin" else "key=ctrl-enter", "sleep=2", "dump=refused",
     "key=escape", "sleep=1",
     # So does Answer in the view; the next key is the agent's.
     "activity-select=npm test", "sleep=1", "dump=question", "key=a", "sleep=1", "dump=answering", "key=1",
