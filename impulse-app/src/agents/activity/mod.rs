@@ -35,8 +35,8 @@ use futures::FutureExt as _;
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
 use gpui_kit::{
     canvas, div, prelude::*, px, AnyElement, App, Bounds, ClipboardItem, ContentMask, Context,
-    Entity, EntityId, FocusHandle, KeyDownEvent, ListState, Pixels, Point, Role, ScrollHandle,
-    Size, StyleRefinement, Subscription, Task, WeakEntity, Window,
+    Entity, EntityId, FocusHandle, KeyDownEvent, ListState, Pixels, Point, Role, Size,
+    StyleRefinement, Subscription, Task, WeakEntity, Window,
 };
 use impulse_kit::chrome::{ChromePalette, Rgba as KitRgba};
 
@@ -288,7 +288,7 @@ impl AgentActivityView {
             apps_running: 0,
             scope: RepoScope::All,
             workspace_filter: None,
-            filter_workspaces: Vec::new(),
+            workspace_filter_name: None,
             repositories: 0,
             current_repo: None,
             hidden_messages: 0,
@@ -301,8 +301,6 @@ impl AgentActivityView {
             state: state.clone(),
             palette: palette.clone(),
             host: host.clone(),
-            filter_scroll: ScrollHandle::new(),
-            last_filter: Cell::new(None),
         };
         let header = cx.new(|_| bar(BarKind::Header));
         let footer = cx.new(|_| bar(BarKind::Footer));
@@ -578,12 +576,14 @@ impl AgentActivityView {
 
     fn show_bars(&mut self, cx: &mut Context<Self>) {
         let workspace_filter = self.workspace_filter();
+        let workspace_filter_name =
+            workspace_filter.and_then(|id| self.facts.workspace_filter_name(id));
         let state = BarState {
             counts: self.facts.counts(),
             apps_running: self.facts.apps_running(),
             scope: self.ui.scope,
             workspace_filter,
-            filter_workspaces: self.facts.workspace_filter_options(workspace_filter),
+            workspace_filter_name,
             repositories: self.facts.repositories,
             current_repo: self.facts.current_repo_name.clone(),
             hidden_messages: self.facts.hidden_messages(),
@@ -856,6 +856,12 @@ impl AgentActivityView {
         self.with_workbench(window, cx, |w, window, cx| {
             w.close_agents_menu(true, window, cx);
             w.present_agent_integration(crate::agents::integration::Part::Hooks, window, cx)
+        });
+    }
+
+    pub(crate) fn open_auto_approve_rules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_workbench(window, cx, |w, window, cx| {
+            w.open_settings(Some("agent_"), window, cx)
         });
     }
 

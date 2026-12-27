@@ -332,6 +332,14 @@ Restrained, crisp corner geometry throughout:
   - Left segmented mode switches: **Files** (tree icon), **Changes** (git-branch icon + count badge `5`), **Search** (magnifying glass).
   - Right contextual icon actions (`14px` icons): new file, new folder, refresh, collapse all, toggle hidden files.
 - **File Tree / Changes / Search list:** `24px` rows with `14px` Material file-type icons, chevron disclosure arrows, and right-aligned single-letter git badges (`M`, `U`, `?`, `A`, `D`) in semantic git colors.
+- **Activity Scope drawer (when Agent Activity rail mode is active):**
+  - `36px` header (`ACTIVITY SCOPE` uppercase tracked label + right-aligned framed tabular `{N} waiting` pill in `attention` when waiting > 0).
+  - Compact single-line `All Workspaces` selector row (`layers` icon + tabular summary; `raised` + `accent` border when unfiltered).
+  - Workspaces partitioned into up to three sections by live status (combining queued agent requests, pending `TaskFinish` views, terminal agents, and listening ports):
+    1. **`NEEDS ACTION`** — compact 2-line cards showing workspace icon, truncating name, `{N} waiting` in `attention`, and a contextual subtitle derived from real waiting items (`Claude Code · finish task`, `Antigravity · new task & message`, `Codex · permission`).
+    2. **`ACTIVE`** — compact cards for working, finished, or dev-server workspaces with working rings, diff deltas, and live port badges.
+    3. **`IDLE WORKSPACES`** — collapsible disclosure header with tabular count and a compact wrapping chip cloud (`RADIUS_SMALL` chips) so idle workspaces never dominate vertical space.
+  - Bottom `New Workspace` secondary button.
 
 ### 3. Terminal & Command Blocks
 - Sits edge-to-edge on `content`.
@@ -362,9 +370,15 @@ Restrained, crisp corner geometry throughout:
   - **Inline Review Comment card:** Full-width inset block on `overlay`/`panel` with `1px hairlineStrong` border, line reference header (`line 5`), `Edit` / `Delete` actions, and clear body text.
 
 ### 6. Agent Activity & Inbox View
-- **Header bar:** `Agent Activity` title + inline status summary (`1 needs you · 1 finished · 2 working` in `attention` / `textSecondary`), plus right-aligned view toggle, pin, and close icons.
+- **Header bar (`36px`, `panel` tint + `1px` bottom hairline):**
+  - Left: `Agent Activity` title (omitted when pinned in a pane; `Agents` in the compact titlebar menu) + inline tabular status summary (`1 needs you · 1 finished · 2 working` in `attention` or `textTertiary`).
+  - Right (Full & Pinned views): `Auto-approve rules` pill button (`zap` icon in `success`, opening Settings filtered to agent approval rules), Scope indicator pill (`layers` + `All Workspaces`, or `folder-git-2` + `<workspace>` + `×` clear button when filtered via the left Activity Scope drawer), plus compact hidden-messages, pin, and close icon buttons.
 - **Master-Detail Split:**
-  - **Left list:** Collapsible sections (`Needs You 1`, workspace groups like `trailhead 3`) with `1px` row dividers. Selected row uses `selection` fill + leading `accent` edge bar. Each row shows status icon/spinner, bold summary title, agent name + workspace (`Codex · trailhead`), diff delta, elapsed time, and inline quick action (`Answer` primary button on urgent items). Nested subagent rows indent cleanly beneath their parent.
+  - **Left list (Full Action Center mode):**
+    - Uppercase tracked section headers (`NEEDS YOUR ACTION`, repository names, `MESSAGES`) paired with framed tabular count pills (and subtle helper copy on `NEEDS YOUR ACTION` / `Clear` on `MESSAGES`).
+    - **Actionable cards (`RADIUS_LARGE` / `8px` on `panel`):** Header line with semantic icon, bold headline, inline kind badge pill (`New Task`, `Finish Task`, `Send Message`, `Archive Task`, `Workspace`, `Permission`, `Needs Input`, `Held Message`), and right-aligned monospace age (`Just now` under 60s); metadata subtitle line; inset preview box on `content` for `Send Message` (or clamped summary text for other requests/finishes); and a bordered card footer bar with a left ghost inspection action and right outline secondary + primary/raised action cluster.
+    - **Active / Completed Agent & App Runner cards (`RADIUS` / `6px` on `panel`, `raised` + `accent` tint border when selected):** Left status glyph/ring/green dot, middle 2-line headline/badges/metadata, right monospace age/uptime + visible compact action buttons (`Review Turn`, `Finish`, `Go to Terminal`, `Open App`).
+    - **Compact Agents Menu mode (`Mode::Menu`):** Preserves dense dropdown rows and compact heights with footer links (`Open Agent Activity` and `Agent hooks…`).
   - **Right inspector (`panel`/`content` separated by `1px hairline`):** Agent + workspace heading, status subtitle in `attention` (`Waits for your answer`), action button row (`Answer` primary button, `Review Turn` and `Message...` secondary buttons), and clean label-value metadata blocks (`Question`, `Changed this turn`, `Workspace` → Branch / Folder / Turns).
 
 ### 7. Command Palette

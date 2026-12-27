@@ -790,21 +790,41 @@ impl Workbench {
                 extra_nested: 0,
             },
             DragPreviewKind::ActivityCard => {
-                let ws_counts = self.workspace_counts(index, cx);
-                let mut status_parts = Vec::new();
-                if ws_counts.needs_you() > 0 {
-                    status_parts.push(format!("{} waiting", ws_counts.needs_you()));
-                }
-                if ws_counts.working > 0 {
-                    status_parts.push(format!("{} working", ws_counts.working));
-                }
-                if ws_counts.finished > 0 {
-                    status_parts.push(format!("{} finished", ws_counts.finished));
-                }
-                let status = if status_parts.is_empty() {
-                    "Idle".to_string()
+                let all_roots: Vec<String> = self
+                    .workspaces
+                    .iter()
+                    .map(|w| task_registry::canonical(&w.root.to_string_lossy()))
+                    .collect();
+                let requests = self.agent_requests.summaries();
+                let is_group_primary = self
+                    .workspace_groups()
+                    .into_iter()
+                    .any(|(_, g)| g.first().copied() == Some(index));
+                let summary = self.workspace_activity_summary(
+                    index,
+                    is_group_primary,
+                    &all_roots,
+                    &requests,
+                    cx,
+                );
+                let status = if let Some(sub) = summary.waiting_subtitle {
+                    sub
                 } else {
-                    status_parts.join(" · ")
+                    let mut status_parts = Vec::new();
+                    if summary.working > 0 {
+                        status_parts.push(format!("{} working", summary.working));
+                    }
+                    if summary.finished > 0 {
+                        status_parts.push(format!("{} finished", summary.finished));
+                    }
+                    if status_parts.is_empty() && summary.ports > 0 {
+                        status_parts.push(apps_running_label(summary.ports));
+                    }
+                    if status_parts.is_empty() {
+                        "Idle".to_string()
+                    } else {
+                        status_parts.join(" · ")
+                    }
                 };
                 WorkspaceDragPreview {
                     palette: Some(p),

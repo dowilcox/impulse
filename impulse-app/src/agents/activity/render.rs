@@ -6,29 +6,29 @@
 //! scrollbar fades. Every row has a fixed height and every text in it gives
 //! way by its end, so at any width nothing runs under anything else.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
     div, prelude::*, px, AnyElement, Context, Div, Entity, FontWeight, ListAlignment, ListOffset,
-    ListState, MouseButton, Role, ScrollHandle, SharedString, Stateful, WeakEntity, Window,
+    ListState, MouseButton, Role, SharedString, Stateful, WeakEntity, Window,
 };
-use impulse_kit::agents::counts::AgentCounts;
+use impulse_kit::agents::counts::{AgentCounts, AgentNeed};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::{metrics, ChromePalette, Rgba as KitRgba};
 
 use super::model::{adjusted_scroll_top_index, diff_hunks};
 use super::rows::{
     finished_label, header_summary, summary_lines, Act, AgentEntry, AppRunnerEntry, Mode,
-    RepoScope, Row, RowAction, RowKey, SectionKey, WorkspaceFilterOption, EMPTY_TEXT, EMPTY_TITLE,
-    SUMMARY_LINE_HEIGHT,
+    RepoScope, Row, RowAction, RowKey, SectionKey, EMPTY_TEXT, EMPTY_TITLE,
+    FULL_SUMMARY_LINE_HEIGHT, SUMMARY_LINE_HEIGHT,
 };
 use super::{ActivityRing, ActivityScrollbar, AgentActivityView, Placement, Rings};
 use crate::agents::messages::MessageDeliveryStatus;
+use crate::agents::requests::RequestKind;
 use crate::editor::markdown_view::MONO;
 use crate::ui::context_menu::{MenuSpec, RightClickMenu as _};
 use crate::workbench::chrome::{
-    chrome_button, diff_stat, hsla, icon, icon_button, row_background, tooltip, ButtonKind,
+    chrome_button, diff_stat, hsla, icon, icon_button, row_background, tooltip, tracked, ButtonKind,
 };
 
 /// The bar over the list, and the menu's under it.
@@ -116,13 +116,19 @@ impl ActivityContent {
 
     /// The rows' height together.
     pub(crate) fn height(&self) -> f32 {
-        self.rows.iter().map(Row::height).sum()
+        self.rows.iter().map(|r| r.height_for(self.mode)).sum()
     }
 
     /// Whether the row at `index` is within what the list shows, also one
     /// that isn't drawn yet.
     pub(crate) fn is_on_show(&self, index: usize) -> bool {
-        let above = |n: usize| -> f32 { self.rows.iter().take(n).map(Row::height).sum() };
+        let above = |n: usize| -> f32 {
+            self.rows
+                .iter()
+                .take(n)
+                .map(|r| r.height_for(self.mode))
+                .sum()
+        };
         let top = self.list.logical_scroll_top();
         let from = above(top.item_ix) + f32::from(top.offset_in_item);
         let shown = f32::from(self.list.viewport_bounds().size.height);
@@ -273,9 +279,10 @@ impl ActivityContent {
 
     fn row(&self, row: &Row) -> AnyElement {
         let p = &self.palette;
+        let is_full = self.mode == Mode::Full;
         match row {
-            Row::End => div().h(px(row.height())).into_any_element(),
-            Row::Empty => self.empty(row.height()),
+            Row::End => div().h(px(row.height_for(self.mode))).into_any_element(),
+            Row::Empty => self.empty(row.height_for(self.mode)),
             Row::Section {
                 key,
                 title,
@@ -288,31 +295,64 @@ impl ActivityContent {
                 request,
                 age,
                 selected,
-            } => self.needs_you_card(
-                row,
-                *selected,
-                icon(request.kind.icon(), 14., p.attention).into_any_element(),
-                request.title.clone().into(),
-                request.requester.clone().into(),
-                vec![self.age(age, p.text_tertiary)],
-            ),
-            Row::Finish { finish, selected } => self.needs_you_card(
-                row,
-                *selected,
-                icon(
-                    "flag-checkered",
-                    14.,
-                    if finish.failed {
-                        p.warning
-                    } else {
-                        p.attention
-                    },
+            } => {
+                if is_full {
+                    let glyph_color = match request.kind {
+                        RequestKind::SendMessage => p.info,
+                        _ => p.attention,
+                    };
+                    return self.full_action_card(
+                        row,
+                        *selected,
+                        icon(request.kind.icon(), 15., glyph_color).into_any_element(),
+                        request.title.clone().into(),
+                        request.requester.clone().into(),
+                        Some(age),
+                        None,
+                        request.kind == RequestKind::SendMessage,
+                    );
+                }
+                self.needs_you_card(
+                    row,
+                    *selected,
+                    icon(request.kind.icon(), 14., p.attention).into_any_element(),
+                    request.title.clone().into(),
+                    request.requester.clone().into(),
+                    vec![self.age(age, p.text_tertiary)],
                 )
-                .into_any_element(),
-                finish.headline().into(),
-                finish.place().into(),
-                Vec::new(),
-            ),
+            }
+            Row::Finish { finish, selected } => {
+                if is_full {
+                    let glyph_color = if finish.failed { p.warning } else { p.accent };
+                    return self.full_action_card(
+                        row,
+                        *selected,
+                        icon("circle-check", 15., glyph_color).into_any_element(),
+                        finish.headline().into(),
+                        finish.place().into(),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+                self.needs_you_card(
+                    row,
+                    *selected,
+                    icon(
+                        "flag-checkered",
+                        14.,
+                        if finish.failed {
+                            p.warning
+                        } else {
+                            p.attention
+                        },
+                    )
+                    .into_any_element(),
+                    finish.headline().into(),
+                    finish.place().into(),
+                    Vec::new(),
+                )
+            }
             Row::Agent {
                 agent,
                 parent,
@@ -321,6 +361,25 @@ impl ActivityContent {
                 selected,
             } => {
                 if agent.need().is_some() {
+                    if is_full {
+                        let subtitle = if !agent.workspace.branch.is_empty()
+                            && agent.workspace.branch != agent.workspace.name
+                        {
+                            format!("{} · {}", agent.place(), agent.workspace.branch)
+                        } else {
+                            agent.place()
+                        };
+                        return self.full_action_card(
+                            row,
+                            *selected,
+                            self.glyph(agent),
+                            agent.headline().into(),
+                            subtitle.into(),
+                            Some(age),
+                            agent.workspace.diff_stat,
+                            false,
+                        );
+                    }
                     let place = if agent.is_permission_request() {
                         format!("{} · permission", agent.place())
                     } else {
@@ -338,6 +397,16 @@ impl ActivityContent {
                         agent.headline().into(),
                         place.into(),
                         trailing,
+                    );
+                }
+                if is_full {
+                    return self.full_agent_card(
+                        row,
+                        agent,
+                        parent.as_deref(),
+                        *indent,
+                        age,
+                        *selected,
                     );
                 }
                 let place = match parent {
@@ -379,7 +448,13 @@ impl ActivityContent {
                 indent,
                 uptime,
                 selected,
-            } => self.app_runner_card(row, app, *indent, uptime, *selected),
+            } => {
+                if is_full {
+                    self.full_app_runner_card(row, app, *indent, uptime, *selected)
+                } else {
+                    self.app_runner_card(row, app, *indent, uptime, *selected)
+                }
+            }
             Row::Message {
                 message,
                 age,
@@ -532,9 +607,8 @@ impl ActivityContent {
             .into_any_element()
     }
 
-    /// Card-styled row wrapper for Needs You and App Runner entries: keeps the
-    /// exact fixed `row.height()` while drawing a framed `RADIUS` card instead
-    /// of a flat highlight track.
+    /// Card-styled row wrapper for Needs You and App Runner entries in `Mode::Menu`:
+    /// keeps the exact fixed `row.height_for(self.mode)` while drawing a framed `RADIUS` card.
     fn card_frame(
         &self,
         row: &Row,
@@ -577,7 +651,7 @@ impl ActivityContent {
             .flex()
             .items_center()
             .w_full()
-            .h(px(row.height()))
+            .h(px(row.height_for(self.mode)))
             .pl(px(12. + INDENT * indent as f32))
             .pr(px(12.))
             .py(px(3.))
@@ -603,6 +677,737 @@ impl ActivityContent {
         }
         outer
             .right_click_menu(move |_, _| action_menu(&menu_key, &actions, &menu_host))
+            .into_any_element()
+    }
+
+    /// Format relative age for `Mode::Full` actionable cards: `"Just now"` for `< 60s`.
+    fn card_age_label(age: &SharedString) -> SharedString {
+        let s = age.as_ref();
+        let sub_minute = s == "just now"
+            || s == "<5s"
+            || s.ends_with("s ago")
+            || (s.len() > 1
+                && s.ends_with('s')
+                && s[..s.len() - 1].chars().all(|c| c.is_ascii_digit()));
+        if sub_minute {
+            SharedString::from("Just now")
+        } else {
+            age.clone()
+        }
+    }
+
+    /// Ghost icon+text action placed on the left of a `Mode::Full` card footer.
+    fn card_ghost_button(&self, key: &RowKey, action: &RowAction) -> Stateful<Div> {
+        let p = &self.palette;
+        let (host, key, act) = (self.host.clone(), key.clone(), action.act);
+        let label = action.label.clone();
+        div()
+            .id(key.element_id(&format!("act-ghost-{act:?}")))
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .aria_keyshortcuts(action.key)
+            .tooltip(tooltip(with_key(action)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .h(px(24.))
+            .px(px(6.))
+            .mx(px(-6.))
+            .rounded(px(metrics::RADIUS_SMALL))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(p.text_secondary))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = host.update(cx, |view, cx| view.perform(&key, act, window, cx));
+            })
+            .child(icon(action.icon, 12., p.text_tertiary))
+            .child(div().whitespace_nowrap().child(label))
+    }
+
+    /// Outline button (`bg(p.content)` + `border(p.hairline)`) used for secondary
+    /// actions in `Mode::Full` cards.
+    fn card_outline_button(
+        &self,
+        key: &RowKey,
+        action: &RowAction,
+        label_override: Option<&'static str>,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let (host, key, act) = (self.host.clone(), key.clone(), action.act);
+        let label: SharedString = label_override
+            .map(SharedString::from)
+            .unwrap_or_else(|| action.label.clone());
+        div()
+            .id(key.element_id(&format!("act-outline-{act:?}")))
+            .role(Role::Button)
+            .aria_label(action.label.clone())
+            .aria_keyshortcuts(action.key)
+            .tooltip(tooltip(with_key(action)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .h(px(24.))
+            .px(px(9.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(p.content))
+            .border_1()
+            .border_color(hsla(p.hairline))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(p.text_secondary))
+            .cursor_pointer()
+            .hover(|s| {
+                s.border_color(hsla(p.hairline_strong))
+                    .text_color(hsla(p.text))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = host.update(cx, |view, cx| view.perform(&key, act, window, cx));
+            })
+            .child(div().whitespace_nowrap().child(label))
+    }
+
+    /// Raised/Primary action button for `Mode::Full` cards.
+    fn card_primary_button(
+        &self,
+        key: &RowKey,
+        action: &RowAction,
+        primary: bool,
+        leading_icon: Option<&'static str>,
+        label_override: Option<&'static str>,
+    ) -> Stateful<Div> {
+        let p = &self.palette;
+        let (host, key, act) = (self.host.clone(), key.clone(), action.act);
+        let label: SharedString = label_override
+            .map(SharedString::from)
+            .unwrap_or_else(|| action.label.clone());
+        let (fg, bg, hover_bg) = if primary {
+            (p.text_on_accent, p.accent, p.accent.opacity(0.88))
+        } else {
+            (p.text, p.raised, p.raised.opacity(0.88))
+        };
+        div()
+            .id(key.element_id(&format!("act-{act:?}")))
+            .role(Role::Button)
+            .aria_label(action.label.clone())
+            .aria_keyshortcuts(action.key)
+            .tooltip(tooltip(with_key(action)))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(5.))
+            .h(px(24.))
+            .px(px(10.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(bg))
+            .when(!primary, |d| {
+                d.border_1().border_color(hsla(p.hairline_strong))
+            })
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla(fg))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla(hover_bg)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = host.update(cx, |view, cx| view.perform(&key, act, window, cx));
+            })
+            .children(leading_icon.map(|name| icon(name, 12., fg)))
+            .child(div().whitespace_nowrap().child(label))
+    }
+
+    /// Structured Action Center card for `Row::Request`, `Row::Finish`, and
+    /// blocked/held `Row::Agent` in `Mode::Full`.
+    #[allow(clippy::too_many_arguments)]
+    fn full_action_card(
+        &self,
+        row: &Row,
+        selected: bool,
+        glyph: AnyElement,
+        headline: SharedString,
+        subtitle: SharedString,
+        age: Option<&SharedString>,
+        diff: Option<(usize, usize)>,
+        inset_summary: bool,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let Some(key) = row.key() else {
+            return div().into_any_element();
+        };
+        let actions = row.actions();
+        let kind_badge = row.kind_badge();
+        let summary = row.summary();
+        let (click, menu_host) = (self.host.clone(), self.host.clone());
+        let (click_key, menu_key) = (key.clone(), key.clone());
+        let menu_actions = actions.clone();
+        let hover_border = hsla(p.hairline_strong);
+        let card_border = if selected {
+            p.attention.opacity(0.50)
+        } else {
+            p.hairline
+        };
+
+        // Resolve footer actions without duplicating between left ghost and right cluster.
+        let find_act = |act: Act| actions.iter().find(|a| a.act == act);
+        let (left_ghost, right_secondary, right_primary): (
+            Option<&RowAction>,
+            Option<&RowAction>,
+            Option<&RowAction>,
+        ) = match row {
+            Row::Request { .. } => {
+                if let Some(approve) = find_act(Act::Approve) {
+                    (find_act(Act::Review), find_act(Act::Decline), Some(approve))
+                } else {
+                    (None, find_act(Act::Decline), find_act(Act::Review))
+                }
+            }
+            Row::Finish { .. } => {
+                if let Some(land) = find_act(Act::Land) {
+                    (find_act(Act::OpenFinish), None, Some(land))
+                } else {
+                    (None, None, find_act(Act::OpenFinish))
+                }
+            }
+            Row::Agent { agent, .. } => match agent.need() {
+                Some(AgentNeed::Blocked) => (
+                    find_act(Act::Message),
+                    find_act(Act::ReviewTurn),
+                    find_act(Act::Answer),
+                ),
+                Some(AgentNeed::HeldMessages) => (
+                    find_act(Act::Open),
+                    find_act(Act::ReviewTurn).or_else(|| find_act(Act::Message)),
+                    find_act(Act::InsertHeld),
+                ),
+                None => (None, None, actions.first()),
+            },
+            _ => (None, None, actions.first()),
+        };
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .w(px(16.))
+                            .child(glyph),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(p.text))
+                            .child(headline),
+                    )
+                    .when_some(kind_badge, |d, badge| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.raised))
+                                .border_1()
+                                .border_color(hsla(p.hairline))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text_secondary))
+                                .child(badge),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .when_some(age, |d, age| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .font_family(MONO)
+                                .font_features(tabular_nums())
+                                .text_size(px(11.5))
+                                .text_color(hsla(if selected {
+                                    p.attention
+                                } else {
+                                    p.text_tertiary
+                                }))
+                                .child(Self::card_age_label(age)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(24.))
+                    .min_w_0()
+                    .child(line(subtitle, 12., p.text_secondary).flex_1())
+                    .when_some(diff, |d, (added, removed)| {
+                        d.child(diff_stat(added, removed, p))
+                    }),
+            );
+
+        let body = summary.map(|text| {
+            let lines = summary_lines(&text);
+            let clamp = div()
+                .min_w_0()
+                .overflow_hidden()
+                .max_h(px(FULL_SUMMARY_LINE_HEIGHT * lines as f32))
+                .text_size(px(12.5))
+                .line_height(px(FULL_SUMMARY_LINE_HEIGHT))
+                .text_color(hsla(p.text_secondary))
+                .text_ellipsis()
+                .line_clamp(lines)
+                .child(text);
+            if inset_summary {
+                div()
+                    .ml(px(24.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(metrics::RADIUS))
+                    .bg(hsla(p.content))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
+                    .child(clamp)
+            } else {
+                div().pl(px(24.)).child(clamp)
+            }
+        });
+
+        let footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pt(px(8.))
+            .border_t_1()
+            .border_color(hsla(p.hairline.opacity(0.65)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .children(left_ghost.map(|act| self.card_ghost_button(&key, act))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(right_secondary.map(|act| self.card_outline_button(&key, act, None)))
+                    .children(right_primary.map(|act| {
+                        let check_icon =
+                            matches!(act.act, Act::Approve | Act::Land).then_some("check");
+                        self.card_primary_button(&key, act, selected, check_icon, None)
+                    })),
+            );
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(8.))
+            .w_full()
+            .h_full()
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(metrics::RADIUS_LARGE))
+            .bg(hsla(p.panel))
+            .border_1()
+            .border_color(hsla(card_border))
+            .when(!selected, |d| {
+                d.group_hover(ROW_GROUP, move |s| s.border_color(hover_border))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(header)
+                    .children(body),
+            )
+            .child(footer);
+
+        div()
+            .id(key.element_id("act-row"))
+            .group(ROW_GROUP)
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row.height_for(self.mode)))
+            .px(px(16.))
+            .py(px(4.))
+            .cursor_pointer()
+            .role(Role::ListItem)
+            .aria_label(row.spoken())
+            .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
+            .on_click(move |event, window, cx| {
+                let twice = event.click_count() > 1;
+                let _ = click.update(cx, |view, cx| view.click(&click_key, twice, window, cx));
+            })
+            .child(card)
+            .right_click_menu(move |_, _| action_menu(&menu_key, &menu_actions, &menu_host))
+            .into_any_element()
+    }
+
+    /// Horizontal card for non-needs-you `Row::Agent` items in `Mode::Full`.
+    fn full_agent_card(
+        &self,
+        row: &Row,
+        agent: &AgentEntry,
+        parent: Option<&str>,
+        indent: usize,
+        age: &SharedString,
+        selected: bool,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let Some(key) = row.key() else {
+            return div().into_any_element();
+        };
+        let actions = row.actions();
+        let (click, menu_host) = (self.host.clone(), self.host.clone());
+        let (click_key, menu_key) = (key.clone(), key.clone());
+        let menu_actions = actions.clone();
+        let hover_border = hsla(p.hairline_strong);
+        let card_bg = if selected { p.raised } else { p.panel };
+        let card_border = if selected {
+            p.accent.opacity(0.55)
+        } else {
+            p.hairline
+        };
+
+        let mut place = agent.place();
+        if !agent.workspace.branch.is_empty() && agent.workspace.branch != agent.workspace.name {
+            place = format!("{place} · {}", agent.workspace.branch);
+        }
+        if let Some(parent) = parent {
+            place = format!("{place} · from {parent}");
+        }
+
+        let raw_headline = agent.headline();
+        let (headline, subtitle) = if agent.state == AgentState::Idle && raw_headline == "Idle" {
+            (place, "Idle".to_string())
+        } else {
+            let trimmed = match agent.turn_ended {
+                Some("failed") => raw_headline
+                    .strip_prefix("Failed: ")
+                    .unwrap_or(&raw_headline)
+                    .to_string(),
+                Some("interrupted") => raw_headline
+                    .strip_prefix("Interrupted: ")
+                    .unwrap_or(&raw_headline)
+                    .to_string(),
+                _ => raw_headline,
+            };
+            (trimmed, place)
+        };
+
+        let ended_badge = match agent.turn_ended {
+            Some("failed") => Some(("Failed", p.danger)),
+            Some("interrupted") => Some(("Interrupted", p.warning)),
+            _ => None,
+        };
+
+        let age_color = if agent.state == AgentState::Working {
+            p.working
+        } else {
+            p.text_tertiary
+        };
+
+        let find_act = |act: Act| actions.iter().find(|a| a.act == act);
+        let mut action_buttons: Vec<AnyElement> = Vec::new();
+        if agent.state == AgentState::Done && agent.workspace.is_task {
+            if let Some(review) = find_act(Act::ReviewTurn) {
+                action_buttons.push(
+                    self.card_outline_button(&key, review, None)
+                        .into_any_element(),
+                );
+            }
+            if let Some(finish) = find_act(Act::FinishTask) {
+                action_buttons.push(
+                    self.card_primary_button(&key, finish, false, None, Some("Finish"))
+                        .into_any_element(),
+                );
+            }
+        } else if agent.state == AgentState::Done {
+            if let Some(review) = find_act(Act::ReviewTurn) {
+                if let Some(open) = find_act(Act::Open) {
+                    action_buttons.push(
+                        self.card_outline_button(&key, open, None)
+                            .into_any_element(),
+                    );
+                }
+                action_buttons.push(
+                    self.card_primary_button(&key, review, false, None, None)
+                        .into_any_element(),
+                );
+            } else if let Some(open) = find_act(Act::Open) {
+                action_buttons.push(
+                    self.card_primary_button(&key, open, false, None, None)
+                        .into_any_element(),
+                );
+            }
+        } else {
+            if let Some(review) = find_act(Act::ReviewTurn) {
+                action_buttons.push(
+                    self.card_outline_button(&key, review, None)
+                        .into_any_element(),
+                );
+            }
+            if let Some(open) = find_act(Act::Open) {
+                action_buttons.push(
+                    self.card_primary_button(&key, open, false, None, None)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let card = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .h_full()
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(card_bg))
+            .border_1()
+            .border_color(hsla(card_border))
+            .when(!selected, |d| {
+                d.group_hover(ROW_GROUP, move |s| s.border_color(hover_border))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(16.))
+                    .child(self.glyph(agent)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_shrink(1.)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text))
+                                    .child(headline),
+                            )
+                            .when_some(ended_badge, |d, (label, color)| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(metrics::RADIUS_SMALL))
+                                        .bg(hsla(color.opacity(0.14)))
+                                        .border_1()
+                                        .border_color(hsla(color.opacity(0.35)))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hsla(color))
+                                        .child(label),
+                                )
+                            })
+                            .when_some(agent.workspace.diff_stat, |d, (added, removed)| {
+                                d.child(diff_stat(added, removed, p))
+                            }),
+                    )
+                    .child(line(subtitle, 11.5, p.text_secondary)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(self.age(age, age_color))
+                    .when(!action_buttons.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(6.))
+                                .children(action_buttons),
+                        )
+                    }),
+            );
+
+        div()
+            .id(key.element_id("act-row"))
+            .group(ROW_GROUP)
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row.height_for(self.mode)))
+            .pl(px(16. + INDENT * indent as f32))
+            .pr(px(16.))
+            .py(px(3.))
+            .cursor_pointer()
+            .role(Role::ListItem)
+            .aria_label(row.spoken())
+            .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
+            .on_click(move |event, window, cx| {
+                let twice = event.click_count() > 1;
+                let _ = click.update(cx, |view, cx| view.click(&click_key, twice, window, cx));
+            })
+            .child(card)
+            .right_click_menu(move |_, _| action_menu(&menu_key, &menu_actions, &menu_host))
+            .into_any_element()
+    }
+
+    /// Horizontal card for live App Runner entries in `Mode::Full`, aligned with
+    /// `full_agent_card` and showing a visible `Open App` button.
+    fn full_app_runner_card(
+        &self,
+        row: &Row,
+        app: &AppRunnerEntry,
+        indent: usize,
+        uptime: &SharedString,
+        selected: bool,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let Some(key) = row.key() else {
+            return div().into_any_element();
+        };
+        let actions = row.actions();
+        let (click, menu_host) = (self.host.clone(), self.host.clone());
+        let (click_key, menu_key) = (key.clone(), key.clone());
+        let menu_actions = actions.clone();
+        let hover_border = hsla(p.hairline_strong);
+        let card_bg = if selected { p.raised } else { p.panel };
+        let card_border = if selected {
+            p.accent.opacity(0.55)
+        } else {
+            p.hairline
+        };
+        let open_btn = actions.first().map(|act| {
+            self.card_primary_button(&key, act, false, Some("external-link"), Some("Open App"))
+        });
+
+        let card = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .h_full()
+            .px(px(12.))
+            .py(px(9.))
+            .rounded(px(metrics::RADIUS))
+            .bg(hsla(card_bg))
+            .border_1()
+            .border_color(hsla(card_border))
+            .when(!selected, |d| {
+                d.group_hover(ROW_GROUP, move |s| s.border_color(hover_border))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .w(px(16.))
+                    .child(div().size(px(8.)).rounded_full().bg(hsla(p.success))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(line(app.title(), 12.5, p.text).font_weight(FontWeight::MEDIUM))
+                    .child(line(app.subtitle(), 11.5, p.text_secondary)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .font_features(tabular_nums())
+                            .text_size(px(11.5))
+                            .text_color(hsla(p.success))
+                            .child(format!("Running · {uptime}")),
+                    )
+                    .children(open_btn),
+            );
+
+        div()
+            .id(key.element_id("act-row"))
+            .group(ROW_GROUP)
+            .relative()
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(row.height_for(self.mode)))
+            .pl(px(16. + INDENT * indent as f32))
+            .pr(px(16.))
+            .py(px(3.))
+            .cursor_pointer()
+            .role(Role::ListItem)
+            .aria_label(row.spoken())
+            .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
+            .on_click(move |event, window, cx| {
+                let twice = event.click_count() > 1;
+                let _ = click.update(cx, |view, cx| view.click(&click_key, twice, window, cx));
+            })
+            .child(card)
+            .right_click_menu(move |_, _| action_menu(&menu_key, &menu_actions, &menu_host))
             .into_any_element()
     }
 
@@ -769,6 +1574,7 @@ impl ActivityContent {
         let (click, hover) = (self.host.clone(), self.host.clone());
         let (click_key, hover_key) = (key.clone(), key.clone());
         let is_menu = self.mode == Mode::Menu;
+        let inset = if is_menu { ROW_INSET } else { 16. };
         let menu_host = self.host.clone();
         let menu_key = key.clone();
         let row = div()
@@ -778,9 +1584,9 @@ impl ActivityContent {
             .flex()
             .items_center()
             .w_full()
-            .h(px(row.height()))
-            .pl(px(ROW_INSET + INDENT * indent as f32))
-            .pr(px(ROW_INSET))
+            .h(px(row.height_for(self.mode)))
+            .pl(px(inset + INDENT * indent as f32))
+            .pr(px(inset))
             .cursor_pointer()
             .role(Role::ListItem)
             .aria_label(row.spoken())
@@ -1014,15 +1820,7 @@ impl ActivityContent {
     ) -> AnyElement {
         let p = &self.palette;
         let is_needs = *key == SectionKey::NeedsYou;
-        let is_workspace = matches!(key, SectionKey::Repository(_));
-        let tint = if is_needs {
-            p.attention
-        } else if is_workspace {
-            p.text
-        } else {
-            p.text_secondary
-        };
-        let title_size = if is_workspace { 12. } else { 11.5 };
+        let is_messages = *key == SectionKey::Messages;
         let count_color = if is_needs {
             p.attention
         } else {
@@ -1049,7 +1847,81 @@ impl ActivityContent {
                 let _ = host.update(cx, |view, cx| view.clear_messages(window, cx));
             })
         });
-        let is_messages = *key == SectionKey::Messages;
+
+        if self.mode == Mode::Full {
+            let label = if is_needs {
+                "NEEDS YOUR ACTION".to_string()
+            } else {
+                title.to_uppercase()
+            };
+            let inside = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .pt(px(6.))
+                .when(is_messages, |d| {
+                    d.border_t_1().border_color(hsla(p.hairline))
+                })
+                .child(icon(
+                    if collapsed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    },
+                    10.,
+                    p.text_tertiary,
+                ))
+                .child(
+                    tracked(&label)
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(p.text_tertiary)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(metrics::RADIUS_SMALL))
+                        .bg(hsla(p.raised))
+                        .border_1()
+                        .border_color(hsla(p.hairline))
+                        .font_family(MONO)
+                        .font_features(tabular_nums())
+                        .text_size(px(11.))
+                        .text_color(hsla(count_color))
+                        .child(count.to_string()),
+                )
+                .when(is_needs, |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_right()
+                            .text_size(px(11.5))
+                            .text_color(hsla(p.text_tertiary))
+                            .child("Approve new tasks, finished work, or outgoing messages"),
+                    )
+                })
+                .when(!is_needs, |d| d.child(div().flex_1()))
+                .children(clear);
+            return self.frame(row, selected, 0, inside);
+        }
+
+        let is_workspace = matches!(key, SectionKey::Repository(_));
+        let tint = if is_needs {
+            p.attention
+        } else if is_workspace {
+            p.text
+        } else {
+            p.text_secondary
+        };
+        let title_size = if is_workspace { 12. } else { 11.5 };
         let inside = div()
             .flex()
             .items_center()
@@ -1118,7 +1990,7 @@ pub(crate) struct BarState {
     pub apps_running: usize,
     pub scope: RepoScope,
     pub workspace_filter: Option<u64>,
-    pub filter_workspaces: Vec<WorkspaceFilterOption>,
+    pub workspace_filter_name: Option<String>,
     pub repositories: usize,
     pub current_repo: Option<String>,
     pub hidden_messages: usize,
@@ -1140,8 +2012,6 @@ pub(crate) struct ActivityBar {
     pub(crate) state: BarState,
     pub(crate) palette: ChromePalette,
     pub(crate) host: WeakEntity<AgentActivityView>,
-    pub(crate) filter_scroll: ScrollHandle,
-    pub(crate) last_filter: Cell<Option<Option<u64>>>,
 }
 
 impl ActivityBar {
@@ -1170,62 +2040,6 @@ impl ActivityBar {
         )
     }
 
-    fn filter_pill(
-        &self,
-        id: SharedString,
-        label: String,
-        target: Option<u64>,
-        active: bool,
-    ) -> Stateful<Div> {
-        let p = &self.palette;
-        let host = self.host.clone();
-        let hover_bg = hsla(p.hover);
-        let hover_fg = hsla(p.text);
-        let tip = if target.is_none() {
-            "Show all workspaces".to_string()
-        } else {
-            format!("Filter workspace: {label}")
-        };
-        div()
-            .id(id)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(22.))
-            .max_w(px(140.))
-            .px(px(8.))
-            .rounded(px(metrics::RADIUS_SMALL))
-            .border_1()
-            .border_color(if active {
-                hsla(p.hairline)
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .when(active, |d| d.bg(hsla(p.raised)))
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(hsla(if active { p.text } else { p.text_secondary }))
-            .cursor_pointer()
-            .when(!active, |d| {
-                d.hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            })
-            .role(Role::Button)
-            .aria_label(format!("Filter workspace: {label}"))
-            .aria_toggled(active.into())
-            .tooltip(tooltip(tip))
-            .on_click(move |_, _, cx| {
-                let _ = host.update(cx, |view, cx| view.set_workspace_filter(target, cx));
-            })
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(label),
-            )
-    }
-
     fn header(&self) -> Div {
         let p = &self.palette;
         let s = &self.state;
@@ -1238,13 +2052,108 @@ impl ActivityBar {
             Placement::Pinned => None,
         };
         let summary = header_summary(&s.counts, s.apps_running);
-        let show_pills = !is_menu && !s.filter_workspaces.is_empty();
+        let auto_approve_btn = (!is_menu).then(|| {
+            let host = self.host.clone();
+            let hover_border = hsla(p.hairline_strong);
+            let hover_fg = hsla(p.text);
+            div()
+                .id("act-auto-approve-rules")
+                .role(Role::Button)
+                .aria_label("Auto-approve rules")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .px(px(8.))
+                .py(px(3.))
+                .rounded(px(metrics::RADIUS_SMALL))
+                .bg(hsla(p.raised))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(p.text_secondary))
+                .cursor_pointer()
+                .hover(move |style| style.border_color(hover_border).text_color(hover_fg))
+                .tooltip(tooltip("Open agent approval & auto-approve settings"))
+                .on_click(move |_, window, cx| {
+                    let _ = host.update(cx, |view, cx| view.open_auto_approve_rules(window, cx));
+                })
+                .child(icon("zap", 12., p.success))
+                .child(div().whitespace_nowrap().child("Auto-approve rules"))
+        });
+
+        let scope_pill = (!is_menu).then(|| {
+            if s.workspace_filter.is_some() {
+                let ws_name = s
+                    .workspace_filter_name
+                    .clone()
+                    .unwrap_or_else(|| "Workspace".into());
+                let host = self.host.clone();
+                let hover_border = hsla(p.hairline_strong);
+                div()
+                    .id("act-scope-pill")
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "Filtered to {ws_name}, click to show all workspaces"
+                    ))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(p.text))
+                    .cursor_pointer()
+                    .hover(move |style| style.border_color(hover_border))
+                    .tooltip(tooltip("Clear workspace filter (show all workspaces)"))
+                    .on_click(move |_, _, cx| {
+                        let _ = host.update(cx, |view, cx| view.set_workspace_filter(None, cx));
+                    })
+                    .child(icon("folder-git-2", 12., p.accent))
+                    .child(
+                        div()
+                            .max_w(px(140.))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(ws_name),
+                    )
+                    .child(icon("x", 10., p.text_tertiary))
+            } else {
+                div()
+                    .id("act-scope-pill")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(metrics::RADIUS_SMALL))
+                    .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(p.text_secondary))
+                    .child(icon("layers", 12., p.accent))
+                    .child(div().whitespace_nowrap().child("All Workspaces"))
+            }
+        });
+
         div()
             .flex()
             .items_center()
             .gap(px(8.))
             .size_full()
-            .pl(px(ROW_INSET))
+            .pl(px(if is_menu { ROW_INSET } else { 16. }))
             .pr(px(8.))
             .bg(hsla(p.panel.opacity(0.40)))
             .border_b_1()
@@ -1258,51 +2167,12 @@ impl ActivityBar {
                     .child(title)
             }))
             .children(summary.map(|text| {
-                line(
-                    text,
-                    12.,
-                    if needs { p.attention } else { p.text_secondary },
-                )
+                line(text, 12., if needs { p.attention } else { p.text_tertiary })
+                    .font_features(tabular_nums())
             }))
             .child(div().flex_1())
-            .when(show_pills, |d| {
-                if self.last_filter.get() != Some(s.workspace_filter) {
-                    self.last_filter.set(Some(s.workspace_filter));
-                    let active_ix = s
-                        .workspace_filter
-                        .and_then(|id| {
-                            s.filter_workspaces
-                                .iter()
-                                .position(|ws| ws.id == id)
-                                .map(|ix| ix + 1)
-                        })
-                        .unwrap_or(0);
-                    self.filter_scroll.scroll_to_item(active_ix);
-                }
-                let mut pills = div()
-                    .id("act-ws-filter-strip")
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.filter_scroll);
-                pills = pills.child(self.filter_pill(
-                    "act-ws-filter-all".into(),
-                    "All".into(),
-                    None,
-                    s.workspace_filter.is_none(),
-                ));
-                for ws in &s.filter_workspaces {
-                    pills = pills.child(self.filter_pill(
-                        format!("act-ws-filter-{}", ws.id).into(),
-                        ws.name.clone(),
-                        Some(ws.id),
-                        s.workspace_filter == Some(ws.id),
-                    ));
-                }
-                d.child(pills)
-            })
+            .children(auto_approve_btn)
+            .children(scope_pill)
             .when(s.repositories > 1 && is_menu, |d| {
                 let current = s.scope == RepoScope::Current;
                 let label = match (&s.current_repo, current) {
