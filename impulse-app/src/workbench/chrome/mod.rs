@@ -13,6 +13,7 @@ use impulse_kit::chrome::{metrics, Rgba as KitRgba};
 
 use crate::settings::store::SettingsStore;
 use crate::ui::context_menu::{MenuSpec, RightClickMenu as _};
+use crate::util::tabular_figures;
 use crate::workbench::tree_watch::file_tree::TreeRow;
 use crate::workbench::workspace::{Kind, Surface};
 use crate::workbench::{SidebarPanel, Workbench};
@@ -76,39 +77,12 @@ fn rail_tooltip(help: &str, slot: u8, command: &str, cx: &gpui_kit::App) -> Stri
 /// Height of a tab row listed inside a workspace card when `sidebar_tabs` is on.
 const WORKSPACE_TAB_ROW_HEIGHT: f32 = 24.;
 
-/// How wide `text` is, shaped as the chrome draws it (no ligatures).
-pub(crate) fn shaped_width(
-    text: &str,
-    family: &'static str,
-    weight: FontWeight,
-    size: f32,
-    window: &Window,
-) -> f32 {
-    let run = gpui_kit::TextRun {
-        len: text.len(),
-        font: gpui_kit::Font {
-            weight,
-            features: gpui_kit::FontFeatures::disable_ligatures(),
-            ..gpui_kit::font(family)
-        },
-        color: gpui_kit::black(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    f32::from(
-        window
-            .text_system()
-            .shape_line(text.to_string().into(), px(size), &[run], None)
-            .width,
-    )
-}
-
 /// `text` cut in the middle to fit `budget`, as CoreText's middle
 /// truncation does: the end keeps half the characters, or one more than the
 /// start ("fe…che"). GPUI's own `text_ellipsis_middle` cuts to the box flex
 /// gives it, so a truncated label draws narrower than the room it keeps;
 /// cut here first, the label is exactly as wide as it draws.
+#[cfg(test)]
 pub(crate) fn truncate_middle(
     text: &str,
     budget: f32,
@@ -733,8 +707,8 @@ pub(crate) fn status_item(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(4.))
-        .h(px(20.))
+        .gap(px(5.))
+        .h(px(24.))
         .px(px(6.))
         .rounded(px(metrics::RADIUS_SMALL))
         .whitespace_nowrap()
@@ -743,7 +717,7 @@ pub(crate) fn status_item(
         .tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
         })
-        .children(icon_name.map(|name| icon(name, 11.5, color)))
+        .children(icon_name.map(|name| icon(name, metrics::ICON_SMALL, color)))
 }
 
 /// A status item with an action: a button, tinted on hover (Swift
@@ -780,15 +754,189 @@ fn status_dropdown(
         .xsmall()
         .label(label)
         .tooltip(help.to_string())
-        .h(px(20.))
+        .h(px(24.))
         .px(px(6.))
         .rounded(px(metrics::RADIUS_SMALL))
-        .text_size(px(11.))
+        .text_size(px(12.))
         .text_color(hsla(p.text_secondary));
     if let Some(name) = icon_name {
         btn = btn.icon(gpui_kit::component::Icon::empty().path(format!("icons/{name}.svg")));
     }
     btn.dropdown(build)
+}
+
+/// A compact framed action button in the `32px` unified bottom bar.
+#[allow(clippy::too_many_arguments)]
+fn bottom_bar_button(
+    id: impl Into<gpui_kit::ElementId>,
+    icon_name: &str,
+    icon_color: KitRgba,
+    label: impl Into<gpui_kit::SharedString>,
+    hint: Option<String>,
+    help: impl Into<gpui_kit::SharedString>,
+    raised: bool,
+    enabled: bool,
+    p: &impulse_kit::chrome::ChromePalette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label: gpui_kit::SharedString = label.into();
+    let help: gpui_kit::SharedString = help.into();
+    let (bg, border, fg, hover_bg, hover_border, hover_fg) = if raised {
+        (
+            p.raised,
+            p.hairline_strong,
+            p.text,
+            p.raised.mix(p.text, 0.06),
+            p.hairline_strong,
+            p.text,
+        )
+    } else {
+        (
+            p.panel,
+            p.hairline,
+            p.text_secondary,
+            p.panel.mix(p.text, 0.05),
+            p.hairline_strong,
+            p.text,
+        )
+    };
+    div()
+        .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(24.))
+        .px(px(7.))
+        .rounded(px(metrics::RADIUS))
+        .bg(hsla(bg))
+        .border_1()
+        .border_color(hsla(border))
+        .text_size(px(12.))
+        .text_color(hsla(fg))
+        .whitespace_nowrap()
+        .tooltip(tooltip(help))
+        .when(!enabled, |d| d.opacity(0.45))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |s| {
+                s.bg(hsla(hover_bg))
+                    .border_color(hsla(hover_border))
+                    .text_color(hsla(hover_fg))
+            })
+        })
+        .child(icon(icon_name, metrics::ICON_SMALL, icon_color))
+        .child(label)
+        .children(hint.map(|hint| {
+            div()
+                .text_size(px(11.))
+                .text_color(hsla(p.text_secondary))
+                .child(hint)
+        }))
+}
+
+/// A compact framed dropdown button in the `32px` unified bottom bar, matching
+/// `bottom_bar_button`'s geometry and surface treatment.
+#[allow(clippy::too_many_arguments)]
+fn bottom_bar_dropdown(
+    id: impl Into<gpui_kit::ElementId>,
+    icon_name: &str,
+    icon_color: KitRgba,
+    label: impl Into<gpui_kit::SharedString>,
+    help: impl Into<gpui_kit::SharedString>,
+    raised: bool,
+    enabled: bool,
+    p: &impulse_kit::chrome::ChromePalette,
+    cx: &gpui_kit::App,
+    build: impl Fn(&mut Window, &mut gpui_kit::App) -> MenuSpec + 'static,
+) -> AnyElement {
+    use crate::ui::context_menu::DropdownMenuButton as _;
+    use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+    use gpui_kit::component::{Disableable as _, Sizable as _};
+    let (bg, border, fg, hover_bg) = if raised {
+        (
+            p.raised,
+            p.hairline_strong,
+            p.text,
+            p.raised.mix(p.text, 0.06),
+        )
+    } else {
+        (
+            p.panel,
+            p.hairline,
+            p.text_secondary,
+            p.panel.mix(p.text, 0.05),
+        )
+    };
+    let variant = ButtonCustomVariant::new(cx)
+        .color(hsla(bg))
+        .foreground(hsla(fg))
+        .hover(hsla(hover_bg))
+        .active(hsla(p.pressed));
+    let btn = Button::new(id)
+        .custom(variant)
+        .compact()
+        .xsmall()
+        .label(label.into())
+        .tooltip(help.into())
+        .h(px(24.))
+        .px(px(7.))
+        .rounded(px(metrics::RADIUS))
+        .border_1()
+        .border_color(hsla(border))
+        .text_size(px(12.))
+        .icon(
+            gpui_kit::component::Icon::empty()
+                .path(format!("icons/{icon_name}.svg"))
+                .size(px(metrics::ICON_SMALL))
+                .text_color(hsla(icon_color)),
+        );
+    if enabled {
+        btn.dropdown(build)
+    } else {
+        btn.disabled(true).opacity(0.45).into_any_element()
+    }
+}
+
+/// Cached installed coding agents (`(display_name, command)`), populated off
+/// the main thread so `status_bar()` never blocks rendering.
+static INSTALLED_AGENTS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+static INSTALLED_AGENTS_LOADING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn detect_installed_agents() -> Vec<(String, String)> {
+    impulse_kit::agents::known_agents::built_in()
+        .iter()
+        .filter_map(|kind| {
+            let cmd = kind.names.first()?;
+            impulse_kit::shell::login::which(cmd)?;
+            Some((kind.display_name.clone(), cmd.clone()))
+        })
+        .collect()
+}
+
+fn ensure_installed_agents_scan(cx: &gpui_kit::App) {
+    if INSTALLED_AGENTS.get().is_some() {
+        return;
+    }
+    if INSTALLED_AGENTS_LOADING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+    {
+        cx.background_spawn(async {
+            let _ = INSTALLED_AGENTS.set(detect_installed_agents());
+        })
+        .detach();
+    }
+}
+
+fn installed_agents_cached() -> &'static [(String, String)] {
+    INSTALLED_AGENTS.get_or_init(detect_installed_agents)
 }
 
 /// A status item's label that gives way, with an ellipsis, when the bar
@@ -1185,6 +1333,8 @@ impl Workbench {
                 let dragging_self = dragging_id == Some(tab.id);
                 let drag_wb = workbench_weak.clone();
                 let title = surface_tab_title(surface, cx);
+                let working_elapsed = Self::tab_working_elapsed(tab, cx)
+                    .map(crate::tasks::sidebar::format_elapsed_compact);
                 let disambig = disambiguations.get(index).cloned().flatten();
                 let full_label = match &disambig {
                     Some(dir) => format!("{dir}{title}"),
@@ -1215,6 +1365,15 @@ impl Workbench {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(", ");
+                let icon_color = if active {
+                    if surface.terminal().is_some() {
+                        p.accent
+                    } else {
+                        p.text
+                    }
+                } else {
+                    p.text_tertiary
+                };
                 let mut t = div()
                     .id(("tab", tab.id))
                     .flex_none()
@@ -1228,8 +1387,8 @@ impl Workbench {
                     .items_center()
                     .gap(px(6.))
                     .h(px(metrics::TAB_HEIGHT))
-                    .pl(px(if compact { 8. } else { 9. }))
-                    .pr(px(if compact { 8. } else { 5. }))
+                    .pl(px(if compact { 8. } else { 10. }))
+                    .pr(px(if compact { 8. } else { 6. }))
                     .rounded(px(metrics::RADIUS))
                     .text_color(hsla(color))
                     .when(dragging_self, |d| d.opacity(0.35))
@@ -1277,13 +1436,7 @@ impl Workbench {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(help.clone()).build(window, cx)
                     })
-                    .child(self.tab_icon(
-                        tab,
-                        surface.icon(),
-                        metrics::ICON,
-                        if active { p.text } else { p.text_tertiary },
-                        cx,
-                    ));
+                    .child(self.tab_icon(tab, surface.icon(), metrics::ICON, icon_color, cx));
                 if compact {
                     if attention || dirty {
                         let dot_color = if attention {
@@ -1301,10 +1454,10 @@ impl Workbench {
                                 .flex()
                                 .min_w_0()
                                 .items_center()
-                                .max_w(px(195.))
+                                .max_w(px(260.))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
-                                .text_size(px(12.))
+                                .text_size(px(13.))
                                 .when(active, |d| d.font_weight(gpui_kit::FontWeight::MEDIUM))
                                 .when(tab.preview, |d| d.italic())
                                 .when_some(disambig, |d, dir| {
@@ -1328,7 +1481,16 @@ impl Workbench {
                                         .whitespace_nowrap()
                                         .text_ellipsis_middle()
                                         .child(title.clone()),
-                                ),
+                                )
+                                .when_some(working_elapsed, |d, elapsed| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .ml(px(4.))
+                                            .font_features(tabular_figures())
+                                            .child(format!("({elapsed})")),
+                                    )
+                                }),
                         )
                         .when(panes > 1, |d| {
                             d.child(
@@ -1373,8 +1535,8 @@ impl Workbench {
                         div()
                             .absolute()
                             .bottom_0()
-                            .left(px(8.))
-                            .right(px(8.))
+                            .left(px(6.))
+                            .right(px(6.))
                             .h(px(2.))
                             .rounded_full()
                             .bg(hsla(p.accent)),
@@ -1386,10 +1548,17 @@ impl Workbench {
             tabs
         });
         let sidebar_visible = self.sidebar_shown;
-        // Over the sidebar the leading part fills its width, so tabs start
-        // where the content column starts; without it, it hugs its content.
-        let leading_width = sidebar_visible.then(|| self.sidebar_width(cx).max(220.));
-        let repo = crate::git::repository_state::RepositoryStore::summary(&workspace.root, cx);
+        let repo = (workspace.kind != Kind::Scratch)
+            .then(|| crate::git::repository_state::RepositoryStore::summary(&workspace.root, cx))
+            .flatten();
+        let ws_icon = match (
+            workspace.kind,
+            repo.is_some() || !workspace.branch.is_empty(),
+        ) {
+            (Kind::Scratch, _) => "square-terminal",
+            (Kind::Folder, true) => "folder-git-2",
+            (Kind::Folder, false) => "folder",
+        };
         let menu_button = crate::workbench::menus::menu_button(cx);
         let sync = self.branch_sync_text(cx);
         let titlebar_port = workspace.ports.first().map(|first| {
@@ -1412,12 +1581,7 @@ impl Workbench {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let pill_width = 6.
-                + 5.
-                + 14.
-                + shaped_width(&label, "JetBrains Mono", FontWeight::NORMAL, 10.5, window).ceil()
-                + 6.;
-            let pill = div()
+            div()
                 .id(("titlebar-port", port as usize))
                 .block_mouse_except_scroll()
                 .role(gpui_kit::Role::Button)
@@ -1426,13 +1590,13 @@ impl Workbench {
                 .flex_none()
                 .items_center()
                 .gap(px(5.))
-                .h(px(20.))
+                .h(px(24.))
                 .px(px(7.))
                 .rounded_full()
                 .bg(hsla(p.panel))
                 .border_1()
                 .border_color(hsla(p.hairline))
-                .hover(|s| s.bg(hsla(p.hover)))
+                .hover(|s| s.border_color(hsla(p.hairline_strong)))
                 .cursor_pointer()
                 .tooltip(tooltip(help))
                 .on_click(move |_, _, cx| cx.open_url(&format!("http://localhost:{port}")))
@@ -1440,62 +1604,15 @@ impl Workbench {
                 .child(
                     div()
                         .font_family("JetBrains Mono")
-                        .text_size(px(10.5))
+                        .font_features(tabular_figures())
+                        .text_size(px(11.))
                         .text_color(hsla(p.text_secondary))
                         .child(label),
-                );
-            (pill, pill_width)
-        });
-        let port_budget = titlebar_port.as_ref().map_or(0., |(_, w)| *w);
-        // Over the sidebar the branch gets what's left of its width and is
-        // cut to fit here, so the ahead/behind count follows the drawn text
-        // ("fe…che ↑2") instead of the room GPUI's ellipsis keeps. Without
-        // the sidebar (or with Linux's menu button, of no known width) the
-        // part hugs its content and the ellipsis below stays the backstop.
-        let branch_label: gpui_kit::SharedString = match leading_width {
-            Some(width) if menu_button.is_none() && !workspace.branch.is_empty() => {
-                let name = shaped_width(
-                    &workspace.name(),
-                    crate::workbench::UI_FONT,
-                    FontWeight::SEMIBOLD,
-                    12.,
-                    window,
                 )
-                .ceil()
-                .min(160.);
-                let sync = sync.as_deref().map_or(0., |s| {
-                    4. + shaped_width(s, "JetBrains Mono", FontWeight::NORMAL, 10.5, window).ceil()
-                });
-                // The inset and its 6, the toggle and its 6, the name + pill
-                // padding and its 5, the branch icon + pill padding and its 4,
-                // the port pill, and the fill's 8.
-                let budget = width
-                    - (leading + 6.)
-                    - 30.
-                    - (name + 10.).min(160.)
-                    - 5.
-                    - 25.
-                    - sync
-                    - port_budget
-                    - 8.;
-                truncate_middle(&workspace.branch, budget.max(0.), |text| {
-                    // Whole points, as the text's box rounds up.
-                    shaped_width(
-                        text,
-                        crate::workbench::UI_FONT,
-                        FontWeight::NORMAL,
-                        11.5,
-                        window,
-                    )
-                    .ceil()
-                })
-            }
-            _ => workspace.branch.clone().into(),
-        };
+        });
         let branch_part = (!workspace.branch.is_empty()).then(|| {
             div()
                 .id("titlebar-branch")
-                .block_mouse_except_scroll()
                 .role(gpui_kit::Role::Button)
                 .aria_label(format!("Switch branch: {}", workspace.branch))
                 .cursor_pointer()
@@ -1506,81 +1623,67 @@ impl Workbench {
                 .items_center()
                 .gap(px(4.))
                 .h(px(22.))
-                .px(px(5.))
+                .px(px(3.))
                 .rounded(px(metrics::RADIUS_SMALL))
                 .hover(|s| s.bg(hsla(p.hover)))
                 .tooltip(tooltip(with_shortcut("Switch branch", "switch_branch", cx)))
                 .on_click(
                     cx.listener(|w, _, window, cx| w.run_command("switch_branch", window, cx)),
                 )
-                .child(icon("git-branch", 11., p.text_tertiary))
                 .child(
                     div()
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_ellipsis_middle()
-                        .text_size(px(11.5))
+                        .text_ellipsis()
+                        .font_family("JetBrains Mono")
+                        .text_size(px(12.))
                         .text_color(hsla(p.text_secondary))
-                        .child(branch_label),
+                        .child(workspace.branch.clone()),
                 )
                 .children(sync.map(|sync| {
                     div()
                         .flex_none()
                         .font_family("JetBrains Mono")
-                        .text_size(px(10.5))
+                        .font_features(tabular_figures())
+                        .text_size(px(11.))
                         .text_color(hsla(p.text_tertiary))
                         .child(sync)
                 }))
         });
-        let leading_part =
+        let breadcrumb_pill =
             div()
+                .id("titlebar-breadcrumb")
+                .block_mouse_except_scroll()
                 .flex()
-                .flex_none()
                 .items_center()
-                .h_full()
-                .overflow_hidden()
-                .when_some(leading_width, |d, width| d.w(px(width)))
-                // The inset and the 6 after it.
-                .child(space(leading + 6.))
-                .when_some(menu_button, |d, button| {
-                    d.child(div().flex_none().block_mouse_except_scroll().child(button))
-                        .child(space(6.))
-                })
-                .child(
-                    icon_button(
-                        "toggle-sidebar",
-                        "panel-left",
-                        with_shortcut("Toggle Sidebar", "toggle_sidebar", cx),
-                        24.,
-                        metrics::ICON,
-                        sidebar_visible,
-                        p,
-                    )
-                    .block_mouse_except_scroll()
-                    .on_click(
-                        cx.listener(|w, _, window, cx| w.run_command("toggle_sidebar", window, cx)),
-                    ),
-                )
-                .child(space(6.))
+                .gap(px(2.))
+                .h(px(28.))
+                .px(px(6.))
+                .max_w(px(260.))
+                .min_w_0()
+                .rounded(px(metrics::RADIUS))
+                .bg(hsla(p.panel))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(|s| s.border_color(hsla(p.hairline_strong)))
                 .child(
                     div()
                         .id("titlebar-workspace")
-                        .block_mouse_except_scroll()
                         .role(gpui_kit::Role::Button)
                         .aria_label(format!("Switch workspace: {}", workspace.name()))
                         .cursor_pointer()
                         .flex()
                         .items_center()
+                        .gap(px(5.))
                         .flex_shrink(1.)
                         .min_w(px(40.))
-                        .max_w(px(160.))
                         .h(px(22.))
-                        .px(px(5.))
+                        .px(px(2.))
                         .rounded(px(metrics::RADIUS_SMALL))
                         .hover(|s| s.bg(hsla(p.hover)))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla(p.text))
                         .tooltip(tooltip(with_shortcut(
                             "Switch workspace",
@@ -1590,6 +1693,7 @@ impl Workbench {
                         .on_click(cx.listener(|w, _, window, cx| {
                             w.run_command("switch_workspace", window, cx)
                         }))
+                        .child(icon(ws_icon, metrics::ICON, p.accent))
                         .child(
                             div()
                                 .min_w_0()
@@ -1600,12 +1704,44 @@ impl Workbench {
                         ),
                 )
                 .when_some(branch_part, |d, branch| {
-                    // Swift's breadcrumb puts 5 between the name and the branch.
-                    d.child(space(5.)).child(branch)
-                })
-                .when_some(titlebar_port, |d, (pill, _)| d.child(space(6.)).child(pill))
-                // What's left of the sidebar's width, at least its 8 of padding.
-                .child(div().flex_1().min_w(px(8.)).h_full());
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_tertiary))
+                            .child("/"),
+                    )
+                    .child(branch)
+                });
+        let leading_part = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_full()
+            .child(space(leading + 6.))
+            .when_some(menu_button, |d, button| {
+                d.child(div().flex_none().block_mouse_except_scroll().child(button))
+                    .child(space(6.))
+            })
+            .child(
+                icon_button(
+                    "toggle-sidebar",
+                    "panel-left",
+                    with_shortcut("Toggle Sidebar", "toggle_sidebar", cx),
+                    28.,
+                    metrics::ICON,
+                    sidebar_visible,
+                    p,
+                )
+                .rounded(px(metrics::RADIUS))
+                .block_mouse_except_scroll()
+                .on_click(
+                    cx.listener(|w, _, window, cx| w.run_command("toggle_sidebar", window, cx)),
+                ),
+            )
+            .child(space(8.))
+            .child(breadcrumb_pill)
+            .when_some(titlebar_port, |d, pill| d.child(space(6.)).child(pill));
         let diff_pill = repo.filter(|r| r.changed > 0).map(|r| {
             let help = with_shortcut(
                 &format!(
@@ -1623,12 +1759,17 @@ impl Workbench {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .h(px(24.))
+                .gap(px(5.))
+                .h(px(28.))
                 .px(px(8.))
                 .rounded(px(metrics::RADIUS))
-                .bg(hsla(p.raised))
-                .hover(|s| s.bg(hsla(p.pressed)))
+                .bg(hsla(p.panel))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .hover(|s| s.border_color(hsla(p.hairline_strong)))
+                .font_family("JetBrains Mono")
+                .font_features(tabular_figures())
+                .text_size(px(12.))
                 .role(gpui_kit::Role::Button)
                 .aria_label(format!(
                     "Review changes: {} files, {} added, {} removed lines",
@@ -1638,21 +1779,32 @@ impl Workbench {
                 .on_click(
                     cx.listener(|w, _, window, cx| w.run_command("review_changes", window, cx)),
                 )
-                .child(icon("file-diff", 12., p.text_secondary))
+                .child(icon("file-diff", metrics::ICON, p.text_secondary))
                 .child(
                     div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(11.))
                         .text_color(hsla(p.text_secondary))
                         .child(r.changed.to_string()),
                 )
-                .child(diff_stat(r.added, r.removed, p))
+                .when(r.added > 0 || r.removed == 0, |d| {
+                    d.child(
+                        div()
+                            .text_color(hsla(p.success))
+                            .child(format!("+{}", r.added)),
+                    )
+                })
+                .when(r.removed > 0, |d| {
+                    d.child(
+                        div()
+                            .text_color(hsla(p.danger))
+                            .child(format!("-{}", r.removed)),
+                    )
+                })
                 .into_any_element()
         });
         // In a narrow window the field is its icon alone, so the window's own
         // buttons after it aren't pushed out.
         let roomy = f32::from(crate::workbench::window_frame::visible(window).size.width)
-            >= leading_width.unwrap_or(260.) + TITLEBAR_FULL_WIDTH;
+            >= 260. + TITLEBAR_FULL_WIDTH;
         let palette_button = div()
             .id("search-field")
             .block_mouse_except_scroll()
@@ -1660,15 +1812,21 @@ impl Workbench {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(24.))
-            .pl(px(if roomy { 8. } else { 6. }))
-            .pr(px(if roomy { 4. } else { 6. }))
+            .justify_center()
+            .gap(px(8.))
+            .h(px(28.))
+            .when(roomy, |d| d.px(px(8.)))
+            .when(!roomy, |d| d.w(px(28.)))
             .rounded(px(metrics::RADIUS))
-            .bg(hsla(p.raised))
-            .hover(|s| s.bg(hsla(p.pressed)))
-            .text_size(px(11.5))
-            .text_color(hsla(p.text_tertiary))
+            .bg(hsla(p.panel))
+            .border_1()
+            .border_color(hsla(p.hairline))
+            .hover(|s| {
+                s.border_color(hsla(p.hairline_strong))
+                    .text_color(hsla(p.text))
+            })
+            .text_size(px(12.))
+            .text_color(hsla(p.text_secondary))
             .role(gpui_kit::Role::Button)
             .aria_label("Command Palette")
             .tooltip(tooltip(with_shortcut(
@@ -1677,36 +1835,42 @@ impl Workbench {
                 cx,
             )))
             .on_click(cx.listener(|w, _, window, cx| w.run_command("command_palette", window, cx)))
-            .child(icon("search", 12., p.text_tertiary))
+            .child(icon("search", metrics::ICON, p.text_tertiary))
             .when(roomy, |d| {
-                d.child("Search or run a command").child(
-                    // The Swift `KeyHint` (3 here: GPUI adds the border to
-                    // the width, SwiftUI doesn't).
-                    div()
-                        .h(px(16.))
-                        .px(px(3.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(3.))
-                        .border_1()
-                        .border_color(hsla(p.hairline_strong))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(shortcut),
-                )
+                d.child(div().whitespace_nowrap().child("Search or run a command"))
+                    .child(
+                        div()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(metrics::RADIUS_SMALL))
+                            .bg(hsla(p.raised))
+                            .border_1()
+                            .border_color(hsla(p.hairline))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla(p.text_secondary))
+                            .child(shortcut),
+                    )
             })
             .into_any_element();
-        // The window-level actions 4 apart; gaps fall through to the drag layer.
+        // The window-level actions 6 apart; gaps fall through to the drag layer.
         let mut trailing = div().flex().flex_none().items_center().h_full();
-        let agents = div()
-            .flex_none()
-            .block_mouse_except_scroll()
-            .child(self.agents_button(cx))
-            .into_any_element();
-        let actions = [agents, palette_button].into_iter().chain(diff_pill);
+        let agents = self.agents_button(cx).map(|btn| {
+            div()
+                .flex_none()
+                .block_mouse_except_scroll()
+                .child(btn)
+                .into_any_element()
+        });
+        let actions = agents
+            .into_iter()
+            .chain(std::iter::once(palette_button))
+            .chain(diff_pill);
         for (n, action) in actions.enumerate() {
             if n > 0 {
-                trailing = trailing.child(space(4.));
+                trailing = trailing.child(space(6.));
             }
             trailing = trailing.child(action);
         }
@@ -1758,7 +1922,7 @@ impl Workbench {
             .absolute()
             .inset_0()
         };
-        let tab_list_button = {
+        let tab_list_button = (tab_count > 1).then(|| {
             use crate::ui::context_menu::DropdownMenuButton as _;
             use gpui_kit::component::button::{Button, ButtonVariants as _};
             use gpui_kit::component::Sizable as _;
@@ -1768,7 +1932,8 @@ impl Workbench {
                     .ghost()
                     .compact()
                     .xsmall()
-                    .size(px(24.))
+                    .size(px(28.))
+                    .rounded(px(metrics::RADIUS))
                     .tooltip("Show All Tabs")
                     .icon(gpui_kit::component::Icon::empty().path("icons/chevron-down.svg"))
                     .dropdown(move |_, cx| {
@@ -1828,7 +1993,7 @@ impl Workbench {
                         })
                     }),
             )
-        };
+        });
         div()
             .relative()
             .flex()
@@ -1840,49 +2005,78 @@ impl Workbench {
             // Full-bleed drag layer behind every control in the titlebar.
             .child(crate::workbench::window_frame::drag_region(window))
             .child(leading_part)
+            // Center the tab strip between the left and right clusters when space permits.
+            .when(tabs.is_some(), |d| {
+                d.child(div().flex_1().min_w(px(8.)).h_full())
+            })
             // With `sidebar_tabs`, the sidebar lists the tabs while it's open.
             .when_some(tabs, |d, tabs| {
                 let pane_drop_bg = hsla(p.accent.opacity(0.18));
                 let pane_drop_border = hsla(p.accent.opacity(0.65));
                 d.child(
                     div()
-                        .id("titlebar-tab-strip-drop")
-                        .relative()
                         .flex()
                         .items_center()
+                        .flex_shrink(1.)
                         .min_w_0()
-                        .h(px(metrics::TAB_HEIGHT))
-                        .rounded(px(metrics::RADIUS))
-                        .drag_over::<crate::workbench::panes::DraggedPane>(move |style, _, _, _| {
-                            style
-                                .bg(pane_drop_bg)
-                                .border_1()
-                                .border_color(pane_drop_border)
-                        })
-                        .on_drop(cx.listener(
-                            |w, dragged: &crate::workbench::panes::DraggedPane, window, cx| {
-                                w.extract_pane_to_tab(dragged.tab_id, dragged.pane_id, window, cx);
-                            },
-                        ))
-                        .child(tabs)
-                        .child(tab_strip_fade),
+                        .child(
+                            div()
+                                .id("titlebar-tab-strip-drop")
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .min_w_0()
+                                .h(px(metrics::TAB_HEIGHT))
+                                .rounded(px(metrics::RADIUS))
+                                .drag_over::<crate::workbench::panes::DraggedPane>(
+                                    move |style, _, _, _| {
+                                        style
+                                            .bg(pane_drop_bg)
+                                            .border_1()
+                                            .border_color(pane_drop_border)
+                                    },
+                                )
+                                .on_drop(cx.listener(
+                                    |w,
+                                     dragged: &crate::workbench::panes::DraggedPane,
+                                     window,
+                                     cx| {
+                                        w.extract_pane_to_tab(
+                                            dragged.tab_id,
+                                            dragged.pane_id,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child(tabs)
+                                .child(tab_strip_fade),
+                        )
+                        .child(space(4.))
+                        .child(
+                            icon_button(
+                                "new-tab",
+                                "plus",
+                                with_shortcut("New Tab", "new_tab", cx),
+                                28.,
+                                metrics::ICON,
+                                false,
+                                p,
+                            )
+                            .rounded(px(metrics::RADIUS))
+                            .block_mouse_except_scroll()
+                            .on_click(
+                                cx.listener(|w, _, window, cx| {
+                                    w.run_command("new_tab", window, cx)
+                                }),
+                            ),
+                        )
+                        .children(tab_list_button)
+                        // After the strip, so it's been laid out by then.
+                        .child(self.active_tab_keeper(cx)),
                 )
-                .child(space(2.))
-                .child(
-                    chrome_icon_button(
-                        "new-tab",
-                        "plus",
-                        with_shortcut("New Tab", "new_tab", cx),
-                        p,
-                    )
-                    .block_mouse_except_scroll()
-                    .on_click(cx.listener(|w, _, window, cx| w.run_command("new_tab", window, cx))),
-                )
-                .child(tab_list_button)
-                // After the strip, so it's been laid out by then.
-                .child(self.active_tab_keeper(cx))
             })
-            // At least the trailing actions' 8 of padding (Swift's); also accepts
+            // Balances the left spacer to center the tab strip; also accepts
             // pane drops to extract a split pane into a new tab and tab drops to
             // move a tab to the end of the strip.
             .child(
@@ -2443,40 +2637,77 @@ impl Workbench {
         }
     }
 
-    /// Shortest next elapsed-label tick delay across all working agents in the
-    /// window (`None` when no agent is working): 1s while any agent is under
-    /// 60s, otherwise sleeps until the next whole-minute boundary.
-    fn next_working_elapsed_delay(&self, cx: &gpui_kit::App) -> Option<std::time::Duration> {
-        let mut min_delay: Option<u64> = None;
-        for ws in &self.workspaces {
-            for surface in ws.all_surfaces() {
-                let Some(terminal) = surface.terminal() else {
-                    continue;
-                };
-                let t = terminal.read(cx);
-                if t.agent.agent.is_none()
-                    || t.agent.machine.state()
-                        != impulse_kit::agents::state_machine::AgentState::Working
-                {
-                    continue;
-                }
-                let secs = t.agent.machine.since().elapsed().as_secs();
-                let wait = if secs < 60 {
-                    1
-                } else {
-                    (60 - (secs % 60)).max(1)
-                };
-                min_delay = Some(min_delay.map_or(wait, |m| m.min(wait)));
-                if wait == 1 {
-                    return Some(std::time::Duration::from_secs(1));
+    /// Next tick delay for an elapsed duration: 1s while under 60s, otherwise
+    /// wait until the next whole-minute boundary.
+    fn elapsed_step_delay(secs: u64) -> std::time::Duration {
+        let wait = if secs < 60 {
+            1
+        } else {
+            (60 - (secs % 60)).max(1)
+        };
+        std::time::Duration::from_secs(wait)
+    }
+
+    /// Per-part next elapsed-label tick delays `(workspaces, titlebar, status_bar)`
+    /// across visible chrome parts that render live durations.
+    fn next_elapsed_part_delays(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> (
+        Option<std::time::Duration>,
+        Option<std::time::Duration>,
+        Option<std::time::Duration>,
+    ) {
+        use impulse_kit::agents::state_machine::AgentState;
+        let min_delay = |acc: Option<std::time::Duration>, d: std::time::Duration| {
+            Some(acc.map_or(d, |a| a.min(d)))
+        };
+
+        let mut workspaces_delay = None;
+        if self.sidebar_shown && self.panel == SidebarPanel::Workspaces {
+            for ws in &self.workspaces {
+                for surface in ws.all_surfaces() {
+                    let Some(terminal) = surface.terminal() else {
+                        continue;
+                    };
+                    let t = terminal.read(cx);
+                    if t.agent.agent.is_some() && t.agent.machine.state() == AgentState::Working {
+                        let d =
+                            Self::elapsed_step_delay(t.agent.machine.since().elapsed().as_secs());
+                        workspaces_delay = min_delay(workspaces_delay, d);
+                    }
                 }
             }
         }
-        min_delay.map(std::time::Duration::from_secs)
+
+        let mut titlebar_delay = None;
+        if !self.tabs_in_sidebar(cx) {
+            for tab in &self.workspace().tabs {
+                if let Some(secs) = Self::tab_working_elapsed(tab, cx) {
+                    let d = Self::elapsed_step_delay(secs);
+                    titlebar_delay = min_delay(titlebar_delay, d);
+                }
+            }
+        }
+
+        let status_bar_delay =
+            self.focused_surface()
+                .and_then(Surface::terminal)
+                .and_then(|terminal| {
+                    let t = terminal.read(cx);
+                    t.agent.agent.as_ref()?;
+                    let state = t.agent.machine.state();
+                    matches!(state, AgentState::Working | AgentState::Done).then(|| {
+                        Self::elapsed_step_delay(t.agent.machine.since().elapsed().as_secs())
+                    })
+                });
+
+        (workspaces_delay, titlebar_delay, status_bar_delay)
     }
 
-    /// Keep live elapsed durations ticking on Working agent rows in the
-    /// Workspaces drawer while it is visible and the window is active.
+    /// Keep live elapsed durations ticking across `Part::Workspaces`,
+    /// `Part::Titlebar` (working agent tabs), and `Part::StatusBar` (focused
+    /// Working/Done agent) while visible and window-active.
     pub(crate) fn sync_workspaces_elapsed_tick(
         &mut self,
         window: &mut Window,
@@ -2485,37 +2716,96 @@ impl Workbench {
         #[cfg(debug_assertions)]
         if crate::debug_snapshot::checks_kept() {
             self.workspaces_elapsed_tick = None;
+            self.elapsed_tick_deadline = None;
             return;
         }
-        let initial_delay = (self.sidebar_shown
-            && self.panel == SidebarPanel::Workspaces
-            && window.is_window_active())
-        .then(|| self.next_working_elapsed_delay(cx))
-        .flatten();
-        let Some(mut delay) = initial_delay else {
+        if !window.is_window_active() {
             self.workspaces_elapsed_tick = None;
+            self.elapsed_tick_deadline = None;
+            return;
+        }
+        let delays = self.next_elapsed_part_delays(cx);
+        let earliest = [delays.0, delays.1, delays.2].into_iter().flatten().min();
+        let Some(mut delay) = earliest else {
+            self.workspaces_elapsed_tick = None;
+            self.elapsed_tick_deadline = None;
             return;
         };
-        if self.workspaces_elapsed_tick.is_some() {
+        let now = std::time::Instant::now();
+        let target = now + delay;
+        if self.workspaces_elapsed_tick.is_some()
+            && self
+                .elapsed_tick_deadline
+                .is_some_and(|existing| existing <= target)
+        {
             return;
         }
+        let mut due = (
+            delays.0.map(|d| now + d),
+            delays.1.map(|d| now + d),
+            delays.2.map(|d| now + d),
+        );
+        self.elapsed_tick_deadline = Some(target);
         self.workspaces_elapsed_tick = Some(cx.spawn_in(window, async move |workbench, cx| loop {
             cx.background_executor().timer(delay).await;
             let next = workbench.update_in(cx, |w, window, cx| {
-                let next_delay = (w.sidebar_shown
-                    && w.panel == SidebarPanel::Workspaces
-                    && window.is_window_active())
-                .then(|| w.next_working_elapsed_delay(cx))
-                .flatten();
-                if next_delay.is_some() {
-                    w.refresh_part(Part::Workspaces, cx);
-                } else {
+                if !window.is_window_active() {
                     w.workspaces_elapsed_tick = None;
+                    w.elapsed_tick_deadline = None;
+                    return None;
                 }
-                next_delay
+                let now = std::time::Instant::now();
+                let next_delays = w.next_elapsed_part_delays(cx);
+                let slack = std::time::Duration::from_millis(50);
+                if next_delays.0.is_some() && due.0.is_some_and(|t| now + slack >= t) {
+                    w.refresh_part(Part::Workspaces, cx);
+                }
+                if next_delays.1.is_some() && due.1.is_some_and(|t| now + slack >= t) {
+                    w.refresh_part(Part::Titlebar, cx);
+                }
+                if next_delays.2.is_some() && due.2.is_some_and(|t| now + slack >= t) {
+                    w.refresh_part(Part::StatusBar, cx);
+                }
+                let next_due = (
+                    next_delays.0.map(|d| match due.0 {
+                        Some(t) if now + slack < t => t,
+                        _ => now + d,
+                    }),
+                    next_delays.1.map(|d| match due.1 {
+                        Some(t) if now + slack < t => t,
+                        _ => now + d,
+                    }),
+                    next_delays.2.map(|d| match due.2 {
+                        Some(t) if now + slack < t => t,
+                        _ => now + d,
+                    }),
+                );
+                let next_earliest = [next_due.0, next_due.1, next_due.2]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match next_earliest {
+                    Some(deadline) => {
+                        w.elapsed_tick_deadline = Some(deadline);
+                        Some((
+                            deadline
+                                .saturating_duration_since(now)
+                                .max(std::time::Duration::from_millis(50)),
+                            next_due,
+                        ))
+                    }
+                    None => {
+                        w.workspaces_elapsed_tick = None;
+                        w.elapsed_tick_deadline = None;
+                        None
+                    }
+                }
             });
             match next {
-                Ok(Some(d)) => delay = d,
+                Ok(Some((d, next_due))) => {
+                    delay = d;
+                    due = next_due;
+                }
                 _ => break,
             }
         }));
@@ -3260,9 +3550,20 @@ impl Workbench {
     pub(crate) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let workspace = self.workspace();
-        let repo = crate::git::repository_state::RepositoryStore::summary(&workspace.root, cx);
         let mut left: Vec<AnyElement> = Vec::new();
         let mut right: Vec<AnyElement> = Vec::new();
+        let sep = || {
+            div()
+                .flex_none()
+                .text_color(hsla(p.hairline_strong))
+                .child("|")
+                .into_any_element()
+        };
+        let push_left_sep = |left: &mut Vec<AnyElement>| {
+            if !left.is_empty() {
+                left.push(sep());
+            }
+        };
         // The newest piece of language-server work still going: after the
         // cursor items, before the language or shell (Swift's order).
         let mut progress = self.lsp_progress.last().map(|(_, status)| {
@@ -3300,78 +3601,58 @@ impl Workbench {
             )
             .into_any_element()
         });
-        if self.is_restricted() {
-            left.push(
-                status_button(
-                    "restricted",
-                    Some("shield-alert"),
-                    "Restricted: language servers, formatters on save and background fetch are off in this folder. Click to trust it.",
-                    Some(p.warning),
-                    &p,
-                )
-                .on_click(cx.listener(|w, _, window, cx| w.run_command("trust_folder", window, cx)))
-                .child("Restricted")
-                .into_any_element(),
-            );
-        }
-        if !workspace.branch.is_empty() {
-            let item = status_button(
-                "status-branch",
-                Some("git-branch"),
-                &with_shortcut("Switch branch", "switch_branch", cx),
-                None,
+        let restricted_item = self.is_restricted().then(|| {
+            status_button(
+                "restricted",
+                Some("shield-alert"),
+                "Restricted: language servers, formatters on save and background fetch are off in this folder. Click to trust it.",
+                Some(p.warning),
                 &p,
             )
-            .on_click(cx.listener(|w, _, window, cx| w.run_command("switch_branch", window, cx)));
-            left.push(shrinking(item, workspace.branch.clone()).into_any_element());
+            .on_click(cx.listener(|w, _, window, cx| w.run_command("trust_folder", window, cx)))
+            .child("Restricted")
+            .into_any_element()
+        });
+        let mut problems_item = self.problems_status(cx);
+        let is_terminal = matches!(self.focused_surface(), Some(Surface::Terminal(_)));
+        if let Some(restricted) = restricted_item {
+            left.push(restricted);
         }
-        if let Some(repo) = repo.filter(|r| r.changed > 0) {
-            left.push(
-                status_button(
-                    "status-changes",
-                    Some("file-diff"),
-                    &with_shortcut("Review changes", "review_changes", cx),
-                    None,
-                    &p,
-                )
-                .on_click(
-                    cx.listener(|w, _, window, cx| w.run_command("review_changes", window, cx)),
-                )
-                .child(repo.changed.to_string())
-                .child(diff_stat(repo.added, repo.removed, &p))
-                .into_any_element(),
-            );
-        }
-        left.extend(self.problems_status(cx));
-        for port in workspace.ports.iter().take(3) {
-            let number = port.port;
-            left.push(
-                status_button(
-                    ("status-port", number as usize),
-                    Some("globe"),
-                    &format!(
-                        "{} is listening on {number}: open in the browser",
-                        port.process
-                    ),
-                    None,
-                    &p,
-                )
-                .on_click(move |_, _, cx| cx.open_url(&format!("http://localhost:{number}")))
-                .child(format!(":{number}"))
-                .into_any_element(),
-            );
-        }
-        if workspace.ports.len() > 3 {
-            let help = workspace.ports[3..]
-                .iter()
-                .map(|p| format!(":{} {}", p.port, p.process))
-                .collect::<Vec<_>>()
-                .join("\n");
-            left.push(
-                status_item("status-more-ports", None, &help, None, &p)
-                    .child(format!("+{}", workspace.ports.len() - 3))
+        if !is_terminal {
+            if let Some(problems) = problems_item.take() {
+                push_left_sep(&mut left);
+                left.push(problems);
+            }
+            for port in workspace.ports.iter().take(3) {
+                let number = port.port;
+                left.push(
+                    status_button(
+                        ("status-port", number as usize),
+                        Some("globe"),
+                        &format!(
+                            "{} is listening on {number}: open in the browser",
+                            port.process
+                        ),
+                        None,
+                        &p,
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(&format!("http://localhost:{number}")))
+                    .child(format!(":{number}"))
                     .into_any_element(),
-            );
+                );
+            }
+            if workspace.ports.len() > 3 {
+                let help = workspace.ports[3..]
+                    .iter()
+                    .map(|p| format!(":{} {}", p.port, p.process))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                left.push(
+                    status_item("status-more-ports", None, &help, None, &p)
+                        .child(format!("+{}", workspace.ports.len() - 3))
+                        .into_any_element(),
+                );
+            }
         }
         match self.focused_surface() {
             Some(Surface::Editor(editor_entity)) => {
@@ -3585,17 +3866,577 @@ impl Workbench {
                 }
             }
             Some(Surface::Terminal(terminal)) => {
-                let cwd = terminal.read(cx).cwd.clone();
-                if !cwd.is_empty() {
-                    let item = status_item("status-cwd", Some("folder"), &cwd, None, &p);
-                    left.push(shrinking(item, abbreviate_home(&cwd)).into_any_element());
-                }
-                right.extend(progress.take());
-                right.push(
-                    status_item("status-shell", Some("terminal"), "Shell", None, &p)
-                        .child(crate::workbench::workspace::shell_name())
+                use impulse_kit::agents::state_machine::AgentState;
+                let terminal_entity = terminal.clone();
+                let (
+                    cwd,
+                    shell_name,
+                    command_running,
+                    active_agent,
+                    pane_id,
+                    elapsed,
+                    awaiting_subagents,
+                    running_subagents,
+                    total_subagents,
+                    status_message,
+                ) = {
+                    let t = terminal_entity.read(cx);
+                    let active_agent = t
+                        .agent
+                        .state()
+                        .filter(|s| *s != AgentState::Exited)
+                        .and_then(|state| {
+                            Some((t.agent.agent.as_ref()?.display_name.clone(), state))
+                        });
+                    let shell_name = if t.shell_name.is_empty() {
+                        crate::workbench::workspace::shell_name()
+                    } else {
+                        t.shell_name.clone()
+                    };
+                    (
+                        t.cwd.clone(),
+                        shell_name,
+                        t.command_running,
+                        active_agent,
+                        t.agent.id.clone(),
+                        std::time::Instant::now()
+                            .saturating_duration_since(t.agent.machine.since()),
+                        t.agent.machine.awaiting_subagents(),
+                        t.agent.subagents.running_count(),
+                        t.agent.subagents.all().len(),
+                        t.agent.status_message.clone(),
+                    )
+                };
+
+                if let Some((agent_name, state)) = active_agent {
+                    // Agent Terminal unified bottom bar.
+                    let indicator = match state {
+                        AgentState::Working => crate::agents::views::working_ring(10., 1.5, &p),
+                        AgentState::NeedsInput => crate::agents::views::status_dot(8., p.attention),
+                        AgentState::Done => crate::agents::views::status_dot(8., p.success),
+                        AgentState::Idle | AgentState::Exited => {
+                            crate::agents::views::status_dot(8., p.text_tertiary)
+                        }
+                    };
+                    let status = if awaiting_subagents && running_subagents > 0 {
+                        crate::agents::toolbelt::waiting_text(running_subagents, elapsed)
+                    } else {
+                        crate::agents::toolbelt::status_text(state, elapsed)
+                    };
+                    push_left_sep(&mut left);
+                    left.push(
+                        div()
+                            .id("status-agent")
+                            .flex()
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .whitespace_nowrap()
+                            .child(indicator)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text))
+                                    .child(agent_name),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(hsla(p.text_secondary))
+                                    .child(status),
+                            )
+                            .when_some(status_message, |d, message| {
+                                d.child(
+                                    div()
+                                        .flex_shrink(1.)
+                                        .min_w_0()
+                                        .max_w(px(220.))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_color(hsla(p.text_tertiary))
+                                        .child(message),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                    if !cwd.is_empty() {
+                        let copy_cwd = cwd.clone();
+                        push_left_sep(&mut left);
+                        left.push(
+                            div()
+                                .id("status-cwd")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Copy path {cwd}"))
+                                .flex()
+                                .flex_shrink(2.)
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(24.))
+                                .px(px(4.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                                .tooltip(tooltip(format!("Copy path: {cwd}")))
+                                .on_click(cx.listener(move |w, _, _, cx| {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                        copy_cwd.clone(),
+                                    ));
+                                    w.set_notice("Copied path".into(), cx);
+                                }))
+                                .child(icon("folder", metrics::ICON_SMALL, p.text_tertiary))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(12.))
+                                        .child(abbreviate_home(&cwd)),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    push_left_sep(&mut left);
+                    left.push(
+                        div()
+                            .id("status-shell")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .font_family("JetBrains Mono")
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_secondary))
+                            .tooltip(tooltip(format!("Shell: {shell_name}")))
+                            .child(format!("›_ {shell_name}"))
+                            .into_any_element(),
+                    );
+
+                    // Agent Terminal right-side action buttons.
+                    right.extend(progress.take());
+                    if let Some(sender) = crate::agents::messages::held_for_draft(&pane_id) {
+                        let term_weak = terminal_entity.downgrade();
+                        let pane = pane_id.clone();
+                        right.push(
+                            bottom_bar_button(
+                                "status-message-waiting",
+                                "inbox",
+                                p.attention,
+                                "Message waiting · Insert",
+                                None,
+                                format!(
+                                    "A message from {sender} waits until you send or clear what you've typed. Insert types it after your text; press Return to send both."
+                                ),
+                                false,
+                                true,
+                                &p,
+                            )
+                            .on_click(move |_, _, cx| {
+                                if let Some(term) = term_weak.upgrade() {
+                                    term.update(cx, |view, cx| {
+                                        crate::agents::messages::insert_held(&pane, view, cx);
+                                    });
+                                }
+                            })
+                            .into_any_element(),
+                        );
+                    }
+                    if total_subagents > 0 {
+                        let label = crate::agents::toolbelt::subagents_label(
+                            running_subagents,
+                            total_subagents,
+                        );
+                        let term_weak = terminal_entity.downgrade();
+                        let wb_weak = cx.entity().downgrade();
+                        right.push(bottom_bar_dropdown(
+                            "status-subagents",
+                            "bot",
+                            p.text_secondary,
+                            label,
+                            "The subagents this agent started",
+                            false,
+                            true,
+                            &p,
+                            cx,
+                            move |_, cx| {
+                                let mut menu = MenuSpec::new();
+                                let Some(term) = term_weak.upgrade() else {
+                                    return menu;
+                                };
+                                for subagent in term.read(cx).agent.subagents.all() {
+                                    let line = crate::agents::toolbelt::subagent_line(subagent);
+                                    let worktree = subagent
+                                        .worktree
+                                        .as_ref()
+                                        .filter(|folder| std::path::Path::new(folder).is_dir());
+                                    let result = &subagent.result;
+                                    if worktree.is_none() && result.is_none() {
+                                        menu = menu.item_enabled(line, false, |_, _| {});
+                                        continue;
+                                    }
+                                    let mut actions = MenuSpec::new();
+                                    if let Some(folder) = worktree.cloned() {
+                                        let wb = wb_weak.clone();
+                                        actions =
+                                            actions.item("Open Worktree", move |window, cx| {
+                                                let _ = wb.update(cx, |w, cx| {
+                                                    w.open_workspace(
+                                                        std::path::Path::new(&folder),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            });
+                                    }
+                                    if let Some(result) = result.clone() {
+                                        actions = actions.item("Copy Report", move |_, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(result.clone()),
+                                            );
+                                        });
+                                    }
+                                    menu = menu.submenu(line, actions);
+                                }
+                                menu
+                            },
+                        ));
+                    }
+                    let compose_hint = impulse_kit::keybindings::display_for(
+                        "agent_composer",
+                        &SettingsStore::get(cx).keybinding_overrides,
+                        impulse_kit::keybindings::Platform::current(),
+                    );
+                    let compose_tip = match &compose_hint {
+                        Some(hint) => format!("Open composer ({hint})"),
+                        None => "Open composer".to_string(),
+                    };
+                    right.push(
+                        bottom_bar_button(
+                            "status-compose",
+                            "message-square-plus",
+                            p.accent,
+                            "Compose",
+                            compose_hint,
+                            compose_tip,
+                            true,
+                            true,
+                            &p,
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.run_command("agent_composer", window, cx)
+                        }))
                         .into_any_element(),
-                );
+                    );
+                    let has_turns = crate::agents::checkpoints::has_turns(&pane_id);
+                    let review_term = terminal_entity.clone();
+                    right.push(
+                        bottom_bar_button(
+                            "status-review-turn",
+                            "git-compare",
+                            p.text_secondary,
+                            "Review Turn",
+                            None,
+                            if has_turns {
+                                "Review files changed in the last turn"
+                            } else {
+                                "No turns recorded yet"
+                            },
+                            false,
+                            has_turns,
+                            &p,
+                        )
+                        .when(has_turns, |d| {
+                            d.on_click(cx.listener(move |w, _, window, cx| {
+                                w.review_agent_turn_at(review_term.clone(), None, window, cx)
+                            }))
+                        })
+                        .into_any_element(),
+                    );
+                    let busy = matches!(state, AgentState::Working | AgentState::NeedsInput);
+                    let turns_pane = pane_id.clone();
+                    let turns_term = terminal_entity.downgrade();
+                    let turns_wb = cx.entity().downgrade();
+                    right.push(bottom_bar_dropdown(
+                        "status-turns",
+                        "history",
+                        p.text_secondary,
+                        "Turns",
+                        if has_turns {
+                            "Turns this agent took: review one, or restore the files to before it"
+                        } else {
+                            "No turns recorded yet"
+                        },
+                        false,
+                        has_turns,
+                        &p,
+                        cx,
+                        move |_, _| {
+                            let turns = crate::agents::checkpoints::turns(&turns_pane);
+                            if turns.is_empty() {
+                                return MenuSpec::new().item_enabled(
+                                    "No turns yet",
+                                    false,
+                                    |_, _| {},
+                                );
+                            }
+                            let mut menu = MenuSpec::new();
+                            for (index, turn) in turns.iter().enumerate().rev().take(12) {
+                                let running =
+                                    busy && index + 1 == turns.len() && turn.end.is_none();
+                                let label = crate::agents::toolbelt::turn_label(
+                                    index,
+                                    turn.start.date,
+                                    running,
+                                );
+                                let (wb_rev, term_rev) = (turns_wb.clone(), turns_term.clone());
+                                let (wb_res, term_res) = (turns_wb.clone(), turns_term.clone());
+                                menu = menu
+                                    .separator()
+                                    .item(format!("Review {label}"), move |window, cx| {
+                                        if let Some(term) = term_rev.upgrade() {
+                                            let _ = wb_rev.update(cx, |w, cx| {
+                                                w.review_agent_turn_at(
+                                                    term,
+                                                    Some(index),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    })
+                                    .item(
+                                        format!("Restore Files to Before {label}…"),
+                                        move |window, cx| {
+                                            if let Some(term) = term_res.upgrade() {
+                                                let _ = wb_res.update(cx, |w, cx| {
+                                                    w.restore_agent_turn(term, index, window, cx)
+                                                });
+                                            }
+                                        },
+                                    );
+                            }
+                            menu
+                        },
+                    ));
+                } else {
+                    // Regular Terminal unified bottom bar.
+                    ensure_installed_agents_scan(cx);
+                    let shell_indicator = if command_running {
+                        parts::ring_place(10., 1.5, p.working).unwrap_or_else(|| {
+                            progress_ring(None, p.working, 10., 1.5, 0.).into_any_element()
+                        })
+                    } else {
+                        crate::agents::views::status_dot(8., p.success)
+                    };
+                    let shell_state = if command_running {
+                        "· running"
+                    } else {
+                        "· ready"
+                    };
+                    push_left_sep(&mut left);
+                    left.push(
+                        div()
+                            .id("status-shell")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .whitespace_nowrap()
+                            .tooltip(tooltip(format!("Shell: {shell_name}")))
+                            .child(shell_indicator)
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.text))
+                                    .child(shell_name),
+                            )
+                            .child(div().text_color(hsla(p.text_secondary)).child(shell_state))
+                            .into_any_element(),
+                    );
+                    if !cwd.is_empty() {
+                        let copy_cwd = cwd.clone();
+                        push_left_sep(&mut left);
+                        left.push(
+                            div()
+                                .id("status-cwd")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Copy path {cwd}"))
+                                .flex()
+                                .flex_shrink(2.)
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(24.))
+                                .px(px(4.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(hsla(p.text)).bg(hsla(p.hover)))
+                                .tooltip(tooltip(format!("Copy path: {cwd}")))
+                                .on_click(cx.listener(move |w, _, _, cx| {
+                                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                        copy_cwd.clone(),
+                                    ));
+                                    w.set_notice("Copied path".into(), cx);
+                                }))
+                                .child(icon("folder", metrics::ICON_SMALL, p.text_tertiary))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis_middle()
+                                        .font_family("JetBrains Mono")
+                                        .text_size(px(12.))
+                                        .child(abbreviate_home(&cwd)),
+                                )
+                                .child(icon("copy", 10.5, p.text_tertiary))
+                                .into_any_element(),
+                        );
+                    }
+
+                    // Regular Terminal right-side action buttons.
+                    right.extend(progress.take());
+                    right.push(
+                        bottom_bar_button(
+                            "status-split",
+                            "columns-2",
+                            p.text_secondary,
+                            "Split",
+                            None,
+                            with_shortcut("Split Right", "split_right", cx),
+                            false,
+                            true,
+                            &p,
+                        )
+                        .on_click(
+                            cx.listener(|w, _, window, cx| {
+                                w.run_command("split_right", window, cx)
+                            }),
+                        )
+                        .into_any_element(),
+                    );
+                    right.push(
+                        bottom_bar_button(
+                            "status-history",
+                            "history",
+                            p.text_secondary,
+                            "History",
+                            None,
+                            with_shortcut("Command History", "command_history", cx),
+                            false,
+                            true,
+                            &p,
+                        )
+                        .on_click(cx.listener(|w, _, window, cx| {
+                            w.run_command("command_history", window, cx)
+                        }))
+                        .into_any_element(),
+                    );
+                    let wb_start = cx.entity().downgrade();
+                    right.push(bottom_bar_dropdown(
+                        "status-start-agent",
+                        "bot",
+                        p.accent,
+                        "Start Agent",
+                        "Start a coding agent in this terminal",
+                        true,
+                        true,
+                        &p,
+                        cx,
+                        move |_, _| {
+                            let mut menu = MenuSpec::new();
+                            let installed = installed_agents_cached();
+                            if installed.is_empty() {
+                                menu = menu.item_enabled(
+                                    "No coding agents found on PATH",
+                                    false,
+                                    |_, _| {},
+                                );
+                            } else {
+                                for (display_name, cmd) in installed {
+                                    let wb = wb_start.clone();
+                                    let cmd = cmd.clone();
+                                    menu = menu.item(display_name.clone(), move |window, cx| {
+                                        let _ = wb.update(cx, |w, cx| {
+                                            if let Some(terminal) = w.active_terminal().cloned() {
+                                                if terminal.read(cx).at_prompt() {
+                                                    terminal.update(cx, |t, cx| {
+                                                        t.run_checked(cmd.clone(), false, cx);
+                                                        t.focus(window, cx);
+                                                    });
+                                                    return;
+                                                }
+                                            }
+                                            let dir = w.current_directory(cx);
+                                            let terminal =
+                                                w.new_terminal(dir, vec![cmd.clone()], window, cx);
+                                            let active = w.active;
+                                            w.add_tab(active, terminal, window, cx);
+                                        });
+                                    });
+                                }
+                            }
+                            let wb_task = wb_start.clone();
+                            let wb_hooks = wb_start.clone();
+                            menu.separator()
+                                .item("New Agent Task…", move |window, cx| {
+                                    let _ = wb_task
+                                        .update(cx, |w, cx| w.run_command("new_task", window, cx));
+                                })
+                                .item("Agent Hooks…", move |window, cx| {
+                                    let _ = wb_hooks.update(cx, |w, cx| {
+                                        w.run_command("agent_hooks", window, cx)
+                                    });
+                                })
+                        },
+                    ));
+                }
+
+                // Append Problems and listening ports cleanly on Terminal surfaces when present.
+                if let Some(problems) = problems_item.take() {
+                    push_left_sep(&mut left);
+                    left.push(problems);
+                }
+                if !workspace.ports.is_empty() {
+                    push_left_sep(&mut left);
+                    for port in workspace.ports.iter().take(3) {
+                        let number = port.port;
+                        left.push(
+                            status_button(
+                                ("status-port", number as usize),
+                                Some("globe"),
+                                &format!(
+                                    "{} is listening on {number}: open in the browser",
+                                    port.process
+                                ),
+                                None,
+                                &p,
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&format!("http://localhost:{number}"))
+                            })
+                            .child(format!(":{number}"))
+                            .into_any_element(),
+                        );
+                    }
+                    if workspace.ports.len() > 3 {
+                        let help = workspace.ports[3..]
+                            .iter()
+                            .map(|p| format!(":{} {}", p.port, p.process))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        left.push(
+                            status_item("status-more-ports", None, &help, None, &p)
+                                .child(format!("+{}", workspace.ports.len() - 3))
+                                .into_any_element(),
+                        );
+                    }
+                }
             }
             // Review, History and tools have no shell or cursor, but the
             // folder still follows the tab (Swift's `currentCwd`).
@@ -3690,19 +4531,35 @@ impl Workbench {
         div()
             .flex()
             .items_center()
-            .gap(px(2.))
+            .gap(px(8.))
             .h(px(metrics::STATUS_BAR_HEIGHT))
-            .px(px(6.))
+            .px(px(12.))
             .overflow_hidden()
             .bg(hsla(p.chrome))
             .border_t_1()
             .border_color(hsla(p.hairline))
-            .text_size(px(11.))
+            .text_size(px(12.))
+            .font_features(tabular_figures())
             .text_color(hsla(p.text_secondary))
-            .children(left)
-            .child(div().flex_1().min_w(px(8.)))
-            .children(self.update_item(cx))
-            .children(right)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .overflow_hidden()
+                    .children(left),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(self.update_item(cx))
+                    .children(right),
+            )
     }
 
     /// "Update x.y.z" when a newer Impulse is out, opening its page.

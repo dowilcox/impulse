@@ -10,8 +10,21 @@
 //! still gets its end.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic revision bumped whenever a checkpoint turn is added, completed,
+/// or restored, so cached chrome (`Part::StatusBar`) updates when turns land.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+fn bump_revision() {
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
 
 use impulse_git::safety::{self, SafetySnapshot};
 use impulse_git::types::DiffScope;
@@ -155,6 +168,7 @@ pub fn turn_started(terminal: &str, agent_name: &str, cwd: &str) {
                 start: snapshot,
                 end: None,
             });
+            bump_revision();
             state.prune_due(&root)
         };
         if due {
@@ -189,6 +203,7 @@ pub fn turn_ended(terminal: &str) {
             .and_then(|turns| turns.iter_mut().rev().find(|t| t.id == id))
         {
             turn.end = Some(snapshot);
+            bump_revision();
         }
     });
 }
@@ -200,6 +215,11 @@ pub fn turns(terminal: &str) -> Vec<Turn> {
 
 pub fn has_turns(terminal: &str) -> bool {
     state().turns.get(terminal).is_some_and(|t| !t.is_empty())
+}
+
+/// Number of recorded turns for `terminal` without cloning.
+pub fn turn_count(terminal: &str) -> usize {
+    state().turns.get(terminal).map_or(0, Vec::len)
 }
 
 pub fn last_turn(terminal: &str) -> Option<Turn> {
@@ -309,6 +329,7 @@ pub fn restore(saved: Vec<SavedTurn>, terminal: &str) {
         let turns = state.turns.entry(terminal).or_default();
         restored.append(turns);
         *turns = restored;
+        bump_revision();
     });
 }
 

@@ -3268,7 +3268,7 @@ impl TerminalView {
             .into_any_element()
     }
 
-    /// The agent's toolbelt and the input bar, for `TerminalControls`.
+    /// The agent composer (when open) and the input bar, for `TerminalControls`.
     fn render_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bottom = if self.bar_shown(cx) {
             Some(if self.has_live_bar() {
@@ -3290,7 +3290,7 @@ impl TerminalView {
             .into_any_element()
     }
 
-    /// Draw the input bar and the toolbelt again, and not the grid: for
+    /// Draw the input bar and composer again, and not the grid: for
     /// what only they show. `cx.notify()` draws all of it.
     pub(crate) fn notify_controls(&self, cx: &mut Context<Self>) {
         self.controls.update(cx, |_, cx| cx.notify());
@@ -3310,7 +3310,7 @@ impl TerminalView {
 }
 
 /// The grid as a view of its own, cached: a blink in the input bar, typing
-/// there, its spinner and the toolbelt's clock draw a frame in which the
+/// there, and its spinner draw a frame in which the
 /// grid is the last one's. `TerminalView` itself can't be cached for that,
 /// as GPUI reuses nothing inside a cached view it draws again. Every
 /// `cx.notify()` of the terminal draws it (`TerminalView::new`).
@@ -3326,7 +3326,7 @@ impl Render for TerminalGrid {
     }
 }
 
-/// The toolbelt and the input bar: see `TerminalView::notify_controls`.
+/// The composer (when open) and the input bar: see `TerminalView::notify_controls`.
 pub(crate) struct TerminalControls {
     terminal: gpui_kit::WeakEntity<TerminalView>,
 }

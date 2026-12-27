@@ -13,7 +13,7 @@ use gpui_kit::{
     deferred, div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, Entity, EntityId,
     FocusHandle, FontWeight, MouseButton, MouseDownEvent, Pixels, Role, Window,
 };
-use impulse_kit::agents::counts::{agent_need, needs_you_label, AgentCounts};
+use impulse_kit::agents::counts::{agent_need, AgentCounts};
 use impulse_kit::agents::state_machine::AgentState;
 use impulse_kit::chrome::metrics;
 use impulse_kit::git::task_registry;
@@ -24,6 +24,7 @@ use super::rows::{Mode, RowKey};
 use super::{AgentActivityView, Placement};
 use crate::agents::messages as agent_messages;
 use crate::settings::store::SettingsStore;
+use crate::util::tabular_figures;
 use crate::workbench::chrome::parts::Part;
 use crate::workbench::chrome::{hsla, icon, icon_button, tooltip, with_shortcut};
 use crate::workbench::workspace::{PaneId, Surface, Workspace};
@@ -717,38 +718,61 @@ impl Workbench {
         .on_click(cx.listener(|w, _, window, cx| w.run_command("agent_activity", window, cx)))
         .into_any_element()
     }
+}
 
-    /// The titlebar's button for the Agents menu: how many need the user,
-    /// else how many finished, else how many work; an icon while nothing
-    /// runs.
-    pub(crate) fn agents_button(&self, cx: &mut Context<Self>) -> AnyElement {
+/// One live status segment shown inside the titlebar's Agents status pill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentsPillSegment {
+    Waiting(usize),
+    Working(usize),
+    Finished(usize),
+}
+
+impl AgentsPillSegment {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Waiting(n) => format!("{n} waiting"),
+            Self::Working(n) => format!("{n} working"),
+            Self::Finished(n) => format!("{n} finished"),
+        }
+    }
+}
+
+/// Ordered live status segments for the titlebar's Agents status pill.
+pub(crate) fn agents_pill_segments(counts: AgentCounts) -> Vec<AgentsPillSegment> {
+    let mut segments = Vec::with_capacity(3);
+    let waiting = counts.needs_you();
+    if waiting > 0 {
+        segments.push(AgentsPillSegment::Waiting(waiting));
+    }
+    if counts.working > 0 {
+        segments.push(AgentsPillSegment::Working(counts.working));
+    }
+    if counts.finished > 0 {
+        segments.push(AgentsPillSegment::Finished(counts.finished));
+    }
+    segments
+}
+
+/// Whether the titlebar's Agents status pill should be rendered: shown whenever
+/// any agent is waiting, working, or finished, or while its popover is open so
+/// the open menu stays anchored.
+pub(crate) fn show_agents_pill(counts: AgentCounts, menu_open: bool) -> bool {
+    menu_open || !agents_pill_segments(counts).is_empty()
+}
+
+/// The titlebar's button for the Agents menu: a `28px` framed pill showing
+/// combined live status segments (`N waiting · N working · N finished`), hidden
+/// when idle unless its popover is open.
+impl Workbench {
+    pub(crate) fn agents_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = &self.palette;
         let counts = self.agent_counts(cx);
-        let (face, label, color) = if counts.needs_you() > 0 {
-            (
-                icon("bot", 13., p.attention).into_any_element(),
-                needs_you_label(counts.needs_you()),
-                p.attention,
-            )
-        } else if counts.finished > 0 {
-            (
-                icon("bot", 13., p.success).into_any_element(),
-                Some(format!("{} finished", counts.finished)),
-                p.text_secondary,
-            )
-        } else if counts.working > 0 {
-            (
-                crate::agents::views::working_ring(11., 1.5, p),
-                Some(format!("{} working", counts.working)),
-                p.text_secondary,
-            )
-        } else {
-            (
-                icon("bot", 13., p.text_secondary).into_any_element(),
-                None,
-                p.text_secondary,
-            )
-        };
+        let open = self.activity.menu_open;
+        if !show_agents_pill(counts, open) {
+            return None;
+        }
+        let segments = agents_pill_segments(counts);
         let summary = counts.summary();
         let spoken = match &summary {
             Some(summary) => format!("Agents, {summary}"),
@@ -758,27 +782,29 @@ impl Workbench {
             Some(summary) => format!("Show agents: {summary}"),
             None => "Show agents".to_string(),
         };
-        let open = self.activity.menu_open;
         let place = self.activity.button.clone();
-        div()
+        let hover_bg = p.panel.mix(p.text, 0.06);
+        let mut pill = div()
             .id("agents-button")
             .relative()
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(5.))
-            .h(px(24.))
-            .px(px(7.))
+            .gap(px(6.))
+            .h(px(28.))
+            .px(px(8.))
             .rounded(px(metrics::RADIUS))
+            .bg(hsla(if open { p.raised } else { p.panel }))
             .border_1()
-            .border_color(gpui_kit::transparent_black())
+            .border_color(hsla(if open { p.hairline_strong } else { p.hairline }))
             .cursor_pointer()
-            // Held down while its menu is open.
-            .when(open, |d| {
-                d.bg(hsla(p.pressed)).border_color(hsla(p.hairline_strong))
+            .text_size(px(12.))
+            .font_features(tabular_figures())
+            .whitespace_nowrap()
+            .when(!open, |d| {
+                d.hover(move |s| s.bg(hsla(hover_bg)).border_color(hsla(p.hairline_strong)))
             })
-            .when(!open, |d| d.hover(|s| s.bg(hsla(p.hover))))
             .role(Role::Button)
             .aria_label(spoken)
             .aria_expanded(open)
@@ -792,24 +818,73 @@ impl Workbench {
                     .top_0()
                     .left_0()
                     .size_full(),
-            )
-            .child(face)
-            .children(label.map(|label| {
-                div()
-                    .whitespace_nowrap()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(color))
-                    .child(label)
-            }))
-            .child(icon(
-                "chevron-down",
-                9.,
-                if open { p.text } else { p.text_tertiary },
-            ))
-            .into_any_element()
-    }
+            );
 
+        if segments.is_empty() {
+            // Keep an open popover cleanly anchored even if the last item resolved.
+            pill = pill
+                .child(icon("bot", 13., p.text_secondary))
+                .child(div().text_color(hsla(p.text_secondary)).child("Agents"));
+        } else {
+            for (idx, seg) in segments.into_iter().enumerate() {
+                if idx > 0 {
+                    pill = pill.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                }
+                match seg {
+                    AgentsPillSegment::Waiting(n) => {
+                        pill = pill.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(crate::agents::views::status_dot(6., p.attention))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hsla(p.attention))
+                                        .child(AgentsPillSegment::Waiting(n).label()),
+                                ),
+                        );
+                    }
+                    AgentsPillSegment::Working(n) => {
+                        pill = pill.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(crate::agents::views::working_ring(10., 1.5, p))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(hsla(p.text))
+                                        .child(AgentsPillSegment::Working(n).label()),
+                                ),
+                        );
+                    }
+                    AgentsPillSegment::Finished(n) => {
+                        pill = pill.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .when(idx == 0, |d| {
+                                    d.child(crate::agents::views::status_dot(6., p.success))
+                                })
+                                .child(
+                                    div()
+                                        .text_color(hsla(p.success))
+                                        .child(AgentsPillSegment::Finished(n).label()),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+        Some(pill.into_any_element())
+    }
+}
+
+impl Workbench {
     /// The middle of the Agents button, or of Agent Activity's after it, in
     /// the window.
     #[cfg(debug_assertions)]
@@ -914,5 +989,43 @@ mod tests {
     fn a_window_without_room_gives_no_negative_size() {
         let menu = menu_place(rect(0., 0., 10., 20.), rect(0., 0., 5., 18.), 100.);
         assert_eq!(menu.size, size(px(0.), px(0.)));
+    }
+
+    #[test]
+    fn agents_pill_hides_when_idle_unless_menu_open() {
+        let idle = AgentCounts::default();
+        assert!(agents_pill_segments(idle).is_empty());
+        assert!(!show_agents_pill(idle, false));
+        assert!(show_agents_pill(idle, true));
+    }
+
+    #[test]
+    fn agents_pill_combines_waiting_working_and_finished_segments() {
+        let mut counts = AgentCounts::default();
+        counts.add_agent(AgentState::NeedsInput, false);
+        counts.add_agent(AgentState::Working, false);
+        counts.add_agent(AgentState::Done, false);
+        counts.requests = 1;
+        assert!(show_agents_pill(counts, false));
+        let segs = agents_pill_segments(counts);
+        assert_eq!(
+            segs,
+            vec![
+                AgentsPillSegment::Waiting(2),
+                AgentsPillSegment::Working(1),
+                AgentsPillSegment::Finished(1),
+            ]
+        );
+        let labels: Vec<String> = segs.into_iter().map(AgentsPillSegment::label).collect();
+        assert_eq!(labels, vec!["2 waiting", "1 working", "1 finished"]);
+
+        let mut working_and_done = AgentCounts::default();
+        working_and_done.add_agent(AgentState::Working, false);
+        working_and_done.add_agent(AgentState::Done, false);
+        let labels: Vec<String> = agents_pill_segments(working_and_done)
+            .into_iter()
+            .map(AgentsPillSegment::label)
+            .collect();
+        assert_eq!(labels, vec!["1 working", "1 finished"]);
     }
 }

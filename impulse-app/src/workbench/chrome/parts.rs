@@ -143,7 +143,7 @@ impl Render for ChromePart {
                 .workbench
                 .update(cx, |workbench, cx| workbench.start_spinner(window, cx));
         }
-        if part == Part::Workspaces {
+        if matches!(part, Part::Workspaces | Part::Titlebar | Part::StatusBar) {
             let _ = self.workbench.update(cx, |workbench, cx| {
                 workbench.sync_workspaces_elapsed_tick(window, cx);
             });
@@ -190,6 +190,9 @@ struct Seen {
     /// The Agents button: the messages' revision (one may be held behind a
     /// draft), whether its menu is open and Agent Activity on screen.
     activity: (u64, (bool, bool)),
+    /// Checkpoint turns revision so StatusBar's Review Turn / Turns controls
+    /// update when background snapshots finish.
+    checkpoints: u64,
 }
 
 impl ChromeParts {
@@ -282,6 +285,10 @@ struct TerminalFollowKey {
     workspace_key: u64,
     /// Window-level agent summary (`agents_button` in `Titlebar`).
     window_agent_key: u64,
+    /// Focused-terminal fields displayed in the unified `StatusBar`
+    /// (`command_running`, `shell_name`, agent state, `status_message`,
+    /// subagent counts, `completed_turns`, checkpoint turns, held messages).
+    status_bar_key: u64,
 }
 
 impl TerminalFollowKey {
@@ -292,6 +299,9 @@ impl TerminalFollowKey {
             hasher.finish()
         };
         let running_subagents = t.agent.subagents.running_count();
+        let total_subagents = t.agent.subagents.all().len();
+        let turn_count = crate::agents::checkpoints::turn_count(&t.agent.id);
+        let held_message = crate::agents::messages::held_for_draft(&t.agent.id).is_some();
         let workspace_key = {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             crate::terminal::view::hash_progress(&t.progress, &mut hasher);
@@ -311,11 +321,27 @@ impl TerminalFollowKey {
             (&t.agent.agent, t.agent.machine.state()).hash(&mut hasher);
             hasher.finish()
         };
+        let status_bar_key = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            t.command_running.hash(&mut hasher);
+            t.shell_name.hash(&mut hasher);
+            t.agent.agent.hash(&mut hasher);
+            t.agent.machine.state().hash(&mut hasher);
+            t.agent.machine.awaiting_subagents().hash(&mut hasher);
+            t.agent.status_message.hash(&mut hasher);
+            running_subagents.hash(&mut hasher);
+            total_subagents.hash(&mut hasher);
+            t.agent.completed_turns.hash(&mut hasher);
+            turn_count.hash(&mut hasher);
+            held_message.hash(&mut hasher);
+            hasher.finish()
+        };
         Self {
             tab_key: t.chrome_key(),
             cwd_hash,
             workspace_key,
             window_agent_key,
+            status_bar_key,
         }
     }
 }
@@ -345,10 +371,11 @@ impl TerminalChromeRefresh {
         let agent_changed = prev.is_none_or(|p| p.window_agent_key != now.window_agent_key);
         let ws_row_changed = prev.is_none_or(|p| p.workspace_key != now.workspace_key);
         let cwd_changed = prev.is_none_or(|p| p.cwd_hash != now.cwd_hash);
+        let status_bar_changed = prev.is_none_or(|p| p.status_bar_key != now.status_bar_key);
         Self {
             titlebar: agent_changed || (tab_changed && in_active_ws && !tabs_in_sidebar),
             workspaces: ws_row_changed || (tab_changed && ws_tabs_visible_in_sidebar),
-            status_bar: cwd_changed && is_focused_terminal,
+            status_bar: (cwd_changed || status_bar_changed) && is_focused_terminal,
             scratch_panel: cwd_changed && is_focused_terminal && is_scratch_workspace,
         }
     }
@@ -604,6 +631,7 @@ impl Workbench {
                 crate::agents::messages::activity_revision(),
                 self.activity_shown(),
             ),
+            checkpoints: crate::agents::checkpoints::revision(),
         };
         if self.parts.seen.as_ref() != Some(&seen) {
             self.parts.seen = Some(seen);
@@ -718,6 +746,7 @@ mod tests {
             cwd_hash: 2,
             workspace_key: 3,
             window_agent_key: 4,
+            status_bar_key: 5,
         }
     }
 
@@ -830,6 +859,29 @@ mod tests {
                 titlebar: true,
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn status_bar_key_change_refreshes_status_bar_only_when_focused() {
+        let prev = base_key();
+        let next = TerminalFollowKey {
+            status_bar_key: 99,
+            ..prev
+        };
+        // Focused terminal: StatusBar refreshes (command_running, agent status,
+        // subagents, checkpoints, etc.) without invalidating Titlebar/Workspaces.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, true, true, true),
+            TerminalChromeRefresh {
+                status_bar: true,
+                ..Default::default()
+            }
+        );
+        // Unfocused terminal: StatusBar does not refresh.
+        assert_eq!(
+            TerminalChromeRefresh::for_change(Some(prev), next, true, false, true, false, true),
+            TerminalChromeRefresh::default()
         );
     }
 }
