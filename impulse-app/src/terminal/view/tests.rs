@@ -654,6 +654,59 @@ mod text_tests {
         assert_eq!(strip_agent_title_spinners("⠋"), "");
         assert_eq!(strip_agent_title_spinners("  ◐ ✳ \u{2800}  "), "");
     }
+
+    #[test]
+    fn vertical_slack_anchors_bottom_row_above_input_bar_without_gap() {
+        let m = Metrics {
+            width: px(8.),
+            height: px(19.),
+            font_size: px(13.),
+            ascent: px(14.),
+            descent: px(5.),
+        };
+        // Across an entire row's worth of pane heights, the bottom of the
+        // last row stays pinned within 1pt of `bounds_height - BOTTOM_PADDING`
+        // when the input bar is shown (no 12..31pt dead gap).
+        for h in 400..425 {
+            let area = size(px(800.), px(h as f32));
+            let (_, rows) = grid_size(area, m, true);
+            let slack = vertical_slack(area.height, m.height, rows as usize, true);
+            let bottom_of_last_row = px(PADDING) + slack + m.height * rows as f32;
+            let gap = f32::from(area.height - bottom_of_last_row);
+            assert!(
+                (BOTTOM_PADDING..BOTTOM_PADDING + 1.0).contains(&gap),
+                "height={h} rows={rows} slack={slack:?} gap={gap}"
+            );
+        }
+        // Without the input bar (alt-screen / TUI), slack is split evenly
+        // between top and bottom padding.
+        let area = size(px(800.), px(422.)); // (422 - 24) / 19 = 20 rem 18
+        let (_, rows) = grid_size(area, m, false);
+        assert_eq!(rows, 20);
+        let slack = vertical_slack(area.height, m.height, rows as usize, false);
+        assert_eq!(slack, px(9.));
+    }
+
+    #[test]
+    fn block_wash_meets_pane_edges_without_leaving_dark_strips() {
+        // Middle block: stays between its own row borders.
+        assert_eq!(
+            block_wash_y(px(0.), px(600.), px(100.), px(220.), false, false),
+            (px(100.), px(220.))
+        );
+        // Bottom block above the input bar: extends across bottom padding to
+        // meet the input bar hairline.
+        assert_eq!(
+            block_wash_y(px(0.), px(600.), px(400.), px(592.), false, true),
+            (px(400.), px(600.))
+        );
+        // Tall block continuing above the viewport: extends up to pane top
+        // behind the sticky header.
+        assert_eq!(
+            block_wash_y(px(0.), px(600.), px(28.), px(592.), true, true),
+            (px(0.), px(600.))
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

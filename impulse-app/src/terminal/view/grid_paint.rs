@@ -172,6 +172,7 @@ pub(super) struct Frame {
     pub(super) selection: KitRgba,
     pub(super) focused: bool,
     pub(super) hide_cursor: bool,
+    pub(super) bar_shown: bool,
     pub(super) blink_on: bool,
     pub(super) cursor_shape: String,
     pub(super) marked: Option<String>,
@@ -179,6 +180,7 @@ pub(super) struct Frame {
     pub(super) decorate: bool,
     /// Rows drawn: those above the prompt the input bar stands in for.
     pub(super) draw_rows: usize,
+    pub(super) base_offset: Pixels,
     pub(super) y_offset: Pixels,
     /// The screen's rows, when the view is scrolled by a part of one.
     pub(super) cut_to: Option<usize>,
@@ -320,7 +322,7 @@ impl Frame {
         window.paint_quad(fill(bounds, cell_hsla(bg)));
         let rows = gpui_kit::ContentMask {
             bounds: Bounds::new(
-                bounds.origin + point(px(0.), px(PADDING)),
+                bounds.origin + point(px(0.), px(PADDING) + self.base_offset),
                 size(bounds.size.width, self.metrics.height * screen as f32),
             ),
         };
@@ -344,12 +346,22 @@ impl Frame {
         let layout = &self.layout;
         let cell_origin =
             |row: usize, col: usize| origin + point(m.width * col as f32, layout.top(row));
-        // A block's whole height, separator to separator.
-        let block_bounds = |start: usize, end: usize| {
-            let top = origin.y + layout.border(start);
+        // A block's whole height, separator to separator; blocks continuing
+        // past the top edge meet the sticky header/pane top, and the bottom
+        // block above the input bar meets its top hairline cleanly.
+        let bounds_bottom = bounds.origin.y + bounds.size.height;
+        let block_bounds = |start: usize, end: usize, extends_top: bool, extends_bottom: bool| {
+            let (top, bottom) = block_wash_y(
+                bounds.origin.y,
+                bounds_bottom,
+                origin.y + layout.border(start),
+                origin.y + layout.bottom(end),
+                extends_top,
+                extends_bottom,
+            );
             Bounds::new(
                 point(bounds.origin.x, top),
-                size(bounds.size.width, origin.y + layout.bottom(end) - top),
+                size(bounds.size.width, (bottom - top).max(px(0.))),
             )
         };
         let muted = KitRgba::from_hex(&self.theme.fg_muted);
@@ -381,10 +393,16 @@ impl Frame {
                     };
                     if let Some(range) = block_rows(block.start_row, block.end_row) {
                         let (start, end) = (*range.start(), *range.end());
+                        let extends_top = block.start_row < 0;
+                        let extends_bottom = self.cut_to.is_none()
+                            && ((self.bar_shown && end + 1 == rows)
+                                || block.end_row >= rows as i32);
                         window.paint_quad(fill(
                             block_bounds(
                                 layout.first_shown(start, end),
                                 layout.last_shown(start, end),
+                                extends_top,
+                                extends_bottom,
                             ),
                             rgba(color),
                         ));
@@ -511,10 +529,16 @@ impl Frame {
                                 layout.first_shown(*range.start(), *range.end()),
                                 layout.last_shown(*range.start(), *range.end()),
                             );
+                            let stripe_top = if block.start_row < 0 {
+                                bounds.origin.y
+                            } else {
+                                origin.y + layout.top(start)
+                            };
+                            let stripe_bottom = origin.y + layout.top(end) + m.height;
                             window.paint_quad(fill(
                                 Bounds::new(
-                                    point(bounds.origin.x + px(3.), origin.y + layout.top(start)),
-                                    size(px(3.), layout.top(end) + m.height - layout.top(start)),
+                                    point(bounds.origin.x + px(3.), stripe_top),
+                                    size(px(3.), (stripe_bottom - stripe_top).max(px(0.))),
                                 ),
                                 rgba(color),
                             ));
@@ -1309,6 +1333,32 @@ pub(super) fn header_cut(text: &str, room: Pixels, x: impl Fn(usize) -> Pixels) 
         .collect();
     let fit = ends.partition_point(|end| x(*end) <= room);
     ends[fit.saturating_sub(1).max(2).min(ends.len() - 1)]
+}
+
+/// Vertical bounds of a block's translucent wash: blocks continuing above the
+/// viewport extend to `bounds_top` (behind any sticky header) and the
+/// bottommost block above the input bar (or clipped below the viewport)
+/// extends to `bounds_bottom` so no un-tinted gap sits above the input bar's
+/// hairline border.
+pub(super) fn block_wash_y(
+    bounds_top: Pixels,
+    bounds_bottom: Pixels,
+    row_top: Pixels,
+    row_bottom: Pixels,
+    extends_top: bool,
+    extends_bottom: bool,
+) -> (Pixels, Pixels) {
+    let top = if extends_top {
+        row_top.min(bounds_top)
+    } else {
+        row_top
+    };
+    let bottom = if extends_bottom {
+        row_bottom.max(bounds_bottom)
+    } else {
+        row_bottom
+    };
+    (top, bottom)
 }
 
 /// Paint `line` with its baseline at `at.y`: with a line height of just

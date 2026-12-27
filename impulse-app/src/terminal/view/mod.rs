@@ -54,21 +54,48 @@ use crate::terminal::input_bar::{InputBar, WorkspaceChipContext};
 
 /// Same inset as the Swift renderer's `padding`.
 const PADDING: f32 = 12.0;
+/// Bottom inset above the Warp-style input bar, matching the input bar's own
+/// 8pt top padding across its 1px hairline border.
+const BOTTOM_PADDING: f32 = 8.0;
 /// How long the pointer rests on a link before its target shows (a
 /// system tooltip's delay).
 const LINK_TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(700);
 /// The rule under replayed output from a previous session.
 const RESTORED_RULE: &str = "restored from the previous session";
 
+fn bottom_padding(bar_shown: bool) -> f32 {
+    if bar_shown {
+        BOTTOM_PADDING
+    } else {
+        PADDING
+    }
+}
+
 /// The columns and rows that fit in `area` with the grid's padding.
-fn grid_size(area: gpui_kit::Size<Pixels>, m: Metrics) -> (u16, u16) {
+fn grid_size(area: gpui_kit::Size<Pixels>, m: Metrics, bar_shown: bool) -> (u16, u16) {
     let cols = ((f32::from(area.width) - PADDING * 2.0) / f32::from(m.width))
         .floor()
         .max(2.0) as u16;
-    let rows = ((f32::from(area.height) - PADDING * 2.0) / f32::from(m.height))
-        .floor()
-        .max(1.0) as u16;
+    let rows = ((f32::from(area.height) - PADDING - bottom_padding(bar_shown))
+        / f32::from(m.height))
+    .floor()
+    .max(1.0) as u16;
     (cols, rows)
+}
+
+/// Extra vertical offset absorbed from the sub-row remainder left by
+/// `grid_size`: when the input bar is shown, all of it moves to the top so
+/// the last row always sits a fixed `BOTTOM_PADDING` above the bar instead of
+/// leaving up to a full row of dead space; otherwise it is split evenly
+/// between top and bottom.
+fn vertical_slack(bounds_height: Pixels, ch: Pixels, screen: usize, bar_shown: bool) -> Pixels {
+    let slack =
+        (bounds_height - px(PADDING + bottom_padding(bar_shown)) - ch * screen as f32).max(px(0.));
+    if bar_shown {
+        px(f32::from(slack).floor())
+    } else {
+        px((f32::from(slack) * 0.5).floor())
+    }
 }
 
 /// A transcript without the "restored" rule it ends with when no command
@@ -830,6 +857,8 @@ pub struct TerminalView {
     /// The last row drawn (`None`: every row). Rows below it are the
     /// shell's prompt, which the bar replaces.
     pub(crate) last_content_row: Option<usize>,
+    /// Sub-row vertical slack shifted above row 0 (`vertical_slack`).
+    base_offset: Pixels,
     /// How far the rows are pushed down so the last one meets the bar.
     y_offset: Pixels,
     /// Where each row is drawn, with the prompt padding between blocks
@@ -933,7 +962,9 @@ impl TerminalView {
                 .map(|t| format!("{t}\u{1b}[0;2m── {RESTORED_RULE} ──\u{1b}[0m\r\n")),
             ..Default::default()
         };
-        let size = pane.map_or((80, 24), |pane| grid_size(pane, metrics));
+        let size = pane.map_or((80, 24), |pane| {
+            grid_size(pane, metrics, settings.terminal_context_bar)
+        });
         let backend = TerminalBackend::new(
             config,
             size.0,
@@ -1124,6 +1155,7 @@ impl TerminalView {
             #[cfg(debug_assertions)]
             tucks: 0,
             last_content_row: None,
+            base_offset: px(0.),
             y_offset: px(0.),
             row_layout: RowLayout::default(),
             draw_rows: usize::MAX,
@@ -1491,9 +1523,9 @@ impl TerminalView {
 
     /// Fit the grid to the pane. The PTY is told the cell's size in device
     /// pixels (`scale` to a point), which programs size images by.
-    fn fit(&mut self, bounds: Bounds<Pixels>, scale: f32) {
+    fn fit(&mut self, bounds: Bounds<Pixels>, scale: f32, bar_shown: bool) {
         let m = self.metrics;
-        let (cols, rows) = grid_size(bounds.size, m);
+        let (cols, rows) = grid_size(bounds.size, m, bar_shown);
         if (cols, rows) != self.size {
             self.size = (cols, rows);
             // The grid keeps the text of a view that's scrolled up where it
@@ -1523,10 +1555,11 @@ impl TerminalView {
     /// 80×24 that stays wrapped, or filled with a background color where
     /// it scrolled, once the grid widens.
     pub(crate) fn fit_pane(&mut self, mut pane: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        if self.bar_shown(cx) {
+        let bar_shown = self.bar_shown(cx);
+        if bar_shown {
             pane.size.height -= self.bar_height(window, cx);
         }
-        self.fit(pane, window.scale_factor());
+        self.fit(pane, window.scale_factor(), bar_shown);
     }
 
     /// The grid, the block overlay and the modes, read again only when
@@ -1742,9 +1775,16 @@ impl TerminalView {
         let y = position.y - bounds.origin.y - self.y_offset - px(PADDING);
         let col = (x / f32::from(self.metrics.width)).floor().max(0.0) as usize;
         let row = self.row_layout.row_at(y.max(px(0.)));
+        let max_row = (self.size.1 as usize + self.extra_rows()).saturating_sub(1);
+        let max_row = if !self.direct {
+            self.last_content_row
+                .map_or(max_row, |last| last.min(max_row))
+        } else {
+            max_row
+        };
         (
             col.min(self.size.0.saturating_sub(1) as usize),
-            row.min((self.size.1 as usize + self.extra_rows()).saturating_sub(1)),
+            row.min(max_row),
         )
     }
 
@@ -2450,7 +2490,13 @@ impl TerminalView {
     fn page_down(&mut self, _: &ScrollPageDown, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-pagedown", cx) {
             self.part_row = 0.0;
-            self.backend.scroll(-(self.size.1 as i32 - 1));
+            let offset = self.backend.display_offset() as i32;
+            let delta = (-(self.size.1 as i32 - 1))
+                .max(self.lowest_offset() as i32 - offset)
+                .min(0);
+            if delta != 0 {
+                self.backend.scroll(delta);
+            }
         }
         cx.notify();
     }
@@ -2465,7 +2511,21 @@ impl TerminalView {
 
     fn scroll_bottom(&mut self, _: &ScrollToBottom, _: &mut Window, cx: &mut Context<Self>) {
         if !self.send_to_program("shift-end", cx) {
-            self.backend.scroll_to_bottom();
+            self.part_row = 0.0;
+            let floor = if self.bar_shown(cx) {
+                self.lowest_offset()
+            } else {
+                0
+            };
+            if floor > 0 {
+                let offset = self.backend.display_offset() as i32;
+                let delta = floor as i32 - offset;
+                if delta < 0 {
+                    self.backend.scroll(delta);
+                }
+            } else {
+                self.backend.scroll_to_bottom();
+            }
         }
         cx.notify();
     }
@@ -2833,10 +2893,12 @@ impl TerminalView {
     /// output meets the bar (pushed down while it's shorter than the pane;
     /// with a screenful, the grid scrolls up once to tuck the prompt away).
     /// While a command runs, its output meets the bar until the pane fills.
+    #[allow(clippy::too_many_arguments)]
     fn layout_rows(
         &mut self,
         grid: &Grid,
         overlay: &BlockOverlay,
+        bounds_height: Pixels,
         suppress: bool,
         decorate: bool,
         covered: &[bool],
@@ -2931,6 +2993,8 @@ impl TerminalView {
         let collapsing = collapsed.contains(&true);
         let ch = self.metrics.height;
         self.row_layout = RowLayout::new(ch, collapsed);
+        let bar_shown = suppress && !overlay.alt_screen && !self.direct;
+        self.base_offset = vertical_slack(bounds_height, ch, screen.max(0) as usize, bar_shown);
         // The last row meets the bar; collapsed rows free space at the top.
         let part = self.part_row;
         let hidden = if last == screen {
@@ -2939,11 +3003,12 @@ impl TerminalView {
         } else {
             px(0.)
         };
-        self.y_offset = if (anchor || collapsing) && last >= 0 {
-            (ch * screen as f32 + hidden - self.row_layout.top(last as usize + 1)).max(-ch)
-        } else {
-            ch * -part
-        };
+        self.y_offset = self.base_offset
+            + if (anchor || collapsing) && last >= 0 {
+                (ch * screen as f32 + hidden - self.row_layout.top(last as usize + 1)).max(-ch)
+            } else {
+                ch * -part
+            };
         self.draw_rows = draw_rows;
     }
 
@@ -3154,7 +3219,8 @@ impl TerminalView {
                             bounds_cell.set(bounds);
                             let scale = window.scale_factor();
                             view.update(cx, |view, cx| {
-                                view.fit(bounds, scale);
+                                let bar_shown = view.bar_shown(cx);
+                                view.fit(bounds, scale, bar_shown);
                                 let (grid, overlay, mode) = view.snapshot();
                                 let settings = SettingsStore::get(cx).clone();
                                 let suppress = settings.terminal_context_bar && !view.no_bar;
@@ -3165,7 +3231,13 @@ impl TerminalView {
                                         terminal_images::covered_rows(&images.layer, grid.rows)
                                     });
                                     view.layout_rows(
-                                        grid, &overlay, suppress, decorate, &covered, cx,
+                                        grid,
+                                        &overlay,
+                                        bounds.size.height,
+                                        suppress,
+                                        decorate,
+                                        &covered,
+                                        cx,
                                     );
                                 }
                                 let mut emphasized: HashSet<u64> =
@@ -3186,7 +3258,8 @@ impl TerminalView {
                                     focused,
                                     // The input bar owns the caret while
                                     // it stands in for the prompt.
-                                    hide_cursor: view.bar_shown(cx),
+                                    hide_cursor: bar_shown,
+                                    bar_shown,
                                     blink_on: view.caret.on(),
                                     cursor_shape: settings.terminal_cursor_shape.clone(),
                                     marked: view.marked.clone(),
@@ -3197,6 +3270,7 @@ impl TerminalView {
                                     minimum_contrast: (settings.terminal_minimum_contrast as f32)
                                         .clamp(1.0, 21.0),
                                     draw_rows: view.draw_rows,
+                                    base_offset: view.base_offset,
                                     y_offset: view.y_offset,
                                     cut_to: (view.part_row > 0.0).then_some(view.size.1 as usize),
                                     layout: view.row_layout.clone(),
