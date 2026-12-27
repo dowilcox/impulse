@@ -608,6 +608,14 @@ impl RenderOnce for Dialog {
                 window_paddings.left + window_paddings.right,
                 window_paddings.top + window_paddings.bottom,
             );
+        // Impulse: confine the dialog dimming backdrop to the visible window
+        // content area so Linux client-side decorations never paint the
+        // overlay into the transparent shadow margin outside the frame.
+        let frame_insets = crate::window_border::window_content_insets(window);
+        let backdrop_size = gpui::size(
+            (window.viewport_size().width - frame_insets.left - frame_insets.right).max(px(0.)),
+            (window.viewport_size().height - frame_insets.top - frame_insets.bottom).max(px(0.)),
+        );
         // The dialog keeps this much of the viewport clear around its edges,
         // so a small window shrinks the surface instead of letting it run off
         // the window. A dialog that fits keeps `margin_top` (a tenth of the
@@ -686,12 +694,15 @@ impl RenderOnce for Dialog {
                             .focus_handle(self.focus_handle.clone())
                             .close_on_escape(self.props.keyboard)
                             .close_on_backdrop_press(self.props.overlay_closable)
-                            .dismiss_below_y(TITLE_BAR_HEIGHT)
+                            .dismiss_below_y(frame_insets.top + TITLE_BAR_HEIGHT)
                             .when(self.props.overlay, |this| {
                                 this.backdrop(
                                     div()
                                         .absolute()
-                                        .size_full()
+                                        .top(frame_insets.top)
+                                        .left(frame_insets.left)
+                                        .w(backdrop_size.width)
+                                        .h(backdrop_size.height)
                                         .window_control_area(WindowControlArea::Drag)
                                         .when(self.props.overlay_visible, |overlay| {
                                             overlay.bg(overlay_color(true, cx))
