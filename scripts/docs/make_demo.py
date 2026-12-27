@@ -968,9 +968,10 @@ def tab(spec) -> dict:
     return {"pinned": False, "panes": [surface(spec)]}
 
 
-def session(workspaces: list, active: int = 0, sidebar: bool = True, sidebar_width: int = 260) -> dict:
+def session(workspaces: list, active: int = 0, sidebar: bool = True, sidebar_width: int = 272) -> dict:
     """workspaces: [{'root': 'trailhead', 'tabs': [...], 'active_tab': 0,
-    'expanded': False, 'name': None, 'scratch': False}]"""
+    'expanded': False, 'name': None, 'scratch': False}]; sidebar_width: the
+    drawer's, beside the 40-point Activity Rail"""
     out = []
     for ws in workspaces:
         entry = {
