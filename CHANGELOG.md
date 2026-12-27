@@ -2,7 +2,7 @@
 
 All notable changes to Impulse are documented in this file.
 
-## Unreleased
+## 2.0.0
 
 A redesigned window with an Activity Rail and a panel for each part of your work, one Agent Activity view for every agent, 39 themes with an Appearance studio, native Mermaid diagrams in Markdown preview, hook-driven agent lifecycle tooling, and lighter GPU rendering.
 
@@ -53,6 +53,8 @@ A redesigned window with an Activity Rail and a panel for each part of your work
 - Ports that coding agents, language servers and Impulse open for themselves no longer show as your apps.
 - The pointer over a toast no longer reaches what's under it.
 - Diff, conflict, bracket and hint colors in the editor come from the theme, and terminals recolor their cursor, selection and text when it changes.
+- Clicking the Agent Activity button in the Activity Rail to close it returns keyboard focus to the active terminal or editor.
+- Detaches the controlling terminal when capturing the interactive login shell environment, fixing a startup stall on macOS that could drop `.zshrc` `PATH` entries when launched from a terminal.
 
 ## 1.9.0
 
