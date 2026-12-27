@@ -37,6 +37,11 @@ impulse-lsp = { path = "impulse-lsp" }
 impulse-protocol = { path = "impulse-protocol" }
 impulse-terminal = { path = "impulse-terminal" }
 
+[workspace.lints.rust]
+# objc 0.2's `msg_send!` / `sel_impl!` macro expands a `#[cfg(feature = "cargo-clippy")]`
+# check on macOS; allow only that cfg value so real unexpected cfgs still warn.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
 [workspace.lints.clippy]
 dbg_macro = "deny"
 todo = "deny"

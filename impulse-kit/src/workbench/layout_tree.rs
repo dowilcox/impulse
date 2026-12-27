@@ -455,7 +455,7 @@ impl<Id: Clone + PartialEq> LayoutTree<Id> {
             } else {
                 (child_index.checked_sub(1), child_index.wrapping_sub(1))
             };
-            if !neighbor.is_some_and(|n| n < ratios.len()) {
+            if neighbor.is_none_or(|n| n >= ratios.len()) {
                 continue;
             }
             let boundary: f64 = ratios[..=divider_index].iter().sum();

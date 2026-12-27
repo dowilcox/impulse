@@ -76,7 +76,7 @@ fn tags(text: &str) -> Vec<Tag> {
         }
         let name = &text[start..end];
         let void = VOID.iter().any(|v| v.eq_ignore_ascii_case(name));
-        if !self_closing && !(void && !closing) {
+        if !self_closing && (!void || closing) {
             out.push(Tag {
                 name: start..end,
                 closing,

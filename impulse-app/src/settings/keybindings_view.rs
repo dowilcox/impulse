@@ -362,7 +362,7 @@ impl KeybindingsView {
         };
         // A plain key (or Shift + key) would swallow that character
         // everywhere you type; only function keys stand alone.
-        if !(m.control || m.alt || m.platform) && !is_function_key(&shortcut.key) {
+        if !(m.control || m.alt || m.platform || is_function_key(&shortcut.key)) {
             let keys = shortcut.display(platform);
             self.notice = Some(if cfg!(target_os = "macos") {
                 format!(
