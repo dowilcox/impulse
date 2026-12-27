@@ -30,9 +30,16 @@ import sys
 from make_demo import SERVER_V3, TRAILS_FIXED, session
 
 W, H = 1280, 800
-SIDEBAR_W = 260
+# The Activity Rail, and the default drawer beside it (session's sidebar_width).
+RAIL_W = 40
+DRAWER_W = 272
+SIDEBAR_W = RAIL_W + DRAWER_W
+# A drawer dragged wider, where a workspace's card shows a port or a chevron
+# too: at the default width those leave no room for its name.
+WIDE_DRAWER_W = 340
+WIDE_SIDEBAR_W = RAIL_W + WIDE_DRAWER_W
 TITLE_H = 40
-STATUS_H = 24
+STATUS_H = 32
 
 SIDEBAR = (0, TITLE_H, SIDEBAR_W, H - TITLE_H - STATUS_H)
 TITLEBAR = (0, 0, W, TITLE_H)
@@ -40,15 +47,15 @@ STATUSBAR = (0, H - STATUS_H, W, STATUS_H)
 CONTENT = (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, H - TITLE_H - STATUS_H)
 CONTENT_NO_SIDEBAR = (0, TITLE_H, W, H - TITLE_H - STATUS_H)
 # Where a terminal's output ends: the input bar sits below.
-GRID_BOTTOM = 700
-# `impulse help` whole: its block (the folder line, the command and the
-# usage's 36 lines, 19 points each, with the block's padding) in a window
-# tall enough that it doesn't scroll. Output meets the input bar, so the
-# block ends the same distance above the window's bottom.
-CLI_H = 960
-CLI_HELP_H = 754
-# The Nord card in the Component Gallery's dark themes.
-NORD_CARD = (10, 348, 574, 280)
+GRID_BOTTOM = 692
+# `impulse help` from its start, scrolled back to: it's longer than a window,
+# and macOS shrinks one taller than the screen (a 14-inch Mac's here). The crop
+# ends after a whole line, where the input bar begins.
+CLI_H = 940
+CLI_HELP_H = 776
+# The Nord card in the Component Gallery's dark themes: down to its chips, as
+# the window ends before the card does and snapshots can't scroll it.
+NORD_CARD = (10, 627, 574, 183)
 
 
 def wait(n: int = 1) -> list[str]:
@@ -112,7 +119,8 @@ PROBLEMS = [
 SHOTS = [
     # ------------------------------------------------------------ getting started
     {"name": "getting-started-window-tour",
-     "session": session([trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts")), FIX_ELEVATION, SCRATCH]),
+     "session": session([trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts")), FIX_ELEVATION, SCRATCH],
+                        sidebar_width=WIDE_DRAWER_W),
      "actions": ["select-workspace=fix-elevation", "run=claude waiting", "select-workspace=trailhead",
                  DEV_SERVER_BG, *wait(), *THREE_BLOCKS],
      "delay": 12},
@@ -123,30 +131,32 @@ SHOTS = [
     # ------------------------------------------------------------ workspaces and tabs
     {"name": "workspaces-and-tabs-sidebar",
      "session": session([trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts"), ("review", "trailhead")),
-                         FIX_ELEVATION, TRAIL_PHOTOS, SCRATCH]),
-     "actions": [*START_AGENTS, DEV_SERVER_BG], "delay": 12, "crop": (0, TITLE_H, SIDEBAR_W, 230)},
+                         FIX_ELEVATION, TRAIL_PHOTOS, SCRATCH], sidebar_width=WIDE_DRAWER_W),
+     "actions": [*START_AGENTS, DEV_SERVER_BG], "delay": 12, "crop": (0, TITLE_H, WIDE_SIDEBAR_W, 330)},
     {"name": "workspaces-and-tabs-expanded-tabs",
      "session": session([trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts"), ("review", "trailhead"),
                                    expanded=True), FIX_ELEVATION, SCRATCH]),
-     "crop": (0, TITLE_H, SIDEBAR_W, 230)},
+     "crop": (0, TITLE_H, SIDEBAR_W, 270)},
     {"name": "workspaces-and-tabs-tab-strip",
      "session": session([trailhead({"pinned": True, "pane": ("terminal", "trailhead")}, ("terminal", "trailhead"),
                                    ("file", "trailhead/src/forecast.ts"),
                                    {"panes": [("terminal", "trailhead"), ("file", "trailhead/src/server.ts")]},
                                    active_tab=2)]),
-     "actions": ["workspace-edit=README.md", "preview=src/lib/units.ts"], "crop": (SIDEBAR_W - 10, 0, 760, TITLE_H)},
+     "actions": ["workspace-edit=README.md", "preview=src/lib/units.ts"], "crop": (SIDEBAR_W - 6, 0, 540, TITLE_H)},
     {"name": "workspaces-and-tabs-split-panes",
      "session": session([trailhead({"panes": [("terminal", "trailhead"), ("file", "trailhead/src/server.ts"),
                                               ("terminal", "trailhead")],
                                     "layout": {"axis": "horizontal", "ratios": [0.5, 0.5], "children": [
                                         {"pane": 0},
-                                        {"axis": "vertical", "ratios": [0.6, 0.4], "children": [{"pane": 1}, {"pane": 2}]}]}})]),
+                                        {"axis": "vertical", "ratios": [0.6, 0.4], "children": [{"pane": 1}, {"pane": 2}]}]}})],
+                        sidebar_width=WIDE_DRAWER_W),
      "actions": ["run=npm run dev", *wait(3), "focus-pane=2"], "delay": 10},
     {"name": "workspaces-and-tabs-files-panel",
      "session": session([trailhead(("file", "trailhead/src/forecast.ts"))]),
-     "actions": ["tree-expand=src", "tree-expand=src/lib", "tree-expand=test"], "crop": (0, 80, SIDEBAR_W, 420)},
+     "actions": ["command=show_files", "tree-expand=src", "tree-expand=src/lib", "tree-expand=test"],
+     "crop": (0, TITLE_H, SIDEBAR_W, 490)},
     {"name": "workspaces-and-tabs-search-panel", "session": ONE, "actions": ["search=forecastCache"],
-     "crop": (0, 80, SIDEBAR_W, 420)},
+     "crop": (0, TITLE_H, SIDEBAR_W, 446)},
     {"name": "workspaces-and-tabs-undo-close-toast",
      "session": session([trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts"), active_tab=1)]),
      "actions": [*THREE_BLOCKS, "close-pane"], "delay": 8, "overlays": [], "crop": "overlay",
@@ -175,11 +185,11 @@ SHOTS = [
      "crop": (SIDEBAR_W, GRID_BOTTOM - 430, W - SIDEBAR_W, 430)},
     {"name": "terminal-input-bar", "session": ONE,
      "actions": ["run=npm run lint --silent", *wait(3), "draft=npm run l"],
-     "crop": (SIDEBAR_W, H - STATUS_H - 80, W - SIDEBAR_W, 80)},
+     "crop": (SIDEBAR_W, H - STATUS_H - 76, W - SIDEBAR_W, 76)},
     {"name": "terminal-completions", "session": ONE, "actions": ["draft=git switch f", "complete", *wait()],
      "crop": (SIDEBAR_W, H - STATUS_H - 150, W - SIDEBAR_W, 150)},
     {"name": "terminal-running", "session": ONE, "actions": ["run=npm run dev"], "delay": 14,
-     "crop": (0, H - 200, W, 200)},
+     "crop": (0, H - 264, W, 264)},
     {"name": "terminal-find", "session": ONE,
      "actions": ["run=git log --oneline -12", *wait(2), "run=git log --stat -3 --format=%h%x20%s", *wait(2),
                  "find=forecast"],
@@ -192,7 +202,7 @@ SHOTS = [
     {"name": "terminal-images", "session": ONE,
      "actions": ["run=git log --oneline -3", *wait(2),
                  "run=kitten icat ~/Pictures/skyline-trail-elevation.png", *wait(3)],
-     "crop": (SIDEBAR_W, GRID_BOTTOM - 287, W - SIDEBAR_W, 287)},
+     "crop": (SIDEBAR_W, GRID_BOTTOM - 281, W - SIDEBAR_W, 281)},
 
     # ------------------------------------------------------------ tasks
     {"name": "tasks-new-task-sheet", "session": ONE, "actions": ["task-sheet=Add trail difficulty filter|claude|main", *wait(2)],
@@ -200,10 +210,11 @@ SHOTS = [
     {"name": "tasks-sidebar-group", "session": session([trailhead(), FIX_ELEVATION, TRAIL_PHOTOS], active=1),
      "actions": ["run=claude turn", "select-workspace=add-trail-photos", "run=claude working",
                  "select-workspace=fix-elevation"],
-     "delay": 14, "crop": (0, TITLE_H, SIDEBAR_W, 124)},
-    {"name": "tasks-sidebar-collapsed", "session": session([trailhead(), FIX_ELEVATION, TRAIL_PHOTOS, SCRATCH], active=1),
+     "delay": 14, "crop": (0, TITLE_H, SIDEBAR_W, 212)},
+    {"name": "tasks-sidebar-collapsed", "session": session([trailhead(), FIX_ELEVATION, TRAIL_PHOTOS, SCRATCH], active=1,
+                                                           sidebar_width=WIDE_DRAWER_W),
      "actions": ["run=claude turn", "toggle-repository=trailhead"],
-     "delay": 14, "crop": (0, TITLE_H, SIDEBAR_W, 64)},
+     "delay": 14, "crop": (0, TITLE_H, WIDE_SIDEBAR_W, 134)},
     {"name": "tasks-archive-confirm", "session": session([trailhead(), FIX_ELEVATION], active=1),
      "actions": ["run=claude turn", *wait(8), "command=archive_task", *wait()], "delay": 8,
      "crop": "overlay", "pad": 0},
@@ -212,18 +223,19 @@ SHOTS = [
     {"name": "tasks-overlap",
      "session": session([trailhead(), FIX_ELEVATION, TRAIL_PHOTOS], active=1, sidebar_width=320),
      "files": FIX_FILES, "actions": ["until=prompt", FIX_ELEVATION_WORK, "until=20:blocks:1", "sleep=8"],
-     "delay": 4, "crop": (0, TITLE_H, 320, 116)},
+     "delay": 4, "crop": (0, TITLE_H, RAIL_W + 320, 214)},
     # Fix-elevation's agent asked to finish its own task: Finish ran up to Land
     # and waits there for the user. The main checkout is on main (so Update
     # can fast-forward it); the check script and how work lands are in the
-    # settings on this Mac.
+    # settings on this Mac. The clicks dismiss the notice over the tab, then
+    # take the pointer off the button under it.
     {"name": "tasks-finish", "session": TASKS, "size": (1000, 560),
      "files": {**FIX_FILES, "project.toml": '[scripts]\ncheck = "npm test"\n\n[finish]\nland = "merge"\n'},
      "actions": ["until=prompt", "run=git switch -qf main && mkdir -p .git/impulse && cp {files}/project.toml .git/impulse/",
                  "until=20:blocks:1", "select-workspace=fix-elevation", "until=prompt",
                  FIX_ELEVATION_WORK + ' && git commit -qam "Fall back to a nearby trailhead elevation"',
                  "until=20:blocks:1", "trust-project-settings", "run=claude finish", "until=30:agent:working",
-                 "until=180:file:~/mcp/finish.txt", "select-tab=3", "click=968:80", "sleep=1"],
+                 "until=180:file:~/mcp/finish.txt", "select-tab=3", "click=968:80", "click=990:500", "sleep=1"],
      "delay": 6, "crop": (SIDEBAR_W, 0, 1000 - SIDEBAR_W, 560 - STATUS_H)},
 
     # ------------------------------------------------------------ agents
@@ -233,18 +245,18 @@ SHOTS = [
     {"name": "agents-inbox", "session": session([trailhead(), FIX_ELEVATION]),
      "actions": ["run=claude working", "newtab", "run=codex waiting", "select-workspace=fix-elevation",
                  "run=claude turn", *wait(8), "select-workspace=trailhead", "agents-menu", *wait(2)],
-     "delay": 10, "crop": "overlay"},
+     "delay": 10, "crop": "overlay", "pad": 44},
     {"name": "agents-activity", "session": TASKS,
      "actions": ["run=claude subagents", *wait(5), "newtab", "run=codex asks", "select-workspace=fix-elevation",
                  "run=claude turn", *wait(7), "select-workspace=add-trail-photos", "run=claude working",
                  "select-workspace=trailhead", *wait(2), "command=agent_activity", *wait(2),
                  "activity-select=npm test", *wait(2)],
      "delay": 8},
-    {"name": "agents-toolbelt", "session": session([FIX_ELEVATION]), "actions": ["run=claude turn", *wait(8)],
-     "delay": 8, "size": (1180, 520), "crop": (SIDEBAR_W, TITLE_H, 1180 - SIDEBAR_W, 520 - TITLE_H - STATUS_H)},
+    {"name": "agents-toolbelt", "session": session([FIX_ELEVATION]), "actions": ["no-sidebar", "run=claude turn", *wait(8)],
+     "delay": 8, "size": (1180, 520), "crop": (0, TITLE_H, 1180, 520 - TITLE_H)},
     {"name": "agents-composer", "session": session([TRAIL_PHOTOS]),
-     "actions": ["run=claude working", *wait(6), "composer=Also return each photo's photographer from @src/ph"],
-     "delay": 8, "size": (1180, 560), "crop": (SIDEBAR_W, TITLE_H, 1180 - SIDEBAR_W, 560 - TITLE_H - STATUS_H)},
+     "actions": ["no-sidebar", "run=claude working", *wait(6), "composer=Also return each photo's photographer from @src/ph"],
+     "delay": 8, "size": (1180, 560), "crop": (0, TITLE_H, 1180, 560 - TITLE_H)},
     {"name": "agents-hooks-sheet", "session": ONE, "actions": ["command=agent_hooks", *wait(2)], "crop": "overlay",
      "pad": 0},
 
@@ -254,16 +266,16 @@ SHOTS = [
     {"name": "project-config-actions-palette", "session": ONE, "actions": ["palette=a:"], "crop": "overlay"},
     {"name": "cli-editor-setting", "session": ONE, "actions": ["no-sidebar", "settings=$EDITOR"],
      "crop": (0, TITLE_H, W, 300)},
-    {"name": "cli-help", "session": ONE, "actions": ["run=impulse help"], "size": (W, CLI_H),
-     "crop": (SIDEBAR_W, CLI_H - (H - GRID_BOTTOM) - CLI_HELP_H, W - SIDEBAR_W, CLI_HELP_H)},
+    {"name": "cli-help", "session": ONE, "actions": ["run=impulse help", *wait(3), "wheel=9000", *wait()], "size": (W, CLI_H),
+     "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, CLI_HELP_H)},
 
     # ------------------------------------------------------------ git
     {"name": "git-titlebar", "session": ONE, "actions": ["no-sidebar"], "crop": TITLEBAR},
     {"name": "git-changes-panel", "session": session([trailhead()], sidebar_width=340), "actions": ["changes"],
-     "crop": (0, TITLE_H, 340, H - TITLE_H - STATUS_H)},
+     "crop": (0, TITLE_H, RAIL_W + 340, H - TITLE_H - STATUS_H)},
     {"name": "git-manage-branches", "session": ONE, "actions": ["manage-branches", *wait(2)], "crop": "overlay", "pad": 0},
     {"name": "git-operation-banner", "session": session([trailhead()], sidebar_width=400), "variant": "conflict",
-     "actions": ["changes"], "crop": (0, TITLE_H, 400, 300)},
+     "actions": ["changes"], "crop": (0, TITLE_H, RAIL_W + 400, 300)},
     {"name": "git-create-tag", "session": ONE, "actions": ["tag-sheet", *wait()], "crop": "overlay", "pad": 0},
 
     # ------------------------------------------------------------ review
@@ -274,10 +286,10 @@ SHOTS = [
     {"name": "review-navigator", "session": ONE,
      "actions": ["review", *wait(2), "review-scope=uncommitted", *wait(2), "review-reveal=src/server.ts", "review-keys=v",
                  "review-reveal=src/lib/cache.ts", "review-comment=Expired entries count as misses here."],
-     "delay": 8, "crop": (SIDEBAR_W, TITLE_H, 300, 420)},
+     "delay": 8, "crop": (SIDEBAR_W, TITLE_H, 312, 420)},
     {"name": "review-split", "session": ONE,
      "actions": ["no-sidebar", "review", *wait(2), "review-split", *wait(), "review-reveal=src/forecast.ts"],
-     "delay": 8, "crop": (0, TITLE_H, W, 470)},
+     "delay": 8, "crop": (0, TITLE_H, W, 454)},
     {"name": "review-line-selection", "session": ONE,
      "actions": ["no-sidebar", "review", *wait(2), "review-reveal=src/forecast.ts", *wait(),
                  "review-select=src/forecast.ts:0:6-7"],
@@ -290,27 +302,27 @@ SHOTS = [
     # ------------------------------------------------------------ history
     {"name": "history-overview", "session": ONE, "actions": ["history", *wait(2)], "delay": 8},
     {"name": "history-all-branches", "session": ONE, "actions": ["history", *wait(), "history-all", *wait(2)],
-     "delay": 8, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 400)},
+     "delay": 8, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 386)},
     {"name": "history-filter", "session": ONE, "actions": ["history-filter=author:maya since:30d", *wait(2)],
      "delay": 8, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 300)},
 
     # ------------------------------------------------------------ editor
     {"name": "editor-overview", "session": session([trailhead(("file", "trailhead/src/forecast.ts"))]),
-     "actions": ["tree-expand=src", "tree-expand=src/lib"], "delay": 10},
+     "actions": ["command=show_files", "tree-expand=src", "tree-expand=src/lib"], "delay": 10},
     {"name": "editor-language-servers", "session": ONE, "actions": ["settings-category=Language Servers", *wait(2)],
      "crop": CONTENT},
     {"name": "editor-problems", "session": ONE, "files": {"problems.json": PROBLEMS},
      "actions": ["problems={files}/problems.json"], "crop": (SIDEBAR_W, 0, W - SIDEBAR_W, 360)},
     {"name": "editor-search-replace", "session": ONE, "actions": ["replace=forecastCache:trailForecasts"],
-     "crop": (0, 80, SIDEBAR_W, 560)},
+     "crop": (0, TITLE_H, SIDEBAR_W, 482)},
     {"name": "editor-markdown-preview", "session": session([trailhead(("file", "trailhead/README.md"))]),
      "actions": ["preview-beside", *wait(3)], "delay": 10, "crop": (SIDEBAR_W, 0, W - SIDEBAR_W, H)},
     {"name": "editor-git-peek", "session": session([trailhead(("file", "trailhead/src/forecast.ts"))]),
-     "actions": [*wait(4), "git-peek=15", *wait(2)], "delay": 10, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 460)},
+     "actions": [*wait(4), "git-peek=15", *wait(2)], "delay": 10, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 474)},
     {"name": "editor-diff-view", "session": session([trailhead(("file", "trailhead/src/forecast.ts"))]),
-     "actions": [*wait(3), "diff-view", *wait(3)], "delay": 10, "crop": (SIDEBAR_W, 0, W - SIDEBAR_W, 560)},
+     "actions": [*wait(3), "diff-view", *wait(3)], "delay": 10, "crop": (SIDEBAR_W, 0, W - SIDEBAR_W, 550)},
     {"name": "editor-conflict", "variant": "conflict", "session": session([trailhead(("file", "trailhead/src/lib/units.ts"))]),
-     "actions": [*wait(4)], "delay": 10, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 460)},
+     "actions": [*wait(4)], "delay": 10, "crop": (SIDEBAR_W, TITLE_H, W - SIDEBAR_W, 451)},
 
     # ------------------------------------------------------------ settings, themes, shortcuts
     {"name": "settings-and-themes-settings-tab", "session": ONE,
@@ -330,11 +342,14 @@ SHOTS = [
      "actions": ["no-sidebar", "settings-category=Automation"], "crop": CONTENT_NO_SIDEBAR},
     {"name": "settings-and-themes-language-servers", "session": ONE,
      "actions": ["no-sidebar", "settings-category=Language Servers", *wait(2)], "crop": CONTENT_NO_SIDEBAR},
-    # The developer Component Gallery's theme cards (without its header).
+    {"name": "settings-and-themes-appearance", "session": ONE,
+     "actions": ["no-sidebar", "settings-category=Appearance", *wait(2)], "crop": CONTENT_NO_SIDEBAR},
+    # The developer Component Gallery's theme cards: two whole rows, without its header.
     {"name": "settings-and-themes-theme-gallery", "session": ONE, "actions": ["gallery=dark", *wait(2)],
-     "base": "Window", "overlays": [], "crop": (8, 62, 1164, 750)},
+     "base": "Window", "overlays": [], "crop": (8, 62, 1164, 556)},
     {"name": "settings-and-themes-harbor", "session": session([trailhead(("file", "trailhead/src/forecast.ts"))]),
-     "settings": {"color_scheme": "harbor"}, "delay": 10},
+     "settings": {"color_scheme": "harbor"},
+     "actions": ["command=show_files", "tree-expand=src", "tree-expand=src/lib"], "delay": 10},
     {"name": "settings-and-themes-keyboard-shortcuts", "session": ONE,
      # Split Down rebound onto Split Right's default key, so both show the conflict.
      "settings": {"keybinding_overrides": {"split_down": "Cmd+D" if sys.platform == "darwin" else "Ctrl+Shift+D"}},

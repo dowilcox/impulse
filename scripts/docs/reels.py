@@ -39,11 +39,17 @@ OUT_W, OUT_H = 1600, 1000
 FPS = 30
 
 
+def session(workspaces: list, active: int = 0) -> dict:
+    """The drawer is wide in every reel: at its default width a workspace's
+    card with a port or a warning on it has no room for its name."""
+    return make_demo.session(workspaces, active=active, sidebar_width=shots.WIDE_DRAWER_W)
+
+
 REELS = [
     {
         "name": "terminal",
         "title": "Terminal & Blocks",
-        "session": make_demo.session([
+        "session": session([
             shots.trailhead(("terminal", "trailhead"), ("file", "trailhead/src/forecast.ts")),
             shots.FIX_ELEVATION,
             shots.SCRATCH,
@@ -79,7 +85,7 @@ REELS = [
     {
         "name": "agents",
         "title": "Coding Agents",
-        "session": make_demo.session([
+        "session": session([
             shots.trailhead(),
             shots.FIX_ELEVATION,
             shots.TRAIL_PHOTOS,
@@ -118,7 +124,7 @@ REELS = [
     {
         "name": "tasks",
         "title": "Parallel Tasks",
-        "session": make_demo.session([
+        "session": session([
             shots.trailhead(),
             shots.FIX_ELEVATION,
             shots.TRAIL_PHOTOS,
@@ -128,6 +134,9 @@ REELS = [
             "until=prompt",
             shots.FIX_ELEVATION_WORK,
             "until=20:blocks:1",
+            # The setup commands name folders of the Mac this runs on.
+            "run=clear",
+            "sleep=0.6",
             "select-workspace=add-trail-photos",
             "run=claude working",
             "select-workspace=trailhead",
@@ -135,7 +144,10 @@ REELS = [
             "run=mkdir -p .git/impulse && cp {files}/project.toml .git/impulse/",
             "until=20:blocks:1",
             "trust-project-settings",
-            "sleep=2.0",
+            "run=clear",
+            "sleep=0.6",
+            "run=git status -sb",
+            "sleep=1.4",
             "action-gap=0.2",
             f"record=start:{FPS}",
             "sleep=1.0",
@@ -155,7 +167,7 @@ REELS = [
     {
         "name": "review",
         "title": "Review & History",
-        "session": shots.ONE,
+        "session": session([shots.trailhead()]),
         "actions": [
             "review",
             "sleep=1.2",
@@ -182,7 +194,7 @@ REELS = [
     {
         "name": "editor",
         "title": "Editor & Splits",
-        "session": make_demo.session([
+        "session": session([
             shots.trailhead({
                 "panes": [
                     ("terminal", "trailhead"),
@@ -191,7 +203,7 @@ REELS = [
                 ],
                 "layout": {
                     "axis": "horizontal",
-                    "ratios": [0.46, 0.54],
+                    "ratios": [0.5, 0.5],
                     "children": [
                         {"pane": 0},
                         {
