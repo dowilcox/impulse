@@ -177,6 +177,8 @@ pub struct Workbench {
     pub(crate) workspaces_filter: Entity<gpui_kit::component::input::InputState>,
     /// Whether the Workspaces drawer filters to workspaces/tasks needing user input.
     pub(crate) workspaces_needs_you_only: bool,
+    /// Whether the Idle Workspaces chip cloud in the Activity Scope drawer is collapsed.
+    pub(crate) activity_idle_collapsed: bool,
     /// Periodic refresh for live elapsed seconds on Working rows in the Workspaces drawer.
     pub(crate) workspaces_elapsed_tick: Option<gpui_kit::Task<()>>,
     /// Filter input for the Files drawer.
@@ -434,6 +436,7 @@ impl Workbench {
             workspaces_scroll: gpui_kit::ScrollHandle::new(),
             workspaces_filter,
             workspaces_needs_you_only: false,
+            activity_idle_collapsed: false,
             workspaces_elapsed_tick: None,
             files_filter,
             files_filter_workspace: String::new(),

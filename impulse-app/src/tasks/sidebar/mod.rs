@@ -18,10 +18,14 @@ use impulse_kit::chrome::{metrics, ChromePalette};
 use impulse_kit::git::task_overlap::Pair;
 use impulse_kit::git::task_registry;
 
+use crate::agents::requests::{PendingRequestSummary, RequestKind};
 use crate::agents::views::working_ring;
+use crate::editor::markdown_view::MONO;
 use crate::tasks;
 use crate::terminal::view::TerminalView;
 use crate::ui::context_menu::{MenuSpec, RightClickMenu as _};
+use crate::util::tabular_figures;
+use crate::workbench::chrome::parts::Part;
 use crate::workbench::chrome::{
     chrome_button, diff_stat, drawer_filter_input, hsla, icon, tooltip, tracked, ButtonKind,
 };
@@ -36,6 +40,156 @@ fn action(
     f: impl Fn(&mut Workbench, usize, &mut Window, &mut Context<Workbench>) + 'static,
 ) -> Option<MenuAction> {
     Some(Rc::new(f))
+}
+
+/// Which section a workspace belongs to in the Activity Scope drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivityScopeBucket {
+    NeedsAction,
+    Active,
+    Idle,
+}
+
+/// Per-workspace activity summary for the Activity Scope drawer, combining
+/// terminal agents, queued approval requests, pending Finish Task tabs, and
+/// live listening dev server ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceActivitySummary {
+    pub waiting: usize,
+    pub working: usize,
+    pub finished: usize,
+    pub ports: usize,
+    pub bucket: ActivityScopeBucket,
+    pub waiting_subtitle: Option<String>,
+}
+
+fn requester_actor(requester: &str) -> Option<&str> {
+    let head = requester
+        .split(" in ")
+        .next()
+        .unwrap_or(requester)
+        .split(" · ")
+        .next()
+        .unwrap_or(requester)
+        .trim();
+    (!head.is_empty()).then_some(head)
+}
+
+fn request_reason(kind: RequestKind) -> &'static str {
+    match kind {
+        RequestKind::NewTask => "new task",
+        RequestKind::SendMessage => "message",
+        RequestKind::ArchiveTask => "archive task",
+        RequestKind::OpenWorkspace => "open workspace",
+        RequestKind::CloseWorkspace => "close workspace",
+    }
+}
+
+/// Whether queued `request` belongs to the workspace at `canonical_root`.
+pub(crate) fn request_matches_workspace(
+    request: &PendingRequestSummary,
+    canonical_root: &str,
+    ws_name: &str,
+    all_canonical_roots: &[String],
+    is_group_primary: bool,
+    common_main_root: Option<&str>,
+) -> bool {
+    match request.repository.as_deref() {
+        Some(repo) if repo == canonical_root => true,
+        Some(repo) => {
+            is_group_primary
+                && common_main_root == Some(repo)
+                && !all_canonical_roots.iter().any(|r| r == repo)
+        }
+        None => !ws_name.is_empty() && request.requester.contains(ws_name),
+    }
+}
+
+/// Toggle the Activity Scope drawer's idle workspaces collapse state and return
+/// the new collapsed flag.
+pub(crate) fn toggle_activity_idle_collapsed(collapsed: &mut bool) -> bool {
+    *collapsed = !*collapsed;
+    *collapsed
+}
+
+/// Pure classifier for Activity Scope partitioning and contextual waiting
+/// subtitle generation (e.g. `"Claude Code · finish task"`,
+/// `"Antigravity · new task & message"`, `"Codex · permission"`).
+pub(crate) fn classify_workspace_activity(
+    requests: &[&PendingRequestSummary],
+    finish_requesters: &[Option<&str>],
+    blocked_agents: &[(&str, bool)],
+    held_agents: &[&str],
+    working: usize,
+    finished: usize,
+    ports: usize,
+) -> WorkspaceActivitySummary {
+    let waiting =
+        requests.len() + finish_requesters.len() + blocked_agents.len() + held_agents.len();
+    let bucket = if waiting > 0 {
+        ActivityScopeBucket::NeedsAction
+    } else if working > 0 || finished > 0 || ports > 0 {
+        ActivityScopeBucket::Active
+    } else {
+        ActivityScopeBucket::Idle
+    };
+
+    let waiting_subtitle = if waiting == 0 {
+        None
+    } else {
+        let mut actor: Option<String> = None;
+        let mut reasons: Vec<&'static str> = Vec::new();
+        let mut push_reason = |who: Option<&str>, reason: &'static str| {
+            if actor.is_none() {
+                actor = who.and_then(requester_actor).map(str::to_string);
+            }
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        };
+        for req in requests {
+            push_reason(Some(req.requester.as_str()), request_reason(req.kind));
+        }
+        for req in finish_requesters {
+            push_reason(*req, "finish task");
+        }
+        for &(name, is_permission) in blocked_agents {
+            push_reason(
+                Some(name),
+                if is_permission {
+                    "permission"
+                } else {
+                    "needs input"
+                },
+            );
+        }
+        for &name in held_agents {
+            push_reason(Some(name), "held message");
+        }
+        let joined = match reasons.as_slice() {
+            [] => String::new(),
+            [only] => (*only).to_string(),
+            [first, second] => format!("{first} & {second}"),
+            [first, second, rest @ ..] => format!("{first}, {second} & {} more", rest.len()),
+        };
+        if joined.is_empty() {
+            None
+        } else {
+            Some(match actor {
+                Some(who) => format!("{who} · {joined}"),
+                None => joined,
+            })
+        }
+    };
+
+    WorkspaceActivitySummary {
+        waiting,
+        working,
+        finished,
+        ports,
+        bucket,
+        waiting_subtitle,
+    }
 }
 
 /// Compact elapsed time label for Working rows in the Workspaces drawer (`"15s"`, `"3m"`, `"1h"`).
@@ -2231,6 +2385,106 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// Accurate per-workspace activity summary including terminal agents,
+    /// queued approval requests, pending Finish Task tabs, and live ports.
+    pub(super) fn workspace_activity_summary(
+        &self,
+        index: usize,
+        is_group_primary: bool,
+        all_canonical_roots: &[String],
+        requests: &[PendingRequestSummary],
+        cx: &gpui_kit::App,
+    ) -> WorkspaceActivitySummary {
+        let Some(ws) = self.workspaces.get(index) else {
+            return WorkspaceActivitySummary {
+                waiting: 0,
+                working: 0,
+                finished: 0,
+                ports: 0,
+                bucket: ActivityScopeBucket::Idle,
+                waiting_subtitle: None,
+            };
+        };
+        let canonical_root = task_registry::canonical(&ws.root.to_string_lossy());
+        let common_main = ws
+            .task
+            .common_dir
+            .as_deref()
+            .and_then(|d| Path::new(d).parent())
+            .map(|p| task_registry::canonical(&p.to_string_lossy()));
+        let ws_name = ws.name();
+        let matching_requests: Vec<&PendingRequestSummary> = requests
+            .iter()
+            .filter(|req| {
+                request_matches_workspace(
+                    req,
+                    &canonical_root,
+                    &ws_name,
+                    all_canonical_roots,
+                    is_group_primary,
+                    common_main.as_deref(),
+                )
+            })
+            .collect();
+
+        let mut finish_requesters_owned: Vec<Option<String>> = Vec::new();
+        for surface in ws.all_surfaces() {
+            if let Surface::TaskFinish(view) = surface {
+                if let Some(info) = view.read(cx).pending_info() {
+                    finish_requesters_owned.push(info.requester);
+                }
+            }
+        }
+        let finish_requesters: Vec<Option<&str>> = finish_requesters_owned
+            .iter()
+            .map(|r| r.as_deref())
+            .collect();
+
+        let mut blocked_owned: Vec<(String, bool)> = Vec::new();
+        let mut held_owned: Vec<String> = Vec::new();
+        let mut working = 0usize;
+        let mut finished = 0usize;
+        for terminal in ws.all_surfaces().filter_map(Surface::terminal) {
+            let view = terminal.read(cx);
+            let tracker = &view.agent;
+            let Some(state) = tracker.state().filter(|s| *s != AgentState::Exited) else {
+                continue;
+            };
+            let agent_name = tracker
+                .agent
+                .as_ref()
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| "Agent".into());
+            let held = crate::agents::messages::held_for_draft(&tracker.id).is_some();
+            if state == AgentState::NeedsInput {
+                let is_perm =
+                    tracker.requested_tool().is_some() || tracker.last_permission_detail.is_some();
+                blocked_owned.push((agent_name, is_perm));
+            } else if held {
+                held_owned.push(agent_name);
+            } else if state == AgentState::Working {
+                working += 1;
+            } else if state == AgentState::Done {
+                finished += 1;
+            }
+        }
+        let blocked_refs: Vec<(&str, bool)> = blocked_owned
+            .iter()
+            .map(|(n, perm)| (n.as_str(), *perm))
+            .collect();
+        let held_refs: Vec<&str> = held_owned.iter().map(String::as_str).collect();
+
+        classify_workspace_activity(
+            &matching_requests,
+            &finish_requesters,
+            &blocked_refs,
+            &held_refs,
+            working,
+            finished,
+            ws.ports.len(),
+        )
+    }
+
     /// Workspaces Scope Drawer shown beside Agent Activity (`SidebarPanel::Activity`).
     pub(crate) fn activity_scope_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
@@ -2244,129 +2498,333 @@ impl Workbench {
             .first()
             .and_then(|v| v.read(cx).workspace_filter());
 
-        let mut ws_cards: Vec<AnyElement> = Vec::new();
+        let all_canonical_roots: Vec<String> = self
+            .workspaces
+            .iter()
+            .map(|ws| task_registry::canonical(&ws.root.to_string_lossy()))
+            .collect();
+        let requests = self.agent_requests.summaries();
+
         let drop_color = hsla(p.selection);
         let drop_accent = hsla(p.accent);
         let dragging_id = dragging_workspace_id(cx);
         let workbench_weak = cx.entity().downgrade();
         let groups = self.workspace_groups();
         let last_group_idx = groups.len().saturating_sub(1);
+
+        struct ScopedWorkspace {
+            group_idx: usize,
+            in_group_idx: usize,
+            idx: usize,
+            summary: WorkspaceActivitySummary,
+        }
+
+        let mut needs_action: Vec<ScopedWorkspace> = Vec::new();
+        let mut active_ws: Vec<ScopedWorkspace> = Vec::new();
+        let mut idle_ws: Vec<ScopedWorkspace> = Vec::new();
+
         for (group_idx, (_, group)) in groups.into_iter().enumerate() {
             for (in_group_idx, idx) in group.into_iter().enumerate() {
-                let ws = &self.workspaces[idx];
-                let id = ws.id;
-                let is_child_task = in_group_idx > 0;
-                let dragging_self = dragging_id == Some(id);
-                let drag_wb = workbench_weak.clone();
-                let ws_name = ws.name();
-                let is_active = idx == self.active;
-                let is_filtered = activity_open && active_filter == Some(id);
-                let card_selected = is_filtered || (!activity_open && is_active);
-                let repo = crate::git::repository_state::RepositoryStore::summary(&ws.root, cx);
-                let ws_counts = self.workspace_counts(idx, cx);
-                let waiting = ws_counts.needs_you();
-                let working = ws_counts.working;
-                let finished = ws_counts.finished;
-                let port_badge = self.workspace_port_badge(("activity-ws-port", id), ws);
-                let ws_icon = if is_child_task {
-                    "git-branch"
-                } else {
-                    match (ws.kind, repo.is_some()) {
-                        (Kind::Scratch, _) => "square-terminal",
-                        (Kind::Folder, true) => "folder-git-2",
-                        (Kind::Folder, false) => "folder",
-                    }
+                let summary = self.workspace_activity_summary(
+                    idx,
+                    in_group_idx == 0,
+                    &all_canonical_roots,
+                    &requests,
+                    cx,
+                );
+                let item = ScopedWorkspace {
+                    group_idx,
+                    in_group_idx,
+                    idx,
+                    summary,
                 };
+                match item.summary.bucket {
+                    ActivityScopeBucket::NeedsAction => needs_action.push(item),
+                    ActivityScopeBucket::Active => active_ws.push(item),
+                    ActivityScopeBucket::Idle => idle_ws.push(item),
+                }
+            }
+        }
 
-                let status_row = if waiting > 0 || working > 0 || finished > 0 {
-                    let mut parts = div()
+        let build_card = |item: &ScopedWorkspace, cx: &mut Context<Self>| -> AnyElement {
+            let idx = item.idx;
+            let group_idx = item.group_idx;
+            let in_group_idx = item.in_group_idx;
+            let ws = &self.workspaces[idx];
+            let id = ws.id;
+            let is_child_task = in_group_idx > 0;
+            let dragging_self = dragging_id == Some(id);
+            let drag_wb = workbench_weak.clone();
+            let ws_name = ws.name();
+            let is_active = idx == self.active;
+            let is_filtered = activity_open && active_filter == Some(id);
+            let card_selected = is_filtered || (!activity_open && is_active);
+            let repo = crate::git::repository_state::RepositoryStore::summary(&ws.root, cx);
+            let port_badge = self.workspace_port_badge(("activity-ws-port", id), ws);
+            let ws_icon = if is_child_task {
+                "git-branch"
+            } else {
+                match (ws.kind, repo.is_some()) {
+                    (Kind::Scratch, _) => "square-terminal",
+                    (Kind::Folder, true) => "folder-git-2",
+                    (Kind::Folder, false) => "folder",
+                }
+            };
+            let is_waiting = item.summary.waiting > 0;
+            let waiting = item.summary.waiting;
+            let working = item.summary.working;
+            let finished = item.summary.finished;
+
+            let row2_left = if is_waiting {
+                let subtitle = item
+                    .summary
+                    .waiting_subtitle
+                    .clone()
+                    .unwrap_or_else(|| "Needs action".into());
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.))
+                    .text_color(hsla(p.text_secondary))
+                    .child(subtitle)
+                    .into_any_element()
+            } else if working > 0 || finished > 0 {
+                let mut parts = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .text_size(px(11.));
+                let mut added_part = false;
+                if working > 0 {
+                    parts = parts.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_color(hsla(p.working))
+                            .child(working_ring(9., 1.4, p))
+                            .child(format!("{working} working")),
+                    );
+                    added_part = true;
+                }
+                if finished > 0 {
+                    if added_part {
+                        parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
+                    }
+                    parts = parts.child(
+                        div()
+                            .text_color(hsla(p.success))
+                            .child(format!("{finished} finished")),
+                    );
+                }
+                parts.into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(11.))
+                    .text_color(hsla(p.text_secondary))
+                    .child(apps_running_label(item.summary.ports))
+                    .into_any_element()
+            };
+
+            div()
+                .id(("activity-ws", id))
+                .role(gpui_kit::Role::ListItem)
+                .aria_label(ws_name.clone())
+                .relative()
+                .overflow_hidden()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(px(3.))
+                .px(px(9.))
+                .py(px(7.))
+                .rounded(px(metrics::RADIUS))
+                .border_1()
+                .when(dragging_self, |d| d.opacity(0.35))
+                .when(card_selected, |d| {
+                    d.bg(hsla(p.accent.opacity(0.10)))
+                        .border_color(hsla(p.accent.opacity(0.40)))
+                        .hover(|s| s.border_color(hsla(p.accent.opacity(0.70))))
+                })
+                .when(!card_selected, |d| {
+                    d.bg(hsla(p.content.opacity(0.60)))
+                        .border_color(hsla(p.hairline))
+                        .hover(|s| s.border_color(hsla(p.hairline_strong)))
+                })
+                .cursor_pointer()
+                .tooltip(tooltip(self.workspace_help(idx)))
+                .on_click(cx.listener(move |w, _, window, cx| {
+                    if w.activity_shown().1 {
+                        for view in w.activity_views() {
+                            view.update(cx, |v, cx| v.set_workspace_filter(Some(id), cx));
+                        }
+                        cx.notify();
+                    } else {
+                        w.activate_workspace(idx, window, cx);
+                    }
+                }))
+                .on_drag(
+                    DraggedWorkspace {
+                        id,
+                        group_index: group_idx,
+                        in_group_index: in_group_idx,
+                    },
+                    move |dragged, _, _, cx| {
+                        spawn_workspace_drag_preview(
+                            &drag_wb,
+                            dragged.id,
+                            DragPreviewKind::ActivityCard,
+                            cx,
+                        )
+                    },
+                )
+                .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                    if dragged.id == id {
+                        return style;
+                    }
+                    if dragged.group_index == group_idx {
+                        if dragged.in_group_index == 0 {
+                            return style;
+                        }
+                        let target_pos = in_group_idx.max(1);
+                        if dragged.in_group_index == target_pos {
+                            return style;
+                        }
+                        let style = style.bg(drop_color);
+                        return if dragged.in_group_index < target_pos {
+                            style.border_b_2().border_color(drop_accent)
+                        } else {
+                            style.border_t_2().border_color(drop_accent)
+                        };
+                    }
+                    let style = style.bg(drop_color);
+                    if dragged.group_index < group_idx {
+                        style.border_b_2().border_color(drop_accent)
+                    } else {
+                        style.border_t_2().border_color(drop_accent)
+                    }
+                })
+                .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                    cx.stop_propagation();
+                    w.drop_workspace(dragged.id, id, cx);
+                }))
+                .child(
+                    div()
                         .flex()
                         .items_center()
-                        .gap(px(4.))
+                        .gap(px(6.))
                         .min_w_0()
-                        .text_size(px(11.));
-                    let mut added_part = false;
-                    if waiting > 0 {
-                        parts = parts.child(
+                        .child(icon(
+                            ws_icon,
+                            13.,
+                            if card_selected {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            },
+                        ))
+                        .child(
                             div()
-                                .text_color(hsla(p.attention))
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(format!("{waiting} waiting")),
-                        );
-                        added_part = true;
-                    }
-                    if working > 0 {
-                        if added_part {
-                            parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
-                        }
-                        parts = parts.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_color(hsla(p.working))
-                                .child(working_ring(9., 1.4, p))
-                                .child(format!("{working} working")),
-                        );
-                        added_part = true;
-                    }
-                    if finished > 0 {
-                        if added_part {
-                            parts = parts.child(div().text_color(hsla(p.text_tertiary)).child("·"));
-                        }
-                        parts = parts.child(
-                            div()
-                                .text_color(hsla(p.success))
-                                .child(format!("{finished} finished")),
-                        );
-                    }
-                    parts.into_any_element()
-                } else {
+                                .text_color(hsla(p.text))
+                                .child(ws_name),
+                        )
+                        .when(is_waiting, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .font_features(tabular_figures())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(hsla(p.attention))
+                                    .child(format!("{waiting} waiting")),
+                            )
+                        })
+                        .when(!is_waiting, |d| d.children(port_badge)),
+                )
+                .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(hsla(p.text_tertiary))
-                        .child("Idle")
-                        .into_any_element()
-                };
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .pl(px(19.))
+                        .min_w_0()
+                        .child(row2_left)
+                        .children(
+                            repo.as_ref()
+                                .filter(|r| r.changed > 0)
+                                .map(|r| diff_stat(r.added, r.removed, p)),
+                        ),
+                )
+                .right_click_menu(self.workspace_menu(idx, cx))
+                .into_any_element()
+        };
 
-                ws_cards.push(
+        let needs_action_cards: Vec<AnyElement> = needs_action
+            .iter()
+            .map(|item| build_card(item, cx))
+            .collect();
+        let active_cards: Vec<AnyElement> =
+            active_ws.iter().map(|item| build_card(item, cx)).collect();
+
+        let idle_chips: Vec<AnyElement> = if self.activity_idle_collapsed {
+            Vec::new()
+        } else {
+            idle_ws
+                .iter()
+                .map(|item| {
+                    let idx = item.idx;
+                    let ws = &self.workspaces[idx];
+                    let id = ws.id;
+                    let ws_name = ws.name();
+                    let is_active = idx == self.active;
+                    let is_filtered = activity_open && active_filter == Some(id);
+                    let chip_selected = is_filtered || (!activity_open && is_active);
                     div()
                         .id(("activity-ws", id))
                         .role(gpui_kit::Role::ListItem)
                         .aria_label(ws_name.clone())
-                        .relative()
+                        .max_w_full()
                         .overflow_hidden()
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .gap(px(4.))
-                        .when(is_child_task, |d| d.ml(px(12.)))
-                        .px(px(9.))
-                        .py(px(7.))
-                        .rounded(px(metrics::RADIUS))
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .px(px(7.))
+                        .py(px(3.))
+                        .rounded(px(metrics::RADIUS_SMALL))
                         .border_1()
-                        .when(dragging_self, |d| d.opacity(0.35))
-                        .when(card_selected, |d| {
-                            d.bg(hsla(p.accent.opacity(0.10)))
-                                .border_color(hsla(p.accent.opacity(0.40)))
-                        })
-                        .when(!card_selected, |d| {
-                            d.bg(hsla(p.chrome.opacity(0.60)))
-                                .border_color(hsla(p.hairline))
-                                .hover(|s| s.bg(hsla(p.hover)))
-                        })
-                        .when(card_selected, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(hsla(p.accent)),
-                            )
-                        })
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
+                        .when(chip_selected, |d| {
+                            d.bg(hsla(p.accent.opacity(0.12)))
+                                .border_color(hsla(p.accent))
+                                .text_color(hsla(p.text))
+                        })
+                        .when(!chip_selected, |d| {
+                            d.bg(hsla(p.content))
+                                .border_color(hsla(p.hairline))
+                                .text_color(hsla(p.text_secondary))
+                                .hover(|s| {
+                                    s.border_color(hsla(p.hairline_strong))
+                                        .text_color(hsla(p.text))
+                                })
+                        })
                         .tooltip(tooltip(self.workspace_help(idx)))
                         .on_click(cx.listener(move |w, _, window, cx| {
                             if w.activity_shown().1 {
@@ -2378,113 +2836,84 @@ impl Workbench {
                                 w.activate_workspace(idx, window, cx);
                             }
                         }))
-                        .on_drag(
-                            DraggedWorkspace {
-                                id,
-                                group_index: group_idx,
-                                in_group_index: in_group_idx,
-                            },
-                            move |dragged, _, _, cx| {
-                                spawn_workspace_drag_preview(
-                                    &drag_wb,
-                                    dragged.id,
-                                    DragPreviewKind::ActivityCard,
-                                    cx,
-                                )
-                            },
-                        )
-                        .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
-                            if dragged.id == id {
-                                return style;
-                            }
-                            if dragged.group_index == group_idx {
-                                if dragged.in_group_index == 0 {
-                                    return style;
-                                }
-                                let target_pos = in_group_idx.max(1);
-                                if dragged.in_group_index == target_pos {
-                                    return style;
-                                }
-                                let style = style.bg(drop_color);
-                                return if dragged.in_group_index < target_pos {
-                                    style.border_b_2().border_color(drop_accent)
-                                } else {
-                                    style.border_t_2().border_color(drop_accent)
-                                };
-                            }
-                            let style = style.bg(drop_color);
-                            if dragged.group_index < group_idx {
-                                style.border_b_2().border_color(drop_accent)
-                            } else {
-                                style.border_t_2().border_color(drop_accent)
-                            }
-                        })
-                        .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
-                            cx.stop_propagation();
-                            w.drop_workspace(dragged.id, id, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .min_w_0()
-                                .child(icon(
-                                    ws_icon,
-                                    13.,
-                                    if card_selected {
-                                        p.accent
-                                    } else {
-                                        p.text_tertiary
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis_middle()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(hsla(p.text))
-                                        .child(ws_name),
-                                )
-                                .children(port_badge),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .pl(px(19.))
-                                .min_w_0()
-                                .child(status_row)
-                                .children(
-                                    repo.as_ref()
-                                        .filter(|r| r.changed > 0)
-                                        .map(|r| diff_stat(r.added, r.removed, p)),
-                                ),
-                        )
                         .right_click_menu(self.workspace_menu(idx, cx))
-                        .into_any_element(),
-                );
+                        .child(ws_name)
+                        .into_any_element()
+                })
+                .collect()
+        };
+
+        let all_selected = activity_open && active_filter.is_none();
+        let all_summary = if total_waiting > 0 {
+            format!("{total_waiting} waiting")
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            if total_working > 0 {
+                parts.push(format!("{total_working} working"));
             }
-        }
+            if counts.finished > 0 {
+                parts.push(format!("{} finished", counts.finished));
+            }
+            if total_apps > 0 {
+                parts.push(apps_running_label(total_apps));
+            }
+            if parts.is_empty() {
+                "All idle".to_string()
+            } else {
+                parts.join(" · ")
+            }
+        };
+        let has_above_idle = !needs_action_cards.is_empty() || !active_cards.is_empty();
+        let idle_count = idle_ws.len();
+        let idle_collapsed = self.activity_idle_collapsed;
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(hsla(p.panel))
-            .child(self.workspaces_drawer_header("ACTIVITY SCOPE", None, "activity-new-task", cx))
+            // Drawer Header (36px, border-b hairline)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .h(px(metrics::DRAWER_HEADER_HEIGHT))
+                    .px(px(10.))
+                    .border_b_1()
+                    .border_color(hsla(p.hairline))
+                    .child(
+                        tracked("ACTIVITY SCOPE")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hsla(p.text_tertiary)),
+                    )
+                    .when(total_waiting > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(metrics::RADIUS_SMALL))
+                                .bg(hsla(p.raised))
+                                .border_1()
+                                .border_color(hsla(p.hairline))
+                                .font_family(MONO)
+                                .font_features(tabular_figures())
+                                .text_size(px(11.))
+                                .text_color(hsla(p.attention))
+                                .child(format!("{total_waiting} waiting")),
+                        )
+                    }),
+            )
+            // Compact All Workspaces Selector Row
             .child(
                 div()
                     .id("activity-all-workspaces")
                     .role(gpui_kit::Role::Button)
                     .aria_label("All Workspaces")
-                    .relative()
                     .flex()
                     .flex_none()
                     .items_center()
@@ -2494,31 +2923,18 @@ impl Workbench {
                     .mt(px(8.))
                     .mb(px(6.))
                     .px(px(10.))
-                    .py(px(8.))
+                    .py(px(7.))
                     .rounded(px(metrics::RADIUS))
-                    .overflow_hidden()
                     .border_1()
-                    .when(activity_open && active_filter.is_none(), |d| {
-                        d.bg(hsla(p.accent.opacity(0.10)))
-                            .border_color(hsla(p.accent.opacity(0.40)))
+                    .when(all_selected, |d| {
+                        d.bg(hsla(p.raised)).border_color(hsla(p.accent))
                     })
-                    .when(!(activity_open && active_filter.is_none()), |d| {
-                        d.bg(hsla(p.chrome.opacity(0.60)))
+                    .when(!all_selected, |d| {
+                        d.bg(hsla(p.content.opacity(0.60)))
                             .border_color(hsla(p.hairline))
-                            .hover(|s| s.bg(hsla(p.hover)))
+                            .hover(|s| s.border_color(hsla(p.hairline_strong)))
                     })
                     .cursor_pointer()
-                    .when(activity_open && active_filter.is_none(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .bg(hsla(p.accent)),
-                        )
-                    })
                     .on_click(cx.listener(|w, _, window, cx| {
                         w.open_agent_activity(window, cx);
                         for view in w.activity_views() {
@@ -2529,72 +2945,33 @@ impl Workbench {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap(px(6.))
                             .min_w_0()
-                            .flex_1()
+                            .child(icon("layers", 13., p.accent))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon("layers", 13., p.accent))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(hsla(p.text))
-                                            .child("All Workspaces"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(19.))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .text_size(px(11.))
-                                    .text_color(hsla(p.text_tertiary))
-                                    .child({
-                                        let mut parts: Vec<String> = Vec::new();
-                                        if counts.finished > 0 {
-                                            parts.push(format!("{} finished", counts.finished));
-                                        }
-                                        if total_working > 0 {
-                                            parts.push(format!("{total_working} working"));
-                                        }
-                                        if total_apps > 0 {
-                                            parts.push(apps_running_label(total_apps));
-                                        }
-                                        if parts.is_empty() {
-                                            if total_waiting > 0 {
-                                                format!("{total_waiting} waiting")
-                                            } else {
-                                                "All idle".to_string()
-                                            }
-                                        } else {
-                                            parts.join(" · ")
-                                        }
-                                    }),
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hsla(p.text))
+                                    .child("All Workspaces"),
                             ),
                     )
-                    .when(total_waiting > 0, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .h(px(18.))
-                                .px(px(7.))
-                                .rounded_full()
-                                .bg(hsla(p.attention))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla(p.text_on_accent))
-                                .child(format!("{total_waiting} waiting")),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_features(tabular_figures())
+                            .text_size(px(11.))
+                            .text_color(hsla(if total_waiting > 0 {
+                                p.text_secondary
+                            } else {
+                                p.text_tertiary
+                            }))
+                            .child(all_summary),
+                    ),
             )
             .child(
                 div()
@@ -2618,7 +2995,110 @@ impl Workbench {
                             .on_drop(cx.listener(|w, dragged: &DraggedWorkspace, _, cx| {
                                 w.drop_workspace_at_end(dragged.id, cx);
                             }))
-                            .children(ws_cards)
+                            .when(!needs_action_cards.is_empty(), |d| {
+                                d.child(
+                                    div().px(px(4.)).pt(px(4.)).pb(px(1.)).child(
+                                        tracked("NEEDS ACTION")
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hsla(p.text_tertiary)),
+                                    ),
+                                )
+                                .children(needs_action_cards)
+                            })
+                            .when(!active_cards.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(4.))
+                                        .pt(px(if needs_action.is_empty() { 4. } else { 8. }))
+                                        .pb(px(1.))
+                                        .child(
+                                            tracked("ACTIVE")
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(hsla(p.text_tertiary)),
+                                        ),
+                                )
+                                .children(active_cards)
+                            })
+                            .when(idle_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .flex_col()
+                                        .gap(px(6.))
+                                        .when(has_above_idle, |d| {
+                                            d.mt(px(6.))
+                                                .pt(px(8.))
+                                                .border_t_1()
+                                                .border_color(hsla(p.hairline))
+                                        })
+                                        .when(!has_above_idle, |d| d.pt(px(4.)))
+                                        .child(
+                                            div()
+                                                .id("activity-idle-toggle")
+                                                .role(gpui_kit::Role::Button)
+                                                .aria_label("Idle Workspaces")
+                                                .aria_expanded(!idle_collapsed)
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.))
+                                                .px(px(4.))
+                                                .py(px(2.))
+                                                .rounded(px(metrics::RADIUS_SMALL))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(hsla(p.hover)))
+                                                .on_click(cx.listener(|w, _, _, cx| {
+                                                    toggle_activity_idle_collapsed(
+                                                        &mut w.activity_idle_collapsed,
+                                                    );
+                                                    w.refresh_part(Part::Workspaces, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .child(icon(
+                                                            if idle_collapsed {
+                                                                "chevron-right"
+                                                            } else {
+                                                                "chevron-down"
+                                                            },
+                                                            12.,
+                                                            p.text_tertiary,
+                                                        ))
+                                                        .child(
+                                                            tracked("IDLE WORKSPACES")
+                                                                .text_size(px(11.))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(hsla(p.text_tertiary)),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .font_family(MONO)
+                                                        .font_features(tabular_figures())
+                                                        .text_size(px(11.))
+                                                        .text_color(hsla(p.text_tertiary))
+                                                        .child(idle_count.to_string()),
+                                                ),
+                                        )
+                                        .when(!idle_collapsed, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(4.))
+                                                    .px(px(4.))
+                                                    .children(idle_chips),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("activity-workspaces-drop-tail")

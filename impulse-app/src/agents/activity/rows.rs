@@ -451,8 +451,29 @@ impl Facts {
         self.app_runners.len()
     }
 
+    /// Resolve the display name of the currently filtered workspace `id`.
+    pub(crate) fn workspace_filter_name(&self, id: u64) -> Option<String> {
+        self.open_workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.name.clone())
+            .or_else(|| {
+                self.agents
+                    .iter()
+                    .find(|a| a.workspace.id == id)
+                    .map(|a| a.workspace.name.clone())
+            })
+            .or_else(|| {
+                self.app_runners
+                    .iter()
+                    .find(|a| a.workspace_id == id)
+                    .map(|a| a.workspace_name.clone())
+            })
+    }
+
     /// Workspaces that have at least one live agent or App Runner (plus the
     /// currently active workspace filter if it is still open).
+    #[cfg(test)]
     pub(crate) fn workspace_filter_options(
         &self,
         active_filter: Option<u64>,
@@ -651,22 +672,36 @@ pub(crate) enum Row {
     End,
 }
 
-/// The two-line rows' height, and the headings', one-line rows' and the
-/// empty state's. Fixed, so nothing in a row can push another away, the
-/// menu knows its height, and a row's place is known before it's drawn.
+/// The two-line rows' height in `Mode::Menu`, and the headings', one-line
+/// rows' and the empty state's. Fixed, so nothing in a row can push another
+/// away, the menu knows its height, and a row's place is known before it's
+/// drawn.
 pub(crate) const ROW_HEIGHT: f32 = 48.;
-/// Card height for a Needs You item (`px(12) py(8)` card + vertical gap).
+/// Card height for a Needs You item in `Mode::Menu` (`px(12) py(8)` card + gap).
 pub(crate) const NEEDS_YOU_CARD_HEIGHT: f32 = 58.;
-/// Card height for a live App Runner entry.
+/// Card height for a live App Runner entry in `Mode::Menu`.
 pub(crate) const APP_RUNNER_ROW_HEIGHT: f32 = 56.;
-/// A line of what a request asks for, at most `SUMMARY_LINES` of them.
+/// Structured actionable card height in `Mode::Full` (header + metadata + footer).
+pub(crate) const FULL_ACTION_CARD_HEIGHT: f32 = 114.;
+/// Horizontal card height for active/completed agents in `Mode::Full`.
+pub(crate) const FULL_AGENT_CARD_HEIGHT: f32 = 64.;
+/// Horizontal card height for live App Runner entries in `Mode::Full`.
+pub(crate) const FULL_APP_RUNNER_CARD_HEIGHT: f32 = 64.;
+/// A line of what a request asks for in `Mode::Menu`, at most `SUMMARY_LINES` of them.
 pub(crate) const SUMMARY_LINE_HEIGHT: f32 = 16.;
+/// A line of summary/preview text inside a `Mode::Full` actionable card.
+pub(crate) const FULL_SUMMARY_LINE_HEIGHT: f32 = 18.;
+/// Vertical gap above summary/preview inside a `Mode::Full` actionable card.
+pub(crate) const FULL_SUMMARY_GAP: f32 = 8.;
+/// Vertical padding + border of the inset preview box for `SendMessage` in `Mode::Full`.
+pub(crate) const FULL_MESSAGE_PREVIEW_CHROME: f32 = 16.;
 const SUMMARY_LINES: usize = 3;
 /// More than fits even in a wide window, so what's cut off ends in "…".
 const SUMMARY_CHARS: usize = 600;
 /// What fits on a line of the menu beside the actions.
 const SUMMARY_LINE_CHARS: usize = 42;
 const SECTION_HEIGHT: f32 = 32.;
+pub(crate) const FULL_SECTION_HEIGHT: f32 = 36.;
 const LINE_HEIGHT: f32 = 26.;
 const EMPTY_HEIGHT: f32 = 132.;
 const END_HEIGHT: f32 = 8.;
@@ -689,19 +724,77 @@ impl Row {
         })
     }
 
-    pub(crate) fn height(&self) -> f32 {
+    pub(crate) fn height_for(&self, mode: Mode) -> f32 {
+        match mode {
+            Mode::Menu => match self {
+                Self::Section { .. } => SECTION_HEIGHT,
+                Self::Request { .. } | Self::Finish { .. } => {
+                    let lines = self.summary().map_or(0, |s| summary_lines(&s));
+                    NEEDS_YOU_CARD_HEIGHT + SUMMARY_LINE_HEIGHT * lines as f32
+                }
+                Self::Agent { agent, .. } if agent.need().is_some() => NEEDS_YOU_CARD_HEIGHT,
+                Self::Agent { .. } | Self::Message { .. } => ROW_HEIGHT,
+                Self::AppRunner { .. } => APP_RUNNER_ROW_HEIGHT,
+                Self::Subagent { .. } | Self::Finished { .. } | Self::Wait { .. } => LINE_HEIGHT,
+                Self::Empty => EMPTY_HEIGHT,
+                Self::End => END_HEIGHT,
+            },
+            Mode::Full => match self {
+                Self::Section { .. } => FULL_SECTION_HEIGHT,
+                Self::Request { request, .. } => {
+                    let lines = self.summary().map_or(0, |s| summary_lines(&s));
+                    if lines == 0 {
+                        FULL_ACTION_CARD_HEIGHT
+                    } else {
+                        let box_chrome = if request.kind == RequestKind::SendMessage {
+                            FULL_MESSAGE_PREVIEW_CHROME
+                        } else {
+                            0.
+                        };
+                        FULL_ACTION_CARD_HEIGHT
+                            + FULL_SUMMARY_GAP
+                            + box_chrome
+                            + FULL_SUMMARY_LINE_HEIGHT * lines as f32
+                    }
+                }
+                Self::Finish { .. } => {
+                    let lines = self.summary().map_or(0, |s| summary_lines(&s));
+                    if lines == 0 {
+                        FULL_ACTION_CARD_HEIGHT
+                    } else {
+                        FULL_ACTION_CARD_HEIGHT
+                            + FULL_SUMMARY_GAP
+                            + FULL_SUMMARY_LINE_HEIGHT * lines as f32
+                    }
+                }
+                Self::Agent { agent, .. } if agent.need().is_some() => FULL_ACTION_CARD_HEIGHT,
+                Self::Agent { .. } => FULL_AGENT_CARD_HEIGHT,
+                Self::AppRunner { .. } => FULL_APP_RUNNER_CARD_HEIGHT,
+                Self::Message { .. } => ROW_HEIGHT,
+                Self::Subagent { .. } | Self::Finished { .. } | Self::Wait { .. } => LINE_HEIGHT,
+                Self::Empty => EMPTY_HEIGHT,
+                Self::End => END_HEIGHT,
+            },
+        }
+    }
+
+    /// Inline semantic kind badge for actionable cards in `Mode::Full`.
+    pub(crate) fn kind_badge(&self) -> Option<&'static str> {
         match self {
-            Self::Section { .. } => SECTION_HEIGHT,
-            Self::Request { .. } | Self::Finish { .. } => {
-                let lines = self.summary().map_or(0, |s| summary_lines(&s));
-                NEEDS_YOU_CARD_HEIGHT + SUMMARY_LINE_HEIGHT * lines as f32
-            }
-            Self::Agent { agent, .. } if agent.need().is_some() => NEEDS_YOU_CARD_HEIGHT,
-            Self::Agent { .. } | Self::Message { .. } => ROW_HEIGHT,
-            Self::AppRunner { .. } => APP_RUNNER_ROW_HEIGHT,
-            Self::Subagent { .. } | Self::Finished { .. } | Self::Wait { .. } => LINE_HEIGHT,
-            Self::Empty => EMPTY_HEIGHT,
-            Self::End => END_HEIGHT,
+            Self::Request { request, .. } => Some(match request.kind {
+                RequestKind::NewTask => "New Task",
+                RequestKind::SendMessage => "Send Message",
+                RequestKind::ArchiveTask => "Archive Task",
+                RequestKind::OpenWorkspace | RequestKind::CloseWorkspace => "Workspace",
+            }),
+            Self::Finish { .. } => Some("Finish Task"),
+            Self::Agent { agent, .. } => match agent.need() {
+                Some(AgentNeed::HeldMessages) => Some("Held Message"),
+                Some(AgentNeed::Blocked) if agent.is_permission_request() => Some("Permission"),
+                Some(AgentNeed::Blocked) => Some("Needs Input"),
+                None => None,
+            },
+            _ => None,
         }
     }
 
@@ -1768,25 +1861,174 @@ pub(super) mod tests {
     fn a_menu_row_has_room_for_what_a_request_asks() {
         let bare = row_of("", Mode::Menu);
         assert_eq!(
-            (bare.summary(), bare.height()),
+            (bare.summary(), bare.height_for(Mode::Menu)),
             (None, NEEDS_YOU_CARD_HEIGHT)
         );
+        assert_eq!(bare.height_for(Mode::Full), FULL_ACTION_CARD_HEIGHT);
         for (text, lines) in [
             ("short", 1.),
             (&*"word ".repeat(12), 2.),
             (&*"word ".repeat(500), 3.),
         ] {
-            for mode in [Mode::Menu, Mode::Full] {
-                let row = row_of(text, mode);
-                assert!(row.summary().unwrap().starts_with(&text[..5]));
-                assert_eq!(
-                    row.height(),
-                    NEEDS_YOU_CARD_HEIGHT + lines * SUMMARY_LINE_HEIGHT
-                );
-            }
+            let menu_row = row_of(text, Mode::Menu);
+            assert!(menu_row.summary().unwrap().starts_with(&text[..5]));
+            assert_eq!(
+                menu_row.height_for(Mode::Menu),
+                NEEDS_YOU_CARD_HEIGHT + lines * SUMMARY_LINE_HEIGHT
+            );
+            let full_row = row_of(text, Mode::Full);
+            assert_eq!(
+                full_row.height_for(Mode::Full),
+                FULL_ACTION_CARD_HEIGHT
+                    + FULL_SUMMARY_GAP
+                    + FULL_MESSAGE_PREVIEW_CHROME
+                    + lines * FULL_SUMMARY_LINE_HEIGHT
+            );
         }
         let whole = row_of(&"word ".repeat(500), Mode::Menu).summary().unwrap();
         assert!(whole.ends_with('…'), "a cut one says so");
+    }
+
+    #[test]
+    fn row_height_for_and_kind_badges_cover_full_and_menu_modes() {
+        let ws = workspace(1, "trailhead", "trailhead", true);
+        let mut new_task = request(1);
+        new_task.kind = RequestKind::NewTask;
+        new_task.summary = Some("Add cache".into());
+        let new_task_row = Row::Request {
+            request: new_task,
+            age: "just now".into(),
+            selected: false,
+        };
+        assert_eq!(new_task_row.kind_badge(), Some("New Task"));
+        assert_eq!(
+            new_task_row.height_for(Mode::Menu),
+            NEEDS_YOU_CARD_HEIGHT + SUMMARY_LINE_HEIGHT
+        );
+        assert_eq!(
+            new_task_row.height_for(Mode::Full),
+            FULL_ACTION_CARD_HEIGHT + FULL_SUMMARY_GAP + FULL_SUMMARY_LINE_HEIGHT
+        );
+
+        let mut msg_req = request(2);
+        msg_req.kind = RequestKind::SendMessage;
+        msg_req.summary = Some("Please re-run tests".into());
+        let msg_row = Row::Request {
+            request: msg_req,
+            age: "10s ago".into(),
+            selected: false,
+        };
+        assert_eq!(msg_row.kind_badge(), Some("Send Message"));
+        assert_eq!(
+            msg_row.height_for(Mode::Full),
+            FULL_ACTION_CARD_HEIGHT
+                + FULL_SUMMARY_GAP
+                + FULL_MESSAGE_PREVIEW_CHROME
+                + FULL_SUMMARY_LINE_HEIGHT
+        );
+
+        let mut archive_req = request(3);
+        archive_req.kind = RequestKind::ArchiveTask;
+        assert_eq!(
+            Row::Request {
+                request: archive_req,
+                age: "1m ago".into(),
+                selected: false,
+            }
+            .kind_badge(),
+            Some("Archive Task")
+        );
+
+        let mut open_ws_req = request(4);
+        open_ws_req.kind = RequestKind::OpenWorkspace;
+        assert_eq!(
+            Row::Request {
+                request: open_ws_req,
+                age: "1m ago".into(),
+                selected: false,
+            }
+            .kind_badge(),
+            Some("Workspace")
+        );
+
+        let finish_row = Row::Finish {
+            finish: FinishEntry {
+                view: EntityId::from(50),
+                workspace_id: Some(1),
+                task_name: "trailhead".into(),
+                repository: "trailhead".into(),
+                requester: Some("Claude Code".into()),
+                one_click_label: Some("Land"),
+                detail: "Merge 2 commits into main".into(),
+                needs_landing_choice: false,
+                failed: false,
+            },
+            selected: false,
+        };
+        assert_eq!(finish_row.kind_badge(), Some("Finish Task"));
+        assert_eq!(
+            finish_row.height_for(Mode::Full),
+            FULL_ACTION_CARD_HEIGHT + FULL_SUMMARY_GAP + FULL_SUMMARY_LINE_HEIGHT
+        );
+        assert_eq!(
+            finish_row.height_for(Mode::Menu),
+            NEEDS_YOU_CARD_HEIGHT + SUMMARY_LINE_HEIGHT
+        );
+
+        let mut perm_agent = agent(10, AgentState::NeedsInput, ws.clone());
+        perm_agent.requested_tool = Some("Bash".into());
+        let perm_row = Row::Agent {
+            agent: perm_agent,
+            parent: None,
+            indent: 0,
+            age: "15s".into(),
+            selected: false,
+        };
+        assert_eq!(perm_row.kind_badge(), Some("Permission"));
+        assert_eq!(perm_row.height_for(Mode::Full), FULL_ACTION_CARD_HEIGHT);
+        assert_eq!(perm_row.height_for(Mode::Menu), NEEDS_YOU_CARD_HEIGHT);
+
+        let input_row = Row::Agent {
+            agent: agent(11, AgentState::NeedsInput, ws.clone()),
+            parent: None,
+            indent: 0,
+            age: "15s".into(),
+            selected: false,
+        };
+        assert_eq!(input_row.kind_badge(), Some("Needs Input"));
+
+        let mut held_agent = agent(12, AgentState::Idle, ws.clone());
+        held_agent.held_from = Some("main".into());
+        let held_row = Row::Agent {
+            agent: held_agent,
+            parent: None,
+            indent: 0,
+            age: "15s".into(),
+            selected: false,
+        };
+        assert_eq!(held_row.kind_badge(), Some("Held Message"));
+
+        let done_row = Row::Agent {
+            agent: agent(13, AgentState::Done, ws),
+            parent: None,
+            indent: 0,
+            age: "2m".into(),
+            selected: false,
+        };
+        assert_eq!(done_row.kind_badge(), None);
+        assert_eq!(done_row.height_for(Mode::Full), FULL_AGENT_CARD_HEIGHT);
+        assert_eq!(done_row.height_for(Mode::Menu), ROW_HEIGHT);
+
+        let section = Row::Section {
+            key: SectionKey::NeedsYou,
+            title: "Needs You".into(),
+            count: 1,
+            collapsed: false,
+            clearable: false,
+            selected: false,
+        };
+        assert_eq!(section.height_for(Mode::Full), FULL_SECTION_HEIGHT);
+        assert_eq!(section.height_for(Mode::Menu), SECTION_HEIGHT);
     }
 
     #[test]
@@ -2179,9 +2421,12 @@ pub(super) mod tests {
             .iter()
             .find(|r| r.key() == Some(RowKey::Agent(EntityId::from(2))))
             .unwrap();
-        assert_eq!(blocked_row.height(), NEEDS_YOU_CARD_HEIGHT);
-        assert_eq!(app_row.height(), APP_RUNNER_ROW_HEIGHT);
-        assert_eq!(done_row.height(), ROW_HEIGHT);
+        assert_eq!(blocked_row.height_for(Mode::Menu), NEEDS_YOU_CARD_HEIGHT);
+        assert_eq!(blocked_row.height_for(Mode::Full), FULL_ACTION_CARD_HEIGHT);
+        assert_eq!(app_row.height_for(Mode::Menu), APP_RUNNER_ROW_HEIGHT);
+        assert_eq!(app_row.height_for(Mode::Full), FULL_APP_RUNNER_CARD_HEIGHT);
+        assert_eq!(done_row.height_for(Mode::Menu), ROW_HEIGHT);
+        assert_eq!(done_row.height_for(Mode::Full), FULL_AGENT_CARD_HEIGHT);
 
         // 1 second later only the App Runner's uptime rolls from "59s" -> "1m",
         // producing a single 1-row replacement hunk that leaves all other rows cached.
