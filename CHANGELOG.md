@@ -4,15 +4,23 @@ All notable changes to Impulse are documented in this file.
 
 ## Unreleased
 
-A major upgrade to themes and appearance, unified Agent Activity and Agents menu, native Mermaid diagrams in Markdown preview, hook-driven agent lifecycle tooling, and GPU rendering performance.
+A redesigned window with an Activity Rail and a panel for each part of your work, one Agent Activity view for every agent, 39 themes with an Appearance studio, native Mermaid diagrams in Markdown preview, hook-driven agent lifecycle tooling, and lighter GPU rendering.
 
 ### Improvements
 
+- **Activity Rail and dedicated panels**: a strip of icons at the window's left edge opens Workspaces & Tasks, Files, Git Changes, Git History, Search and Agent Activity, each in a full-height panel, with badges for changed files and waiting agents. ⌥⌘1–6 (Ctrl+1–6 on Linux) open them by position, **Show Workspaces** (⌃⌘W, Ctrl+Alt+W) and **Show History** (⌃⌘H, Ctrl+Alt+H) are new commands, and clicking the panel that's showing hides the sidebar.
+- **Workspaces panel**: the repository you're in is a card with its agents, tasks and open tabs, with **Answer** and **Finish** right there, and the other workspaces are one line each under **Switch Workspace**. Drag a card, task or tab to reorder it, with a picture of it under the pointer.
+- **Git History panel**: the repository's commits beside your work, with the same filter as the History tab, the current branch or all branches, and a commit's diff one click away.
+- **Changes, Search and Files panels**: Changes shows the branch and total lines changed under its header, Search can look through every open workspace (**All workspaces**), and Files has a filter field that narrows the tree as you type.
+- **Refreshed titlebar**: the workspace, branch and dev server port together at the left, tabs that line up with the content and show how long an agent has worked, and pills for agents, the command palette and your changes at the right.
+- **A status bar that follows what's in front**: a coding agent gets its state with **Compose**, **Review Turn**, **Turns** and **Subagents**; a terminal its shell and folder with **Split**, **History** and **Start Agent**, which lists the agents installed on your `PATH`; an editor its position, indentation and language.
 - **39 built-in themes and Appearance Studio**: expanded from 19 to 39 built-in dark and light themes (all checked against WCAG AA in perceptual OKLCH space) and replaced the Settings theme dropdown with an **Appearance** studio featuring **Manual** and **Follow System** modes, **Dark Theme** / **Light Theme** slot cards, a live syntax and ANSI specimen preview, a filterable swatch pill grid (`All` / `Dark` / `Light` / `Custom`), and **Open Themes Folder** / **Reload Themes** buttons.
-- **Live theme preview, automatic OS appearance, and hot-reload**: added `theme:` (**Select Theme…**) in the command palette with live window-wide preview on arrow navigation, a **Toggle Light / Dark** command, live OS light/dark appearance following (`appearance_mode = "system"` on macOS and Linux via XDG Desktop Portal / GNOME gsettings), and automatic hot-reload of custom `.toml` themes in your user themes folder.
+- **Live theme preview, automatic OS appearance, and hot-reload**: added `theme:` (**Select Theme…**) in the command palette with live window-wide preview on arrow navigation, a **Toggle Light/Dark Theme** command, live OS light/dark appearance following (`appearance_mode = "system"` on macOS and Linux via XDG Desktop Portal / GNOME gsettings), and automatic hot-reload of custom `.toml` themes in your user themes folder.
 - **Terminal Mode 2031 (`CSI ? 997`) color-scheme reporting**: terminals now answer `CSI ? 996 n` / `DECRQM` `CSI ? 2031 $ p` and emit live `CSI ? 997 ; 1 n` (dark) / `CSI ? 997 ; 2 n` (light) notifications when Impulse changes polarity, so TUI tools like Neovim, Helix, and Claude Code switch themes in lockstep.
-- **An Agents button that says what matters**: always in the titlebar, with "2 need you", "1 finished" or "3 working". It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
-- **Agent Activity over the whole window**: the button beside it, or ⇧⌘A (Ctrl+Alt+A on Linux), shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
+- **An Agents pill that counts what matters**: the titlebar shows "2 waiting · 3 working · 1 finished", and nothing while no agent needs a mention. It opens a menu right under it that is a short form of Agent Activity, with the same rows, counts and keys.
+- **Agent Activity over the whole window**: the last panel button in the Activity Rail, or ⇧⌘A (Ctrl+Alt+A on Linux), shows it over whichever workspace you're in and puts back what was there when you close it. There's one per window. Pin it in a split or a tab to keep it beside a terminal.
+- **Activity Scope**: while Agent Activity is open, the sidebar lists your workspaces by what needs action, is active or is idle. Click one to see only its agents, requests and messages.
+- **Running apps in Agent Activity**: dev servers are listed with their repository, with how long they've run, which agent started them, and **Open App**.
 - **One list, calmer rows**: subagents and waits sit under their agent, and what needs you is at the top and listed once. Rows lead with what the agent asks, does or said (without its Markdown marks) and have one main action; the rest is in a detail pane with what the agent asks or its last message in full ("Previous message" while it works on the next turn), its Markdown formatted (with hover URL tooltips and a vertical scrollbar) and any HTML in it shown as typed, the files its last turn changed, and its messages.
 - **Answer goes to the question**: a blocked agent says what it asks in its row, and **Answer** (A) takes you to its terminal with the keyboard there, from the menu as well.
 - **Clear messages**: hides finished messages, also after a restart, without deleting replies agents may still read. Replies saved for archived tasks are hidden by themselves; Z shows everything.
@@ -22,7 +30,13 @@ A major upgrade to themes and appearance, unified Agent Activity and Agents menu
 
 ### Changes
 
-- The section filters on 0–5 are gone, as the sections they named are. Collapse sections, or press S to list one repository. M opens the composer; C no longer does.
+- The bar under an agent's terminal is gone: its state and buttons are in the status bar. The branch and change count left the status bar, as the titlebar has them.
+- Workspaces and the Files, Changes and Search panels no longer share the sidebar, so the divider between them, the **+** on a workspace's row and **Show Tabs** / **Hide Tabs** are gone. Use **New Task** and **New Workspace** in the Workspaces panel, and **Collapse** / **Expand** in a workspace's context menu.
+- The file tree's button for hidden files is gone. Use **Show hidden files** in Settings ▸ General ▸ Sidebar.
+- On Linux, Ctrl+1–6 open the sidebar's panels, also from a terminal. Tabs are Alt+1–9, as before.
+- With **List tabs in the sidebar** on, tabs are in the sidebar while the Workspaces panel shows, and in the titlebar otherwise.
+- Agent Activity's section filters on 0–5 are gone, as the sections they named are. Collapse sections, click a workspace in Activity Scope, or press S in the Agents menu to list one repository. M opens the composer; C no longer does.
+- The command palette, Settings, Keyboard Shortcuts, alerts, toasts, split panes and their headers, breadcrumbs, Review, the input bar and the composer have a cleaner, more consistent look.
 
 ### Fixes
 
@@ -31,10 +45,14 @@ A major upgrade to themes and appearance, unified Agent Activity and Agents menu
 - The text of a request no longer runs under its buttons in a narrow window, and a message or a new task's brief shows on lines of its own beside its Send or Approve button.
 - A message sent from a composer to an agent that's asking something no longer pastes or presses Return over its highlighted choice, and keystrokes during a startup prompt no longer permanently block inter-agent messages once a turn begins.
 - A request's toast isn't shown while you're looking at the request, and toasts no longer cover Agent Activity's buttons.
-- In a narrow window the titlebar's search field is only its icon, so it no longer pushes the window's own buttons out on Linux.
-- On Linux, where Impulse draws the window's frame, a signature's popup at the window's right edge is no longer cut off, and a tall Workspaces section or New Task sheet keeps to the window's height.
+- In a narrow window the titlebar's command palette pill is only its icon, so it no longer pushes the window's own buttons out on Linux.
+- On Linux, where Impulse draws the window's frame, a signature's popup at the window's right edge is no longer cut off, and a tall New Task sheet keeps to the window's height.
 - Reviewing a turn still running no longer lists files that were untracked before it began as deleted, while preserving rename detection, staged `Added` status, and force-added ignored files.
 - Fixed rounded corners and selection rings in Settings ▸ Appearance so the specimen card's header and ANSI footer strips sit flush inside its rounded border and active slot cards/theme pills draw crisp concentric selection halos.
+- On Linux, where Impulse draws the window's frame, clicks in the window's shadow go to what's behind it, and the dimming behind a dialog stays inside the frame.
+- Ports that coding agents, language servers and Impulse open for themselves no longer show as your apps.
+- The pointer over a toast no longer reaches what's under it.
+- Diff, conflict, bracket and hint colors in the editor come from the theme, and terminals recolor their cursor, selection and text when it changes.
 
 ## 1.9.0
 
