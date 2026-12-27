@@ -152,7 +152,7 @@ impulse tab npm run dev
 impulse notify <title> [message…]
 ```
 
-Flags this pane as needing attention (its tab and workspace row are marked and the Dock badge counts it) and, when Impulse is in the background, bounces the Dock icon and posts a desktop notification with the title and message. Clicking the notification brings you to the pane. On Linux the notification goes through `notify-send`, the count shows on docks and task managers that read launcher badges, and a click brings you to the pane where `notify-send` supports actions. Useful at the end of anything long:
+Flags this pane as needing attention (its tab and workspace are marked and the Dock badge counts it) and, when Impulse is in the background, bounces the Dock icon and posts a desktop notification with the title and message. Clicking the notification brings you to the pane. On Linux the notification goes through `notify-send`, the count shows on docks and task managers that read launcher badges, and a click brings you to the pane where `notify-send` supports actions. Useful at the end of anything long:
 
 ```sh
 npm run build; impulse notify "Build finished" "trailhead"
@@ -177,7 +177,7 @@ Reports an agent state for this pane, for agents that Impulse doesn't recognize 
 
 If no agent was recognized in the pane, Impulse starts tracking one called "Agent". `waiting` and `done` flag the pane and notify you like any agent; see [Agents](agents.md#agent-states). Once a pane has reported a status, Impulse stops guessing that agent's state from its output, and the state stays until the next report, however long the program is quiet.
 
-A message may follow the state, for example `impulse status working running migrations`. It's shown after the state in the [Agents menu](agents.md#the-agents-menu) and on the [toolbelt](agents.md#the-toolbelt). Each `impulse status` replaces the message; one without a message clears it.
+A message may follow the state, for example `impulse status working running migrations`. It's shown after the state in the [Agents menu](agents.md#the-agents-menu) and in the [status bar](agents.md#agent-controls-in-the-status-bar) under the agent's terminal. Each `impulse status` replaces the message; one without a message clears it.
 
 Call it from the program running in the pane (a wrapper script around your agent, for example). Impulse stops tracking an agent when the pane's current command ends, so running `impulse status` by itself at the prompt has no lasting effect; when you do, it prints a note saying so.
 
@@ -390,7 +390,7 @@ What the hooks installed by **Install Agent Hooks…** run; you don't normally c
 | `Notification`                                      | **Needs your input** if the message asks for permission or input; else **Finished**, if the agent was working |
 | `Stop`, `agent-turn-complete`                       | **Finished**; with subagents still running in the background (Claude Code), **Working** until they're done    |
 | `StopFailure`                                       | **Finished**, with the API error in the notification                                                          |
-| Anything else (`PreToolUse`, subagents, compaction) | No change; subagents' events update the toolbelt's Subagents menu                                             |
+| Anything else (`PreToolUse`, subagents, compaction) | No change; subagents' events update the status bar's Subagents menu                                            |
 
 For Claude Code, `impulse hook` also prints what Impulse wants the agent to know, which Claude Code passes on: a summary of the repository's other tasks at `SessionStart`, notes after edits and shell commands (`PostToolUse`), a question before a merge (`PreToolUse`), and notes when subagents share a checkout (`PreToolUse` of the Agent tool, and `SubagentStart`). See [What the hooks tell agents](agents.md#what-the-hooks-tell-agents).
 

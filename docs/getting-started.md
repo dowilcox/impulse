@@ -26,7 +26,7 @@ Impulse draws with Vulkan, so it needs a Vulkan driver (Mesa's `mesa-vulkan-driv
 
 ### Updates
 
-At launch Impulse asks GitHub whether a newer release exists. When one does, an **Update X.Y.Z** item appears at the right end of the status bar; click it to open the release page, then install the new disk image or Linux package the same way. To stop the check, turn off **Check for updates on launch** (`check_for_updates`) in Settings ▸ General ▸ Startup.
+At launch Impulse asks GitHub whether a newer release exists. When one does, an **Update X.Y.Z** item appears at the right of the status bar; click it to open the release page, then install the new disk image or Linux package the same way. To stop the check, turn off **Check for updates on launch** (`check_for_updates`) in Settings ▸ General ▸ Startup.
 
 ### Language servers
 
@@ -45,7 +45,7 @@ There is nothing to configure before you start typing:
 
 - Shell integration for zsh, bash and fish loads automatically in Impulse terminals. It is what gives you [command blocks](terminal.md) and lets Impulse follow each terminal's current folder.
 - The fonts the editor and terminal use (JetBrains Mono and Inter) come with Impulse; nothing is installed on your system.
-- The sidebar is open, with your workspaces above the Files panel. Press ⌘B, or click the sidebar button at the left of the titlebar, to hide or show it.
+- The sidebar is open on your workspaces, with the Activity Rail at its left edge for the file tree, git, search and your agents. Press ⌘B, or click the sidebar button at the left of the titlebar, to hide or show it.
 - Session restore is on: when you quit and open Impulse again, your windows, workspaces, tabs and splits come back. To start fresh each time, turn off **Restore previous session** (`restore_session`) in Settings ▸ General ▸ Startup. See [Session restore](workspaces-and-tabs.md#session-restore).
 
 A few things are off until you turn them on:
@@ -59,17 +59,16 @@ Settings open as a tab with ⌘, (**Impulse ▸ Settings…**; on Linux, **File 
 
 ## A tour of the window
 
-![An Impulse window with the trailhead workspace open: the titlebar with the workspace name, branch, tabs and command palette field; the sidebar with workspaces above the Files panel; a terminal of command blocks with the input bar below it; and the status bar](images/getting-started-window-tour.png)
+![An Impulse window with the trailhead workspace open: the titlebar with the workspace name, branch, tabs and command palette field; the Activity Rail with a sidebar panel beside it; a terminal of command blocks with the input bar below it; and the status bar](images/getting-started-window-tour.png)
 
 From top to bottom, left to right:
 
 ### Titlebar
 
 - **Sidebar button** shows and hides the sidebar (⌘B).
-- **Workspace name and branch.** The name of the active workspace (`trailhead`) is followed by its git branch (`feature/forecast-cache`) and, when your branch is ahead of or behind its upstream, counts such as `↑2 ↓1`. Click the name to switch workspaces (⌃⌘O) and the branch to switch branches (⌃⌘B); both open the [command palette](command-palette.md).
+- **Workspace name and branch.** The name of the active workspace (`trailhead`) is followed by its git branch (`feature/forecast-cache`) and, when your branch is ahead of or behind its upstream, counts such as `↑2 ↓1`. A port your dev server listens on, such as `:3000`, is beside them; click it to open it in your browser. Click the name to switch workspaces (⌃⌘O) and the branch to switch branches (⌃⌘B); both open the [command palette](command-palette.md).
 - **Tabs.** The active workspace's tabs, with a **+** button for a new terminal tab (⌘T). To list them in the sidebar instead, turn on **List tabs in the sidebar** (`sidebar_tabs`) in Settings ▸ General ▸ Sidebar. See [Tabs](workspaces-and-tabs.md#tabs).
-- **Agents button.** Says how many coding agents need you, have finished or are working in the window; click it for [the list](agents.md#the-agents-menu).
-- **Agent Activity button.** Opens [Agent Activity](agents.md#agent-activity) (⇧⌘A), the full view of your agents, and closes it again.
+- **Agents pill.** Counts the coding agents in the window that are waiting for you, working or finished, such as `1 waiting · 2 working`; click it for [the list](agents.md#the-agents-menu). It's hidden while there's nothing to count.
 - **Search or run a command.** Opens the [command palette](command-palette.md) (⇧⌘P). In a narrow window it's only its icon.
 - **Changes pill.** When the repository has uncommitted changes, it shows the number of changed files and the lines added and removed. Click it to open [Review](review.md) (⇧⌘G).
 
@@ -79,13 +78,17 @@ On Linux the titlebar also holds a menu button at its left, which opens Impulse'
 
 ### Sidebar
 
-The sidebar has two parts:
+At the window's left edge is the **Activity Rail**, a strip of icons that choose what the panel beside it shows. From top to bottom, with the shortcut on macOS and on Linux:
 
-- **Workspaces** at the top: one row per open folder plus Scratch, with each row's branch, changes, ports and agent status. Worktrees of the same repository are grouped together. See [Workspaces](workspaces-and-tabs.md#workspaces).
-- **Files, Changes and Search** below it, switched with the three buttons in its header:
-  - **Files** (⇧⌘E): the file tree with git status. See [Files panel](workspaces-and-tabs.md#files-panel).
-  - **Changes** (⌃⇧G): staging and committing. See [Git](git.md).
-  - **Search** (⇧⌘F): find text and file names in the project. See [Search panel](workspaces-and-tabs.md#search-panel).
+- **Workspaces & Tasks** (⌥⌘1, Ctrl+1): the workspace you're in with its agents, tasks and tabs, and the others to switch to. See [Workspaces](workspaces-and-tabs.md#workspaces).
+- **Files** (⌥⌘2, Ctrl+2): the file tree with git status. See [Files panel](workspaces-and-tabs.md#files-panel).
+- **Git Changes** (⌥⌘3, Ctrl+3): staging and committing. See [Git](git.md).
+- **Git History** (⌥⌘4, Ctrl+4): the repository's commits. See [History](history.md#the-history-panel).
+- **Search** (⌥⌘5, Ctrl+5): find and replace text in the project. See [Search panel](workspaces-and-tabs.md#search-panel).
+- **Agent Activity** (⌥⌘6, Ctrl+6): what every coding agent is doing, over the window's content. See [Agent Activity](agents.md#agent-activity).
+- **Settings**, at the bottom, opens Settings in a tab.
+
+Badges count changed files and agents waiting for you. Click the button of the panel that's showing to hide the sidebar. See [The sidebar](workspaces-and-tabs.md#the-sidebar).
 
 ### Center
 
@@ -93,26 +96,26 @@ The selected tab fills the center: a terminal, an editor, Review, History, Setti
 
 ### Input bar
 
-Under the focused terminal is the input bar, where you type commands in a multi-line editor with shell highlighting, history and completions. A row of chips above it shows the shell, the folder, the branch, pending changes and the last command's exit status. While a full-screen program or an agent's interface owns the terminal, the input bar steps aside and your keys go straight to the program. See [Terminal](terminal.md).
+Under the focused terminal is the input bar, where you type commands in a multi-line editor with shell highlighting, history and completions. Chips above it show how the last command ended, and the shell, folder or branch when they differ from the workspace's. While a full-screen program or an agent's interface owns the terminal, the input bar steps aside and your keys go straight to the program. See [Terminal](terminal.md).
 
 ### Status bar
 
-Along the bottom: the branch, pending changes, Problems, ports that programs in the workspace listen on, and the folder on the left; editor position, language and shell on the right. Most items can be clicked. See [Status bar](workspaces-and-tabs.md#status-bar).
+Along the bottom, the status bar follows what's in front. A terminal shows its shell and folder, with **Split**, **History** and **Start Agent**; a coding agent its state, with **Compose**, **Review Turn** and **Turns**; an editor the cursor position, indentation and language. Problems and the ports your programs listen on show there too. See [Status bar](workspaces-and-tabs.md#status-bar).
 
 ### Notices
 
-Short messages, such as the notice after you close a tab, appear at the bottom center of the window, some with a button such as **Undo**. If `settings.json` can't be read, a banner under the titlebar says so and offers **Open Settings File**.
+Short messages, such as the notice after you close a tab, appear at the top right of the window, some with a button such as **Undo**. **Toast notifications** (`toast_position`) in Settings ▸ General ▸ Window moves them. If `settings.json` can't be read, a banner under the titlebar says so and offers **Open Settings File**.
 
 ## Open a project
 
-Impulse works in **workspaces**: a folder you open gets its own tabs, file tree and git state, and a row in the sidebar. Opening a folder that is already open in the window switches to it.
+Impulse works in **workspaces**: a folder you open gets its own tabs, file tree and git state, and a place in the sidebar. Opening a folder that is already open in the window switches to it.
 
 ### From Impulse
 
 - **File ▸ Open Folder as Workspace…**, then choose the folder and click **Open**.
 - **File ▸ Open…** (⌘O) accepts a file or a folder: a file opens in an editor tab, a folder opens as a workspace.
 - Press ⌃⌘O (**File ▸ Switch Workspace…**) to open the palette's workspace list. It shows open workspaces, then folders you opened recently (marked `recent`), then **Open Folder as Workspace…**.
-- Hover over a workspace row in the sidebar, click its **+**, and choose **Open Folder as Workspace…**.
+- Click **New Workspace** at the bottom of the sidebar's Workspaces panel (⌃⌘W, Ctrl+Alt+W on Linux).
 
 When the window holds nothing but its untouched first terminal, the folder replaces it, so you don't end up with an empty Scratch workspace beside your project.
 

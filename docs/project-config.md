@@ -9,7 +9,7 @@ Both files live at the root of a git repository's main checkout. Every task read
 The easiest way to write these settings is **Project Setup**, a tab that looks through the repository, proposes what its tasks need, and saves your choices. Open it with:
 
 - **File ▸ Project Setup…**, or **Project Setup…** in the command palette (⇧⌘P),
-- **Project Setup…** in a workspace row's context menu in the sidebar,
+- **Project Setup…** in a workspace's context menu in the sidebar,
 - **Set Up This Project for Tasks…** in the New Task sheet, shown when the project has no task settings yet (with the lock files it found, such as "This repository has composer.lock and package-lock.json"),
 - **Edit Project Actions**, which opens it at its Actions.
 

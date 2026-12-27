@@ -232,7 +232,7 @@ The top row shows where the next command will run:
 
 The clock button at the right opens [history search](#searching-history) (⌃R). In a narrow pane, chips drop off from the right, whole, to make room.
 
-By default (**Input bar context chips**, `terminal_input_chips`, set to `divergent`), Impulse hides the shell, folder, branch and changes chips whenever they already match the active workspace and status bar—showing only pane-specific differences (such as a subdirectory, sub-repository or different shell) and the last command's status. When no chips need their own row, the row collapses and the history button moves inline beside the input field to give the terminal more vertical space. Set `terminal_input_chips` to `all` to always show every chip, or `hidden` to keep the chip row hidden.
+By default (**Input bar context chips**, `terminal_input_chips`, set to `divergent`), Impulse hides the shell, folder, branch and changes chips whenever they already match the active workspace, and shows only what differs in this pane (such as a subdirectory, sub-repository or different shell) and the last command's status. When no chips need their own row, the row collapses and the history button moves inline beside the input field to give the terminal more vertical space. Set `terminal_input_chips` to `all` to always show every chip, or `hidden` to keep the chip row hidden.
 
 ### Typing and running commands
 
@@ -526,7 +526,7 @@ The [`impulse notify`](cli.md) command does the same from any script in an Impul
 
 ### Where it shows
 
-- **Tab and sidebar.** A terminal you aren't looking at gets an attention dot on its tab, and its workspace row in the sidebar counts terminals that need you.
+- **Tab and sidebar.** A terminal you aren't looking at gets an attention dot on its tab, and its workspace in the sidebar shows a dot and how many terminals need you.
 - **Dock.** The Dock icon's badge counts terminals that need attention across all windows, and the Dock icon bounces when Impulse is in the background. On Linux the count shows on docks and task managers that read launcher badges (KDE's, Dash to Dock, Plank), and the window is marked as urgent instead of bouncing.
 - **Desktop notifications.** When Impulse is in the background, these events also post a desktop notification (Notification Center on macOS, `notify-send` on Linux), with the workspace and tab as its subtitle. Click it to bring that terminal forward (on Linux, where `notify-send` supports actions). macOS asks for permission the first time. Each one plays Impulse's own sound, chosen with **Notification sound** (`notification_sound`): **Acknowledge** (two quick chirps and a settled blip), **Two-tone** (a chirp up answered by one down), **Chime** (two soft notes) or **Off**. Picking one in Settings plays it. A bell's notification stays quiet when **Audible bell** has already beeped.
 
@@ -540,7 +540,7 @@ For coding agents (working, waiting for input, done), see [Agents](agents.md).
 
 Programs can report progress and a status line, and Impulse shows them on the terminal's tab.
 
-- **Progress (OSC 9;4).** The tab's icon becomes a progress ring (red for an error state, the warning color when paused), and the workspace row shows it too. `printf '\e]9;4;1;40\a'` sets 40%; `printf '\e]9;4;0\a'` clears it.
+- **Progress (OSC 9;4).** The tab's icon becomes a progress ring (red for an error state, the warning color when paused). `printf '\e]9;4;1;40\a'` sets 40%; `printf '\e]9;4;0\a'` clears it.
 - **Session status (iTerm2 OSC 21337).** `status`, `indicator`, `status-color` and `detail` keys: the indicator's color (`#RRGGBB` or `rgb:RR/GG/BB`), or `status-color` when there's no indicator, becomes a colored dot as the tab's icon (unless the tab is showing an agent's state or a progress ring), and the status and detail appear in the tab's tooltip and its VoiceOver label.
 
   ```sh
@@ -554,7 +554,11 @@ Both are cleared when the command that set them finishes. A program can also set
 When something you started in a terminal listens on a TCP port, such as `npm run dev` serving trailhead on port 3000, Impulse shows it. Every few seconds while the window is visible, it checks the processes running under each workspace's terminals.
 
 - **Status bar.** The active workspace's ports appear as `:3000` items. Click one to open `http://localhost:3000` in your browser; the tooltip names the process. After three ports, a `+N` item lists the rest in its tooltip.
-- **Workspaces sidebar.** A workspace's row shows its first port (`:3000`, or `:3000+` when there are more), with all of them in the tooltip.
+- **Titlebar.** The first port is beside the workspace's name, as `:3000`, or `:3000 +2` when there are more. Click it to open it in your browser.
+- **Sidebar.** A workspace shows its first port in the Workspaces panel, with all of them in the tooltip, and the Files, History and Search panels show it at their foot.
+- **Agent Activity.** Each server is listed with its repository, with **Open App**. See [Agent Activity](agents.md#agent-activity).
+
+Ports that coding agents, language servers and Impulse open for themselves aren't shown.
 
 Ports printed in output (`localhost:3000`) can also be opened with [hints](#hints-mode).
 

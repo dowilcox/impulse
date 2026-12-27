@@ -62,7 +62,7 @@ A dot on the tab means the file has unsaved changes.
 
 ### Breadcrumbs
 
-A 24pt breadcrumb bar runs along the top of editor tabs (toggleable via **Breadcrumbs**, `editor_breadcrumbs`, in Settings ▸ Editor ▸ Display). In split tabs with [pane headers](workspaces-and-tabs.md#pane-headers-and-rearranging-splits) enabled, the breadcrumb bar and pane header merge into one single row.
+A breadcrumb bar runs along the top of editor tabs (toggleable via **Breadcrumbs**, `editor_breadcrumbs`, in Settings ▸ Editor ▸ Display). In split tabs with [pane headers](workspaces-and-tabs.md#pane-headers-and-rearranging-splits) enabled, the breadcrumb bar and pane header merge into one single row.
 
 - **Path segments:** the workspace-relative path (`src › lib › cache.ts`). Click any folder segment to list and open sibling files in that directory, or click the filename to switch between files in the same folder.
 - **Symbol path:** when a language server is attached, the enclosing symbol chain at the cursor (`TTLCache › get`) follows the filename. Click any symbol segment to jump to sibling symbols at that nesting level.
@@ -337,25 +337,25 @@ Both ask the language server of the file in the focused editor, so a file must b
 
 ## Find and replace in the project
 
-To search every file in the project, press **⇧⌘F** (View ▸ Find in Project), or click **Search** at the top of the left dock. The search covers the folder shown in the file tree.
+To search every file in the project, press **⇧⌘F** (View ▸ Find in Project), or click **Search** in the [Activity Rail](workspaces-and-tabs.md#the-activity-rail). The search covers the folder shown in the file tree, or every folder open in the window when **All workspaces** in the panel's header is on.
 
-![The Search panel in the left dock with a query, the replace field open, and results showing each match struck out and replaced](images/editor-search-replace.png)
+![The Search panel in the sidebar with a query, the replace field open, and results showing each match struck out and replaced](images/editor-search-replace.png)
 
-1. Type in the **Search project…** field. Results appear as you type: files whose name matches, and every line that contains the text, as `file:line` with the line below. The count is at the top.
-2. Click **Aa** to match case. Otherwise the search ignores case.
+1. Type in the **Search project…** field. Results appear as you type, grouped by file: files whose name matches, and every line that contains the text.
+2. Click **Aa** to match case (otherwise the search ignores it), **ab** to match whole words, or **.\*** to use a regular expression. The sliders button shows **Include** and **Exclude** fields for file patterns.
 3. Click a result to open the file at that line.
-4. Press Escape to clear the field, and Escape again (or click the ✕) to go back to the file tree.
+4. Press Escape to clear the field, and Escape again to go back to your tab.
 
-The search is for literal text, not regular expressions, and matches never span lines. In a git repository it skips files your `.gitignore` ignores. It also skips binary files and files over 1 MB, and stops after 500 matches. The results refresh when files are created, deleted or renamed.
+Matches never span lines. In a git repository it skips files your `.gitignore` ignores. It also skips binary files and files over 1 MB, and stops after 500 matches. The results refresh when files are created, deleted or renamed.
 
 To replace:
 
-1. Click the arrow at the left of the search field to show the **Replace with…** field.
+1. Click **Replace** under the search field to show the **Replace with…** field.
 2. Type the replacement. Each result line now shows the match struck out and the replacement after it.
 3. Click **Replace All** (or press Return in the replace field). A sheet asks you to confirm: "Replace in 4 files?"
 4. Click **Replace All** in the sheet.
 
-Every occurrence is replaced in every file the search covers, with the case setting you chose. When the list stopped at 500 matches, Impulse searches again for the files past it before asking, so the sheet's count includes them. Files you have open with unsaved changes are skipped (the sheet says how many); other open files reload with the change. A notification reports how many matches were replaced, and its **Undo** button, available for 20 seconds, puts the files back. A file changed since the replace (saved again, or edited and unsaved in this window) keeps its newer changes, and a notice names the files Undo left alone.
+Every occurrence is replaced in every file the search covers, with the options you chose. Results you dismiss with their × are left out. When the list stopped at 500 matches, Impulse searches again for the files past it before asking, so the sheet's count includes them. Files you have open with unsaved changes are skipped (the sheet says how many); other open files reload with the change. A notification reports how many matches were replaced, and its **Undo** button, available for 20 seconds, puts the files back. A file changed since the replace (saved again, or edited and unsaved in this window) keeps its newer changes, and a notice names the files Undo left alone.
 
 For a quick search without the panel, type `%` and the text in the palette. See [Command palette](command-palette.md).
 

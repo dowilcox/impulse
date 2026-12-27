@@ -70,7 +70,7 @@
               <source src="assets/reels/terminal.webm" type="video/webm">
               <source src="assets/reels/terminal.mp4" type="video/mp4">
             </video>
-            <img class="reel-poster" data-reel-poster src="assets/reels/terminal.png" alt="Impulse showing command blocks, a sidebar with task workspaces, and a waiting coding agent" width="1600" height="1000">
+            <img class="reel-poster" data-reel-poster src="assets/reels/terminal.png" alt="Impulse showing command blocks, the Activity Rail and Workspaces panel, and a waiting coding agent" width="1600" height="1000">
           </div>
           <div class="reel-caption-bar">
             <button class="reel-toggle" type="button" data-reel-toggle aria-label="Pause reel" aria-pressed="false" title="Pause or play (Space)">
@@ -236,7 +236,7 @@
     <div class="feature-text reveal">
       <div class="eyebrow">Agents</div>
       <h2>Made for the agents you already run.</h2>
-      <p>Impulse tracks every coding agent across your terminals and worktrees. Requests queue in the titlebar's Agents menu instead of stealing focus mid-keystroke, every turn is checkpointed, and Agent Activity shows what each agent asks or last said, its changes and its messages, one key from its terminal.</p>
+      <p>Impulse tracks every coding agent across your terminals and worktrees. The titlebar counts who's waiting, working, and finished, requests queue instead of stealing focus mid-keystroke, and every turn is checkpointed. Agent Activity (⇧⌘A) shows what each agent asks or last said, its changes, its messages, and the dev servers it started, one key from its terminal.</p>
       <div class="agent-chips" aria-label="Recognized agents">
         <span><i class="st working"></i>Claude Code</span><span><i class="st waiting"></i>Codex</span><span><i class="st done"></i>Gemini CLI</span><span><i class="st"></i>Aider</span><span><i class="st"></i>opencode</span><span><i class="st"></i>Pi</span><span><i class="st"></i>Oh My Pi</span><span><i class="st"></i>Antigravity</span><span><i class="st"></i>Amp</span><span><i class="st"></i>Copilot CLI</span><span><i class="st"></i>Cursor Agent</span><span><i class="st"></i>Goose</span><span><i class="st"></i>Qwen Code</span><span><i class="st"></i>Crush</span>
       </div>
@@ -263,11 +263,11 @@
     </div>
     <div class="task-tiles spotlight-grid" data-spotlight-grid>
       <figure class="tile spotlight-card reveal">
-        <div class="tile-shot"><img class="s" src="docs/images/tasks-overlap.png" alt="The trailhead group in the sidebar: main and fix-elevation both show an overlap warning badge with 1 because both edit src/server.ts" loading="lazy" width="640" height="232"></div>
-        <figcaption><h3>See where work overlaps</h3><p>When two workspaces touch the same file, both rows surface a warning badge. Inspect the list and dry-run merge conflicts without modifying either checkout.</p></figcaption>
+        <div class="tile-shot"><img class="s" src="docs/images/tasks-overlap.png" alt="The trailhead repository in the sidebar: main and fix-elevation both show an overlap warning badge with 1 because both edit src/server.ts" loading="lazy" width="640" height="232"></div>
+        <figcaption><h3>See where work overlaps</h3><p>When two workspaces touch the same file, both show a warning badge. Inspect the list and dry-run merge conflicts without modifying either checkout.</p></figcaption>
       </figure>
       <figure class="tile spotlight-card reveal">
-        <div class="tile-shot"><img class="xs" src="docs/images/tasks-sidebar-group.png" alt="The sidebar trailhead group showing a finished agent with an attention badge and a second task with a working spinner" loading="lazy" width="520" height="248"></div>
+        <div class="tile-shot"><img class="xs" src="docs/images/tasks-sidebar-group.png" alt="The trailhead repository's card in the sidebar, with its tasks, their agents and their changes" loading="lazy" width="520" height="248"></div>
         <figcaption><h3>Every task’s agent at a glance</h3><p>See live working, waiting, and <strong>Ready to finish</strong> states right in the sidebar. Agents are briefed on sibling tasks, warned on overlapping edits, and stopped before merging a busy branch.</p></figcaption>
       </figure>
       <figure class="tile wide spotlight-card reveal">
@@ -297,7 +297,7 @@
       <h2>History you can actually follow.</h2>
       <p>A multi-branch commit graph with filters by author, path, and date, fork-point dimming, and the selected commit’s diff underneath. Shift-click any two commits to compare a range in Review, or merge, rebase, and tag right from the graph.</p>
       <ul class="checks">
-        <li>Keyboard-driven Changes panel with commit composer, Amend, Sign-off, and one-step commit &amp; push</li>
+        <li>Git History and Changes panels in the sidebar, driven from the keyboard, with a commit composer, Amend, Sign-off, and one-step commit &amp; push</li>
         <li>Live gutter change marks, current-line blame, and inline conflict resolution in the editor</li>
         <li>Works with plain git — no host lock-in, with optional background fetch</li>
       </ul>
@@ -310,10 +310,10 @@
     <div class="feature-text reveal">
       <div class="eyebrow">Editor &amp; Splits</div>
       <h2>A real editor, right next to your shell.</h2>
-      <p>Language servers for TypeScript, Rust, Python, C/C++, PHP, and a dozen more; clickable LSP symbol breadcrumbs; project-wide search and replace with glob filters; live Markdown and SVG previews; and optional Vim keybindings.</p>
+      <p>Language servers for TypeScript, Rust, Python, C/C++, PHP, and a dozen more; clickable LSP symbol breadcrumbs; project-wide search and replace with glob filters; live Markdown and SVG previews with native Mermaid diagrams; and optional Vim keybindings.</p>
       <ul class="checks">
         <li>Compact per-pane headers in split tabs — drag any pane header to re-split, swap, or extract it to a tab</li>
-        <li>Interactive status bar controls for indentation, line endings, and syntax mode</li>
+        <li>A status bar that follows your focus: indentation and syntax mode in an editor, Split and Start Agent in a terminal</li>
         <li>Editable side-by-side diff view and a fast Problems panel</li>
       </ul>
       <a class="more" href="docs/editor/">The editor in the docs →</a>
