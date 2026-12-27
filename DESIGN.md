@@ -322,16 +322,20 @@ Restrained, crisp corner geometry throughout:
 
 ### 2. Left Sidebar Dock (`40px` Activity Rail + `272px` Drawer)
 - Sits on `panel` with `1px` right `hairline`.
-- **Workspaces section (top):**
-  - Parent repository header row (`git-branch` icon + repo name).
-  - Worktree / workspace rows (`26px` height, `6px` radius, `6px` horizontal inset). The active workspace uses `selection` fill and a crisp `2px` vertical `accent` bar on its leading edge.
-  - Right-aligned inline metadata on each workspace row: active port (`:3000` in `textTertiary`), diff delta (`+41 -9`), file count, and agent status badge (orange count badge `1` for waiting, spinner for working, `✓` for finished).
-  - `Scratch` workspace row below repositories (`Scratch` + `follows tab`).
-- **Horizontal resizable splitter** (`1px hairline`) between Workspaces and the lower panel.
-- **Lower panel toolbar (`34px`):**
-  - Left segmented mode switches: **Files** (tree icon), **Changes** (git-branch icon + count badge `5`), **Search** (magnifying glass).
-  - Right contextual icon actions (`14px` icons): new file, new folder, refresh, collapse all, toggle hidden files.
-- **File Tree / Changes / Search list:** `24px` rows with `14px` Material file-type icons, chevron disclosure arrows, and right-aligned single-letter git badges (`M`, `U`, `?`, `A`, `D`) in semantic git colors.
+- **Workspaces drawer (Active Focus & Compact List):**
+  - `36px` header (`WORKSPACES` uppercase tracked label + tabular total count on the left; compact `+ New Task` secondary button on the right). No permanent search filter box or idle summary strip below the header.
+  - **Active Workspace Hero Card (pinned at top of scrollable body):**
+    - `RADIUS` (`6px`) frame with `accent` 10% tint background and `accent` 40% border.
+    - Single-line header row (`px(8.) py(7.)`) with a crisp `2px` leading `accent` edge bar on the header row itself (never down the nested tray), workspace icon (`folder-git-2` / `folder` / `square-terminal`) in `accent`, truncating workspace name (`13px` medium `text`), and right-aligned optional port pill (`:3000`), behind count (`↓2`), git diff delta (`+41 -9`), and monospace branch name (`11.5px` `textSecondary`, or `follows tab` for Scratch). When explicitly collapsed, shows a compact `chevron-right` expand button; when expanded, keeps the header clean with Collapse/Expand in the right-click menu.
+    - **Nested Active Sessions & Child Tasks Tray** (`border-t hairline`, `chrome` 60% background, `4px` padding): compact single-line agent rows (focused row uses `raised` fill + `text`, inactive uses transparent + `hover`; Done shows `6px` `success` dot + `agent · summary` + tabular turns/`finished`; Working shows `working_ring` + concise title + elapsed; Needs-you keeps `attention` dot + headline + inline primary `Answer` button; Idle shows `bot` + name + `idle`), nested sibling worktree tasks with status/diff/`Finish` action, and open tab rows (active tab uses `raised` fill + `text`).
+  - **`SWITCH WORKSPACE` compact single-line list (`12px` below Hero Card, hidden when 0 other workspaces):**
+    - Uppercase tracked `SWITCH WORKSPACE` header with right-aligned monospace tabular count of other workspaces.
+    - Borderless single-line `28px` rows (`hover:bg(hover)`): clean workspace name (`12.5px` `textSecondary`, `text` on hover) with a minimal leading live indicator only when non-idle (`6px` `attention` dot or `working_ring`), and right-aligned trailing metadata (`attention` count pill if waiting > 0, else monospace branch name, else tabular tab count for non-git folders and Scratch). Expanded inactive git repositories indent their child worktree tasks underneath as compact single-line rows (`git-branch` icon + task name + branch/status).
+  - Bottom `New Workspace` secondary button.
+- **Files / Changes / History / Search drawers:**
+  - `36px` dedicated header + contextual actions (new file, new folder, refresh, collapse all, toggle hidden files) + inline filter input where applicable.
+  - File Tree / Changes / Search list: `24px` rows with `14px` Material file-type icons, chevron disclosure arrows, and right-aligned single-letter git badges (`M`, `U`, `?`, `A`, `D`) in semantic git colors.
+  - Bottom **Agent & App Context Footer** (`• :3000 by agent · N tasks` + clickable `N waiting` pill).
 - **Activity Scope drawer (when Agent Activity rail mode is active):**
   - `36px` header (`ACTIVITY SCOPE` uppercase tracked label + right-aligned framed tabular `{N} waiting` pill in `attention` when waiting > 0).
   - Compact single-line `All Workspaces` selector row (`layers` icon + tabular summary; `raised` + `accent` border when unfiltered).

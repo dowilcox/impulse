@@ -303,6 +303,7 @@ impl TerminalFollowKey {
             t.agent.last_permission_detail.hash(&mut hasher);
             t.agent.status_message.hash(&mut hasher);
             t.agent.last_turn_message.hash(&mut hasher);
+            t.agent.completed_turns.hash(&mut hasher);
             hasher.finish()
         };
         let window_agent_key = {
@@ -406,7 +407,7 @@ impl Workbench {
         match part {
             Part::Titlebar => self.titlebar(window, cx).into_any_element(),
             Part::ActivityRail => self.activity_rail(cx).into_any_element(),
-            Part::Workspaces => self.workspaces_or_activity_drawer(window, cx),
+            Part::Workspaces => self.workspaces_or_activity_drawer(cx),
             Part::Panel => self.panel(window, cx),
             Part::ContextFooter => self.context_footer(cx),
             Part::StatusBar => self.status_bar(cx).into_any_element(),

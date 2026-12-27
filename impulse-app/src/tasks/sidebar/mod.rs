@@ -27,7 +27,7 @@ use crate::ui::context_menu::{MenuSpec, RightClickMenu as _};
 use crate::util::tabular_figures;
 use crate::workbench::chrome::parts::Part;
 use crate::workbench::chrome::{
-    chrome_button, diff_stat, drawer_filter_input, hsla, icon, tooltip, tracked, ButtonKind,
+    chrome_button, diff_stat, hsla, icon, tooltip, tracked, ButtonKind,
 };
 use crate::workbench::workspace::{Kind, Surface, Workspace};
 use crate::workbench::Workbench;
@@ -211,21 +211,68 @@ pub(crate) fn apps_running_label(count: usize) -> String {
     }
 }
 
-/// Case-insensitive multi-token substring match against a set of candidate text fields.
-pub(crate) fn matches_filter_query(query: &str, fields: &[&str]) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return true;
+/// Trailing metadata displayed on the right side of a compact `SWITCH WORKSPACE` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SwitcherTrailingMeta {
+    /// Non-zero waiting / attention count rendered as an attention pill.
+    Attention(usize),
+    /// Git branch name rendered in monospace tertiary text.
+    Branch(String),
+    /// Tab count fallback for non-git folders and Scratch workspaces.
+    TabCount(usize),
+}
+
+/// Choose the trailing metadata for a compact switcher row:
+/// 1. Attention count pill if `attention > 0`
+/// 2. Git branch name if non-empty
+/// 3. Tab count fallback for non-git folders / Scratch
+pub(crate) fn switcher_trailing_meta(
+    branch: &str,
+    tab_count: usize,
+    attention: usize,
+) -> SwitcherTrailingMeta {
+    if attention > 0 {
+        SwitcherTrailingMeta::Attention(attention)
+    } else if !branch.trim().is_empty() {
+        SwitcherTrailingMeta::Branch(branch.to_string())
+    } else {
+        SwitcherTrailingMeta::TabCount(tab_count)
     }
-    let lowered_fields: Vec<String> = fields
-        .iter()
-        .filter(|f| !f.is_empty())
-        .map(|f| f.to_lowercase())
-        .collect();
-    trimmed.split_whitespace().all(|token| {
-        let token = token.to_lowercase();
-        lowered_fields.iter().any(|field| field.contains(&token))
-    })
+}
+
+/// Partitioned workspace groups for the Active Focus & Compact List drawer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PartitionedWorkspaceGroups {
+    pub hero: Option<(usize, Vec<usize>)>,
+    pub others: Vec<(usize, Vec<usize>)>,
+    pub other_count: usize,
+}
+
+/// Partition repository groups into the active workspace's hero group and the
+/// remaining switcher groups (preserving original group indices for drag-and-drop
+/// ordering) plus the total number of workspaces outside the hero group.
+pub(crate) fn partition_workspace_groups(
+    groups: Vec<Vec<usize>>,
+    active: usize,
+) -> PartitionedWorkspaceGroups {
+    let mut hero: Option<(usize, Vec<usize>)> = None;
+    let mut others: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (group_idx, group) in groups.into_iter().enumerate() {
+        if hero.is_none() && group.contains(&active) {
+            hero = Some((group_idx, group));
+        } else {
+            others.push((group_idx, group));
+        }
+    }
+    if hero.is_none() && !others.is_empty() {
+        hero = Some(others.remove(0));
+    }
+    let other_count = others.iter().map(|(_, g)| g.len()).sum();
+    PartitionedWorkspaceGroups {
+        hero,
+        others,
+        other_count,
+    }
 }
 
 /// Normalize repository groups so any non-task primary workspace comes first
@@ -365,7 +412,7 @@ pub(crate) fn agent_summary_text(
     agent_name.to_string()
 }
 
-/// An agent terminal snapshot rendered inside a Workspace accordion card.
+/// An agent terminal snapshot rendered inside the Active Workspace Hero Card.
 struct DrawerAgent {
     terminal: Entity<TerminalView>,
     agent_name: String,
@@ -375,6 +422,7 @@ struct DrawerAgent {
     subagents_running: usize,
     last_tool: Option<String>,
     elapsed_secs: u64,
+    completed_turns: usize,
 }
 
 impl Workbench {
@@ -426,6 +474,7 @@ impl Workbench {
                     subagents_running: tracker.subagents.running_count(),
                     last_tool: tracker.last_tool.clone(),
                     elapsed_secs: tracker.machine.since().elapsed().as_secs(),
+                    completed_turns: tracker.completed_turns,
                 })
             })
             .collect()
@@ -469,7 +518,8 @@ impl Workbench {
                     .when_some(count, |d, n| {
                         d.child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family(MONO)
+                                .font_features(tabular_figures())
                                 .text_size(px(11.))
                                 .text_color(hsla(p.text_tertiary))
                                 .child(n.to_string()),
@@ -487,7 +537,7 @@ impl Workbench {
                     .gap(px(4.))
                     .h(px(22.))
                     .px(px(7.))
-                    .rounded(px(metrics::RADIUS - 1.))
+                    .rounded(px(metrics::RADIUS))
                     .bg(hsla(p.raised))
                     .border_1()
                     .border_color(hsla(p.hairline_strong))
@@ -605,55 +655,32 @@ impl Workbench {
         )
     }
 
-    /// Collapse/expand chevron button for a workspace accordion card.
-    /// When `force_expand` is active (e.g. search filter or sidebar tabs mode),
-    /// renders dimmed with no click handler and an explanatory tooltip.
-    fn ws_toggle_button(
-        &self,
-        id: u64,
-        collapsed: bool,
-        force_expand: bool,
-        toggle_key: String,
-        force_reason: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Compact expand chevron shown on the Active Workspace Hero Card when its
+    /// repository has been explicitly collapsed.
+    fn ws_expand_button(&self, id: u64, toggle_key: String, cx: &mut Context<Self>) -> AnyElement {
         let p = &self.palette;
         div()
             .id(("ws-toggle", id))
+            .role(gpui_kit::Role::Button)
+            .aria_label("Expand")
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .size(px(16.))
             .rounded(px(3.))
-            .when(force_expand, |d| {
-                d.opacity(0.35).tooltip(tooltip(force_reason))
-            })
-            .when(!force_expand, |d| {
-                let label = if collapsed { "Expand" } else { "Collapse" };
-                d.role(gpui_kit::Role::Button)
-                    .aria_label(label)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(hsla(p.hover)))
-                    .tooltip(tooltip(label))
-                    .on_click(cx.listener(move |w, _, _, cx| {
-                        cx.stop_propagation();
-                        w.toggle_repository(&toggle_key, cx);
-                    }))
-            })
-            .child(icon(
-                if collapsed {
-                    "chevron-right"
-                } else {
-                    "chevron-down"
-                },
-                12.,
-                p.text_tertiary,
-            ))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(p.hover)))
+            .tooltip(tooltip("Expand"))
+            .on_click(cx.listener(move |w, _, _, cx| {
+                cx.stop_propagation();
+                w.toggle_repository(&toggle_key, cx);
+            }))
+            .child(icon("chevron-right", 12., p.text_tertiary))
             .into_any_element()
     }
 
-    /// Render a single nested agent row inside an expanded workspace card.
+    /// Render a single nested agent row inside the Active Workspace Hero Card tray.
     fn drawer_agent_row(
         &self,
         agent: &DrawerAgent,
@@ -675,12 +702,12 @@ impl Workbench {
                 .flex()
                 .flex_col()
                 .gap(px(5.))
-                .px(px(8.))
-                .py(px(6.))
-                .rounded(px(metrics::RADIUS - 1.))
+                .px(px(6.))
+                .py(px(5.))
+                .rounded(px(metrics::RADIUS_SMALL))
                 .border_1()
                 .when(is_focused, |d| {
-                    d.bg(hsla(p.selection))
+                    d.bg(hsla(p.raised))
                         .border_color(hsla(p.accent.opacity(0.60)))
                 })
                 .when(!is_focused, |d| {
@@ -790,84 +817,69 @@ impl Workbench {
             } else {
                 format!("{} · working", agent.agent_name)
             };
+            let title = if !agent.summary.is_empty() && agent.summary != agent.agent_name {
+                format!("{} · {}", agent.agent_name, agent.summary)
+            } else {
+                sub_meta.clone()
+            };
             let elapsed = format_elapsed_compact(agent.elapsed_secs);
             let work_tip = format!("{sub_meta} ({elapsed})\n{}", agent.summary);
             return div()
                 .id(("ws-agent-work", eid))
                 .flex()
-                .flex_col()
-                .gap(px(2.))
+                .items_center()
+                .gap(px(6.))
                 .px(px(6.))
-                .py(px(5.))
+                .py(px(4.))
                 .rounded(px(metrics::RADIUS_SMALL))
-                .when(is_focused, |d| d.bg(hsla(p.selection)))
+                .when(is_focused, |d| d.bg(hsla(p.raised)))
                 .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
                 .cursor_pointer()
                 .tooltip(tooltip(work_tip))
                 .on_click(cx.listener(move |w, _, window, cx| {
                     w.reveal_terminal(&terminal, window, cx);
                 }))
+                .child(working_ring(10., 1.5, p))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
+                        .flex_1()
                         .min_w_0()
-                        .child(working_ring(11., 1.5, p))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.))
-                                .text_color(hsla(p.text))
-                                .child(agent.summary.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(10.5))
-                                .text_color(hsla(p.text_tertiary))
-                                .child(elapsed),
-                        ),
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .font_weight(if is_focused {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(hsla(if is_focused { p.text } else { p.text_secondary }))
+                        .child(title),
                 )
+                .children(extra_chips)
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .pl(px(17.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(11.))
-                                .text_color(hsla(p.text_tertiary))
-                                .child(sub_meta),
-                        )
-                        .children(extra_chips),
+                        .flex_none()
+                        .font_family(MONO)
+                        .font_features(tabular_figures())
+                        .text_size(px(10.5))
+                        .text_color(hsla(p.text_tertiary))
+                        .child(elapsed),
                 )
                 .into_any_element();
         }
 
-        // Idle agent: compact single-line row (avoiding noisy raw terminal
-        // titles like `~/Code/impulse: agy - agy` above `Antigravity · idle`).
+        // Idle agent: compact single-line row.
         if agent.state == AgentState::Idle {
             return div()
                 .id(("ws-agent-idle", eid))
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .h(px(metrics::ROW_HEIGHT))
                 .px(px(6.))
+                .py(px(4.))
                 .rounded(px(metrics::RADIUS_SMALL))
-                .when(is_focused, |d| d.bg(hsla(p.selection)))
+                .when(is_focused, |d| d.bg(hsla(p.raised)))
                 .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
                 .cursor_pointer()
                 .on_click(cx.listener(move |w, _, window, cx| {
@@ -909,103 +921,78 @@ impl Workbench {
                 .into_any_element();
         }
 
-        // Done agent: compact single-line row when there's no distinct summary,
-        // else 2-line preview with the agent's status below.
+        // Done agent: compact single-line row with 6px green dot, concise
+        // `agent_name · summary`, and right-aligned monospace status/turns.
         let has_distinct_summary = !agent.summary.is_empty() && agent.summary != agent.agent_name;
-        if !has_distinct_summary {
-            return div()
-                .id(("ws-agent-done", eid))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(metrics::ROW_HEIGHT))
-                .px(px(6.))
-                .rounded(px(metrics::RADIUS_SMALL))
-                .when(is_focused, |d| d.bg(hsla(p.selection)))
-                .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
-                .cursor_pointer()
-                .on_click(cx.listener(move |w, _, window, cx| {
-                    w.reveal_terminal(&terminal, window, cx);
-                }))
-                .child(icon("check", 12., p.success))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12.))
-                        .font_weight(if is_focused {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(hsla(if is_focused { p.text } else { p.text_secondary }))
-                        .child(agent.agent_name.clone()),
-                )
-                .children(extra_chips)
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(11.))
-                        .text_color(hsla(p.success))
-                        .child("finished"),
-                )
-                .into_any_element();
-        }
-        let state_text = format!("{} · finished", agent.agent_name);
+        let label = if has_distinct_summary {
+            format!("{} · {}", agent.agent_name, agent.summary)
+        } else {
+            agent.agent_name.clone()
+        };
+        let (status_label, status_color) = if agent.completed_turns > 0 {
+            (
+                if agent.completed_turns == 1 {
+                    "1 turn".to_string()
+                } else {
+                    format!("{} turns", agent.completed_turns)
+                },
+                p.text_secondary,
+            )
+        } else {
+            ("finished".to_string(), p.success)
+        };
+        let done_tip = if has_distinct_summary {
+            format!("{} · {status_label}\n{}", agent.agent_name, agent.summary)
+        } else {
+            format!("{} · {status_label}", agent.agent_name)
+        };
         div()
             .id(("ws-agent-done", eid))
             .flex()
-            .flex_col()
-            .gap(px(2.))
+            .items_center()
+            .gap(px(6.))
             .px(px(6.))
             .py(px(4.))
             .rounded(px(metrics::RADIUS_SMALL))
-            .when(is_focused, |d| d.bg(hsla(p.selection)))
+            .when(is_focused, |d| d.bg(hsla(p.raised)))
             .when(!is_focused, |d| d.hover(|s| s.bg(hsla(p.hover))))
             .cursor_pointer()
+            .tooltip(tooltip(done_tip))
             .on_click(cx.listener(move |w, _, window, cx| {
                 w.reveal_terminal(&terminal, window, cx);
             }))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .child(icon("check", 11., p.success))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.))
-                            .text_color(hsla(p.text_secondary))
-                            .child(agent.summary.clone()),
-                    ),
+                    .size(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(hsla(p.success)),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .pl(px(17.))
+                    .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(11.))
-                            .text_color(hsla(p.text_tertiary))
-                            .child(state_text),
-                    )
-                    .children(extra_chips),
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.))
+                    .font_weight(if is_focused {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(hsla(if is_focused { p.text } else { p.text_secondary }))
+                    .child(label),
+            )
+            .children(extra_chips)
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(MONO)
+                    .font_features(tabular_figures())
+                    .text_size(px(10.5))
+                    .text_color(hsla(status_color))
+                    .child(status_label),
             )
             .into_any_element()
     }
@@ -1040,7 +1027,7 @@ impl Workbench {
                 .overflow_hidden()
                 .rounded(px(metrics::RADIUS - 1.))
                 .when(dragging_self, |d| d.opacity(0.35))
-                .when(selected, |d| d.bg(hsla(p.selection)))
+                .when(selected, |d| d.bg(hsla(p.raised)))
                 .on_drag(
                     DraggedWorkspace {
                         id,
@@ -1120,7 +1107,7 @@ impl Workbench {
                 .py(px(5.))
                 .rounded(px(metrics::RADIUS_SMALL))
                 .when(dragging_self, |d| d.opacity(0.35))
-                .when(selected, |d| d.bg(hsla(p.selection)))
+                .when(selected, |d| d.bg(hsla(p.raised)))
                 .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
                 .cursor_pointer()
                 .on_click(
@@ -1245,7 +1232,7 @@ impl Workbench {
             .py(px(5.))
             .rounded(px(metrics::RADIUS_SMALL))
             .when(dragging_self, |d| d.opacity(0.35))
-            .when(selected, |d| d.bg(hsla(p.selection)))
+            .when(selected, |d| d.bg(hsla(p.raised)))
             .when(!selected, |d| d.hover(|s| s.bg(hsla(p.hover))))
             .cursor_pointer()
             .on_click(cx.listener(move |w, _, window, cx| w.activate_workspace(index, window, cx)))
@@ -1373,490 +1360,194 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// Agent-First Workspaces & Tasks Accordion Drawer (`SidebarPanel::Workspaces`).
-    pub(crate) fn workspaces_drawer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let p = &self.palette;
-        let counts = self.agent_counts(cx);
-        let total_apps = self.total_running_ports();
-        let total_working = counts.working;
-        let total_needs_you = counts.needs_you();
-        let needs_you_only = self.workspaces_needs_you_only && total_needs_you > 0;
-        let query = self.workspaces_filter.read(cx).value().to_string();
+    /// Whether any workspace in `indices` currently has a working agent or
+    /// running Claude Code subagent.
+    fn workspace_is_working(&self, indices: &[usize], cx: &gpui_kit::App) -> bool {
+        indices.iter().any(|&idx| {
+            self.workspace_counts(idx, cx).working > 0
+                || self
+                    .workspaces
+                    .get(idx)
+                    .and_then(|w| w.subagent(cx))
+                    .is_some_and(|s| s.is_running())
+        })
+    }
 
-        let dragging_id = dragging_workspace_id(cx);
+    /// Trailing metadata element for a compact `SWITCH WORKSPACE` row.
+    fn switcher_trailing_element(&self, meta: SwitcherTrailingMeta, merged: bool) -> AnyElement {
+        let p = &self.palette;
+        match meta {
+            SwitcherTrailingMeta::Attention(count) => div()
+                .flex_none()
+                .min_w(px(16.))
+                .h(px(16.))
+                .px(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(hsla(p.attention))
+                .font_features(tabular_figures())
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hsla(p.text_on_accent))
+                .child(count.to_string())
+                .into_any_element(),
+            SwitcherTrailingMeta::Branch(branch) => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .when(merged, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .text_size(px(10.))
+                            .text_color(hsla(p.success))
+                            .child("merged"),
+                    )
+                })
+                .child(
+                    div()
+                        .max_w(px(118.))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.text_tertiary))
+                        .child(branch),
+                )
+                .into_any_element(),
+            SwitcherTrailingMeta::TabCount(tabs) => div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .when(merged, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO)
+                            .text_size(px(10.))
+                            .text_color(hsla(p.success))
+                            .child("merged"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .font_features(tabular_figures())
+                        .text_size(px(11.5))
+                        .text_color(hsla(p.text_tertiary))
+                        .child(tabs.to_string()),
+                )
+                .into_any_element(),
+        }
+    }
+
+    /// Active Workspace Hero Card pinned at the top of the Workspaces drawer.
+    fn active_workspace_hero_card(
+        &self,
+        group_idx: usize,
+        group: &[usize],
+        dragging_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &self.palette;
+        let primary_idx = group[0];
+        let primary_ws = &self.workspaces[primary_idx];
+        let id = primary_ws.id;
+        let primary_name = primary_ws.name();
+        let group_key = tasks::group_key(primary_ws);
+        let collapsed = !self.tabs_in_sidebar(cx) && self.repository_collapsed(&group_key);
+        let dragging_self = dragging_id == Some(id);
         let workbench_weak = cx.entity().downgrade();
         let drop_color = hsla(p.selection);
         let drop_accent = hsla(p.accent);
-        let groups = self.workspace_groups();
-        let last_group_idx = groups.len().saturating_sub(1);
+        let repo = (primary_ws.kind != Kind::Scratch)
+            .then(|| crate::git::repository_state::RepositoryStore::summary(&primary_ws.root, cx))
+            .flatten();
+        let ws_icon = match (primary_ws.kind, repo.is_some()) {
+            (Kind::Scratch, _) => "square-terminal",
+            (Kind::Folder, true) => "folder-git-2",
+            (Kind::Folder, false) => "folder",
+        };
+        let port_badge = self.workspace_port_badge(("ws-port", id), primary_ws);
+        let primary_chips = if primary_ws.kind == Kind::Scratch {
+            Vec::new()
+        } else {
+            self.task_chips(primary_idx, cx)
+        };
 
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for (group_idx, (_, group)) in groups.into_iter().enumerate() {
-            let primary_idx = group[0];
-            let child_tasks: Vec<(usize, usize)> =
-                group.iter().copied().enumerate().skip(1).collect();
-
-            let primary_ws = &self.workspaces[primary_idx];
+        let mut nested_rows: Vec<AnyElement> = Vec::new();
+        if !collapsed {
             let primary_agents = self.drawer_agents_in(primary_idx, cx);
-
-            // Filter by search query (workspace metadata, agents, and open tab titles).
-            let primary_name = primary_ws.name();
-            let mut group_fields: Vec<String> = vec![
-                primary_name.clone(),
-                primary_ws.branch.clone(),
-                primary_ws.task.summary.clone().unwrap_or_default(),
-            ];
+            let mut shown_terminals = std::collections::HashSet::new();
             for agent in &primary_agents {
-                group_fields.push(agent.agent_name.clone());
-                group_fields.push(agent.summary.clone());
+                shown_terminals.insert(agent.terminal.entity_id());
+                nested_rows.push(self.drawer_agent_row(agent, Vec::new(), cx));
             }
-            let primary_matches = {
-                let refs: Vec<&str> = group_fields.iter().map(String::as_str).collect();
-                matches_filter_query(&query, &refs)
-            };
-            let primary_tab_matches = !primary_matches
-                && primary_ws.tabs.iter().any(|tab| {
-                    let title =
-                        crate::workbench::chrome::surface_tab_title(tab.focused_surface(), cx);
-                    matches_filter_query(&query, &[&title])
-                });
-
-            let matching_children: Vec<(usize, usize)> = child_tasks
-                .iter()
-                .copied()
-                .filter(|&(_, ci)| {
-                    let cws = &self.workspaces[ci];
-                    let c_agents = self.drawer_agents_in(ci, cx);
-                    let mut c_fields = vec![
-                        cws.name(),
-                        cws.branch.clone(),
-                        cws.task.summary.clone().unwrap_or_default(),
-                    ];
-                    for a in &c_agents {
-                        c_fields.push(a.agent_name.clone());
-                        c_fields.push(a.summary.clone());
-                    }
-                    let refs: Vec<&str> = c_fields.iter().map(String::as_str).collect();
-                    let query_ok = primary_matches || matches_filter_query(&query, &refs);
-                    let needs_ok = !needs_you_only
-                        || c_agents.iter().any(|a| a.needs_you)
-                        || self.workspace_counts(ci, cx).needs_you() > 0;
-                    query_ok && needs_ok
-                })
-                .collect();
-
-            let primary_has_needs_you = primary_agents.iter().any(|a| a.needs_you)
-                || self.workspace_counts(primary_idx, cx).needs_you() > 0;
-            let group_matches_query =
-                primary_matches || primary_tab_matches || !matching_children.is_empty();
-            let group_matches_needs =
-                !needs_you_only || primary_has_needs_you || !matching_children.is_empty();
-            if !group_matches_query || !group_matches_needs {
-                continue;
+            for (in_group_idx, &ci) in group.iter().enumerate().skip(1) {
+                nested_rows.push(self.drawer_child_task_row(ci, group_idx, in_group_idx, cx));
             }
+            nested_rows.extend(self.workspace_tab_rows(primary_idx, &shown_terminals, cx));
+        }
 
-            let shown_primary_agents: Vec<&DrawerAgent> = primary_agents
-                .iter()
-                .filter(|a| {
-                    let q_ok = primary_matches
-                        || matches_filter_query(&query, &[&a.agent_name, &a.summary]);
-                    let n_ok = !needs_you_only || a.needs_you;
-                    q_ok && n_ok
-                })
-                .collect();
-
-            let group_key = tasks::group_key(primary_ws);
-            let group_active = group.contains(&self.active);
-            let filter_active = !query.trim().is_empty() || needs_you_only;
-            let force_expand = filter_active || (self.tabs_in_sidebar(cx) && group_active);
-            let force_reason = if filter_active {
-                "Expanded while filter is active"
-            } else {
-                "Expanded while showing active workspace tabs"
-            };
-            let collapsed = !force_expand && self.repository_collapsed(&group_key);
-            let id = primary_ws.id;
-            let dragging_self = dragging_id == Some(id);
-            let tab_filter_query = if primary_matches { "" } else { query.as_str() };
-            let repo = crate::git::repository_state::RepositoryStore::summary(&primary_ws.root, cx);
-
-            // Scratch workspace card (preserves `follows tab`, collapse toggle, drag, menu, nested agents & open tabs).
-            if primary_ws.kind == Kind::Scratch {
-                let toggle_key = group_key.clone();
-                let drag_wb = workbench_weak.clone();
-                if collapsed {
-                    let attention = self.attention_in(&group, None, cx);
-                    let row = div()
-                        .id(("ws-card", id))
-                        .role(gpui_kit::Role::ListItem)
-                        .aria_label(format!("{primary_name}, collapsed"))
-                        .aria_expanded(false)
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(30.))
-                        .px(px(8.))
-                        .rounded(px(metrics::RADIUS))
-                        .overflow_hidden()
-                        .border_1()
-                        .cursor_pointer()
-                        .when(dragging_self, |d| d.opacity(0.35))
-                        .when(group_active, |d| {
-                            d.bg(hsla(p.accent.opacity(0.10)))
-                                .border_color(hsla(p.accent.opacity(0.40)))
-                        })
-                        .when(!group_active, |d| {
-                            d.bg(hsla(p.chrome.opacity(0.45)))
-                                .border_color(hsla(p.hairline))
-                                .hover(|s| s.bg(hsla(p.hover)))
-                        })
-                        .when(group_active, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(2.))
-                                    .bg(hsla(p.accent)),
-                            )
-                        })
-                        .on_click(cx.listener(move |w, _, window, cx| {
-                            w.activate_workspace(primary_idx, window, cx)
-                        }))
-                        .on_drag(
-                            DraggedWorkspace {
-                                id,
-                                group_index: group_idx,
-                                in_group_index: 0,
-                            },
-                            move |dragged, _, _, cx| {
-                                spawn_workspace_drag_preview(
-                                    &drag_wb,
-                                    dragged.id,
-                                    DragPreviewKind::WorkspaceCard { collapsed: true },
-                                    cx,
-                                )
-                            },
-                        )
-                        .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
-                            if dragged.group_index == group_idx {
-                                return style;
-                            }
-                            let style = style.bg(drop_color);
-                            if dragged.group_index < group_idx {
-                                style.border_b_2().border_color(drop_accent)
-                            } else {
-                                style.border_t_2().border_color(drop_accent)
-                            }
-                        })
-                        .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
-                            cx.stop_propagation();
-                            w.drop_workspace(dragged.id, id, cx);
-                        }))
-                        .tooltip(tooltip(self.workspace_help(primary_idx)))
-                        .child(self.ws_toggle_button(id, true, false, toggle_key, force_reason, cx))
-                        .child(icon(
-                            "square-terminal",
-                            13.,
-                            if group_active {
-                                p.accent
-                            } else {
-                                p.text_tertiary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hsla(if group_active {
-                                    p.text
-                                } else {
-                                    p.text_secondary
-                                }))
-                                .child(primary_name),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(hsla(p.text_tertiary))
-                                .child("follows tab"),
-                        )
-                        .when(attention == 0, |d| {
-                            d.children(self.workspace_agent_counts(primary_idx, cx))
-                        })
-                        .when(attention > 0, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .min_w(px(16.))
-                                    .h(px(15.))
-                                    .px(px(5.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(hsla(p.attention))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(hsla(p.text_on_accent))
-                                    .child(attention.to_string()),
-                            )
-                        })
-                        .right_click_menu(self.workspace_menu(primary_idx, cx));
-                    cards.push(row.into_any_element());
-                    continue;
-                }
-
-                let mut nested = Vec::new();
-                let mut shown_terminals = std::collections::HashSet::new();
-                for agent in &shown_primary_agents {
-                    shown_terminals.insert(agent.terminal.entity_id());
-                    nested.push(self.drawer_agent_row(agent, Vec::new(), cx));
-                }
-                nested.extend(self.workspace_tab_rows(
-                    primary_idx,
-                    &shown_terminals,
-                    tab_filter_query,
-                    needs_you_only,
-                    cx,
-                ));
-                let card = div()
-                    .id(("ws-card", id))
-                    .role(gpui_kit::Role::ListItem)
-                    .aria_expanded(true)
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .rounded(px(metrics::RADIUS))
-                    .overflow_hidden()
-                    .border_1()
-                    .when(dragging_self, |d| d.opacity(0.35))
-                    .when(group_active, |d| {
-                        d.bg(hsla(p.accent.opacity(0.10)))
-                            .border_color(hsla(p.accent.opacity(0.40)))
-                    })
-                    .when(!group_active, |d| {
-                        d.bg(hsla(p.chrome.opacity(0.60)))
-                            .border_color(hsla(p.hairline))
-                    })
-                    .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
-                        if dragged.group_index == group_idx {
-                            return style;
-                        }
-                        let style = style.bg(drop_color);
-                        if dragged.group_index < group_idx {
-                            style.border_b_2().border_color(drop_accent)
-                        } else {
-                            style.border_t_2().border_color(drop_accent)
-                        }
-                    })
-                    .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
-                        cx.stop_propagation();
-                        w.drop_workspace(dragged.id, id, cx);
-                    }))
-                    .when(group_active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .bg(hsla(p.accent)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("ws-header", id))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .px(px(8.))
-                            .py(px(7.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(hsla(p.hover)))
-                            .on_click(cx.listener(move |w, _, window, cx| {
-                                w.activate_workspace(primary_idx, window, cx)
-                            }))
-                            .on_drag(
-                                DraggedWorkspace {
-                                    id,
-                                    group_index: group_idx,
-                                    in_group_index: 0,
-                                },
-                                move |dragged, _, _, cx| {
-                                    spawn_workspace_drag_preview(
-                                        &drag_wb,
-                                        dragged.id,
-                                        DragPreviewKind::WorkspaceCard { collapsed: false },
-                                        cx,
-                                    )
-                                },
-                            )
-                            .tooltip(tooltip(self.workspace_help(primary_idx)))
-                            .child(self.ws_toggle_button(
-                                id,
-                                false,
-                                force_expand,
-                                toggle_key,
-                                force_reason,
-                                cx,
-                            ))
-                            .child(icon(
-                                "square-terminal",
-                                13.,
-                                if group_active {
-                                    p.accent
-                                } else {
-                                    p.text_tertiary
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(hsla(if group_active {
-                                        p.text
-                                    } else {
-                                        p.text_secondary
-                                    }))
-                                    .child(primary_name),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(hsla(p.text_tertiary))
-                                    .child("follows tab"),
-                            )
-                            .children(self.workspace_port_badge(("ws-port", id), primary_ws))
-                            .right_click_menu(self.workspace_menu(primary_idx, cx)),
+        let header = div()
+            .id(("ws-header", id))
+            .relative()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .min_w_0()
+            .px(px(8.))
+            .py(px(7.))
+            .cursor_pointer()
+            .hover(|s| s.bg(hsla(p.hover)))
+            .on_click(
+                cx.listener(move |w, _, window, cx| w.activate_workspace(primary_idx, window, cx)),
+            )
+            .on_drag(
+                DraggedWorkspace {
+                    id,
+                    group_index: group_idx,
+                    in_group_index: 0,
+                },
+                move |dragged, _, _, cx| {
+                    spawn_workspace_drag_preview(
+                        &workbench_weak,
+                        dragged.id,
+                        DragPreviewKind::WorkspaceCard { collapsed },
+                        cx,
                     )
-                    .when(!nested.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .p(px(6.))
-                                .border_t_1()
-                                .border_color(hsla(p.hairline))
-                                .bg(hsla(p.chrome.opacity(0.60)))
-                                .children(nested),
-                        )
-                    });
-                cards.push(card.into_any_element());
-                continue;
-            }
-
-            // Collapsed folder workspace card: compact 1-line row
-            if collapsed {
-                // Derive the main checkout root from cached `task.common_dir`
-                // instead of opening libgit2 on every render.
-                let main = primary_ws
-                    .task
-                    .common_dir
-                    .as_deref()
-                    .and_then(|d| std::path::Path::new(d).parent())
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .or_else(|| Some(primary_ws.root.to_string_lossy().into_owned()));
-                let attention = self.attention_in(&group, main.as_deref(), cx);
-                let toggle_key = group_key.clone();
-                let drag_wb = workbench_weak.clone();
-                let row = div()
-                    .id(("ws-card", id))
-                    .role(gpui_kit::Role::ListItem)
-                    .aria_label(format!("{primary_name}, collapsed"))
-                    .aria_expanded(false)
-                    .relative()
+                },
+            )
+            .tooltip(tooltip(self.workspace_help(primary_idx)))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(hsla(p.accent)),
+            )
+            .child(
+                div()
                     .flex()
-                    .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(8.))
-                    .rounded(px(metrics::RADIUS))
-                    .overflow_hidden()
-                    .border_1()
-                    .cursor_pointer()
-                    .when(dragging_self, |d| d.opacity(0.35))
-                    .when(group_active, |d| {
-                        d.bg(hsla(p.accent.opacity(0.10)))
-                            .border_color(hsla(p.accent.opacity(0.40)))
+                    .min_w_0()
+                    .flex_1()
+                    .when(collapsed, |d| {
+                        d.child(self.ws_expand_button(id, group_key.clone(), cx))
                     })
-                    .when(!group_active, |d| {
-                        d.bg(hsla(p.chrome.opacity(0.45)))
-                            .border_color(hsla(p.hairline))
-                            .hover(|s| s.bg(hsla(p.hover)))
-                    })
-                    .when(group_active, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .bottom_0()
-                                .w(px(2.))
-                                .bg(hsla(p.accent)),
-                        )
-                    })
-                    .on_click(cx.listener(move |w, _, window, cx| {
-                        w.activate_workspace(primary_idx, window, cx)
-                    }))
-                    .on_drag(
-                        DraggedWorkspace {
-                            id,
-                            group_index: group_idx,
-                            in_group_index: 0,
-                        },
-                        move |dragged, _, _, cx| {
-                            spawn_workspace_drag_preview(
-                                &drag_wb,
-                                dragged.id,
-                                DragPreviewKind::WorkspaceCard { collapsed: true },
-                                cx,
-                            )
-                        },
-                    )
-                    .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
-                        if dragged.group_index == group_idx {
-                            return style;
-                        }
-                        let style = style.bg(drop_color);
-                        if dragged.group_index < group_idx {
-                            style.border_b_2().border_color(drop_accent)
-                        } else {
-                            style.border_t_2().border_color(drop_accent)
-                        }
-                    })
-                    .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
-                        cx.stop_propagation();
-                        w.drop_workspace(dragged.id, id, cx);
-                    }))
-                    .tooltip(tooltip(self.workspace_help(primary_idx)))
-                    .child(self.ws_toggle_button(id, true, false, toggle_key, force_reason, cx))
-                    .child(icon(
-                        if repo.is_some() {
-                            "folder-git-2"
-                        } else {
-                            "folder"
-                        },
-                        13.,
-                        if group_active {
-                            p.accent
-                        } else {
-                            p.text_tertiary
-                        },
-                    ))
+                    .child(icon(ws_icon, 14., p.accent))
                     .child(
                         div()
                             .flex_1()
@@ -1864,311 +1555,417 @@ impl Workbench {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_middle()
-                            .text_size(px(12.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(hsla(if group_active {
-                                p.text
-                            } else {
-                                p.text_secondary
+                            .text_color(hsla(p.text))
+                            .child(primary_name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(primary_chips)
+                    .children(port_badge)
+                    .children(repo.as_ref().filter(|r| r.behind > 0).map(|r| {
+                        let behind = r.behind;
+                        let upstream = r.upstream.clone().unwrap_or_default();
+                        let root = r.root.clone();
+                        div()
+                            .id(("ws-behind", id))
+                            .flex_none()
+                            .font_family(MONO)
+                            .font_features(tabular_figures())
+                            .text_size(px(10.5))
+                            .text_color(hsla(p.text_tertiary))
+                            .hover(|s| s.text_color(hsla(p.text)))
+                            .cursor_pointer()
+                            .tooltip(tooltip(format!(
+                                "{behind} commit{} behind {upstream}: click to pull",
+                                if behind == 1 { "" } else { "s" }
+                            )))
+                            .on_click(cx.listener(move |w, _, window, cx| {
+                                cx.stop_propagation();
+                                let repo =
+                                    crate::git::repository_state::RepositoryStore::state(&root, cx);
+                                w.git_pull(&repo, None, window, cx);
                             }))
-                            .child(primary_name),
+                            .child(format!("\u{2193}{behind}"))
+                    }))
+                    .children(
+                        repo.as_ref()
+                            .filter(|r| r.changed > 0)
+                            .map(|r| diff_stat(r.added, r.removed, p)),
                     )
-                    .when(!primary_ws.branch.is_empty(), |d| {
+                    .when(primary_ws.kind == Kind::Scratch, |d| {
                         d.child(
                             div()
-                                .flex_shrink(1.)
-                                .max_w(px(96.))
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis_middle()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(10.5))
+                                .flex_none()
+                                .text_size(px(11.5))
                                 .text_color(hsla(p.text_tertiary))
-                                .child(primary_ws.branch.clone()),
+                                .child("follows tab"),
                         )
                     })
-                    .when(attention == 0, |d| {
-                        d.children(self.workspace_agent_counts(primary_idx, cx))
-                    })
+                    .when(
+                        primary_ws.kind != Kind::Scratch && !primary_ws.branch.is_empty(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .max_w(px(110.))
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .font_family(MONO)
+                                    .text_size(px(11.5))
+                                    .text_color(hsla(p.text_secondary))
+                                    .child(primary_ws.branch.clone()),
+                            )
+                        },
+                    ),
+            )
+            .right_click_menu(self.workspace_menu(primary_idx, cx));
+
+        div()
+            .id(("ws-card", id))
+            .role(gpui_kit::Role::ListItem)
+            .aria_label(if collapsed {
+                format!("{primary_name}, collapsed")
+            } else {
+                primary_name
+            })
+            .aria_expanded(!collapsed)
+            .flex()
+            .flex_none()
+            .flex_col()
+            .rounded(px(metrics::RADIUS))
+            .overflow_hidden()
+            .bg(hsla(p.accent.opacity(0.10)))
+            .border_1()
+            .border_color(hsla(p.accent.opacity(0.40)))
+            .when(dragging_self, |d| d.opacity(0.35))
+            .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                if dragged.group_index == group_idx {
+                    if dragged.in_group_index > 1 {
+                        return style.bg(drop_color);
+                    }
+                    return style;
+                }
+                let style = style.bg(drop_color);
+                if dragged.group_index < group_idx {
+                    style.border_b_2().border_color(drop_accent)
+                } else {
+                    style.border_t_2().border_color(drop_accent)
+                }
+            })
+            .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                cx.stop_propagation();
+                w.drop_workspace(dragged.id, id, cx);
+            }))
+            .child(header)
+            .when(!collapsed && !nested_rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .p(px(4.))
+                        .border_t_1()
+                        .border_color(hsla(p.hairline))
+                        .bg(hsla(p.chrome.opacity(0.60)))
+                        .children(nested_rows),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Compact single-line `SWITCH WORKSPACE` row for an inactive workspace
+    /// group, plus indented single-line child task rows when expanded.
+    fn switcher_group_rows(
+        &self,
+        group_idx: usize,
+        group: &[usize],
+        dragging_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = &self.palette;
+        let primary_idx = group[0];
+        let primary_ws = &self.workspaces[primary_idx];
+        let id = primary_ws.id;
+        let primary_name = primary_ws.name();
+        let group_key = tasks::group_key(primary_ws);
+        let collapsed = self.repository_collapsed(&group_key);
+        let has_children = group.len() > 1;
+        let dragging_self = dragging_id == Some(id);
+        let workbench_weak = cx.entity().downgrade();
+        let drop_color = hsla(p.selection);
+        let drop_accent = hsla(p.accent);
+
+        let main = (primary_ws.kind != Kind::Scratch).then(|| {
+            primary_ws
+                .task
+                .common_dir
+                .as_deref()
+                .and_then(|d| Path::new(d).parent())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| primary_ws.root.to_string_lossy().into_owned())
+        });
+
+        let parent_scope: &[usize] = if collapsed || !has_children {
+            group
+        } else {
+            &group[..1]
+        };
+        let attention = self.attention_in(parent_scope, main.as_deref(), cx);
+        let is_working = attention == 0 && self.workspace_is_working(parent_scope, cx);
+        let trailing_meta =
+            switcher_trailing_meta(&primary_ws.branch, primary_ws.tabs.len(), attention);
+
+        let drag_wb = workbench_weak.clone();
+        let parent_row = div()
+            .id(("ws-card", id))
+            .role(gpui_kit::Role::ListItem)
+            .aria_label(if has_children && collapsed {
+                format!("{primary_name}, collapsed")
+            } else {
+                primary_name.clone()
+            })
+            .when(has_children, |d| d.aria_expanded(!collapsed))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .h(px(28.))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(metrics::RADIUS))
+            .cursor_pointer()
+            .text_color(hsla(p.text_secondary))
+            .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+            .when(dragging_self, |d| d.opacity(0.35))
+            .on_click(
+                cx.listener(move |w, _, window, cx| w.activate_workspace(primary_idx, window, cx)),
+            )
+            .on_drag(
+                DraggedWorkspace {
+                    id,
+                    group_index: group_idx,
+                    in_group_index: 0,
+                },
+                move |dragged, _, _, cx| {
+                    spawn_workspace_drag_preview(
+                        &drag_wb,
+                        dragged.id,
+                        DragPreviewKind::SwitcherRow,
+                        cx,
+                    )
+                },
+            )
+            .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                if dragged.group_index == group_idx {
+                    if dragged.in_group_index > 1 {
+                        return style.bg(drop_color);
+                    }
+                    return style;
+                }
+                let style = style.bg(drop_color);
+                if dragged.group_index < group_idx {
+                    style.border_b_2().border_color(drop_accent)
+                } else {
+                    style.border_t_2().border_color(drop_accent)
+                }
+            })
+            .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                cx.stop_propagation();
+                w.drop_workspace(dragged.id, id, cx);
+            }))
+            .tooltip(tooltip(self.workspace_help(primary_idx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
                     .when(attention > 0, |d| {
                         d.child(
                             div()
+                                .size(px(6.))
                                 .flex_none()
-                                .min_w(px(16.))
-                                .h(px(15.))
-                                .px(px(5.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
                                 .rounded_full()
-                                .bg(hsla(p.attention))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(hsla(p.text_on_accent))
-                                .child(attention.to_string()),
+                                .bg(hsla(p.attention)),
                         )
                     })
-                    .right_click_menu(self.workspace_menu(primary_idx, cx));
-                cards.push(row.into_any_element());
-                continue;
-            }
+                    .when(is_working, |d| d.child(working_ring(9., 1.4, p)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::NORMAL)
+                            .child(primary_name),
+                    ),
+            )
+            .child(self.switcher_trailing_element(trailing_meta, primary_ws.task.merged))
+            .right_click_menu(self.workspace_menu(primary_idx, cx))
+            .into_any_element();
 
-            // Expanded Workspace Accordion Card
-            let toggle_key = group_key.clone();
-            let primary_chips = self.task_chips(primary_idx, cx);
-            let has_agent_port = primary_ws.has_agent_port();
-            let port_badge = self.workspace_port_badge(("ws-port", id), primary_ws);
-            let show_line_2 =
-                !primary_ws.branch.is_empty() || has_agent_port || !primary_chips.is_empty();
+        let mut rows = vec![parent_row];
 
-            let mut nested_rows: Vec<AnyElement> = Vec::new();
-            let mut shown_terminals = std::collections::HashSet::new();
-            for agent in &shown_primary_agents {
-                shown_terminals.insert(agent.terminal.entity_id());
-                nested_rows.push(self.drawer_agent_row(agent, Vec::new(), cx));
-            }
-            for &(in_group_idx, ci) in &matching_children {
-                nested_rows.push(self.drawer_child_task_row(ci, group_idx, in_group_idx, cx));
-            }
-            nested_rows.extend(self.workspace_tab_rows(
-                primary_idx,
-                &shown_terminals,
-                tab_filter_query,
-                needs_you_only,
-                cx,
-            ));
+        if !collapsed && has_children {
+            for (in_group_idx, &ci) in group.iter().enumerate().skip(1) {
+                let cws = &self.workspaces[ci];
+                let cid = cws.id;
+                let cname = cws.name();
+                let child_dragging = dragging_id == Some(cid);
+                let child_attention = self.attention_in(&[ci], None, cx);
+                let child_working = child_attention == 0 && self.workspace_is_working(&[ci], cx);
+                let child_meta =
+                    switcher_trailing_meta(&cws.branch, cws.tabs.len(), child_attention);
+                let child_drag_wb = workbench_weak.clone();
 
-            let drag_wb = workbench_weak.clone();
-            let header = div()
-                .id(("ws-header", id))
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .px(px(8.))
-                .py(px(7.))
-                .cursor_pointer()
-                .hover(|s| s.bg(hsla(p.hover)))
-                .on_click(cx.listener(move |w, _, window, cx| {
-                    w.activate_workspace(primary_idx, window, cx)
-                }))
-                .on_drag(
-                    DraggedWorkspace {
-                        id,
-                        group_index: group_idx,
-                        in_group_index: 0,
-                    },
-                    move |dragged, _, _, cx| {
-                        spawn_workspace_drag_preview(
-                            &drag_wb,
-                            dragged.id,
-                            DragPreviewKind::WorkspaceCard { collapsed: false },
-                            cx,
-                        )
-                    },
-                )
-                .tooltip(tooltip(self.workspace_help(primary_idx)))
-                // Line 1: chevron-down, folder-git-2, workspace name, live port badge, git diff
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .min_w_0()
-                        .child(self.ws_toggle_button(
-                            id,
-                            false,
-                            force_expand,
-                            toggle_key,
-                            force_reason,
-                            cx,
-                        ))
-                        .child(icon(
-                            if repo.is_some() {
-                                "folder-git-2"
+                let child_row = div()
+                    .id(("ws-child-task", cid))
+                    .role(gpui_kit::Role::ListItem)
+                    .aria_label(cname.clone())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .pl(px(18.))
+                    .pr(px(8.))
+                    .py(px(4.))
+                    .rounded(px(metrics::RADIUS))
+                    .cursor_pointer()
+                    .text_color(hsla(p.text_secondary))
+                    .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                    .when(child_dragging, |d| d.opacity(0.35))
+                    .on_click(
+                        cx.listener(move |w, _, window, cx| w.activate_workspace(ci, window, cx)),
+                    )
+                    .on_drag(
+                        DraggedWorkspace {
+                            id: cid,
+                            group_index: group_idx,
+                            in_group_index: in_group_idx,
+                        },
+                        move |dragged, _, _, cx| {
+                            spawn_workspace_drag_preview(
+                                &child_drag_wb,
+                                dragged.id,
+                                DragPreviewKind::ChildTask,
+                                cx,
+                            )
+                        },
+                    )
+                    .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                        if dragged.id == cid {
+                            return style;
+                        }
+                        if dragged.group_index == group_idx {
+                            if dragged.in_group_index == 0 {
+                                return style;
+                            }
+                            let style = style.bg(drop_color);
+                            return if dragged.in_group_index < in_group_idx {
+                                style.border_b_2().border_color(drop_accent)
                             } else {
-                                "folder"
-                            },
-                            13.,
-                            if group_active {
-                                p.accent
-                            } else {
-                                p.text_secondary
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis_middle()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hsla(p.text))
-                                .child(primary_name),
-                        )
-                        .children(port_badge)
-                        .children(repo.as_ref().filter(|r| r.behind > 0).map(|r| {
-                            let behind = r.behind;
-                            let upstream = r.upstream.clone().unwrap_or_default();
-                            let root = r.root.clone();
-                            div()
-                                .id(("ws-behind", id))
-                                .flex_none()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(10.))
-                                .text_color(hsla(p.text_tertiary))
-                                .hover(|s| s.text_color(hsla(p.text)))
-                                .cursor_pointer()
-                                .tooltip(tooltip(format!(
-                                    "{behind} commit{} behind {upstream}: click to pull",
-                                    if behind == 1 { "" } else { "s" }
-                                )))
-                                .on_click(cx.listener(move |w, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let repo = crate::git::repository_state::RepositoryStore::state(
-                                        &root, cx,
-                                    );
-                                    w.git_pull(&repo, None, window, cx);
-                                }))
-                                .child(format!("\u{2193}{behind}"))
-                        }))
-                        .children(
-                            repo.as_ref()
-                                .filter(|r| r.changed > 0)
-                                .map(|r| diff_stat(r.added, r.removed, p)),
-                        ),
-                )
-                // Line 2: indented monospace branch name + task chips on left; `app by agent` on right
-                .when(show_line_2, |d| {
-                    d.child(
+                                style.border_t_2().border_color(drop_accent)
+                            };
+                        }
+                        let style = style.bg(drop_color);
+                        if dragged.group_index < group_idx {
+                            style.border_b_2().border_color(drop_accent)
+                        } else {
+                            style.border_t_2().border_color(drop_accent)
+                        }
+                    })
+                    .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
+                        cx.stop_propagation();
+                        w.drop_workspace(dragged.id, cid, cx);
+                    }))
+                    .tooltip(tooltip(self.workspace_help(ci)))
+                    .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap(px(6.))
-                            .pl(px(21.))
                             .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .when(!primary_ws.branch.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis_middle()
-                                                .font_family("JetBrains Mono")
-                                                .text_size(px(11.))
-                                                .text_color(hsla(p.text_tertiary))
-                                                .child(primary_ws.branch.clone()),
-                                        )
-                                    })
-                                    .children(primary_chips),
-                            )
-                            .when(has_agent_port, |d| {
+                            .flex_1()
+                            .when(child_attention > 0, |d| {
                                 d.child(
                                     div()
+                                        .size(px(6.))
                                         .flex_none()
-                                        .text_size(px(10.5))
-                                        .text_color(hsla(p.text_tertiary))
-                                        .child("app by agent"),
+                                        .rounded_full()
+                                        .bg(hsla(p.attention)),
                                 )
-                            }),
+                            })
+                            .when(child_working, |d| d.child(working_ring(9., 1.4, p)))
+                            .when(child_attention == 0 && !child_working, |d| {
+                                d.child(icon(
+                                    "git-branch",
+                                    11.,
+                                    if cws.task.merged {
+                                        p.success
+                                    } else {
+                                        p.text_tertiary
+                                    },
+                                ))
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis_middle()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .child(cname),
+                            ),
                     )
-                })
-                .right_click_menu(self.workspace_menu(primary_idx, cx));
-
-            let card = div()
-                .id(("ws-card", id))
-                .role(gpui_kit::Role::ListItem)
-                .aria_expanded(true)
-                .relative()
-                .flex()
-                .flex_none()
-                .flex_col()
-                .rounded(px(metrics::RADIUS))
-                .overflow_hidden()
-                .border_1()
-                .when(dragging_self, |d| d.opacity(0.35))
-                .when(group_active, |d| {
-                    d.bg(hsla(p.accent.opacity(0.10)))
-                        .border_color(hsla(p.accent.opacity(0.40)))
-                })
-                .when(!group_active, |d| {
-                    d.bg(hsla(p.chrome.opacity(0.60)))
-                        .border_color(hsla(p.hairline))
-                })
-                .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
-                    if dragged.group_index == group_idx {
-                        if dragged.in_group_index > 1 {
-                            return style.bg(drop_color);
-                        }
-                        return style;
-                    }
-                    let style = style.bg(drop_color);
-                    if dragged.group_index < group_idx {
-                        style.border_b_2().border_color(drop_accent)
-                    } else {
-                        style.border_t_2().border_color(drop_accent)
-                    }
-                })
-                .on_drop(cx.listener(move |w, dragged: &DraggedWorkspace, _, cx| {
-                    cx.stop_propagation();
-                    w.drop_workspace(dragged.id, id, cx);
-                }))
-                .when(group_active, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
-                            .bg(hsla(p.accent)),
-                    )
-                })
-                .child(header)
-                .when(!nested_rows.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .p(px(6.))
-                            .border_t_1()
-                            .border_color(hsla(p.hairline))
-                            .bg(hsla(p.chrome.opacity(0.60)))
-                            .children(nested_rows),
-                    )
-                });
-            cards.push(card.into_any_element());
+                    .child(self.switcher_trailing_element(child_meta, cws.task.merged))
+                    .right_click_menu(self.workspace_menu(ci, cx))
+                    .into_any_element();
+                rows.push(child_row);
+            }
         }
 
-        let summary_text = {
-            let mut parts: Vec<String> = Vec::new();
-            if total_apps > 0 {
-                parts.push(apps_running_label(total_apps));
-            }
-            if total_working > 0 {
-                parts.push(format!("{total_working} working"));
-            }
-            if counts.finished > 0 {
-                parts.push(format!("{} finished", counts.finished));
-            }
-            if parts.is_empty() {
-                "All idle".to_string()
-            } else {
-                parts.join(" · ")
-            }
-        };
-        let empty = cards.is_empty();
+        rows
+    }
+
+    /// Active Focus & Compact List Workspaces drawer (`SidebarPanel::Workspaces`).
+    pub(crate) fn workspaces_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let dragging_id = dragging_workspace_id(cx);
+        let drop_color = hsla(p.selection);
+        let drop_accent = hsla(p.accent);
+        let raw_groups: Vec<Vec<usize>> = self
+            .workspace_groups()
+            .into_iter()
+            .map(|(_, group)| group)
+            .collect();
+        let last_group_idx = raw_groups.len().saturating_sub(1);
+        let PartitionedWorkspaceGroups {
+            hero: hero_group,
+            others: other_groups,
+            other_count,
+        } = partition_workspace_groups(raw_groups, self.active);
+
+        let hero_card = hero_group.as_ref().map(|(group_idx, group)| {
+            self.active_workspace_hero_card(*group_idx, group, dragging_id, cx)
+        });
+
+        let mut switcher_rows: Vec<AnyElement> = Vec::new();
+        for (group_idx, group) in &other_groups {
+            switcher_rows.extend(self.switcher_group_rows(*group_idx, group, dragging_id, cx));
+        }
 
         div()
             .flex()
@@ -2181,102 +1978,6 @@ impl Workbench {
                 "workspaces-new-task",
                 cx,
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .gap(px(6.))
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .pb(px(6.))
-                    .border_b_1()
-                    .border_color(hsla(p.hairline))
-                    .child(
-                        div()
-                            .capture_key_down(cx.listener(
-                                |w, event: &gpui_kit::KeyDownEvent, window, cx| {
-                                    if !event.keystroke.modifiers.modified()
-                                        && event.keystroke.key == "escape"
-                                    {
-                                        let has_text =
-                                            !w.workspaces_filter.read(cx).value().is_empty();
-                                        if has_text {
-                                            w.workspaces_filter
-                                                .update(cx, |state, cx| state.clean(window, cx));
-                                        } else {
-                                            w.focus_active(window, cx);
-                                        }
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                },
-                            ))
-                            .child(drawer_filter_input(
-                                "workspaces-filter-clear",
-                                &self.workspaces_filter,
-                                p,
-                                window,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .px(px(2.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(11.5))
-                                    .text_color(hsla(p.text_tertiary))
-                                    .child(summary_text),
-                            )
-                            .when(total_needs_you > 0, |d| {
-                                d.child(
-                                    div()
-                                        .id("workspaces-needs-you-toggle")
-                                        .role(gpui_kit::Role::Button)
-                                        .aria_label(format!(
-                                            "{total_needs_you} needs you, click to filter"
-                                        ))
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .h(px(18.))
-                                        .px(px(7.))
-                                        .rounded_full()
-                                        .bg(hsla(p.attention))
-                                        .hover(|s| s.bg(hsla(p.attention.opacity(0.88))))
-                                        .when(needs_you_only, |d| {
-                                            d.border_1().border_color(hsla(p.text))
-                                        })
-                                        .cursor_pointer()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(hsla(p.text_on_accent))
-                                        .tooltip(tooltip(if needs_you_only {
-                                            "Showing items needing you (click to show all)"
-                                        } else {
-                                            "Filter to workspaces & tasks needing you"
-                                        }))
-                                        .on_click(cx.listener(|w, _, _, cx| {
-                                            w.workspaces_needs_you_only =
-                                                !w.workspaces_needs_you_only;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("{total_needs_you} needs you")),
-                                )
-                            }),
-                    ),
-            )
             .child(
                 div()
                     .relative()
@@ -2295,89 +1996,63 @@ impl Workbench {
                             .track_scroll(&self.workspaces_scroll)
                             .px(px(8.))
                             .py(px(8.))
-                            .gap(px(6.))
+                            .gap(px(12.))
                             .on_drop(cx.listener(|w, dragged: &DraggedWorkspace, _, cx| {
                                 w.drop_workspace_at_end(dragged.id, cx);
                             }))
-                            .children(cards)
-                            .when(!empty, |d| {
+                            .children(hero_card)
+                            .when(other_count > 0, |d| {
                                 d.child(
                                     div()
-                                        .id("workspaces-drop-tail")
-                                        .flex_1()
-                                        .min_h(px(24.))
-                                        .w_full()
-                                        .rounded(px(metrics::RADIUS_SMALL))
-                                        .drag_over::<DraggedWorkspace>(
-                                            move |style, dragged, _, _| {
-                                                if dragged.group_index == last_group_idx {
-                                                    return style;
-                                                }
-                                                style
-                                                    .border_t_2()
-                                                    .border_color(drop_accent)
-                                                    .bg(drop_color)
-                                            },
-                                        )
-                                        .on_drop(cx.listener(
-                                            |w, dragged: &DraggedWorkspace, _, cx| {
-                                                cx.stop_propagation();
-                                                w.drop_workspace_at_end(dragged.id, cx);
-                                            },
-                                        )),
-                                )
-                            })
-                            .when(empty, |d| {
-                                let has_filter =
-                                    !query.trim().is_empty() || self.workspaces_needs_you_only;
-                                d.child(
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
                                         .flex()
+                                        .flex_none()
                                         .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(8.))
-                                        .px(px(16.))
-                                        .py(px(16.))
-                                        .child(icon("search", 20., p.text_tertiary))
+                                        .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_center()
-                                                .text_size(px(12.))
-                                                .text_color(hsla(p.text_secondary))
-                                                .child("No matching workspaces or tasks"),
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .child(
+                                                    tracked("SWITCH WORKSPACE")
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hsla(p.text_tertiary)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(MONO)
+                                                        .font_features(tabular_figures())
+                                                        .text_size(px(11.))
+                                                        .text_color(hsla(p.text_tertiary))
+                                                        .child(other_count.to_string()),
+                                                ),
                                         )
-                                        .when(has_filter, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("workspaces-clear-filter")
-                                                    .role(gpui_kit::Role::Button)
-                                                    .aria_label("Clear Filter")
-                                                    .px(px(8.))
-                                                    .py(px(3.))
-                                                    .rounded(px(metrics::RADIUS_SMALL))
-                                                    .bg(hsla(p.raised))
-                                                    .border_1()
-                                                    .border_color(hsla(p.hairline))
-                                                    .text_size(px(11.))
-                                                    .text_color(hsla(p.text))
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(hsla(p.hover)))
-                                                    .on_click(cx.listener(|w, _, window, cx| {
-                                                        w.workspaces_filter
-                                                            .update(cx, |state, cx| {
-                                                                state.clean(window, cx)
-                                                            });
-                                                        w.workspaces_needs_you_only = false;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Clear Filter"),
-                                            )
-                                        }),
+                                        .children(switcher_rows),
                                 )
-                            }),
+                            })
+                            .child(
+                                div()
+                                    .id("workspaces-drop-tail")
+                                    .flex_1()
+                                    .min_h(px(24.))
+                                    .w_full()
+                                    .rounded(px(metrics::RADIUS_SMALL))
+                                    .drag_over::<DraggedWorkspace>(move |style, dragged, _, _| {
+                                        if dragged.group_index == last_group_idx {
+                                            return style;
+                                        }
+                                        style.border_t_2().border_color(drop_accent).bg(drop_color)
+                                    })
+                                    .on_drop(cx.listener(
+                                        |w, dragged: &DraggedWorkspace, _, cx| {
+                                            cx.stop_propagation();
+                                            w.drop_workspace_at_end(dragged.id, cx);
+                                        },
+                                    )),
+                            ),
                     )
                     .vertical_scrollbar(&self.workspaces_scroll),
             )

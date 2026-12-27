@@ -173,10 +173,6 @@ pub struct Workbench {
     /// (`Workbench::follow_active_repository`).
     pub(crate) collapse_follows: Option<u64>,
     pub(crate) workspaces_scroll: gpui_kit::ScrollHandle,
-    /// Filter input for the Workspaces & Tasks drawer.
-    pub(crate) workspaces_filter: Entity<gpui_kit::component::input::InputState>,
-    /// Whether the Workspaces drawer filters to workspaces/tasks needing user input.
-    pub(crate) workspaces_needs_you_only: bool,
     /// Whether the Idle Workspaces chip cloud in the Activity Scope drawer is collapsed.
     pub(crate) activity_idle_collapsed: bool,
     /// Periodic refresh for live elapsed seconds on Working rows in the Workspaces drawer.
@@ -345,17 +341,9 @@ impl Workbench {
                 cx,
             )
         });
-        let workspaces_filter = cx.new(|cx| {
-            gpui_kit::component::input::InputState::new(window, cx)
-                .placeholder("Filter workspaces & tasks...")
-        });
         let files_filter = cx.new(|cx| {
             gpui_kit::component::input::InputState::new(window, cx).placeholder("Filter files...")
         });
-        cx.observe(&workspaces_filter, |workbench, _, cx| {
-            workbench.refresh_part(Part::Workspaces, cx);
-        })
-        .detach();
         cx.observe(&files_filter, |workbench, _, cx| {
             workbench.refresh_part(Part::Panel, cx);
         })
@@ -434,8 +422,6 @@ impl Workbench {
             collapsed_repositories: Default::default(),
             collapse_follows: None,
             workspaces_scroll: gpui_kit::ScrollHandle::new(),
-            workspaces_filter,
-            workspaces_needs_you_only: false,
             activity_idle_collapsed: false,
             workspaces_elapsed_tick: None,
             files_filter,
@@ -1769,11 +1755,7 @@ impl Workbench {
         self.panel = panel;
         self.sidebar_shown = true;
         match self.panel {
-            SidebarPanel::Workspaces => {
-                use gpui_kit::Focusable as _;
-                let focus = self.workspaces_filter.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-            }
+            SidebarPanel::Workspaces => self.focus_active(window, cx),
             SidebarPanel::Files => self.focus_tree(window, cx),
             SidebarPanel::Changes => self.focus_changes_list(window, cx),
             SidebarPanel::History => {

@@ -451,13 +451,6 @@ impl Workspace {
     pub fn is_agent_port(&self, port: u16) -> bool {
         self.agent_ports.contains(&port)
     }
-
-    /// Whether any listening port in this workspace is owned by an agent terminal.
-    pub fn has_agent_port(&self) -> bool {
-        self.ports
-            .iter()
-            .any(|p| self.agent_ports.contains(&p.port))
-    }
 }
 
 /// Where the file tree's open folders are kept, per project.

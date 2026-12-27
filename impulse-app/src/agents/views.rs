@@ -398,45 +398,6 @@ impl Workbench {
         agents
     }
 
-    /// On a workspace's row: a working ring, how many of its agents need the
-    /// user, and apart from those how many finished unseen.
-    pub(crate) fn workspace_agent_counts(&self, index: usize, cx: &App) -> Option<AnyElement> {
-        let workspace = self.workspaces.get(index)?;
-        let counts = self.workspace_counts(index, cx);
-        let working = counts.working > 0 || workspace.subagent(cx).is_some_and(|s| s.is_running());
-        let needs = counts.needs_you();
-        if !working && needs == 0 && counts.finished == 0 {
-            return None;
-        }
-        let p = &self.palette;
-        let count = |glyph: &str, count: usize, color: KitRgba| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .child(icon(glyph, 10., color))
-                .child(
-                    div()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(10.))
-                        .text_color(hsla(color))
-                        .child(count.to_string()),
-                )
-        };
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .when(working, |d| d.child(working_ring(10., 1.4, p)))
-                .when(needs > 0, |d| d.child(count("bot", needs, p.attention)))
-                .when(counts.finished > 0, |d| {
-                    d.child(count("check", counts.finished, p.text_secondary))
-                })
-                .into_any_element(),
-        )
-    }
-
     // MARK: Commands
 
     pub(crate) fn run_agent_command(
