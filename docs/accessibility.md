@@ -16,12 +16,12 @@ Some of Impulse's controls have labels a screen reader reads:
 
 - **Buttons that show only an icon** are labeled with the same text as their tooltip, for example "New Tab (⌘T)".
 - **Tabs** read as their title, followed by "unsaved", "needs attention" or "preview" when that applies. Each tab's close button reads "Close _title_".
-- **Workspaces** in the sidebar read as the workspace's name and its branch.
-- **The Files, Changes and Search buttons** at the top of the sidebar are tabs, and the file tree's rows are tree items with their name, level, and whether a folder is open.
+- **Workspaces** in the sidebar read as the workspace's name, and whether a repository's card is collapsed.
+- **The Activity Rail's buttons** read as the panel they open, and the file tree's rows are tree items with their name, level, and whether a folder is open.
 - **The changes pill** in the titlebar reads, for example, "Review changes: 3 files, 12 added, 4 removed lines".
 - The command palette's field is labeled "Palette query".
 
-The editor, the input bar, Review, History, and the Changes panel's rows don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. The Agents button, its menu and Agent Activity do: each row is read as one sentence, with its actions as buttons. The titlebar's Agent Activity button says whether the view is on screen. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
+The editor, the input bar, Review, History, and the Changes panel's rows don't give a screen reader their text yet, and Impulse doesn't announce agents' state changes. The titlebar's Agents pill, its menu and Agent Activity do: the pill reads how many agents need you, and each row is read as one sentence, with its actions as buttons. To go to the agent that needs you, press ⇧⌘U (**Next Agent Needing You**). See [Agents](agents.md).
 
 ## Reduce Motion
 
@@ -70,7 +70,7 @@ The terminal's input bar and the agent composer follow the terminal's font size 
 
 ### Themes
 
-Impulse has 15 dark and 4 light built-in themes. The Harbor theme's text colors were chosen to meet WCAG AA (4.5:1) against its backgrounds. See [Themes](settings-and-themes.md#themes) for the list and for writing your own theme with colors you choose.
+Impulse has 39 built-in themes, 26 dark and 13 light, with text colors checked against WCAG AA contrast. **Follow System** in Settings › Appearance switches between a dark and a light one with your system. See [Themes](settings-and-themes.md#themes) for the list and for writing your own theme with colors you choose.
 
 ### Status beyond color
 
@@ -99,16 +99,19 @@ Most of Impulse can be used without a pointer. The full list is in [Keyboard sho
 | ⇧⌘P              | Command palette: every command, by name            |
 | ⌘P               | Go to a file                                       |
 | ⌃⌘O              | Switch workspace                                   |
+| ⌥⌘1 … ⌥⌘6        | The Activity Rail's panels: Workspaces, Files, Git Changes, Git History, Search, Agent Activity (Ctrl+1 … Ctrl+6 on Linux) |
 | ⌘1 … ⌘9, ⌃⇥, ⌃⇧⇥ | Tabs in the current workspace                      |
 | ⌥⌘← → ↑ ↓        | The pane to the left, right, above or below        |
 | ⇧⌘E              | The file tree                                      |
 | ⌃⇧G              | The Changes panel                                  |
+| ⌃⌘H              | The History panel                                  |
 | ⇧⌘F              | Find in Project                                    |
+| ⇧⌘A              | Agent Activity                                     |
 | ⇧⌘U              | The next agent that needs you                      |
 | ⌘I               | The composer for the agent in the current terminal |
 | ⌘B               | Show or hide the sidebar                           |
 
-Pressing ⇧⌘E, ⌃⇧G or ⇧⌘F a second time, while that panel has the keyboard, takes you back to the tab you were working in. Esc in the Changes panel returns you to the terminal.
+Pressing ⇧⌘E, ⌃⇧G, ⌃⌘H or ⇧⌘F a second time, while that panel has the keyboard, takes you back to the tab you were working in. Esc in the Changes panel returns you to the terminal.
 
 In a terminal, Esc in the input bar moves the keyboard to the terminal output, and ⌘↑ selects command blocks so you can copy them or send them to an agent without the mouse. ⇧⌘Space labels every link, path, commit and port on screen so you can open, copy or insert one by typing its letters.
 
@@ -118,7 +121,8 @@ The file tree, the Changes panel, the History commit list, the command palette a
 
 - **File tree**: ↑ and ↓ move, → and ← expand and collapse folders, ↩ opens.
 - **Changes panel**: ↑ and ↓ move, Space stages or unstages, ↩ opens the file's changes, ⌫ discards (after asking).
-- **History**: ↑ and ↓ move between commits.
+- **History**: ↑ and ↓ move between commits. In the History panel, ↩ opens the commit's diff.
+- **Agent Activity**: ↑ and ↓ move, ↩ goes to the agent or opens the request, and single keys answer, decline, review and message.
 - **Review**: j and k move between hunks, n and p between files, and single keys stage, unstage, revert, comment and mark files viewed.
 
 ### Focus indicators

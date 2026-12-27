@@ -33,7 +33,8 @@ The app is written in Rust on [GPUI](https://www.gpui.rs/), drawn on the GPU (Me
 
 **Workbench**
 
-- Workspaces in the sidebar: one per folder, each with its own tabs, with worktrees of the same repository grouped together, plus a Scratch workspace for terminals that don't belong to a project
+- An Activity Rail that opens Workspaces & Tasks, Files, Git Changes, Git History, Search and Agent Activity beside your work, each one shortcut away (⌥⌘1–6 on macOS, Ctrl+1–6 on Linux)
+- Workspaces: one per folder, each with its own tabs, with worktrees of the same repository grouped together, plus a Scratch workspace for terminals that don't belong to a project
 - Tabs in the titlebar (or listed in the sidebar) and split panes of any surface; a file tree with git status
 - Session restore of every window's workspaces, layouts and terminal output
 - Fuzzy command palette with modes: files, `>` commands, `:` line, `%` text, `@`/`#` symbols, `t:` tabs, `w:` workspaces, `b:` branches, `h:` history, `task:` branches as tasks, `a:` project actions, `theme:` themes with live preview, `set:` settings (`?` lists them all)
@@ -51,9 +52,9 @@ The app is written in Rust on [GPUI](https://www.gpui.rs/), drawn on the GPU (Me
 
 **Coding agents**
 
-- Recognizes Claude Code, Codex, Gemini CLI, Aider, opencode, Pi, Oh My Pi, Antigravity, Amp, Copilot CLI, Cursor Agent, Goose, Qwen Code and Crush in its terminals, with a titlebar Agents menu and window-wide Agent Activity view (⇧⌘A) showing what each agent asks or last said, its changes and its messages (⇧⌘U jumps to the next one that needs you)
+- Recognizes Claude Code, Codex, Gemini CLI, Aider, opencode, Pi, Oh My Pi, Antigravity, Amp, Copilot CLI, Cursor Agent, Goose, Qwen Code and Crush in its terminals, with an Agents pill in the titlebar and a window-wide Agent Activity view (⇧⌘A) showing what each agent asks or last said, its changes and its messages (⇧⌘U jumps to the next one that needs you)
 - Checkpoints every agent turn so you can review it, restore files from before it, or send review comments back
-- A composer (⌘I), a toolbelt, and "send to agent" for code, files and command output
+- A composer (⌘I), agent controls in the status bar, and "send to agent" for code, files and command output
 - Task worktrees for parallel work; hooks and resume after a restart for Claude Code, Codex, opencode, Pi, Oh My Pi and Antigravity
 
 **Git**

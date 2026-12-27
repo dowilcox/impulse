@@ -88,7 +88,7 @@ In the editor, Ctrl+Shift+↩ inserts a line above (not Zoom Pane), and the edit
 | Unbound  | Project Setup…                                                       | File        | `project_setup`        |
 | ⌃⌘R      | Run Project Action… (the palette in `a:` mode)                       | View        | `project_actions`      |
 
-The palette commands **Switch Tab…** (`t:` mode), **Open Folder as Workspace…**, **Rename Workspace…**, **Close Workspace**, **Clear Recent Workspaces** and **Archive Task…** have no shortcut. To reorder workspaces, drag their rows in the sidebar, or use **Move Up** and **Move Down** in a workspace row's context menu. See [Workspaces and tabs](workspaces-and-tabs.md) and [Tasks](tasks.md).
+The palette commands **Switch Tab…** (`t:` mode), **Open Folder as Workspace…**, **Rename Workspace…**, **Close Workspace**, **Clear Recent Workspaces** and **Archive Task…** have no shortcut. To reorder workspaces, drag them in the sidebar, or use **Move Up** and **Move Down** in a workspace's context menu. See [Workspaces and tabs](workspaces-and-tabs.md) and [Tasks](tasks.md).
 
 ## Panes
 
@@ -114,27 +114,30 @@ All of these are in **View › Panes**.
 
 ## Sidebar panels
 
-| Shortcut | Command         | Menu | ID                |
-| -------- | --------------- | ---- | ----------------- |
-| ⌥⌘1 / ⌃⌘W | Show Workspaces | View | `show_workspaces` |
-| ⌥⌘2 / ⇧⌘E | Show Files      | View | `show_files`      |
-| ⌥⌘3 / ⌃⇧G | Show Changes    | Git  | `show_changes`    |
-| ⌥⌘4 / ⌃⌘H | Show History    | View | `show_history`    |
-| ⌥⌘5 / ⇧⌘F | Find in Project | View | `project_search`  |
-| ⌥⌘6 / ⇧⌘A | Agent Activity  | View | `agent_activity`  |
+Each panel in the [Activity Rail](workspaces-and-tabs.md#the-activity-rail) has a shortcut by its position, which is fixed, and one of its own, which you can change.
 
-On Linux, the positional shortcuts for the six left Activity Rail panels are **Ctrl+1 … Ctrl+6** (and work even while focus is in a terminal). Each shortcut opens the sidebar on that panel and gives it the keyboard. Press the same shortcut again while the panel has the keyboard to go back to the tab you were working in.
+| Position (Mac) | Position (Linux) | Shortcut | Command         | Menu                                | ID                |
+| -------------- | ---------------- | -------- | --------------- | ----------------------------------- | ----------------- |
+| ⌥⌘1            | Ctrl+1           | ⌃⌘W      | Show Workspaces | View                                | `show_workspaces` |
+| ⌥⌘2            | Ctrl+2           | ⇧⌘E      | Show Files      | View                                | `show_files`      |
+| ⌥⌘3            | Ctrl+3           | ⌃⇧G      | Show Changes    | Git                                 | `show_changes`    |
+| ⌥⌘4            | Ctrl+4           | ⌃⌘H      | Show History    | View                                | `show_history`    |
+| ⌥⌘5            | Ctrl+5           | ⇧⌘F      | Find in Project | View                                | `project_search`  |
+| ⌥⌘6            | Ctrl+6           | ⇧⌘A      | Agent Activity  | View › Sidebar Panels               | `agent_activity`  |
 
-### Git History drawer
+The shortcuts by position are all in **View › Sidebar Panels**, and work while a terminal has the keyboard too. A shortcut opens the sidebar on its panel and gives it the keyboard (the Workspaces panel leaves it in your tab). Press it again while the panel has the keyboard to go back to the tab you were working in. For Agent Activity, press it again to close the view.
 
-When the History drawer has the keyboard (press ⌥⌘4 / Ctrl+4 or ⌃⌘H / Ctrl+Alt+H):
+### History panel
 
-| Keys    | Action                                                                   |
-| ------- | ------------------------------------------------------------------------ |
-| ↑ / ↓ or K / J | Select the previous / next commit                                 |
-| ↩       | Open the selected commit's diff in Review                                |
-| ⌘↩      | Open the selected commit in the full Git History graph tab               |
-| Esc     | Clear the filter (in the filter field) or return to the active tab       |
+When the History panel has the keyboard (press ⌃⌘H):
+
+| Keys           | Action                                                             |
+| -------------- | ------------------------------------------------------------------ |
+| ↑ / ↓ or K / J | Select the previous / next commit                                  |
+| ↓              | In the filter field, move to the commits                           |
+| ↩              | Open the selected commit's diff in Review                          |
+| ⌘↩             | Open the selected commit in the History tab                        |
+| Esc            | Clear the filter (in the filter field), or return to your tab      |
 
 ## Command palette
 
@@ -348,7 +351,7 @@ While writing or editing a review comment:
 | ⌘↩   | Save the comment |
 | Esc  | Cancel           |
 
-### History
+### History tab
 
 | Keys  | Action                            |
 | ----- | --------------------------------- |
@@ -363,8 +366,9 @@ See [History](history.md).
 | Shortcut | Command                  | Menu | ID                  |
 | -------- | ------------------------ | ---- | ------------------- |
 | ⌘I       | Compose Message to Agent | File | `agent_composer`    |
-| ⇧⌘A      | Agent Activity           | View | `agent_activity`    |
+| ⇧⌘A      | Agent Activity           | View › Sidebar Panels | `agent_activity`    |
 | ⇧⌘U      | Next Agent Needing You   | File | `next_agent`        |
+| Unbound  | Review Next Agent Request | —   | `review_next_agent_request` |
 | ⇧⌘I      | Review Last Agent Turn   | File | `review_agent_turn` |
 
 The palette command **Send Selection to Agent** has no shortcut. In the terminal, ⇧⌘A sends selected command blocks to an agent (see [Selected command blocks](#selected-command-blocks)).
@@ -383,7 +387,7 @@ The palette command **Send Selection to Agent** has no shortcut. In the terminal
 | O, P, W                | Show shared files, show problems, open the subagent's worktree              |
 | G                      | Go to the other end of a wait or a message                                  |
 | Y                      | Copy the subagent's report or the message                                   |
-| S                      | All repositories, or only this one                                          |
+| S                      | All repositories, or only this one (Agents menu only)                       |
 | X, Z                   | Clear finished messages, show cleared ones (Agent Activity only)            |
 | Esc                    | Leave the detail, then close                                                |
 
@@ -417,14 +421,19 @@ When the Files panel has the keyboard (press ⇧⌘E):
 | →     | Expand the selected folder; on an expanded folder, move to its first item |
 | ←     | Collapse the selected folder, or move to the parent folder                |
 | ↩     | Open the selected file, or expand or collapse the selected folder         |
+| Esc   | In the filter field: clear the filter, then return to your tab            |
 
 ### Find in Project
 
-| Keys                    | Action                                                |
-| ----------------------- | ----------------------------------------------------- |
-| ↩ in the search field   | Search now                                            |
-| Esc in the search field | Clear the query; in an empty field, clear the results |
-| ↩ in the Replace field  | Replace All (asks first)                              |
+| Keys                         | Action                                                       |
+| ---------------------------- | ------------------------------------------------------------ |
+| ↩ in the search field        | Search now                                                   |
+| ↓ in the search field        | Move to the results                                          |
+| ↑ / ↓ in the results         | Move the selection                                           |
+| → / ← in the results         | Expand / collapse a file's matches                           |
+| ↩ in the results             | Open the match, or expand or collapse the file               |
+| Esc                          | Return to the search field, clear it, then return to your tab |
+| ↩ in the Replace field       | Replace All (asks first)                                     |
 
 ### Settings and Keyboard Shortcuts tabs
 

@@ -1,6 +1,6 @@
 # Git
 
-Impulse has git built into the window: a Changes panel for staging and committing, branch switching and management, stashes, fetch/pull/push, merge-conflict resolution and tags. Impulse uses git alone, so all of it works the same whichever host your repository is on (GitHub, GitLab, your own server); it never talks to a host's website or tools. This page covers all of it except reviewing diffs, which has its own page ([Review](review.md)), and browsing commits ([History](history.md)).
+Impulse has git built into the window: a Changes panel for staging and committing, a History panel, branch switching and management, stashes, fetch/pull/push, merge-conflict resolution and tags. Impulse uses git alone, so all of it works the same whichever host your repository is on (GitHub, GitLab, your own server); it never talks to a host's website or tools. This page covers all of it except reviewing diffs, which has its own page ([Review](review.md)), and browsing commits ([History](history.md)).
 
 ## How Impulse works with git
 
@@ -33,27 +33,29 @@ If the active folder isn't inside a repository, the Changes panel says "Not a gi
 
 - **Titlebar breadcrumb.** After the workspace name comes the branch, with `↑2` / `↓1` when the branch is ahead of or behind its upstream. Click the branch to switch branches.
 - **Changed-files pill.** At the right of the titlebar, the number of changed files and the lines added and removed. Click it to open [Review](review.md).
-- **Status bar.** The branch (click to switch) and the same change count (click to review). See [Workspaces and tabs](workspaces-and-tabs.md) for the rest of the status bar.
-- **Terminal context bar.** Below a terminal, chips for the branch and the changes, with the same actions. See [Terminal](terminal.md).
+- **Activity Rail.** The Git Changes button has a badge with the number of changed files, and Git History opens the [History panel](history.md#the-history-panel).
+- **Input bar.** Below a terminal, chips for the branch and the changes, with the same actions, when they differ from the workspace's. See [Terminal](terminal.md#context-chips).
+- **Status bar.** The number of staged and unstaged files, while the Changes panel, Review or a diff is showing.
 - **File tree.** Files and folders are colored by their git status.
-- **Changes panel.** In the left dock, described next.
+- **Changes panel.** In the sidebar, described next.
 
 ## The Changes panel
 
-The Changes panel is the left-dock panel for staging, committing and the everyday git commands. Show it with **Git ▸ Show Changes** (⌃⇧G), or click **Changes** at the top of the left dock (a numeric badge shows how many files have changed even when the sidebar is narrow). Pressing ⌃⇧G again while the panel has the keyboard takes you back to the tab you were working in.
+The Changes panel is the sidebar panel for staging, committing and the everyday git commands. Show it with **Git ▸ Show Changes** (⌃⇧G), ⌥⌘3 (Ctrl+3 on Linux), or the **Git Changes** button in the [Activity Rail](workspaces-and-tabs.md#the-activity-rail), whose badge shows how many files have changed. Pressing ⌃⇧G again while the panel has the keyboard takes you back to the tab you were working in.
 
 ![The Changes panel for trailhead: the branch header, Staged with src/lib/cache.ts, Changes with src/forecast.ts and src/server.ts, Untracked with src/lib/metrics.ts and test/metrics.test.ts, and the commit composer at the bottom](images/git-changes-panel.png)
 
 ### The header
 
-From left to right:
+The header names the workspace and has two buttons at its right:
 
-- **The branch.** Click it to switch branches (the same as ⌃⌘B). In a detached HEAD it reads "detached at" and the short commit ID.
 - **Sync button.** What it shows depends on the branch:
   - **Publish** when the branch has no upstream yet. It pushes the branch and sets it to track the remote branch.
   - **↓ 3** and/or **↑ 2** when the branch is behind or ahead of its upstream. Click the down arrow to pull and the up arrow to push.
   - A refresh icon when the branch is in sync. Click it to fetch.
 - **⋯ (More git actions).** A menu with **Fetch**, **Fetch All Remotes**, **Pull**, **Pull (Rebase)**, **Push**, **Force Push (With Lease)…**, **Create Tag…**, **Push All Tags**, **Stage All Changes**, **Unstage All Changes**, **Stash All Changes**, **Move All Changes to New Task…** (in a main checkout; see [Tasks](tasks.md#move-work-into-a-new-task)), **Pop Latest Stash**, **Undo Last Commit**, **Review Uncommitted Changes** and **Refresh**.
+
+Under it are **the branch**, which you click to switch branches (the same as ⌃⌘B; in a detached HEAD it reads "detached at" and the short commit ID), and the lines added and removed in all.
 
 While a remote operation runs, a line under the header shows its progress, using git's own progress output ("Receiving objects: 45%…").
 
@@ -185,7 +187,7 @@ If the branch hasn't been published yet, the push publishes it (see [Push and pu
 Open the branch switcher in any of these ways:
 
 - Press ⌃⌘B, or choose **Git ▸ Switch Branch…**.
-- Click the branch in the titlebar, the status bar, the terminal context bar or the Changes panel header.
+- Click the branch in the titlebar, the Changes panel or, when it shows there, the terminal's input bar.
 - Type `b:` in the [command palette](command-palette.md).
 
 ![The command palette in branch mode: feature/forecast-cache marked current, then main and older local branches, then origin/trail-search marked remote](images/command-palette-branches.png)
