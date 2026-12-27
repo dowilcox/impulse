@@ -710,17 +710,6 @@ impl TaskSheet {
             .unwrap_or_default()
     }
 
-    /// What Start shows for `command`.
-    fn agent_title(&self, command: &str) -> Option<String> {
-        if command.is_empty() {
-            return Some("Just a terminal".into());
-        }
-        self.agent_names
-            .iter()
-            .find(|(_, c)| c == command)
-            .map(|(name, _)| name.clone())
-    }
-
     fn offers_move(&self) -> bool {
         self.movable_count > 0 || self.move_paths.is_some()
     }
@@ -864,7 +853,7 @@ impl TaskSheet {
             .gap(px(10.))
             .child(
                 div()
-                    .w(px(44.))
+                    .w(px(46.))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -875,15 +864,58 @@ impl TaskSheet {
             .child(content)
     }
 
-    fn detail(&self, label: &'static str, value: String) -> impl IntoElement {
+    fn task_field(
+        &self,
+        state: &Entity<InputState>,
+        window: &Window,
+        cx: &gpui_kit::App,
+    ) -> impl IntoElement {
+        use gpui_kit::component::input::Input;
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::Focusable as _;
+        let p = &self.palette;
+        let focused = state.read(cx).focus_handle(cx).is_focused(window);
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .px(px(8.))
+            .rounded(px(metrics::RADIUS))
+            .border_1()
+            .border_color(hsla(if focused {
+                p.focus_ring
+            } else {
+                p.hairline_strong
+            }))
+            .bg(hsla(p.content))
+            .text_color(hsla(p.text))
+            .text_size(px(13.))
+            .child(
+                Input::new(state)
+                    .small()
+                    .appearance(false)
+                    .px_0()
+                    .text_size(px(13.)),
+            )
+    }
+
+    fn detail(
+        &self,
+        label: &'static str,
+        value: String,
+        value_color: impulse_kit::chrome::Rgba,
+    ) -> impl IntoElement {
         let p = &self.palette;
         div()
             .flex()
-            .gap(px(8.))
-            .line_height(px(14.))
+            .items_center()
+            .gap(px(10.))
+            .line_height(px(16.))
             .child(
                 div()
-                    .w(px(44.))
+                    .w(px(46.))
                     .flex_none()
                     .flex()
                     .justify_end()
@@ -897,7 +929,7 @@ impl TaskSheet {
                     .min_w_0()
                     .font_family("JetBrains Mono")
                     .text_size(px(11.))
-                    .text_color(hsla(p.text_secondary))
+                    .text_color(hsla(value_color))
                     .overflow_hidden()
                     .text_ellipsis()
                     .child(value),
@@ -906,7 +938,7 @@ impl TaskSheet {
 
     fn note(&self, text: String, color: impulse_kit::chrome::Rgba) -> AnyElement {
         div()
-            .pl(px(54.))
+            .pl(px(56.))
             .text_size(px(11.))
             .text_color(hsla(color))
             .whitespace_normal()
@@ -915,28 +947,21 @@ impl TaskSheet {
     }
 }
 
-/// A `.roundedBorder` TextField: its bezel 26 high around the 24 the
-/// row lays out (the form's rows are 38 apart, as the Swift sheet's).
-fn ns_field(state: &Entity<InputState>, width: f32) -> impl IntoElement {
-    div()
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .child(crate::ui::alert::field(state, width, 26.))
-}
-
 impl Render for TaskSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette.clone();
         let titled = !self.title_text(cx).is_empty();
         let base_row = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(ns_field(&self.base, 220.))
+            .child(self.task_field(&self.base, window, cx))
             .when(self.is_fetching, |d| {
                 d.child(
                     div()
+                        .flex_none()
                         .text_size(px(11.))
                         .text_color(hsla(p.text_tertiary))
                         .child(format!(
@@ -957,45 +982,49 @@ impl Render for TaskSheet {
                             false,
                             &p,
                         )
+                        .h(px(28.))
+                        .px(px(10.))
                         .on_click(cx.listener(|sheet, _, window, cx| sheet.fetch(window, cx))),
                     )
                 },
             );
         let start = match &self.agent {
-            // An NSPopUpButton as wide as its title, centered in the
-            // Picker's 220 frame.
-            Some(state) => {
-                let title = state
-                    .read(cx)
-                    .selected_value()
-                    .and_then(|v| self.agent_title(v))
-                    .unwrap_or_else(|| "Just a terminal".into());
-                let run = gpui_kit::TextRun {
-                    len: title.len(),
-                    font: gpui_kit::font(crate::workbench::UI_FONT),
-                    color: hsla(p.text),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let width = window
-                    .text_system()
-                    .shape_line(title.into(), px(13.), &[run], None)
-                    .width;
-                div()
-                    .w(px(220.))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        crate::settings::view::popup_frame(&p)
-                            .h(px(24.))
-                            .w(width + px(60.))
-                            .child(crate::settings::view::popup(state).menu_width(px(220.))),
-                    )
-                    .into_any_element()
-            }
+            Some(state) => div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .rounded(px(metrics::RADIUS))
+                .bg(hsla(p.content))
+                .border_1()
+                .border_color(hsla(p.hairline_strong))
+                .hover(|s| s.bg(hsla(p.hover)))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(8.))
+                        .flex()
+                        .items_center()
+                        .child(icon("chevrons-up-down", 14., p.text_secondary)),
+                )
+                .child(crate::settings::view::popup(state).menu_width(px(380.)))
+                .into_any_element(),
             None => div()
-                .text_size(px(12.))
+                .flex_1()
+                .min_w_0()
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(metrics::RADIUS))
+                .bg(hsla(p.content))
+                .border_1()
+                .border_color(hsla(p.hairline))
+                .text_size(px(12.5))
                 .text_color(hsla(p.text_tertiary))
                 .child("Just a terminal")
                 .into_any_element(),
@@ -1036,7 +1065,8 @@ impl Render for TaskSheet {
             .id("task-sheet-body")
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(12.))
+            .pt(px(1.))
             .pr(px(4.))
             .max_h(px(body_max_h))
             .overflow_y_scrollbar()
@@ -1059,7 +1089,7 @@ impl Render for TaskSheet {
                             )),
                     )
             }))
-            .child(self.field("Task", ns_field(&self.title, 380.)))
+            .child(self.field("Task", self.task_field(&self.title, window, cx)))
             .child(self.field("From", base_row))
             .children(
                 self.fetch_error
@@ -1071,24 +1101,33 @@ impl Render for TaskSheet {
             .when(!brief_visible, |d| {
                 d.child(
                     div()
-                        .pl(px(54.))
+                        .pl(px(56.))
                         .flex()
                         .child(
-                            chrome_button(
-                                "task-add-brief",
-                                "Add note / brief",
-                                Some("message-square-plus"),
-                                ButtonKind::Ghost,
-                                false,
-                                &p,
-                            )
-                            .ml(px(-9.))
-                            .on_click(cx.listener(|sheet, _, window, cx| {
-                                sheet.show_brief = true;
-                                let handle = sheet.brief.read(cx).focus_handle().clone();
-                                window.focus(&handle, cx);
-                                cx.notify();
-                            })),
+                            div()
+                                .id("task-add-brief")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label("Add note / brief")
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .ml(px(-8.))
+                                .rounded(px(metrics::RADIUS - 1.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla(p.text_secondary))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hsla(p.hover)).text_color(hsla(p.text)))
+                                .child(icon("message-square-plus", 12., p.text_tertiary))
+                                .child("Add note / brief")
+                                .on_click(cx.listener(|sheet, _, window, cx| {
+                                    sheet.show_brief = true;
+                                    let handle = sheet.brief.read(cx).focus_handle().clone();
+                                    window.focus(&handle, cx);
+                                    cx.notify();
+                                })),
                         ),
                 )
             })
@@ -1096,7 +1135,7 @@ impl Render for TaskSheet {
                 let brief_handle = self.brief.read(cx).focus_handle().clone();
                 d.child(
                     div()
-                        .pl(px(54.))
+                        .pl(px(56.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -1148,7 +1187,7 @@ impl Render for TaskSheet {
             .when(self.offers_move(), |d| {
                 d.child(
                     div()
-                        .pl(px(54.))
+                        .pl(px(56.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -1191,18 +1230,17 @@ impl Render for TaskSheet {
                                 .text_size(px(11.))
                                 .text_color(hsla(p.text_tertiary))
                                 .child(div().whitespace_normal().child(reason))
-                                .when(!blocked, |d| d.child(
-                                    // A ghost ChromeButton, its padding
-                                    // outside the column, as the Swift
-                                    // sheet's.
-                                    chrome_button(
-                                        "task-start-from-head",
-                                        format!("Start from {head}"),
-                                        None,
-                                        ButtonKind::Ghost,
-                                        false,
-                                        &p,
-                                    )
+                                .when(!blocked, |d| {
+                                    d.child(
+                                        chrome_button(
+                                            "task-start-from-head",
+                                            format!("Start from {head}"),
+                                            None,
+                                            ButtonKind::Ghost,
+                                            false,
+                                            &p,
+                                        )
+                                        .text_color(hsla(p.accent))
                                         .self_start()
                                         .ml(px(-9.))
                                         .on_click(cx.listener(move |sheet, _, window, cx| {
@@ -1213,7 +1251,8 @@ impl Render for TaskSheet {
                                             sheet.moves_changes = true;
                                             cx.notify();
                                         })),
-                                ))
+                                    )
+                                })
                         }))
                         .when(moving, |d| {
                             d.child(
@@ -1233,13 +1272,17 @@ impl Render for TaskSheet {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .p(px(10.))
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(10.))
                     .rounded(px(metrics::RADIUS))
                     .bg(hsla(p.raised))
+                    .border_1()
+                    .border_color(hsla(p.hairline))
                     .child(self.detail(
                         "Branch",
                         if titled { self.branch(cx) } else { "\u{2014}".into() },
+                        if titled { p.text } else { p.text_tertiary },
                     ))
                     .child(self.detail(
                         "Folder",
@@ -1248,15 +1291,32 @@ impl Render for TaskSheet {
                         } else {
                             "\u{2014}".into()
                         },
+                        if titled { p.text_secondary } else { p.text_tertiary },
                     ))
-                    .child(self.detail("Copies", copies))
+                    .child(self.detail(
+                        "Copies",
+                        copies,
+                        if self.copies.is_empty() {
+                            p.text_tertiary
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
                     .when(!self.clones.is_empty(), |d| {
                         d.child(self.detail(
                             "Clones",
-                            self.clones.iter().map(|c| format!("{c}/")).collect::<Vec<_>>().join(", "),
+                            self.clones
+                                .iter()
+                                .map(|c| format!("{c}/"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            p.text_secondary,
                         ))
                     })
-                    .children(self.values_preview().map(|v| self.detail("Values", v))),
+                    .children(
+                        self.values_preview()
+                            .map(|v| self.detail("Values", v, p.text_secondary)),
+                    ),
             )
             .when(self.no_free_slot, |d| {
                 d.child(
@@ -1277,11 +1337,21 @@ impl Render for TaskSheet {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .justify_between()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(metrics::RADIUS))
+                        .bg(hsla(p.panel))
+                        .border_1()
+                        .border_color(hsla(p.hairline))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.))
-                                .text_color(hsla(p.text_tertiary))
+                                .text_color(hsla(p.text_secondary))
+                                .whitespace_normal()
                                 .child(if self.lock_files.is_empty() {
                                     "No setup for tasks yet.".to_string()
                                 } else {
@@ -1294,19 +1364,20 @@ impl Render for TaskSheet {
                         .child(
                             chrome_button(
                                 "task-set-up",
-                                "Set Up This Project for Tasks…",
+                                "Set Up Tasks…",
                                 None,
-                                ButtonKind::Ghost,
+                                ButtonKind::Secondary,
                                 false,
                                 &p,
                             )
+                            .h(px(24.))
                             .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    let root = root.clone();
-                                    let _ = workbench.update(cx, |w, cx| {
-                                        w.open_project_setup_at(root, None, window, cx)
-                                    });
-                                }),
+                                window.close_dialog(cx);
+                                let root = root.clone();
+                                let _ = workbench.update(cx, |w, cx| {
+                                    w.open_project_setup_at(root, None, window, cx)
+                                });
+                            }),
                         ),
                 )
             });
@@ -1318,18 +1389,24 @@ impl Render for TaskSheet {
             .text_color(hsla(p.text))
             .child(
                 div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("New Task"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(hsla(p.text_secondary))
-                    .whitespace_normal()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
                     .child(
-                        "A branch checked out in its own folder, opened as a workspace — work on it \
-                         (or let an agent) without touching your current checkout.",
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New Task"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(hsla(p.text_secondary))
+                            .whitespace_normal()
+                            .child(
+                                "A branch checked out in its own folder, opened as a workspace — work on it \
+                                 (or let an agent) without touching your current checkout.",
+                            ),
                     ),
             )
             .child(body)
@@ -1345,11 +1422,24 @@ impl Render for TaskSheet {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
+                    .pt(px(12.))
+                    .border_t_1()
+                    .border_color(hsla(p.hairline))
                     .child(
-                        chrome_button("task-cancel", "Cancel", None, ButtonKind::Secondary, creating, &p)
-                            .when(!creating, |d| {
-                                d.on_click(|_, window, cx| window.close_dialog(cx))
-                            }),
+                        chrome_button(
+                            "task-cancel",
+                            "Cancel",
+                            None,
+                            ButtonKind::Secondary,
+                            creating,
+                            &p,
+                        )
+                        .h(px(28.))
+                        .px(px(12.))
+                        .text_size(px(12.))
+                        .when(!creating, |d| {
+                            d.on_click(|_, window, cx| window.close_dialog(cx))
+                        }),
                     )
                     .child(
                         chrome_button(
@@ -1360,6 +1450,9 @@ impl Render for TaskSheet {
                             !can_create,
                             &p,
                         )
+                        .h(px(28.))
+                        .px(px(12.))
+                        .text_size(px(12.))
                         .when(can_create, |d| {
                             d.on_click(cx.listener(|sheet, _, window, cx| sheet.create(window, cx)))
                         }),

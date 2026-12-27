@@ -180,11 +180,21 @@ pub(crate) fn chrome_button(
     p: &impulse_kit::chrome::ChromePalette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let title: gpui_kit::SharedString = title.into();
-    let (fg, bg, hover) = match kind {
-        ButtonKind::Primary => (p.text_on_accent, Some(p.accent), p.accent.opacity(0.88)),
-        ButtonKind::Secondary => (p.text, Some(p.raised), p.raised.opacity(0.9)),
-        ButtonKind::Ghost => (p.text, None, p.hover),
-        ButtonKind::Danger => (p.danger, None, p.hover),
+    let (fg, bg, hover, bordered) = match (kind, disabled) {
+        // A disabled primary button fades to a muted raised surface with
+        // tertiary text rather than applying low opacity to `text_on_accent`
+        // over `accent` (which crushes contrast on dark themes with light
+        // accents such as Dracula and Nord).
+        (ButtonKind::Primary, true) => (p.text_tertiary, Some(p.raised), p.raised, true),
+        (ButtonKind::Primary, false) => (
+            p.text_on_accent,
+            Some(p.accent),
+            p.accent.opacity(0.88),
+            false,
+        ),
+        (ButtonKind::Secondary, _) => (p.text, Some(p.raised), p.raised.opacity(0.9), true),
+        (ButtonKind::Ghost, _) => (p.text, None, p.hover, false),
+        (ButtonKind::Danger, _) => (p.danger, None, p.hover, false),
     };
     div()
         .id(id)
@@ -199,10 +209,14 @@ pub(crate) fn chrome_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla(fg))
         .when_some(bg, |d, bg| d.bg(hsla(bg)))
-        .when(kind == ButtonKind::Secondary, |d| {
-            d.border_1().border_color(hsla(p.hairline_strong))
+        .when(bordered, |d| {
+            d.border_1().border_color(hsla(if disabled {
+                p.hairline
+            } else {
+                p.hairline_strong
+            }))
         })
-        .when(disabled, |d| d.opacity(0.45))
+        .when(disabled && kind != ButtonKind::Primary, |d| d.opacity(0.45))
         .when(!disabled, |d| {
             d.cursor_pointer().hover(|s| s.bg(hsla(hover)))
         })
