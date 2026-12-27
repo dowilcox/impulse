@@ -1656,6 +1656,7 @@ impl Workbench {
                 .id("titlebar-breadcrumb")
                 .block_mouse_except_scroll()
                 .flex()
+                .flex_shrink(1.)
                 .items_center()
                 .gap(px(2.))
                 .h(px(28.))
@@ -1713,11 +1714,16 @@ impl Workbench {
                     )
                     .child(branch)
                 });
+        // Over the sidebar the leading part fills its width so tabs start
+        // aligned with the main content column; when hidden, it hugs its content.
+        let leading_width = sidebar_visible.then(|| self.sidebar_width(cx).max(220.));
         let leading_part = div()
             .flex()
             .flex_none()
             .items_center()
             .h_full()
+            .overflow_hidden()
+            .when_some(leading_width, |d, width| d.w(px(width)))
             .child(space(leading + 6.))
             .when_some(menu_button, |d, button| {
                 d.child(div().flex_none().block_mouse_except_scroll().child(button))
@@ -1741,7 +1747,9 @@ impl Workbench {
             )
             .child(space(8.))
             .child(breadcrumb_pill)
-            .when_some(titlebar_port, |d, pill| d.child(space(6.)).child(pill));
+            .when_some(titlebar_port, |d, pill| d.child(space(6.)).child(pill))
+            // What's left of the sidebar's width, at least 8px of padding.
+            .child(div().flex_1().min_w(px(8.)).h_full());
         let diff_pill = repo.filter(|r| r.changed > 0).map(|r| {
             let help = with_shortcut(
                 &format!(
@@ -1804,7 +1812,7 @@ impl Workbench {
         // In a narrow window the field is its icon alone, so the window's own
         // buttons after it aren't pushed out.
         let roomy = f32::from(crate::workbench::window_frame::visible(window).size.width)
-            >= 260. + TITLEBAR_FULL_WIDTH;
+            >= leading_width.unwrap_or(260.) + TITLEBAR_FULL_WIDTH;
         let palette_button = div()
             .id("search-field")
             .block_mouse_except_scroll()
@@ -2005,10 +2013,6 @@ impl Workbench {
             // Full-bleed drag layer behind every control in the titlebar.
             .child(crate::workbench::window_frame::drag_region(window))
             .child(leading_part)
-            // Center the tab strip between the left and right clusters when space permits.
-            .when(tabs.is_some(), |d| {
-                d.child(div().flex_1().min_w(px(8.)).h_full())
-            })
             // With `sidebar_tabs`, the sidebar lists the tabs while it's open.
             .when_some(tabs, |d, tabs| {
                 let pane_drop_bg = hsla(p.accent.opacity(0.18));
@@ -2076,7 +2080,7 @@ impl Workbench {
                         .child(self.active_tab_keeper(cx)),
                 )
             })
-            // Balances the left spacer to center the tab strip; also accepts
+            // Flexible drag region between tabs and trailing actions; also accepts
             // pane drops to extract a split pane into a new tab and tab drops to
             // move a tab to the end of the strip.
             .child(
