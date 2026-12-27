@@ -171,12 +171,12 @@ mod tests {
             let prefix = if name == ".zshrc" { system_zshrc } else { "" };
             std::fs::write(impulse.join(name), format!("{prefix}{contents}")).unwrap();
         }
-        // `+m` disables job control (`monitor`) while keeping interactive
-        // (`-i`) and login (`-l`) startup files intact: `ChildProcess` spawns
-        // in its own process group, so interactive zsh would otherwise stall
-        // on SIGTTOU/SIGTTIN when tests run under a controlling terminal.
+        // Start in a detached session (`new_session` / `setsid`) so
+        // interactive zsh never stalls on SIGTTOU/SIGTTIN when tests run under
+        // a controlling terminal.
         let output = ChildProcess::new(zsh)
-            .args(["+m", "-i", "-l", "-c", command])
+            .args(["-i", "-l", "-c", command])
+            .new_session()
             .env_clear()
             .env("HOME", &home)
             .env("ZDOTDIR", &impulse)

@@ -44,6 +44,7 @@ pub struct ChildProcess {
     stdin: Option<Vec<u8>>,
     timeout: Option<Duration>,
     on_stderr: Option<ChunkHandler>,
+    new_session: bool,
 }
 
 impl ChildProcess {
@@ -53,6 +54,7 @@ impl ChildProcess {
             stdin: None,
             timeout: None,
             on_stderr: None,
+            new_session: false,
         }
     }
 
@@ -124,6 +126,14 @@ impl ChildProcess {
         self
     }
 
+    /// Start the child in its own session (`setsid`) with no controlling
+    /// terminal, so interactive shells (`zsh -i`, `bash -i`, `fish -i`) never
+    /// stall on SIGTTOU/SIGTTIN when Impulse is launched from a terminal.
+    pub fn new_session(mut self) -> Self {
+        self.new_session = true;
+        self
+    }
+
     /// Run it to the end (or the timeout). Fails only when it can't start.
     pub fn run(self) -> io::Result<Output> {
         let ChildProcess {
@@ -131,6 +141,7 @@ impl ChildProcess {
             stdin,
             timeout,
             on_stderr,
+            new_session,
         } = self;
         command
             .stdin(if stdin.is_some() {
@@ -141,7 +152,23 @@ impl ChildProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        if new_session {
+            // SAFETY: `setsid` is async-signal-safe and makes the child the
+            // leader of a new session and process group (pgid == pid) with no
+            // controlling terminal, preserving `signal_group` on timeout.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+                    if libc::setsid() == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        } else {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        #[cfg(not(unix))]
+        let _ = new_session;
 
         let mut child = command.spawn()?;
         let pid = child.id();

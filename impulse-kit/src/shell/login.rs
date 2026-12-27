@@ -279,6 +279,7 @@ fn capture_environment(
     let result = ChildProcess::new(shell)
         .args(arguments)
         .env("IMPULSE_RESOLVING_ENVIRONMENT", "1")
+        .new_session()
         .timeout(timeout)
         .run()
         .ok()?;
