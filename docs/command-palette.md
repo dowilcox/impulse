@@ -17,9 +17,9 @@ The palette opens near the top of the window, already in the mode you asked for:
 | ⇧⌘O (**View ▸ Go to Symbol in File…**)                                                                                  | Symbols in this file (`@`)          |
 | ⌥⌘O (**View ▸ Go to Symbol in Project…**)                                                                               | Symbols in the project (`#`)        |
 | ⌃⌘O (**File ▸ Switch Workspace…**), or click the workspace name in the titlebar                                         | Workspaces (`w:`)                   |
-| ⌃⌘B (**Git ▸ Switch Branch…**), or click the branch in the titlebar, the status bar, the input bar or the Changes panel | Branches (`b:`)                     |
+| ⌃⌘B (**Git ▸ Switch Branch…**), or click the branch in the titlebar, the input bar or the Changes panel | Branches (`b:`)                     |
 | ⌃⌘R (**View ▸ Run Project Action…**)                                                                                    | Project actions (`a:`)              |
-| ⌃R in the input bar, the input bar's history button, or **Command History…** in a terminal's context menu               | Command history (`h:`)              |
+| ⌃R in the input bar, the input bar's history button, **History** in the status bar, or **Command History…** in a terminal's context menu               | Command history (`h:`)              |
 | **File ▸ New Task from Branch…**                                                                                        | Branches to open as tasks (`task:`) |
 
 Some palette commands also just open the palette in another mode: **Go to File…** (files), **Switch Tab…** (`t:`), **Search Text in Project…** (`%`), **Command History…** (`h:`), **Select Theme…** (`theme:`), **Find a Setting…** (`set:`), **Go to Symbol in File…** (`@`), **Go to Symbol in Project…** (`#`) and **Run Project Action…** (`a:`).

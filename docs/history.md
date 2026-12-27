@@ -10,6 +10,7 @@ History shows a repository's commits as a graph, with the selected commit's mess
 | -------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | Git menu       | **Git ▸ Show Git History** (⇧⌘H), or **Show Git History** in the command palette | The repository's history                                                                   |
 | Git menu       | **Git ▸ Show History of This File** (⌃⇧⌘H)                                       | The history of the file in the active editor (the whole repository if no editor is active) |
+| Activity Rail  | **Git History**, or ⌃⌘H (**View ▸ Show History**)                                | The repository's commits in the sidebar; see [The History panel](#the-history-panel)       |
 | File tree      | Right-click a file or folder ▸ **Show History**                                  | That file's or folder's history                                                            |
 | Editor         | Right-click a line ▸ **Show Commit for This Line**                               | The commit that last changed that line, selected (see [Editor](editor.md))                 |
 | Terminal       | Pick a commit hash with terminal hints (⇧⌘Space)                                 | That commit, selected (see [Terminal](terminal.md))                                        |
@@ -77,6 +78,19 @@ Click a commit (or move to it with ↑ and ↓) to show it in the bottom half.
 When History is narrow, the changes hide the file list; widen the window or the tab to get it back.
 
 In a file's history, the changes scroll to that file. The commit's other files are listed too.
+
+## The History panel
+
+The History panel lists the repository's commits in the sidebar, beside whatever you're working on. Open it with **Git History** in the [Activity Rail](workspaces-and-tabs.md#the-activity-rail), ⌃⌘H (Ctrl+Alt+H on Linux), or ⌥⌘4 (Ctrl+4).
+
+- **Branches.** The label in the header is the current branch. Click it to list all branches, and again to go back.
+- **Filter.** The field under the header takes the same words and tokens as [History's filter](#filtering).
+- **Open a commit.** Click it, or press ↩, to open its diff in [Review](review.md).
+- **Open the graph.** The button at the header's right opens the History tab at the selected commit. So do ⌘↩ and **Open in Full History Graph** in a commit's context menu, which also copies its ID or message.
+
+Use ↑ and ↓ (or K and J) to move between commits, and ↓ to go from the filter to the list. Esc clears the filter, then returns you to your tab.
+
+Branching, merging, reverting and the other [commit actions](#commit-actions) are in the History tab.
 
 ## Filtering
 

@@ -2,7 +2,7 @@
 
 Impulse is a terminal IDE for macOS and Linux: a terminal with command blocks, a code editor, git tools and support for the coding agents you run in its terminals, in one window. These pages explain every part of it, with screenshots of a small example project, `trailhead`.
 
-![An Impulse window: the workspaces sidebar with trailhead and a task, the Files panel, and a terminal with command blocks for git status, a failing npm test and npm run lint](images/getting-started-window-tour.png)
+![An Impulse window: the Activity Rail and a sidebar panel, and a terminal with command blocks for git status, a failing npm test and npm run lint](images/getting-started-window-tour.png)
 
 ## Start here
 
@@ -10,9 +10,9 @@ Impulse is a terminal IDE for macOS and Linux: a terminal with command blocks, a
 
 ## Working in Impulse
 
-- [Workspaces, tabs and panes](workspaces-and-tabs.md): the workspaces sidebar, tabs, split panes, the Files, Changes and Search panels, session restore, and the quick terminal.
+- [Workspaces, tabs and panes](workspaces-and-tabs.md): workspaces, tabs, split panes, the Activity Rail and its sidebar panels, session restore, the quick terminal and the status bar.
 - [Terminal](terminal.md): command blocks, the input bar, completions, history, find, hints, notifications and ports.
-- [Editor](editor.md): the editor, language servers, Problems, project-wide find and replace, previews, and git in the editor.
+- [Editor](editor.md): the editor, language servers, Problems, project-wide find and replace, Markdown previews with Mermaid diagrams, and git in the editor.
 - [Command palette](command-palette.md): one field for commands, files, lines, symbols, tabs, workspaces, branches, history and settings.
 
 ## Parallel work and agents
@@ -24,13 +24,13 @@ Impulse is a terminal IDE for macOS and Linux: a terminal with command blocks, a
 
 - [Git](git.md): the Changes panel, committing, branches, stashes, fetch, pull and push, merge conflicts and tags.
 - [Review](review.md): read and stage changes, comment on them, and send the comments to an agent.
-- [History](history.md): the commit graph, filters, comparing, and actions on commits, branches and tags.
+- [History](history.md): the History panel, the commit graph, filters, comparing, and actions on commits, branches and tags.
 
 ## Configuration and reference
 
 - [Project configuration](project-config.md): `.impulse/project.toml` and `.worktreeinclude`.
 - [Command-line tool](cli.md): the `impulse` command, and Impulse as your `$EDITOR`.
-- [Settings and themes](settings-and-themes.md): every setting, `settings.json`, themes and custom shortcuts.
+- [Settings and themes](settings-and-themes.md): every setting, `settings.json`, the Appearance studio, themes and custom shortcuts.
 - [Keyboard shortcuts](keyboard-shortcuts.md): every shortcut, in the menus and inside panels.
 - [Accessibility](accessibility.md): screen readers, Reduce Motion, Increase Contrast and keyboard-only use.
 

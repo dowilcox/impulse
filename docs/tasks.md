@@ -41,10 +41,10 @@ When you're done, **Finish Task…** lands the work and cleans up: it syncs the 
 | Menu bar                       | **File ▸ New Task…** (on Linux, in the titlebar's menu)                                                       |
 | Keyboard                       | ⌥⌘N                                                                                                           |
 | Command palette                | ⇧⌘P, then type `new task` and choose **New Task…**                                                            |
-| A workspace row's **+** button | Hover the row in the sidebar, click **+**, then choose **New Task from trailhead…**                           |
-| A workspace row's context menu | Control-click (or right-click) the row and choose **New Task…**                                               |
+| The sidebar                    | The **New Task** button at the top of the [Workspaces panel](workspaces-and-tabs.md#the-workspaces-panel) (⌃⌘W) |
+| A workspace's context menu     | Control-click (or right-click) the workspace in the sidebar and choose **New Task…**                          |
 
-The menu, shortcut and palette start a task from the repository of the active workspace (in the Scratch workspace, the repository of the active tab's directory). The **+** button and the context menu start it from that row's repository, so you can start a task for `trailhead` while you're looking at another workspace. The **+** and context-menu items only appear on rows that are in a git repository.
+The menu, shortcut, palette and **New Task** button start a task from the repository of the active workspace (in the Scratch workspace, the repository of the active tab's directory). The context menu starts it from that workspace's repository, so you can start a task for `trailhead` while you're looking at another workspace. Its item only appears on workspaces that are in a git repository.
 
 Tasks always come from the repository's main checkout. Started from a task's row, or with a task workspace active, the new task's folder still goes beside the repository (`~/Code/trailhead.worktrees/…`), and **From** defaults to what the main checkout's branch tracks, not the task's branch.
 
@@ -158,7 +158,7 @@ For folders, such as `vendor` or build output, list them under `[worktrees] clon
 
 Feature work that started in the main checkout can move into a task of its own, so the main checkout is free to pull, merge and run the dev server again. Choose **Move Changes to New Task…**:
 
-- from the main checkout's row in the sidebar (its context menu),
+- from the main checkout's context menu in the sidebar,
 - from the Changes panel: **Move All Changes to New Task…** in its ⋯ menu, or **Move to New Task…** on one file's context menu, to move just that file,
 - from the list of files two workspaces share, when one of them is the main checkout (**Move to New Task…**; see [When workspaces change the same files](#when-workspaces-change-the-same-files)),
 - or by ticking the box in the [New Task sheet](#move-uncommitted-files).
@@ -180,36 +180,35 @@ An agent that's working in the main checkout can't follow its files: the move wa
 
 ## Tasks in the sidebar
 
-![The Workspaces section of the sidebar: a "trailhead" group header over three rows: trailhead on feature/forecast-cache; the active fix-elevation task, whose agent has finished (a bot with 1, a +9 diff stat and an attention badge); and add-trail-photos, with an agent working (a spinner) and +7](images/tasks-sidebar-group.png)
+![The Workspaces panel with the trailhead repository's card: the main checkout at the top, and the fix-elevation and add-trail-photos tasks under it with their agents and changes](images/tasks-sidebar-group.png)
 
-A task appears in the Workspaces section at the top of the sidebar like any other workspace, named after its folder (`fix-elevation`). When two or more open workspaces belong to the same repository (the main checkout and its tasks, or several tasks), Impulse groups them under a header with the repository's name (`trailhead`) and indents their rows. With only one workspace open from a repository, there is no header. Click the header to collapse its workspaces under it, and again to bring them back; a collapsed header shows how many workspaces it holds, or the attention badge when any of their terminals needs you, and carries the selection mark while the workspace you're in is one of them. Switching to a workspace in a collapsed repository (from the palette, a shortcut or a notification) expands it again. Which repositories are collapsed is kept with the session.
+A task appears in the sidebar's [Workspaces panel](workspaces-and-tabs.md#the-workspaces-panel) with its repository, named after its folder (`fix-elevation`). While you're in the repository, in the main checkout or any of its tasks, the main checkout heads the card at the top and the tasks are listed inside it. While you're somewhere else, they're indented under the repository in **Switch Workspace**.
 
-![The trailhead group collapsed: its header, with a right-pointing chevron, the repository's name in bold because the workspace you're in is one of its own, and an attention badge with 1, over the Scratch workspace's row](images/tasks-sidebar-collapsed.png)
+To fold a repository's tasks away, choose **Collapse** from its context menu; click the chevron, or choose **Expand**, to bring them back. Switching to a workspace in a collapsed repository (from the palette, a shortcut or a notification) expands it again. Which repositories are collapsed is kept with the session.
 
-Each row shows, from left to right:
+![The trailhead repository collapsed to its header, with its tasks hidden](images/tasks-sidebar-collapsed.png)
 
-- The workspace name, and the branch when it differs from the name. A task named after its branch (`fix-elevation` on branch `fix-elevation`) shows the name once.
-- **Ready to finish** (or **Finish paused**) when an agent-started Finish tab is waiting for you to land, clean up, or resolve an issue. Click the chip to open its Finish tab.
+In the card, a workspace shows what applies to it:
+
+- **Ready to finish** (or **Finish paused**) when an agent-started Finish tab is waiting for you to land, clean up, or resolve an issue. Click the label to open its Finish tab.
 - "merged" when the task's branch is merged into its base, so the task can go (see [Archive merged tasks](#archive-merged-tasks)).
 - A warning sign with a count when the workspace changes files that another workspace of the repository also changes (see [When workspaces change the same files](#when-workspaces-change-the-same-files)).
-- Listening ports from the task's terminals (`:3000`), for example its dev server.
-- ↓ and a count when the workspace's branch is behind its upstream (after a fetch). Click it to pull.
-- A spinner while an agent in the workspace is working, and a bot icon with a count when agents are waiting for you.
+- Whether its agent is working, waiting for you or finished.
 - The workspace's uncommitted changes as added and removed lines.
-- A badge with the number of tabs that need attention, or the tab count.
+- **Finish**, on a task, which opens its [Finish tab](#finish-a-task).
 
-Hover a row for its full path, branch, changed-file count and tab count, and for a task Impulse made, its slot, base and ports ("Task slot 1 · from origin/main · APP_PORT 8100"). Click the chevron (or choose **Show Tabs** from the context menu) to list the workspace's tabs under it.
+Hover over a workspace for its full path, branch, changed-file count and tab count, and for a task Impulse made, its slot, base and ports ("Task slot 1 · from origin/main · APP_PORT 8100").
 
 ### When workspaces change the same files
 
 Tasks keep work apart on disk, but two of them (or a task and the main checkout) can still be changing the same files, and that only shows up as conflicts when the work is merged. Impulse keeps track of what each of a repository's workspaces changes: the main checkout's uncommitted files and unpushed commits, and each task's uncommitted files and commits since it left its base. Every task Impulse made counts, whether or not it's open in the sidebar.
 
-- **The row.** When a workspace shares files with another, its row shows a warning sign and how many files (⚠ 17). Hover it to see which workspaces it shares them with.
+- **The warning sign.** When a workspace shares files with another, it shows a warning sign in the sidebar and how many files (⚠ 17). Hover it to see which workspaces it shares them with.
 - **The list.** Click the warning sign for each workspace it overlaps with and the files they share; click a file to open it. **Check for Conflicts** works out, without touching either folder, which of those files would conflict if the two were merged, uncommitted work included (it needs git 2.38 or later), and marks them. When one of the two is the main checkout, **Move to New Task…** moves its uncommitted work into a task of its own (see [Move work into a new task](#move-work-into-a-new-task)).
 - **A notification, once.** When two workspaces that didn't overlap start to, Impulse says so once: "fix-elevation and trailhead now change the same 3 files" (a toast, or a desktop notification when Impulse is in the background). More files between the same two don't notify again. Turn it off with **Notify when tasks change the same files** (`task_overlap_notify`) in Settings ▸ Terminal ▸ Agents.
 - **What counts.** Every file, lock files included: a lock file changed on both sides is one of the worst conflicts to sort out. The task's own env file never counts. To leave out files that are only noise in a project, list them in **Ignore when tasks overlap** in [Project Setup](project-config.md#project-setup) (`overlap_ignore`).
 
-The row's context menu has **New Task…**, **Move Changes to New Task…** (on the main checkout, when it has uncommitted files), **Project Setup…**, **Open Folder as Workspace…**, **Rename…**, **Reveal in Finder** (**Show in File Manager** on Linux), **Copy Path**, **Show Tabs** / **Hide Tabs**, **Move Up** / **Move Down**, **Finish Task…** (on task rows, first in the menu), **Archive Task…** (on task rows only; first in the menu once the task is merged), **Archive Merged Tasks…** (when any of the repository's tasks is merged) and **Close Workspace**. The repository's group header has **Archive Merged Tasks…** too.
+Everything you can do with a workspace is in its [context menu](workspaces-and-tabs.md#the-workspace-context-menu). For tasks that's **Finish Task…** (first in the menu), **Archive Task…** (first once the task is merged) and **Archive Merged Tasks…** (when any of the repository's tasks is merged).
 
 Impulse treats any workspace that is a linked git worktree as a task, including worktrees you created yourself with `git worktree add`. They get **Archive Task…** too.
 
@@ -217,8 +216,8 @@ Impulse treats any workspace that is a linked git worktree as a task, including 
 
 A task workspace behaves like any folder workspace. Everything you do in it applies to the task's folder and branch, never to your main checkout.
 
-- **Terminals.** New terminal tabs (⌘T) and splits start in the task folder. Switch between the task and your other workspaces by clicking rows in the sidebar or with **Switch Workspace…** (⌃⌘O).
-- **Agents.** If you started an agent, it's running in the first terminal. Its status shows on the tab, on the workspace row and in the titlebar's Agents button, and ⇧⌘U jumps to whichever agent needs you next. See [Agents](agents.md).
+- **Terminals.** New terminal tabs (⌘T) and splits start in the task folder. Switch between the task and your other workspaces by clicking them in the sidebar or with **Switch Workspace…** (⌃⌘O).
+- **Agents.** If you started an agent, it's running in the first terminal. Its status shows on the tab, in the sidebar, in the titlebar's Agents pill and in the status bar, and ⇧⌘U jumps to whichever agent needs you next. See [Agents](agents.md).
 - **Project actions.** **Run Project Action…** (⌃⌘R) runs the actions from the main checkout's `.impulse/project.toml`, in the task folder. See [Project configuration](project-config.md#project-actions).
 - **Review the task's changes.** **Git ▸ Review Changes** (⇧⌘G) opens Review on the task's uncommitted changes. To see everything the task changed since it branched (commits and uncommitted work together), open the scope menu at the top left of Review and choose **Compare with origin/main** (Impulse offers the remote's default branch, or a local `main`/`master` when there's no remote default). After an agent's turn, ⇧⌘I reviews just that turn. See [Review](review.md).
 - **Commit.** **Git ▸ Show Changes** (⌃⇧G) opens the Changes panel for the task's repository, where you stage and commit. See [Git](git.md).
@@ -231,7 +230,7 @@ Because all tasks share one repository, a commit in a task is immediately visibl
 
 1. With the `trailhead` workspace active, press ⌥⌘N. Type "Fix elevation", set **From** to `origin/main`, choose **Claude Code** under **Start**, and click **Create Task**.
 2. In the new `fix-elevation` workspace, type the prompt for Claude Code in its terminal.
-3. Click the `trailhead` row in the sidebar and press ⌥⌘N again. Type "Add trail difficulty filter", choose **Codex**, and click **Create Task**.
+3. Click `trailhead` in the sidebar and press ⌥⌘N again. Type "Add trail difficulty filter", choose **Codex**, and click **Create Task**.
 4. Give Codex its prompt. Both agents now work in separate folders on separate branches.
 5. Go back to `trailhead` and keep working on your own branch. When an agent finishes or needs input, its row and tab show it; press ⇧⌘U to jump to it.
 6. When an agent finishes a turn, press ⇧⌘I in its terminal to review exactly what it changed.
@@ -283,7 +282,7 @@ An agent can also send a task's agent a message, follow-up work after reviewing 
 
 ### Finishing and archiving from an agent
 
-`impulse tasks finish <task>` (`finish_task`) opens the task's Finish tab and runs commit, sync and check **in the background** without switching your active workspace, tabs or keyboard focus (even when running the project's check script). If project settings or ignored files need your confirmation during a background run, Finish pauses quietly instead of popping a modal dialog. Once ready, it stops at **Land** (or before **Update** / **Clean Up** if already merged), tells the agent each step's outcome, and surfaces under **Needs You** in the Agents menu, on the task's sidebar row (**Ready to finish**), in the Dock badge, and in a top-right toast with **Review & Land** and 1-click **Land** / **Clean Up** (when landing is already configured; 1-click landing also runs in the background). The first Finish in a repository waits for you to open Finish and choose how work lands there.
+`impulse tasks finish <task>` (`finish_task`) opens the task's Finish tab and runs commit, sync and check **in the background** without switching your active workspace, tabs or keyboard focus (even when running the project's check script). If project settings or ignored files need your confirmation during a background run, Finish pauses quietly instead of popping a modal dialog. Once ready, it stops at **Land** (or before **Update** / **Clean Up** if already merged), tells the agent each step's outcome, and surfaces under **Needs You** in the Agents menu, on the task in the sidebar (**Ready to finish**), in the Dock badge, and in a top-right toast with **Review & Land** and 1-click **Land** / **Clean Up** (when landing is already configured; 1-click landing also runs in the background). The first Finish in a repository waits for you to open Finish and choose how work lands there.
 
 `impulse tasks archive <task>` (`archive_task`) queues an archive request in the Agents menu by default (or opens the confirmation immediately when `agent_request_prompts = "modal"`). Reviewing it runs [Archive Task…](#archive-the-task), with its warnings and Undo, and tells the agent whether it was archived.
 
@@ -363,7 +362,7 @@ For a remote base (`origin/main`), Impulse compares with what it last fetched, s
 
 Hosts often delete a branch when its merge request is merged. Once a fetch notices (git calls the upstream "gone"), the task's row says so when you hover it: "Its branch was deleted on the remote; it may have been merged there." That alone doesn't mark the task merged, since a branch can be deleted without being merged.
 
-To clean up, choose **Archive Merged Tasks…** from a task row's or the repository header's context menu. The sheet lists every merged task of the repository, open in the sidebar or not, each with a checkbox and a warning when it has uncommitted files ("2 uncommitted") or ignored files ("3 ignored"; hover it for their names). Ignored files go with the folders for good, and the sheet names some of them. A task whose folder holds a git repository of its own can't be ticked.
+To clean up, choose **Archive Merged Tasks…** from the context menu of any of the repository's workspaces. The sheet lists every merged task of the repository, open in the sidebar or not, each with a checkbox and a warning when it has uncommitted files ("2 uncommitted") or ignored files ("3 ignored"; hover it for their names). Ignored files go with the folders for good, and the sheet names some of them. A task whose folder holds a git repository of its own can't be ticked.
 
 - **Delete their branches too** deletes each archived task's local branch.
 - **…and on origin** (shown when the branches were pushed) deletes them on the remote as well.
