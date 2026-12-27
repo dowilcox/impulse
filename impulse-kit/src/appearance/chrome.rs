@@ -427,7 +427,7 @@ pub mod metrics {
     pub const TITLEBAR_HEIGHT: f32 = 40.0;
     /// Leading inset reserved for macOS's traffic lights (not full screen).
     pub const TRAFFIC_LIGHT_INSET: f32 = 78.0;
-    pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+    pub const STATUS_BAR_HEIGHT: f32 = 32.0;
     pub const PANE_HEADER_HEIGHT: f32 = 28.0;
     pub const ROW_HEIGHT: f32 = 24.0;
     pub const TAB_HEIGHT: f32 = 28.0;
@@ -486,6 +486,7 @@ mod tests {
         assert_eq!(metrics::ACTIVITY_RAIL_WIDTH, 40.0);
         assert_eq!(metrics::DRAWER_HEADER_HEIGHT, 36.0);
         assert_eq!(metrics::LEFT_DOCK_DEFAULT_WIDTH, 272.0);
+        assert_eq!(metrics::STATUS_BAR_HEIGHT, 32.0);
     }
 
     #[test]

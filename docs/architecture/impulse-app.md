@@ -20,14 +20,14 @@
 
 ### Workbench Chrome & Caching
 - Each window is one `Workbench` entity opened through `crate::open_window` (allowing headless snapshots to keep windows off-screen).
-- Chrome regions (`workbench/chrome/parts.rs`: titlebar, Activity Rail, drawers, status bar) are `ChromePart` views drawn `.cached()`. Only the status bar follows the cursor. `Workbench::follow` and `Workbench::sync_chrome` push pane state into cached chrome; `Workbench::follow_terminal` scopes terminal chrome refreshes to Titlebar/Workspaces.
+- Chrome regions (`workbench/chrome/parts.rs`: titlebar, Activity Rail, drawers, `32px` unified bottom bar) are `ChromePart` views drawn `.cached()`. Only the bottom bar follows the cursor. `Workbench::follow` and `Workbench::sync_chrome` push pane state into cached chrome; `Workbench::follow_terminal` selectively invalidates Titlebar, Workspaces, StatusBar, and Scratch Panel based on `TerminalFollowKey`.
 - Working spinners (`agents/views::working_ring`) record bounds via `parts::ring_place` and paint in `RingLayer` using `PaintQuad` + rotated SVG atlas sprites (`paint_ring_in` / `spinner`), avoiding per-frame path passes and chrome redraws.
 - Panes are cached via `parts::kept` (except images and terminals, which cache `TerminalGrid`). Screen reader activation (`screen_reader_active`) de-caches `kept()` when assistive tech is attached.
 - Closing tabs/panes/workspaces routes through `workbench/close_flow.rs` and stores a `SessionTab`/`SessionWorkspace` for `Workbench::reopen` and the Undo toast.
 
 ### Terminal Rendering & Input
 - `TerminalView` (`terminal/view/mod.rs`) receives event-driven wakeups from `impulse_terminal::TerminalBackend`, draining via `DrainPace` (4 ms visible, 40 ms hidden; cut short on `is_urgent`).
-- `TerminalGrid` is a separate cached view inside `TerminalView`; control-only changes (input bar, toolbelt, spinner, elapsed time) call `TerminalView::notify_controls` so the grid is not redrawn.
+- `TerminalGrid` is a separate cached view inside `TerminalView`; control-only changes (input bar, composer, spinner) call `TerminalView::notify_controls` so the grid is not redrawn.
 - `Frame::paint` (`terminal/view/grid_paint.rs`) renders in explicit GPUI `paint_layer` passes (backgrounds, images under text, matches/selection, text via `ShapedRow`, underlines, images over text, cursor, chips, sticky header, hints). Box-drawing/block glyphs render as `PaintQuad` shapes (`terminal/glyphs.rs`), and `RowLayout` collapses blank shell padding between blocks.
 - Smooth trackpad scrolling uses `part_row` + `set_extra_row`; `Tuck` scrolls the viewport above the live prompt when the input bar stands in for it.
 - Cursor blinking (`terminal/command_editor::Blink`) runs only for the focused caret of the active window while drawn (`Blink::drawn`).

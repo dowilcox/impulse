@@ -38,18 +38,9 @@ pub enum AgentSignal {
     /// Text for an agent in another terminal (a command block sent with
     /// Send to Agent): the window picks the agent.
     SendToAgent(String),
-    /// The toolbelt's Review Turn (`None`: the last turn) and Restore Files
-    /// to Before a turn, by its index among the terminal's turns.
-    ReviewTurn(Option<usize>),
-    RestoreTurn(usize),
-    /// The toolbelt's Compose: the window opens the composer.
-    Compose,
     /// A composed message is in the prompt of this agent without Return, as
     /// the agent waits for an answer (`TerminalView::paste_into_program`).
     ReturnHeld(String),
-    /// The toolbelt's Open Worktree for a subagent: the window shows the
-    /// folder as a workspace.
-    OpenFolder(String),
 }
 
 impl gpui_kit::EventEmitter<AgentSignal> for TerminalView {}
@@ -127,8 +118,6 @@ pub(crate) struct AgentTracker {
     pub composer: Option<gpui_kit::Entity<crate::agents::composer::AgentComposer>>,
     /// Give the composer the keyboard at the next frame.
     pub composer_focus_pending: bool,
-    /// Redraws the toolbelt's elapsed time while it shows.
-    pub toolbelt_tick: Option<Task<()>>,
     /// Notes for Antigravity that its tool events left (a PostToolUse can't
     /// add one), given at its next call to the model (PreInvocation): by
     /// conversation, `None` the pane's agent's own, else a subagent's.
@@ -196,7 +185,6 @@ impl Default for AgentTracker {
             draft: DraftGuard::default(),
             composer: None,
             composer_focus_pending: false,
-            toolbelt_tick: None,
             pending_hook_notes: Vec::new(),
             agy_subagents: HashSet::new(),
             last_turn_message: None,

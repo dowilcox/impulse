@@ -1111,7 +1111,6 @@ impl TerminalView {
             bar_width,
         );
         let chip_row = self.chip_row(cx);
-        let inline_history = chip_row.is_none();
         div()
             .flex()
             .flex_col()
@@ -1185,8 +1184,7 @@ impl TerminalView {
                                 .text_color(hsla(p.text_tertiary))
                                 .child(hint),
                         )
-                    })
-                    .when(inline_history, |d| d.child(self.history_button(cx))),
+                    }),
             )
             .into_any_element()
     }

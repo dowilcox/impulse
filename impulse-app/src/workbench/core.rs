@@ -175,8 +175,11 @@ pub struct Workbench {
     pub(crate) workspaces_scroll: gpui_kit::ScrollHandle,
     /// Whether the Idle Workspaces chip cloud in the Activity Scope drawer is collapsed.
     pub(crate) activity_idle_collapsed: bool,
-    /// Periodic refresh for live elapsed seconds on Working rows in the Workspaces drawer.
+    /// Periodic refresh for live elapsed labels in Workspaces, Titlebar, and StatusBar.
     pub(crate) workspaces_elapsed_tick: Option<gpui_kit::Task<()>>,
+    /// Next scheduled wakeup for `workspaces_elapsed_tick`, so a faster-ticking
+    /// surface (e.g. a newly focused <60s agent) reschedules an existing timer.
+    pub(crate) elapsed_tick_deadline: Option<std::time::Instant>,
     /// Filter input for the Files drawer.
     pub(crate) files_filter: Entity<gpui_kit::component::input::InputState>,
     /// Workspace name last applied to `files_filter`'s placeholder.
@@ -424,6 +427,7 @@ impl Workbench {
             workspaces_scroll: gpui_kit::ScrollHandle::new(),
             activity_idle_collapsed: false,
             workspaces_elapsed_tick: None,
+            elapsed_tick_deadline: None,
             files_filter,
             files_filter_workspace: String::new(),
             split_bounds: Default::default(),

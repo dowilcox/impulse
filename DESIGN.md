@@ -95,7 +95,7 @@ layout:
   tabHeight: "28px"
   rowHeight: "24px"
   workspaceRowHeight: "26px"
-  statusBarHeight: "24px"
+  statusBarHeight: "32px"
   iconSmall: "12px"
   icon: "14px"
   iconLarge: "16px"
@@ -233,7 +233,7 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
 ```text
 +-----------------------------------------------------------------------------+
 | Titlebar (40px, chrome)                                                     |
-| [macOS 78px] [Sidebar] [Workspace · Branch ↑2 · :3000] | [Tabs...] [+] | [Agent] [Search ⇧⌘P] [Diff 5 +41 -9] |
+| [macOS 78px] [Sidebar] [Workspace / Branch ↑2] [Tabs...] [+] [Agents] [Search ⇧⌘P] [Diff 5 +41 -9] |
 +----+------------------+-----------------------------------------------------+
 |40px| Drawer (272px,   | Main Workspace (flex-1, content)                    |
 |Rail| panel)           | +-------------------------------------------------+ |
@@ -246,8 +246,9 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
 |    | - Search (All ws)| | History (graph + commit diff)                   | |
 | ⚙  | - Context Footer | | Agent Activity (filter pills + App Runner)      | |
 +----+------------------+-----------------------------------------------------+
-| Status Bar (24px, chrome)                                                   |
-| [Branch] [Diff] [Port] [Cwd]             [Ln/Col / staged·unstaged / apps] |
+| Unified Bottom Bar (32px, chrome)                                           |
+| [Agent/Shell status | Cwd | Shell]        [Compose / Review Turn / Turns]   |
+|                                        or [Split / History / Start Agent]   |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -259,7 +260,7 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
   - Tab pill: `28px` height, `6px` corner radius, `2px` bottom `accent` border on active tab.
   - Dedicated drawer header: `36px` height (`UPPERCASE` tracked label + workspace pill badge + contextual actions).
   - Pane / breadcrumb header: `28px` height (`p.panel` subtle tint + `1px` bottom hairline + clickable `• App :PORT ↗` launcher pill + split icon).
-  - Status bar: `24px` height, `1px` top hairline.
+  - Unified bottom bar (status bar): `32px` height, `1px` top hairline.
 - **Left dock:** Far-left `40px` **Activity Rail** (`chrome` surface) + resizable `272px` default **Dedicated Drawer** (`panel` surface).
   - Rail modes: **Workspaces & Agent Tasks** (`layers`), **Files** (`folder-tree`), **Git Changes** (`git-branch` + count badge), **Git History** (`history`), **Search** (`search`), **Agent Activity** (`bot` + `attention` waiting badge), and bottom **Settings** (`settings`).
   - Files & Search drawers anchor a compact **Agent & App Context Footer** (`• :3000 by agent · N tasks` + clickable `N waiting` pill) at the bottom.
@@ -312,13 +313,12 @@ Restrained, crisp corner geometry throughout:
 
 ### 1. Titlebar (`40px`)
 - Sits on `chrome` with a `1px` bottom `hairline`.
-- **Left cluster (aligned with sidebar width when open):** Sidebar toggle icon, current workspace icon + name (`trailhead`), git branch icon + name (`feature/forecast-cache`), ahead/behind count (`↑2`).
-- **Center cluster (Tab strip):** Horizontal tabs (`28px` height, `6px` radius). Active tab uses `raised` background + `text`; inactive tabs are transparent with `textSecondary` and hover tint. Each tab shows a `14px` type icon (terminal `>_`, file icon, Review git-diff icon, Agent icon), concise title, optional status indicator dot/spinner, and hover close `×`. Followed by `+` (new terminal/tab) and `⌄` (tab menu/overflow).
-- **Right cluster:**
-  - Agent attention pill when relevant (e.g. orange bell/robot icon + `1 waiting` or `1 needs you` in `attention` color).
-  - Agent Activity / Inbox icon button.
-  - Command Palette trigger pill (`Search or run a command` + right-aligned `⇧⌘P` keycap, subtle `raised`/`panel` fill with `1px hairline` border).
-  - Git diff summary button (file diff icon + changed file count + `+41` in `success` + `-9` in `danger`).
+- **Left cluster (hugs content):** Sidebar toggle (`28×28`, `6px` radius) and a **Unified Workspace / Branch Breadcrumb Pill** (`28px` height, `6px` radius, `panel` background, `1px` `hairline` border, `260px` max-width) containing the workspace icon in `accent`, medium `13px` workspace name (clicks to switch workspace), `/` separator in `textTertiary`, and monospace `12px` branch name + optional sync count (clicks to switch branch), plus an optional listening port pill.
+- **Center cluster (Tab strip):** Centered between the left and right clusters when space permits. Horizontal tabs (`28px` height, `6px` radius, `260px` max label width). Active tab uses `raised` background, `13px` medium `text`, and a `2px` bottom `accent` bar; active regular terminal tabs tint their `terminal` icon in `accent`, and working agent tabs show their working ring and append compact elapsed time (`Antigravity (4m)`). Followed by `28×28` `+` (new tab) and `⌄` (tab overflow dropdown, shown when >1 tab).
+- **Right cluster (harmonized `28px` framed pills on `panel` + `1px` `hairline`):**
+  - **Agents status pill:** Combined live status segments separated by `·` (e.g., `[dot] N waiting · [ring] N working · N finished` in tabular numerals), hidden when no agents are waiting, working, or finished (unless its popover is open).
+  - **Command Palette trigger pill:** `Search or run a command` + right-aligned `⇧⌘P` keycap (`raised` + `1px hairline`, `4px` radius); collapses to icon-only in narrow windows.
+  - **Git diff summary pill:** `file-diff` icon + changed file count + `+41` in `success` + `-9` in `danger` in `12px` monospace tabular figures.
 
 ### 2. Left Sidebar Dock (`40px` Activity Rail + `272px` Drawer)
 - Sits on `panel` with `1px` right `hairline`.
@@ -352,9 +352,9 @@ Restrained, crisp corner geometry throughout:
   - Failed blocks receive a subtle `danger`-tinted background wash and a `2px` left `danger` accent bar so failures scan immediately without shouting.
   - Command line starts with `› ` prompt glyph in `textTertiary`, followed by the command and ANSI-colored monospace output (`14px` JetBrains Mono).
 - **Terminal Input Bar (docked bottom):**
-  - Separated from scrollback by a `1px hairline` on `panel`/`chrome`.
-  - Compact top chip row showing contextual chips (e.g., last command duration pill `✓ 259ms`, divergent cwd/branch only when changed) and a right-aligned history icon button.
-  - Input field (`6px` radius, `1px hairlineStrong` border, `accent` border when focused) with leading `›` badge and monospace prompt text (`Run a command...`).
+  - Separated from scrollback by a `1px hairline` on `panel`.
+  - Optional top chip row showing divergent context chips (e.g., last command duration pill `✓ 259ms`, divergent cwd/branch only when changed) when needed; collapses cleanly when redundant.
+  - Input field (`6px` radius, `chrome` surface, `1px hairlineStrong` border, `accent` border when focused) with leading `›` in `accent`, monospace prompt text (`Run a command…`), and right-aligned `↵ run` hint.
 
 ### 4. Code Editor & Breadcrumbs
 - Sits on `content`.
@@ -395,17 +395,22 @@ Restrained, crisp corner geometry throughout:
 - **Left navigation (`200px`, `panel` surface):** `Search settings` input (`accent` focus ring) at top, vertical list of categories with `14px` Lucide icons and right-aligned modified-count badges (`3`, `1`), plus bottom `Only changed settings` checkbox and `Open settings.json` link in `accent`.
 - **Right settings list (`content` surface):** Centered max-width column (`~720px`), `18px` category heading, `11px` uppercase tracked section headers, horizontal `1px hairline` dividers between setting rows. Each row shows setting title (`13px` medium), monospace key (`font_family` in `textTertiary`), optional description, and right-aligned native control (pill toggle switch in `accent`, dropdown select on `raised`, numeric input + up/down stepper). Modified settings display a `2px` vertical `accent` bar on the left and a subtle reset-arrow button on the right.
 
-### 9. Status Bar (`24px`)
-- Full-width footer on `chrome` with `1px` top `hairline`, `12px` text (`textSecondary`).
-- **Left:** Git branch, dirty files + diff delta, active listening port (`:3000`), working directory path (`~/Code/trailhead`).
-- **Right:** Contextual editor/terminal pills (clickable `Ln 1, Col 1`, `Spaces: 4`, `UTF-8`, `typescript`, or active shell `>_ zsh`).
+### 9. Unified Bottom Bar (`32px`)
+- Full-width footer on `chrome` with `1px` top `hairline`, `12px` text (`textSecondary`), tabular numerals, and `|` dividers (`hairlineStrong`). Replaces the former stacked per-pane agent toolbelt and deduplicates git branch/diff (which live in the titlebar).
+- **Agent Terminal state:**
+  - Left: Agent indicator (`working_ring`, `attention` dot, `success` dot, or muted dot) + agent display name + live status (`Working · 4m`, `Needs your input`, `Finished 2m ago`, `Waiting on N subagents · 40s`, `Idle`) + optional truncated status message `|` clickable cwd (copies full path) `|` monospace shell (`›_ fish`).
+  - Right (`24px` framed buttons): optional `Message waiting · Insert`, optional `Subagents` dropdown, `Compose` (`raised` + `accent` icon + shortcut hint), `Review Turn` (`panel`), and `Turns` dropdown (`panel`).
+- **Regular Terminal state:**
+  - Left: Shell live status dot (`success` when ready, `working_ring` when running) + shell name + `· ready` / `· running` `|` clickable cwd with subtle copy icon.
+  - Right (`24px` framed buttons): `Split` (`panel`), `History` (`panel`), and `Start Agent` dropdown (`raised` + `accent` `bot` icon).
+- **Editor / Review / History / Agent Activity states:** Preserves global alerts (`Restricted`, `Problems`, listening ports, `Update`, transient notices) plus contextual cursor (`Ln 1, Col 1`), Vim mode, indentation, EOL, `UTF-8`, LSP progress, language, preview, staged/unstaged counts, and Agent Activity summary.
 
 ---
 
 ## Do's and Don'ts
 
 ### Do
-- **Do** keep the `40px` titlebar, `40px` Activity Rail + `272px` default drawer, and `24px` status bar proportions consistent across every full-window screen so new features feel native to Impulse.
+- **Do** keep the `40px` titlebar, `40px` Activity Rail + `272px` default drawer, and `32px` unified bottom bar proportions consistent across every full-window screen so new features feel native to Impulse.
 - **Do** use `1px solid hairline` dividers and subtle surface steps (`chrome` → `panel` → `content`) to organize dense information cleanly.
 - **Do** preserve WCAG AA contrast (`>= 4.5:1`) for all primary text, semantic badges, and buttons in both dark (`Nord` / `Harbor Dark`) and light (`Harbor`) themes.
 - **Do** use `Inter` (`12–13px`) for UI chrome and `JetBrains Mono` (`12–14px`) for code, commands, paths, branches, ports, diffs, and setting keys.

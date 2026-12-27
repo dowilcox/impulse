@@ -199,16 +199,6 @@ impl Workbench {
             AgentSignal::SendToAgent(text) => {
                 self.send_to_best_agent(text, Some(terminal.entity_id()), window, cx)
             }
-            AgentSignal::ReviewTurn(index) => {
-                self.review_agent_turn_at(terminal.clone(), *index, window, cx)
-            }
-            AgentSignal::RestoreTurn(index) => {
-                self.restore_agent_turn(terminal.clone(), *index, window, cx)
-            }
-            AgentSignal::Compose => {
-                self.reveal_surface(&Surface::Terminal(terminal.clone()), cx);
-                self.toggle_agent_composer(window, cx)
-            }
             AgentSignal::ReturnHeld(agent) => {
                 let agent = if agent.is_empty() { "The agent" } else { agent };
                 crate::ui::toasts::show(
@@ -219,9 +209,6 @@ impl Workbench {
                          have accepted the highlighted choice. Press it in the terminal to send."
                     )),
                 );
-            }
-            AgentSignal::OpenFolder(folder) => {
-                self.open_workspace(std::path::Path::new(folder), window, cx)
             }
             AgentSignal::Notify { title, body, sound } => {
                 // In front, the tab's dot is enough.
@@ -285,6 +272,24 @@ impl Workbench {
                 ))
             })
             .max_by_key(|(_, state)| urgency(*state))
+    }
+
+    /// Elapsed seconds for the tab's working agent, when the tab's most
+    /// pressing agent is actively working (for compact tab labels like
+    /// `Antigravity (4m)`).
+    pub(crate) fn tab_working_elapsed(tab: &Tab, cx: &App) -> Option<u64> {
+        let (state, since) = tab
+            .panes
+            .values()
+            .filter_map(Surface::terminal)
+            .filter_map(|t| {
+                let tracker = &t.read(cx).agent;
+                tracker.agent.as_ref()?;
+                let state = tracker.state()?;
+                Some((state, tracker.machine.since()))
+            })
+            .max_by_key(|(state, _)| urgency(*state))?;
+        (state == AgentState::Working).then(|| since.elapsed().as_secs())
     }
 
     /// A terminal in the tab wants the user.

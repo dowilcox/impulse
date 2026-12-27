@@ -12,7 +12,7 @@ Every feature or structural change checks this file (and `docs/architecture/`) i
 
 ## Design & UI Rules
 
-- **[DESIGN.md](DESIGN.md)** — visual language, colors, typography, layout proportions (`40px` titlebar, `40px` Activity Rail + `272px` default drawer, `28px` pane headers, `24px` status bar), component specs, and do's/don'ts.
+- **[DESIGN.md](DESIGN.md)** — visual language, colors, typography, layout proportions (`40px` titlebar, `40px` Activity Rail + `272px` default drawer, `28px` pane headers, `32px` unified bottom bar), component specs, and do's/don'ts.
 - **[.agents/rules/ui-polish.md](.agents/rules/ui-polish.md)** — UI polish and visual verification rules.
 
 ## Workspace Architecture
@@ -146,7 +146,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Core Invariants & Key Patterns
 
-1. **GPUI caching (`workbench/chrome/parts.rs`, `terminal/view/`):** Chrome parts and most panes are rendered `.cached()` (`ChromePart`, `parts::kept`). Every piece of state a cached view displays must reach it via `Workbench::follow`, an observer, or `cx.notify()`. Working rings paint on `RingLayer` via `parts::ring_place` so spinning never redraws chrome. `TerminalGrid` is cached separately from `TerminalView`, so control-only updates (input bar, toolbelt, elapsed time) must call `TerminalView::notify_controls` instead of `cx.notify()`.
+1. **GPUI caching (`workbench/chrome/parts.rs`, `terminal/view/`):** Chrome parts and most panes are rendered `.cached()` (`ChromePart`, `parts::kept`). Every piece of state a cached view displays must reach it via `Workbench::follow`, an observer, or `cx.notify()`. Working rings paint on `RingLayer` via `parts::ring_place` so spinning never redraws chrome. `TerminalGrid` is cached separately from `TerminalView`, so control-only updates (input bar, composer, spinner) must call `TerminalView::notify_controls` instead of `cx.notify()`.
 2. **Dialogs & focus:** Always open dialogs through `ui::overlays::open_dialog` and alerts through `ui::alert::Alert::show`, never GPUI Kit directly, so debug snapshots track overlays and `WindowExt::focus_under_dialogs` keeps keyboard focus inside open dialogs.
 3. **Commands, keys, settings:** Every user command dispatches through `workbench::commands::RunCommand { id }` → `Workbench::run_command`. Every setting is declared once in `impulse_kit::settings`'s `settings!` macro + `settings::catalog()`, feeding the Settings tab and JSON schema validation.
 4. **Git-only rule:** Talk only to git (libgit2 via `git2` for reads, `git` CLI via `impulse_git::cli` for writes) — never hosting CLIs/APIs (`gh`, `glab`, REST). Every destructive write takes a safety snapshot under `refs/impulse/` first. New git APIs use the real `git` CLI as the test oracle.
