@@ -19,13 +19,68 @@ fn pluralizes_apps_running_label() {
 }
 
 #[test]
-fn matches_multi_token_workspace_filter_case_insensitively() {
-    let fields = ["impulse", "feature/forecast-cache", "Claude Code"];
-    assert!(matches_filter_query("", &fields));
-    assert!(matches_filter_query("   ", &fields));
-    assert!(matches_filter_query("IMPULSE", &fields));
-    assert!(matches_filter_query("forecast claude", &fields));
-    assert!(!matches_filter_query("forecast codex", &fields));
+fn switcher_trailing_meta_prioritizes_attention_then_branch_then_tab_count() {
+    // Attention pill takes precedence over both branch name and tab count.
+    assert_eq!(
+        switcher_trailing_meta("main", 3, 2),
+        SwitcherTrailingMeta::Attention(2)
+    );
+    assert_eq!(
+        switcher_trailing_meta("", 1, 1),
+        SwitcherTrailingMeta::Attention(1)
+    );
+
+    // Git branch name displays when there are no waiting items.
+    assert_eq!(
+        switcher_trailing_meta("plan/custom-models", 4, 0),
+        SwitcherTrailingMeta::Branch("plan/custom-models".into())
+    );
+
+    // Non-git folders and Scratch fall back to tab count.
+    assert_eq!(
+        switcher_trailing_meta("", 3, 0),
+        SwitcherTrailingMeta::TabCount(3)
+    );
+    assert_eq!(
+        switcher_trailing_meta("   ", 1, 0),
+        SwitcherTrailingMeta::TabCount(1)
+    );
+}
+
+#[test]
+fn partitions_active_hero_group_and_switcher_groups_with_other_count() {
+    // Groups: [0: pulseboard], [1: impulse, 2: task-a], [3: SolidCraft, 4: task-b], [5: Scratch]
+    let groups = vec![vec![0], vec![1, 2], vec![3, 4], vec![5]];
+
+    // Active primary workspace promotes its entire group (primary + child task) to hero.
+    let partitioned = partition_workspace_groups(groups.clone(), 1);
+    assert_eq!(partitioned.hero, Some((1, vec![1, 2])));
+    assert_eq!(
+        partitioned.others,
+        vec![(0, vec![0]), (2, vec![3, 4]), (3, vec![5])]
+    );
+    assert_eq!(partitioned.other_count, 4);
+
+    // Active child task promotes the same repository group to hero.
+    let partitioned = partition_workspace_groups(groups.clone(), 2);
+    assert_eq!(partitioned.hero, Some((1, vec![1, 2])));
+    assert_eq!(
+        partitioned.others,
+        vec![(0, vec![0]), (2, vec![3, 4]), (3, vec![5])]
+    );
+    assert_eq!(partitioned.other_count, 4);
+
+    // Single group yields 0 other workspaces so the SWITCH WORKSPACE section hides.
+    let partitioned = partition_workspace_groups(vec![vec![0, 1]], 0);
+    assert_eq!(partitioned.hero, Some((0, vec![0, 1])));
+    assert!(partitioned.others.is_empty());
+    assert_eq!(partitioned.other_count, 0);
+
+    // Empty workspace list stays empty.
+    let partitioned = partition_workspace_groups(Vec::new(), 0);
+    assert_eq!(partitioned.hero, None);
+    assert!(partitioned.others.is_empty());
+    assert_eq!(partitioned.other_count, 0);
 }
 
 #[test]

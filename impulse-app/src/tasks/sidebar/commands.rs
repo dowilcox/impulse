@@ -673,6 +673,7 @@ pub(crate) struct DraggedWorkspace {
 #[derive(Clone, Copy)]
 pub(super) enum DragPreviewKind {
     WorkspaceCard { collapsed: bool },
+    SwitcherRow,
     ChildTask,
     ActivityCard,
 }
@@ -692,6 +693,7 @@ pub(super) struct WorkspaceDragPreview {
     pub(super) width: f32,
     pub(super) active: bool,
     pub(super) collapsed: bool,
+    pub(super) is_switcher: bool,
     pub(super) is_child: bool,
     pub(super) is_activity: bool,
     pub(super) icon_name: &'static str,
@@ -724,6 +726,7 @@ impl WorkspaceDragPreview {
             width: 240.,
             active: false,
             collapsed: true,
+            is_switcher: false,
             is_child: false,
             is_activity: false,
             icon_name: "folder",
@@ -773,11 +776,36 @@ impl Workbench {
         };
 
         match kind {
+            DragPreviewKind::SwitcherRow => {
+                let trailing = if !ws.branch.is_empty() {
+                    Some(ws.branch.clone())
+                } else {
+                    Some(ws.tabs.len().to_string())
+                };
+                WorkspaceDragPreview {
+                    palette: Some(p),
+                    width: card_width,
+                    active: false,
+                    collapsed: false,
+                    is_switcher: true,
+                    is_child: false,
+                    is_activity: false,
+                    icon_name,
+                    name: ws.name(),
+                    inline_subtitle: trailing,
+                    second_line: None,
+                    port_label: None,
+                    diff: None,
+                    nested: Vec::new(),
+                    extra_nested: 0,
+                }
+            }
             DragPreviewKind::ChildTask => WorkspaceDragPreview {
                 palette: Some(p),
                 width: (card_width - 14.).max(166.),
                 active: index == self.active,
                 collapsed: false,
+                is_switcher: false,
                 is_child: true,
                 is_activity: false,
                 icon_name,
@@ -831,6 +859,7 @@ impl Workbench {
                     width: card_width,
                     active: index == self.active,
                     collapsed: false,
+                    is_switcher: false,
                     is_child: false,
                     is_activity: true,
                     icon_name,
@@ -914,13 +943,7 @@ impl Workbench {
                 all_nested.truncate(MAX_NESTED_PREVIEW);
                 let inline_subtitle = if ws.kind == Kind::Scratch {
                     Some("follows tab".into())
-                } else if collapsed && !ws.branch.is_empty() {
-                    Some(ws.branch.clone())
-                } else {
-                    None
-                };
-                let second_line = if !collapsed && ws.kind != Kind::Scratch && !ws.branch.is_empty()
-                {
+                } else if !ws.branch.is_empty() {
                     Some(ws.branch.clone())
                 } else {
                     None
@@ -930,12 +953,13 @@ impl Workbench {
                     width: card_width,
                     active: group_active,
                     collapsed,
+                    is_switcher: false,
                     is_child: false,
                     is_activity: false,
                     icon_name,
                     name: ws.name(),
                     inline_subtitle,
-                    second_line,
+                    second_line: None,
                     port_label,
                     diff,
                     nested: all_nested,
@@ -972,6 +996,53 @@ impl Render for WorkspaceDragPreview {
                         .child(label.clone()),
                 )
         });
+
+        if self.is_switcher {
+            return div()
+                .w(px(self.width))
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .rounded(px(metrics::RADIUS))
+                .overflow_hidden()
+                .bg(hsla(p.overlay))
+                .border_1()
+                .border_color(hsla(p.accent.opacity(0.65)))
+                .shadow_lg()
+                .opacity(0.94)
+                .font_family(crate::workbench::UI_FONT)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
+                        .text_size(px(12.5))
+                        .text_color(hsla(p.text))
+                        .child(self.name.clone()),
+                )
+                .when_some(self.inline_subtitle.clone(), |d, sub| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .max_w(px(118.))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
+                            .font_family(MONO)
+                            .font_features(tabular_figures())
+                            .text_size(px(11.5))
+                            .text_color(hsla(p.text_tertiary))
+                            .child(sub),
+                    )
+                })
+                .into_any_element();
+        }
 
         if self.collapsed {
             return div()
@@ -1118,23 +1189,36 @@ impl Render for WorkspaceDragPreview {
                 .into_any_element();
         }
 
-        // Expanded workspace accordion card preview
+        // Expanded Active Workspace Hero Card preview
         let header = div()
+            .relative()
             .flex()
-            .flex_col()
-            .gap(px(3.))
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
             .px(px(8.))
             .py(px(7.))
+            .when(self.active, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(hsla(p.accent)),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(6.))
                     .min_w_0()
-                    .child(icon("chevron-down", 12., p.text_tertiary))
+                    .flex_1()
                     .child(icon(
                         self.icon_name,
-                        13.,
+                        14.,
                         if self.active {
                             p.accent
                         } else {
@@ -1143,7 +1227,8 @@ impl Render for WorkspaceDragPreview {
                     ))
                     .child(
                         div()
-                            .when(self.inline_subtitle.is_none(), |d| d.flex_1().min_w_0())
+                            .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis_middle()
@@ -1151,37 +1236,33 @@ impl Render for WorkspaceDragPreview {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(hsla(p.text))
                             .child(self.name.clone()),
-                    )
-                    .when_some(self.inline_subtitle.clone(), |d, sub| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(hsla(p.text_tertiary))
-                                .child(sub),
-                        )
-                    })
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
                     .children(port_pill)
                     .when_some(self.diff, |d, (added, removed)| {
                         d.child(diff_stat(added, removed, p))
+                    })
+                    .when_some(self.inline_subtitle.clone(), |d, sub| {
+                        d.child(
+                            div()
+                                .max_w(px(110.))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis_middle()
+                                .font_family(MONO)
+                                .text_size(px(11.5))
+                                .text_color(hsla(p.text_secondary))
+                                .child(sub),
+                        )
                     }),
-            )
-            .when_some(self.second_line.clone(), |d, branch| {
-                d.child(
-                    div()
-                        .pl(px(21.))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_middle()
-                        .font_family("JetBrains Mono")
-                        .text_size(px(11.))
-                        .text_color(hsla(p.text_tertiary))
-                        .child(branch),
-                )
-            });
+            );
 
         div()
             .relative()
@@ -1196,25 +1277,14 @@ impl Render for WorkspaceDragPreview {
             .shadow_lg()
             .opacity(0.94)
             .font_family(crate::workbench::UI_FONT)
-            .when(self.active, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.))
-                        .bg(hsla(p.accent)),
-                )
-            })
             .child(header)
             .when(!self.nested.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(4.))
-                        .p(px(6.))
+                        .gap(px(2.))
+                        .p(px(4.))
                         .border_t_1()
                         .border_color(hsla(p.hairline))
                         .bg(hsla(p.chrome.opacity(0.65)))
@@ -1226,7 +1296,7 @@ impl Render for WorkspaceDragPreview {
                                 .h(px(metrics::ROW_HEIGHT))
                                 .px(px(6.))
                                 .rounded(px(metrics::RADIUS_SMALL))
-                                .when(item.highlighted, |d| d.bg(hsla(p.selection)))
+                                .when(item.highlighted, |d| d.bg(hsla(p.raised)))
                                 .child(icon(item.icon_name, 12., item.icon_color))
                                 .child(
                                     div()

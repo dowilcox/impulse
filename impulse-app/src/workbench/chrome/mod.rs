@@ -826,11 +826,7 @@ impl Workbench {
     pub(crate) fn panel_has_focus(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         use gpui_kit::Focusable as _;
         match self.panel {
-            SidebarPanel::Workspaces => self
-                .workspaces_filter
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window),
+            SidebarPanel::Workspaces => false,
             SidebarPanel::Files => {
                 self.tree_focus.contains_focused(window, cx)
                     || self
@@ -1978,14 +1974,12 @@ impl Workbench {
         .size_0()
     }
 
-    /// Tabs listed inside an expanded workspace card, skipping any tab whose
-    /// focused terminal is already shown as an agent row in the card.
+    /// Tabs listed inside the active workspace hero card tray, skipping any
+    /// tab whose focused terminal is already shown as an agent row in the card.
     pub(crate) fn workspace_tab_rows(
         &self,
         index: usize,
         skip_terminals: &std::collections::HashSet<gpui_kit::EntityId>,
-        filter_query: &str,
-        needs_you_only: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let p = &self.palette;
@@ -2019,16 +2013,8 @@ impl Workbench {
             }
             let active_tab = selected && t == workspace.active;
             let tab_attention = Self::tab_needs_attention(tab, cx);
-            if needs_you_only && !tab_attention {
-                continue;
-            }
             let menu = self.tab_menu(index, t, cx);
             let title = surface_tab_title(surface, cx);
-            if !filter_query.trim().is_empty()
-                && !crate::tasks::sidebar::matches_filter_query(filter_query, &[&title])
-            {
-                continue;
-            }
             let disambig = ws_disambig.get(t).cloned().flatten();
             let attention = !active_tab && tab_attention;
             let dirty = tab.panes.values().any(|s| s.is_dirty(cx));
@@ -2074,7 +2060,7 @@ impl Workbench {
                     .text_size(px(11.5))
                     .text_color(hsla(if active_tab { p.text } else { p.text_secondary }))
                     .when(dragging_self, |d| d.opacity(0.35))
-                    .when(active_tab, |d| d.bg(hsla(p.selection)))
+                    .when(active_tab, |d| d.bg(hsla(p.raised)))
                     .when(!active_tab, |d| d.hover(|s| s.bg(hsla(p.hover))))
                     .tooltip(tooltip(help))
                     .on_drag(
@@ -2203,7 +2189,7 @@ impl Workbench {
                     .into_any_element(),
             );
         }
-        if tabs_in_sidebar && selected && !needs_you_only && filter_query.trim().is_empty() {
+        if tabs_in_sidebar && selected {
             rows.push(
                 div()
                     .id(("workspace-new-tab", id))
@@ -2742,16 +2728,12 @@ impl Workbench {
             )
     }
 
-    /// Dispatches `Part::Workspaces` between the Workspaces accordion drawer
+    /// Dispatches `Part::Workspaces` between the Workspaces drawer
     /// and the Activity Workspaces scope drawer.
-    pub(crate) fn workspaces_or_activity_drawer(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn workspaces_or_activity_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
         match self.panel {
             SidebarPanel::Activity => self.activity_scope_drawer(cx),
-            _ => self.workspaces_drawer(window, cx),
+            _ => self.workspaces_drawer(cx),
         }
     }
 
