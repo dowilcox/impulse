@@ -17,11 +17,31 @@ const SERVER: &str = r#"#!/bin/sh
 answer() {
     printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"
 }
+read_msg() {
+    len=0
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >> received
+        clean=$(printf '%s' "$line" | tr -d '\r')
+        case "$clean" in
+            Content-Length:*) len=$(printf '%s' "$clean" | tr -dc '0-9') ;;
+            "") break ;;
+        esac
+    done || return 1
+    [ "$len" -gt 0 ] 2>/dev/null || return 1
+    dd bs=1 count="$len" 2>/dev/null >> received
+}
+# 1. initialize (id 1)
+read_msg
 answer '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}'
-# Once it was asked.
-sleep 1
+# 2. initialized notification
+read_msg
+# 3. first hover (id 2)
+read_msg
 answer '{"jsonrpc":"2.0","id":2,"result":null}'
-exec cat > received
+# Keep stdout open on fd 3 while cat records later messages (hover id 3 and
+# its $/cancelRequest), so LspClient doesn't see premature EOF on stdout.
+exec 3>&1
+exec cat >> received
 "#;
 
 /// Waits until the server was sent `text`; all it was sent.
