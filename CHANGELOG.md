@@ -2,6 +2,16 @@
 
 All notable changes to Impulse are documented in this file.
 
+## 2.0.1
+
+Fixes for terminal bottom alignment, the New Task dialog layout, and disabled primary button contrast.
+
+### Fixes
+
+- **Terminal bottom gap**: Shifted sub-row vertical slack above row 0 when the input bar is shown (splitting it evenly for TUIs), tightened the bottom inset to `8pt` to match the input bar's top padding, extended the bottommost block wash cleanly down to the input bar's hairline (and tall blocks up behind the sticky header), and clamped `Shift+PageDown` and `Shift+End` to the tucked prompt floor.
+- **New Task dialog polish**: Fixed the clipped top border on the `Task` input, aligned `Task`, `From`, `Start`, `Brief`, and move-changes controls to a consistent `28px` full-width form column, added a hairline border and placeholder/value hierarchy to the `Branch / Folder / Copies` preview card, framed the project setup prompt in a single-row bar with a **Set Up Tasks…** button, and added a hairline footer divider with `28px` dialog buttons.
+- **Disabled primary button contrast**: Disabled primary buttons now render with a muted raised surface and `text_tertiary` foreground instead of low opacity over `accent`, keeping labels legible on dark themes such as Dracula and Nord.
+
 ## 2.0.0
 
 A redesigned window with an Activity Rail and a panel for each part of your work, one Agent Activity view for every agent, 39 themes with an Appearance studio, native Mermaid diagrams in Markdown preview, hook-driven agent lifecycle tooling, and lighter GPU rendering.
