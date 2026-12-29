@@ -1,6 +1,6 @@
 ---
 name: "Impulse"
-version: "1.9.0"
+version: "2.0.1"
 colors:
   # Primary theme: Nord (Impulse default dark theme — exact ChromePalette OKLCH derivation)
   chrome: "#1d232e"
@@ -105,6 +105,12 @@ components:
     color: "{colors.textOnAccent}"
     borderRadius: "{rounded.md}"
     padding: "4px 10px"
+  buttonPrimaryDisabled:
+    background: "{colors.raised}"
+    color: "{colors.textTertiary}"
+    border: "1px solid {colors.hairline}"
+    borderRadius: "{rounded.md}"
+    padding: "4px 10px"
   buttonSecondary:
     background: "{colors.raised}"
     color: "{colors.text}"
@@ -147,7 +153,7 @@ Its visual personality is **precision instrument, not web dashboard**:
 - **Content leads, chrome recedes.** The terminal grid, editor, diff, and history views sit on the clearest primary surface (`content`), while the titlebar, sidebar, and status bar step down into quieter recessed surfaces (`panel` and `chrome`).
 - **Flat, hairline-structured density.** Regions are separated by crisp `1px` hairlines rather than drop shadows, floating cards, or heavy padding.
 - **Semantic color restraint.** Neutral slate surfaces carry almost all chrome; hue is reserved for meaningful state (active focus, agent status, git diffs, syntax highlighting, command exit status).
-- **Theme-agnostic color math.** Every built-in theme derives its entire chrome palette perceptually in OKLCH space (`impulse-kit/src/chrome.rs`) and automatically enforces WCAG AA contrast (`>= 4.5:1` for primary and semantic text on every surface).
+- **Theme-agnostic color math.** Every built-in theme (39 dark and light themes) derives its entire chrome palette perceptually in OKLCH space (`impulse-kit/src/appearance/chrome.rs`) and automatically enforces WCAG AA contrast (`>= 4.5:1` for primary and semantic text on every surface).
 
 ---
 
@@ -233,18 +239,19 @@ Impulse is a full-viewport desktop workbench (`1280×800` default design canvas;
 ```text
 +-----------------------------------------------------------------------------+
 | Titlebar (40px, chrome)                                                     |
-| [macOS 78px] [Sidebar] [Workspace / Branch ↑2] [Tabs...] [+] [Agents] [Search ⇧⌘P] [Diff 5 +41 -9] |
+| [macOS 78px] [Sidebar] [Workspace / Branch ↑2] [• :3000] [Tabs...] [+] [Agents] [Search ⇧⌘P] [Diff 5 +41 -9] |
 +----+------------------+-----------------------------------------------------+
 |40px| Drawer (272px,   | Main Workspace (flex-1, content)                    |
 |Rail| panel)           | +-------------------------------------------------+ |
 |    | 36px Header      | | Pane/Breadcrumb Header (28px, • App :3000 ↗)    | |
 | ◫  | - Workspaces     | +-------------------------------------------------+ |
-| ▤  |   accordion OR   | | Active Surface:                                 | |
+| ▤  |   hero + list OR | | Active Surface:                                 | |
 | ⎇⁵ | - Files (filter  | | Terminal (blocks + bottom input bar w/ ↵ run)   | |
-| ⌕  |   + tree) OR     | | Editor (breadcrumbs + Modified/Line N + code)   | |
-| 🤖²| - Git Changes OR | | Review / Diff (Staged Diff +N -N)               | |
-|    | - Search (All ws)| | History (graph + commit diff)                   | |
-| ⚙  | - Context Footer | | Agent Activity (filter pills + App Runner)      | |
+| ↺  |   + tree) OR     | | Editor (breadcrumbs + code [+ Markdown/Mermaid])| |
+| ⌕  | - Git Changes OR | | Review / Diff (Staged/Uncommitted + comments)   | |
+| 🤖¹| - Git History OR | | History (branch graph + commit diff)            | |
+|    | - Search (All ws)| | Agent Activity (master-detail + inspector)      | |
+| ⚙  | - Activity Scope | | Settings & Appearance Studio (39 themes)        | |
 +----+------------------+-----------------------------------------------------+
 | Unified Bottom Bar (32px, chrome)                                           |
 | [Agent/Shell status | Cwd | Shell]        [Compose / Review Turn / Turns]   |
@@ -313,7 +320,7 @@ Restrained, crisp corner geometry throughout:
 
 ### 1. Titlebar (`40px`)
 - Sits on `chrome` with a `1px` bottom `hairline`.
-- **Left cluster (aligned with sidebar width when open, hugs content when closed):** Sidebar toggle (`28×28`, `6px` radius) and a **Unified Workspace / Branch Breadcrumb Pill** (`28px` height, `6px` radius, `panel` background, `1px` `hairline` border, `260px` max-width) containing the workspace icon in `accent`, medium `13px` workspace name (clicks to switch workspace), `/` separator in `textTertiary`, and monospace `12px` branch name + optional sync count (clicks to switch branch), plus an optional listening port pill.
+- **Left cluster (aligned with sidebar width when open, hugs content when closed):** Sidebar toggle (`28×28`, `6px` radius), a **Unified Workspace / Branch Breadcrumb Pill** (`28px` height, `6px` radius, `panel` background, `1px` `hairline` border, `260px` max-width) containing the workspace icon in `accent`, medium `13px` workspace name (clicks to switch workspace), `/` separator in `textTertiary`, and monospace `12px` branch name + optional sync count (`↑2`, clicks to switch branch), plus a separate listening port pill (`• :3000`) when a dev server is active.
 - **Tab strip (aligned with the main content column):** Horizontal tabs (`28px` height, `6px` radius, `260px` max label width). Active tab uses `raised` background, `13px` medium `text`, and a `2px` bottom `accent` bar; active regular terminal tabs tint their `terminal` icon in `accent`, and working agent tabs show their working ring and append compact elapsed time (`Antigravity (4m)`). Followed by `28×28` `+` (new tab) and `⌄` (tab overflow dropdown, shown when >1 tab).
 - **Right cluster (harmonized `28px` framed pills on `panel` + `1px` `hairline`):**
   - **Agents status pill:** Combined live status segments separated by `·` (e.g., `[dot] N waiting · [ring] N working · N finished` in tabular numerals), hidden when no agents are waiting, working, or finished (unless its popover is open).
@@ -333,9 +340,9 @@ Restrained, crisp corner geometry throughout:
     - Borderless single-line `28px` rows (`hover:bg(hover)`): clean workspace name (`12.5px` `textSecondary`, `text` on hover) with a minimal leading live indicator only when non-idle (`6px` `attention` dot or `working_ring`), and right-aligned trailing metadata (`attention` count pill if waiting > 0, else monospace branch name, else tabular tab count for non-git folders and Scratch). Expanded inactive git repositories indent their child worktree tasks underneath as compact single-line rows (`git-branch` icon + task name + branch/status).
   - Bottom `New Workspace` secondary button.
 - **Files / Changes / History / Search drawers:**
-  - `36px` dedicated header + contextual actions (new file, new folder, refresh, collapse all, toggle hidden files) + inline filter input where applicable.
+  - `36px` dedicated header + workspace pill badge + contextual actions (Files: new file, new folder, collapse all, refresh; Changes: ahead/behind + `•••` menu + branch subheader with `+N -N` + `STAGED`/`CHANGES`/`UNTRACKED`/`STASHES` + bottom commit box; History: current-branch / `All branches` scope pill + filter input + compact 2-line commit rows with ref badges, short SHAs, authors, ages; Search: `All workspaces` toggle + `Aa`/`ab`/`.*` flags + `Replace` + file-grouped matches).
   - File Tree / Changes / Search list: `24px` rows with `14px` Material file-type icons, chevron disclosure arrows, and right-aligned single-letter git badges (`M`, `U`, `?`, `A`, `D`) in semantic git colors.
-  - Bottom **Agent & App Context Footer** (`• :3000 by agent · N tasks` + clickable `N waiting` pill).
+  - Bottom **Agent & App Context Footer** (`No active apps` or `• :3000 by agent · N tasks` + clickable `N waiting` pill).
 - **Activity Scope drawer (when Agent Activity rail mode is active):**
   - `36px` header (`ACTIVITY SCOPE` uppercase tracked label + right-aligned framed tabular `{N} waiting` pill in `attention` when waiting > 0).
   - Compact single-line `All Workspaces` selector row (`layers` icon + tabular summary; `raised` + `accent` border when unfiltered).
@@ -361,6 +368,7 @@ Restrained, crisp corner geometry throughout:
 - **Breadcrumb bar (`28px`):** Clickable path + enclosing symbol trail (`src > forecast.ts`) with `1px` bottom `hairline` and optional right-aligned action icons (e.g. toggle preview, split).
 - **Gutter:** Right-aligned tabular line numbers in `textTertiary` plus `2px` vertical git change bars (`git_added`, `git_modified`, `git_deleted`).
 - **Optional right margin guide** (`1px` subtle vertical line at column 120) and thin scrollbars (`20%` text opacity thumb, `35%` on hover).
+- **Markdown & Native Mermaid Preview:** Side-by-side split preview with a draggable `20%–80%` divider, GFM tables, runnable fenced shell blocks (`▶ Run`), and native offline Rust **Mermaid** diagrams (`flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`, `pie`, `gantt`) rendered as theme-aware SVGs with a `Source` toggle.
 
 ### 5. Review (Git Diff) View
 - **Top control bar (`36px`, `panel` surface, `1px` bottom hairline):**
@@ -394,6 +402,8 @@ Restrained, crisp corner geometry throughout:
 ### 8. Settings & Keyboard Shortcuts
 - **Left navigation (`200px`, `panel` surface):** `Search settings` input (`accent` focus ring) at top, vertical list of categories with `14px` Lucide icons and right-aligned modified-count badges (`3`, `1`), plus bottom `Only changed settings` checkbox and `Open settings.json` link in `accent`.
 - **Right settings list (`content` surface):** Centered max-width column (`~720px`), `18px` category heading, `11px` uppercase tracked section headers, horizontal `1px hairline` dividers between setting rows. Each row shows setting title (`13px` medium), monospace key (`font_family` in `textTertiary`), optional description, and right-aligned native control (pill toggle switch in `accent`, dropdown select on `raised`, numeric input + up/down stepper). Modified settings display a `2px` vertical `accent` bar on the left and a subtle reset-arrow button on the right.
+- **Appearance Studio (`Settings ▸ Appearance`):** Features `Open Themes Folder` and `Reload Themes` buttons, `Appearance Mode` segmented toggle (`Manual | Follow System`), `Dark Theme` / `Light Theme` slot cards in system mode, a live **Specimen Preview Card** (active theme badge + semantic dots + Rust syntax block + ANSI git-status footer with 16 swatches), filter bar (`All | Dark | Light | Custom` + `Filter themes…` + `39 themes`), and a wrapping swatch-pill grid of all built-in and custom `.toml` themes.
+- **Disabled primary buttons & New Task / Finish sheets:** Disabled primary buttons use a muted `raised` fill with `textTertiary` foreground and `1px hairline` border (never low-opacity `accent`) to stay legible on dark themes. Modal sheets like **New Task** align form fields on a consistent `28px` column with a hairline-framed `Branch / Folder / Copies` preview card and `28px` footer buttons.
 
 ### 9. Unified Bottom Bar (`32px`)
 - Full-width footer on `chrome` with `1px` top `hairline`, `12px` text (`textSecondary`), tabular numerals, and `|` dividers (`hairlineStrong`). Replaces the former stacked per-pane agent toolbelt and deduplicates git branch/diff (which live in the titlebar).
